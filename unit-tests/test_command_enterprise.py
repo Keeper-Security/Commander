@@ -5,12 +5,13 @@ from typing import Optional
 from unittest import TestCase, mock
 
 from data_enterprise import EnterpriseEnvironment, get_enterprise_data, enterprise_allocate_ids
-from keepercommander import api, crypto, enterprise as enterprise_data, utils, vault
+from keepercommander import api, constants, crypto, enterprise as enterprise_data, utils, vault
 from keepercommander.params import KeeperParams, PublicKeys
 from keepercommander.error import CommandError, KeeperApiError
 from keepercommander.proto import enterprise_pb2
 from data_vault import VaultEnvironment, get_connected_params
 from keepercommander.commands import enterprise, aram
+from keepercommander.commands.msp import MSPCopyRoleCommand
 from keepercommander.commands.helpers.enterprise import user_has_privilege
 
 
@@ -588,6 +589,35 @@ class TestEnterprise(TestCase):
                    role=[ent_env.role1_name])
         self.assertEqual(len(TestEnterprise.expected_commands), 0)
 
+    def _set_role_enforcement(self, enforcement):
+        """Run enterprise-role --enforcement and return the role_enforcement_add request sent."""
+        params = get_connected_params()
+        api.query_enterprise(params)
+        sent = []
+
+        def record(p, rq):
+            sent.extend(rq['requests'] if rq.get('command') == 'execute' else [rq])
+            return TestEnterprise.communicate_success(p, rq)
+
+        self.communicate_mock.side_effect = record
+        TestEnterprise.expected_commands = ['role_enforcement_add']
+        enterprise.EnterpriseRoleCommand().execute(
+            params, enforcements=[enforcement], role=[ent_env.role1_name])
+        self.assertEqual(len(TestEnterprise.expected_commands), 0)
+        return next(x for x in sent if x['command'] == 'role_enforcement_add')
+
+    def test_enterprise_role_restrict_keeperai_auto_fill_enforcement(self):
+        """KA-7388: RESTRICT_KEEPERAI_AUTO_FILL is a ternary enforcement"""
+        rq = self._set_role_enforcement('restrict_keeperai_auto_fill:e')
+        self.assertEqual(rq['enforcement'], 'restrict_keeperai_auto_fill')
+        self.assertEqual(rq['value'], 'enforce')
+
+    def test_enterprise_role_country_list_enforcement(self):
+        """KA-6366: COUNTRY_LIST is a string enforcement"""
+        rq = self._set_role_enforcement('country_list:ALLOW,US,CA')
+        self.assertEqual(rq['enforcement'], 'country_list')
+        self.assertEqual(rq['value'], 'ALLOW,US,CA')
+
     def test_enterprise_role_cascade_privilege_grant(self):
         """KC-1435: Privilege grant on child node respects cascade from parent (regression test)"""
         params = get_connected_params()
@@ -1135,3 +1165,36 @@ class TestEnterprise(TestCase):
             if cmd == request['command']:
                 return rs
         raise Exception()
+
+
+class TestEnforcementDefinitions(TestCase):
+    """KA-7388, KA-6366, KA-8728: enforcements known to Commander."""
+
+    EXPECTED = {
+        # name: (id, type, group)
+        'RESTRICT_KEEPERAI_AUTO_FILL': (268, 'TERNARY_DEN', 'KEEPER_FILL'),
+        'COUNTRY_LIST': (271, 'STRING', 'ALLOW_IP_LIST'),
+    }
+
+    def test_defined_with_id_type_and_group(self):
+        defined = {x[0]: tuple(x[1:]) for x in constants._ENFORCEMENTS}
+        for name, expected in self.EXPECTED.items():
+            self.assertEqual(defined.get(name), expected, name)
+
+    def test_lookup_type(self):
+        for name, (_, enforcement_type, _) in self.EXPECTED.items():
+            self.assertEqual(constants.ENFORCEMENTS.get(name.lower()), enforcement_type.lower())
+
+    def test_listed_in_group(self):
+        listed = {name: (group, enforcement_type) for group, name, enforcement_type in constants.enforcement_list()}
+        self.assertEqual(listed['restrict_keeperai_auto_fill'], ('Keeper Fill', 'ternary_den'))
+        self.assertEqual(listed['country_list'], ('Allow Ip List', 'string'))
+
+    def test_ids_are_unique(self):
+        ids = [x[1] for x in constants._ENFORCEMENTS]
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_msp_copy_role_value_conversion(self):
+        convert = MSPCopyRoleCommand.get_enforcement_value
+        self.assertEqual(convert('RESTRICT_KEEPERAI_AUTO_FILL', 'enforce'), 'enforce')
+        self.assertEqual(convert('COUNTRY_LIST', 'BLOCK,RU,KP'), 'BLOCK,RU,KP')
