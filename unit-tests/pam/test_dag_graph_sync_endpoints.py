@@ -196,7 +196,7 @@ def test_end_to_end_sends_protobuf_bytes_not_json():
     # Body should be raw bytes (protobuf), not a JSON-encoded string.
     assert isinstance(sent_body, (bytes, bytearray))
     # Round-trip parse to confirm it's a valid GraphSyncQuery proto with the right fields.
-    from keepercommander.keeper_dag.proto import GraphSync_pb2 as gs_pb2
+    from keepercommander.proto import GraphSync_pb2 as gs_pb2
     parsed = gs_pb2.GraphSyncQuery()
     parsed.ParseFromString(bytes(sent_body))
     assert parsed.streamId == b'A' * 16

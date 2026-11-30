@@ -393,7 +393,10 @@ class TestPamConnectionEditScrollbackEarlyReturn(unittest.TestCase):
                 return_value=(b'st', b'tk', b'tr'))
     @mock.patch('keepercommander.commands.tunnel_and_connections.get_config_uid',
                 return_value=None)
-    def test_scrollback_with_connections_still_runs_dag(self, mock_get_config_uid,
+    @mock.patch('keepercommander.commands.tunnel_and_connections.get_config_uid_via_pam_link',
+                return_value='')
+    @mock.patch('keepercommander.commands.tunnel_and_connections.TunnelDAG')
+    def test_scrollback_with_connections_still_runs_dag(self, mock_tdag, mock_pam_link, mock_get_config_uid,
                                                         mock_tokens, mock_sync, mock_update, mock_resolve):
         """When --connections is passed alongside --scrollback, the DAG block must still run
         (and is expected to surface its own errors). We just verify get_config_uid is reached."""
@@ -403,8 +406,9 @@ class TestPamConnectionEditScrollbackEarlyReturn(unittest.TestCase):
         try:
             cmd.execute(mock.MagicMock(), record='rec', scrollback='1234', connections='on')
         except Exception:
-            pass  # downstream TunnelDAG instantiation will fail; not under test here
+            pass  # downstream DAG edits on the mocked TunnelDAG may fail; not under test here
         mock_get_config_uid.assert_called_once()
+        mock_tdag.assert_called()
 
 
 if __name__ == '__main__':

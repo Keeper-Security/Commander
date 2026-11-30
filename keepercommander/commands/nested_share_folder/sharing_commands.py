@@ -103,12 +103,21 @@ class NestedShareRecordShareCommand(Command):
                                 rotate_on_expiration)
             return
 
+        direct_share_revoked = False
         with command_error_handler('nsf-share-record'):
             for email in emails:
                 for record_uid in record_uids:
-                    raise_if_record_share_target_is_owner(
-                        params, record_uid, email, 'nsf-share-record',
-                        is_ownership_transfer=(action == 'owner'))
+                    try:
+                        raise_if_record_share_target_is_owner(
+                            params, record_uid, email, 'nsf-share-record',
+                            is_ownership_transfer=(action == 'owner'))
+                    except CommandError as e:
+                        if len(record_uids) == 1:
+                            raise
+                        # Multi-record run (folder / -R): skip the record the
+                        # target already owns instead of aborting the rest.
+                        logging.warning("Skipping record '%s': %s", record_uid, e)
+                        continue
                     try:
                         result, effective_action = self._dispatch(
                             params, action, record_uid, email, access_role_type, expiration,
@@ -117,6 +126,10 @@ class NestedShareRecordShareCommand(Command):
                         logging.warning('nsf-share-record: %s', e)
                         continue
                     self._log_results(result, effective_action, email)
+                    direct_share_revoked |= bool(result.get('direct_share_revoked'))
+        if direct_share_revoked:
+            logging.info('Note: access inherited from a parent shared folder, if any, is not affected. '
+                         'Run the revoke again to deny it on the record.')
 
     # Strategy dispatch — returns (result, effective_action)
     @staticmethod

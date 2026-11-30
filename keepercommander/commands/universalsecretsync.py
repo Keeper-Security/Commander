@@ -43,7 +43,9 @@ class PAMUniversalSyncConfigCommand(GroupCommand):
 
 
 class PAMUniversalSyncConfigListCommand(Command):
-    parser = argparse.ArgumentParser(prog='pam universal-sync-config list')
+    parser = argparse.ArgumentParser(
+        prog='pam universal-sync-config list',
+        description='List Universal Secrets Sync (USS) configurations for external secret stores.')
     parser.add_argument('--network', '-n', required=False, dest='network', action='store',
                         help='Specific Network UID or name to show detailed view')
     parser.add_argument('--format', dest='format', action='store', choices=['table', 'json'], default='table',
@@ -94,7 +96,8 @@ class PAMUniversalSyncConfigListCommand(Command):
                     # Create DAG connection and load graph for this record
                     # history_level=1 means only load latest/active edges, not full history
                     conn = Connection(params=params)
-                    dag = DAG(conn=conn, record=record, graph_id=0, logger=logging, history_level=1)
+                    dag = DAG(conn=conn, record=record, graph_id=0, logger=logging, history_level=1,
+                      path_aware=True)
                     dag.load(sync_point=0)
 
                     # Get root vertex and check for universal_sync loop edge
@@ -318,7 +321,8 @@ class PAMUniversalSyncConfigListCommand(Command):
         try:
             # Create DAG connection and load graph
             conn = Connection(params=params)
-            dag = DAG(conn=conn, record=network, graph_id=0, logger=logging, history_level=1)
+            dag = DAG(conn=conn, record=network, graph_id=0, logger=logging, history_level=1,
+                      path_aware=True)
             dag.load(sync_point=0)
 
             # Get root vertex and check for universal_sync loop edge
@@ -585,7 +589,9 @@ class PAMUniversalSyncConfigListCommand(Command):
 
 
 class PAMUniversalSyncConfigAddCommand(Command):
-    parser = argparse.ArgumentParser(prog='pam universal-sync-config add')
+    parser = argparse.ArgumentParser(
+        prog='pam universal-sync-config add',
+        description='Add a Universal Secrets Sync (USS) configuration to sync secrets to an external store.')
 
     parser.add_argument('--network', '-n', required=True, dest='network', action='store',
                         help='Network UID or name to configure universal sync')
@@ -734,7 +740,9 @@ class PAMUniversalSyncConfigAddCommand(Command):
 
 
 class PAMUniversalSyncConfigEditCommand(Command):
-    parser = argparse.ArgumentParser(prog='pam universal-sync-config edit')
+    parser = argparse.ArgumentParser(
+        prog='pam universal-sync-config edit',
+        description='Update an existing Universal Secrets Sync (USS) configuration.')
     parser.add_argument('--network', '-n', required=True, dest='network', action='store',
                         help='Network UID or name to configure universal sync')
     parser.add_argument('--enabled', '-e', dest='enabled', action='store',
@@ -787,7 +795,8 @@ class PAMUniversalSyncConfigEditCommand(Command):
         # history_level=1 means only load latest/active edges, not full history
         try:
             conn = Connection(params=params)
-            dag = DAG(conn=conn, record=network, graph_id=0, logger=logging, history_level=1)
+            dag = DAG(conn=conn, record=network, graph_id=0, logger=logging, history_level=1,
+                      path_aware=True)
             dag.load(sync_point=0)
             root = dag.get_root
 
@@ -957,7 +966,9 @@ class PAMUniversalSyncConfigEditCommand(Command):
 
 
 class PAMUniversalSyncConfigRemoveCommand(Command):
-    parser = argparse.ArgumentParser(prog='pam universal-sync-config remove')
+    parser = argparse.ArgumentParser(
+        prog='pam universal-sync-config remove',
+        description='Remove a Universal Secrets Sync (USS) configuration.')
     parser.add_argument('--network', '-n', required=True, dest='network', action='store',
                         help='Network UID or name to remove universal sync configuration')
 
@@ -990,7 +1001,9 @@ class PAMUniversalSyncConfigRemoveCommand(Command):
 
 
 class PAMUniversalSyncRunCommand(Command):
-    parser = argparse.ArgumentParser(prog='pam universal-sync-run')
+    parser = argparse.ArgumentParser(
+        prog='pam universal-sync-run',
+        description='Execute a Universal Secrets Sync (USS) job to push secrets to external stores.')
     parser.add_argument('--network', '-n', required=True, dest='network', action='store',
                         help='Network UID or name to run universal sync')
 
@@ -1090,7 +1103,8 @@ class PAMUniversalSyncRunCommand(Command):
 
         try:
             conn = Connection(params=params)
-            dag = DAG(conn=conn, record=network, graph_id=0, logger=logging, history_level=1)
+            dag = DAG(conn=conn, record=network, graph_id=0, logger=logging, history_level=1,
+                      path_aware=True)
             dag.load(sync_point=0)
             root = dag.get_root
             for edge in root.edges:

@@ -1,6 +1,5 @@
-from . import ConnectionBase
+from . import ConnectionBase, gs_pb2
 from ..struct.protobuf import DataStruct as PbDataStruct
-from ..proto import GraphSync_pb2 as gs_pb2
 from ..types import DataPayload, EdgeType, SyncQuery, Ref, RefType, DAGData, SyncDataItem, SyncData
 from ..crypto import bytes_to_urlsafe_str, str_to_bytes, urlsafe_str_to_bytes, bytes_to_str
 from ..utils import set_file_permissions, value_to_boolean

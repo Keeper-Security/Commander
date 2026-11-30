@@ -246,6 +246,16 @@ class ApplicationShareType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     SHARE_TYPE_RECORD: _ClassVar[ApplicationShareType]
     SHARE_TYPE_FOLDER: _ClassVar[ApplicationShareType]
 
+class AppClientAuthType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    APP_CLIENT_AUTH_SIGNATURE: _ClassVar[AppClientAuthType]
+    APP_CLIENT_AUTH_OAUTH: _ClassVar[AppClientAuthType]
+
+class AppClientAccessType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    APP_CLIENT_ACCESS_SECRETS_MANAGER: _ClassVar[AppClientAccessType]
+    APP_CLIENT_ACCESS_VAULT_SESSION: _ClassVar[AppClientAccessType]
+
 class TimeLimitedAccessType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     INVALID_TIME_LIMITED_ACCESS_TYPE: _ClassVar[TimeLimitedAccessType]
@@ -454,6 +464,10 @@ jp: Region
 ca: Region
 SHARE_TYPE_RECORD: ApplicationShareType
 SHARE_TYPE_FOLDER: ApplicationShareType
+APP_CLIENT_AUTH_SIGNATURE: AppClientAuthType
+APP_CLIENT_AUTH_OAUTH: AppClientAuthType
+APP_CLIENT_ACCESS_SECRETS_MANAGER: AppClientAccessType
+APP_CLIENT_ACCESS_VAULT_SESSION: AppClientAccessType
 INVALID_TIME_LIMITED_ACCESS_TYPE: TimeLimitedAccessType
 USER_ACCESS_TO_RECORD: TimeLimitedAccessType
 USER_OR_TEAM_ACCESS_TO_SHAREDFOLDER: TimeLimitedAccessType
@@ -476,21 +490,6 @@ FF_TABLET: ClientFormFactor
 FF_WATCH: ClientFormFactor
 LOGOUT_USER: LogoutType
 LOGOUT_TIMEOUT: LogoutType
-
-class AppClientAuthType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
-    __slots__ = ()
-    APP_CLIENT_AUTH_SIGNATURE: _ClassVar[AppClientAuthType]
-    APP_CLIENT_AUTH_OAUTH: _ClassVar[AppClientAuthType]
-
-class AppClientAccessType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
-    __slots__ = ()
-    APP_CLIENT_ACCESS_SECRETS_MANAGER: _ClassVar[AppClientAccessType]
-    APP_CLIENT_ACCESS_VAULT_SESSION: _ClassVar[AppClientAccessType]
-
-APP_CLIENT_AUTH_SIGNATURE: AppClientAuthType
-APP_CLIENT_AUTH_OAUTH: AppClientAuthType
-APP_CLIENT_ACCESS_SECRETS_MANAGER: AppClientAccessType
-APP_CLIENT_ACCESS_VAULT_SESSION: AppClientAccessType
 
 class QrcMessageKey(_message.Message):
     __slots__ = ("clientEcPublicKey", "mlKemEncapsulatedKey", "data", "msgVersion", "ecKeyId")
@@ -1097,22 +1096,26 @@ class EmailVerificationLinkResponse(_message.Message):
     def __init__(self, emailVerified: _Optional[bool] = ...) -> None: ...
 
 class SecurityData(_message.Message):
-    __slots__ = ("uid", "data")
+    __slots__ = ("uid", "data", "enterpriseOwnerId")
     UID_FIELD_NUMBER: _ClassVar[int]
     DATA_FIELD_NUMBER: _ClassVar[int]
+    ENTERPRISEOWNERID_FIELD_NUMBER: _ClassVar[int]
     uid: bytes
     data: bytes
-    def __init__(self, uid: _Optional[bytes] = ..., data: _Optional[bytes] = ...) -> None: ...
+    enterpriseOwnerId: int
+    def __init__(self, uid: _Optional[bytes] = ..., data: _Optional[bytes] = ..., enterpriseOwnerId: _Optional[int] = ...) -> None: ...
 
 class SecurityScoreData(_message.Message):
-    __slots__ = ("uid", "data", "revision")
+    __slots__ = ("uid", "data", "revision", "recordRevision")
     UID_FIELD_NUMBER: _ClassVar[int]
     DATA_FIELD_NUMBER: _ClassVar[int]
     REVISION_FIELD_NUMBER: _ClassVar[int]
+    RECORDREVISION_FIELD_NUMBER: _ClassVar[int]
     uid: bytes
     data: bytes
     revision: int
-    def __init__(self, uid: _Optional[bytes] = ..., data: _Optional[bytes] = ..., revision: _Optional[int] = ...) -> None: ...
+    recordRevision: int
+    def __init__(self, uid: _Optional[bytes] = ..., data: _Optional[bytes] = ..., revision: _Optional[int] = ..., recordRevision: _Optional[int] = ...) -> None: ...
 
 class SecurityDataRequest(_message.Message):
     __slots__ = ("recordSecurityData", "masterPasswordSecurityData", "encryptionType", "recordSecurityScoreData")
@@ -1996,16 +1999,6 @@ class OAuthClaimBinding(_message.Message):
     jwksUri: str
     def __init__(self, issuer: _Optional[str] = ..., subject: _Optional[str] = ..., jwksUri: _Optional[str] = ...) -> None: ...
 
-class UpdateAppClientAuthRequest(_message.Message):
-    __slots__ = ("appRecordUid", "clientId", "oauthBinding")
-    APPRECORDUID_FIELD_NUMBER: _ClassVar[int]
-    CLIENTID_FIELD_NUMBER: _ClassVar[int]
-    OAUTHBINDING_FIELD_NUMBER: _ClassVar[int]
-    appRecordUid: bytes
-    clientId: bytes
-    oauthBinding: OAuthClaimBinding
-    def __init__(self, appRecordUid: _Optional[bytes] = ..., clientId: _Optional[bytes] = ..., oauthBinding: _Optional[_Union[OAuthClaimBinding, _Mapping]] = ...) -> None: ...
-
 class AddAppClientRequest(_message.Message):
     __slots__ = ("appRecordUid", "encryptedAppKey", "clientId", "lockIp", "firstAccessExpireOn", "accessExpireOn", "id", "appClientType", "authType", "oauthBinding", "allowedAccessType")
     APPRECORDUID_FIELD_NUMBER: _ClassVar[int]
@@ -2032,6 +2025,216 @@ class AddAppClientRequest(_message.Message):
     allowedAccessType: AppClientAccessType
     def __init__(self, appRecordUid: _Optional[bytes] = ..., encryptedAppKey: _Optional[bytes] = ..., clientId: _Optional[bytes] = ..., lockIp: _Optional[bool] = ..., firstAccessExpireOn: _Optional[int] = ..., accessExpireOn: _Optional[int] = ..., id: _Optional[str] = ..., appClientType: _Optional[_Union[_enterprise_pb2.AppClientType, str]] = ..., authType: _Optional[_Union[AppClientAuthType, str]] = ..., oauthBinding: _Optional[_Union[OAuthClaimBinding, _Mapping]] = ..., allowedAccessType: _Optional[_Union[AppClientAccessType, str]] = ...) -> None: ...
 
+class UpdateAppClientAuthRequest(_message.Message):
+    __slots__ = ("appRecordUid", "clientId", "oauthBinding")
+    APPRECORDUID_FIELD_NUMBER: _ClassVar[int]
+    CLIENTID_FIELD_NUMBER: _ClassVar[int]
+    OAUTHBINDING_FIELD_NUMBER: _ClassVar[int]
+    appRecordUid: bytes
+    clientId: bytes
+    oauthBinding: OAuthClaimBinding
+    def __init__(self, appRecordUid: _Optional[bytes] = ..., clientId: _Optional[bytes] = ..., oauthBinding: _Optional[_Union[OAuthClaimBinding, _Mapping]] = ...) -> None: ...
+
+class AppUserAddRequest(_message.Message):
+    __slots__ = ("appRecordUid", "users")
+    APPRECORDUID_FIELD_NUMBER: _ClassVar[int]
+    USERS_FIELD_NUMBER: _ClassVar[int]
+    appRecordUid: bytes
+    users: _containers.RepeatedCompositeFieldContainer[AppUserAddEntry]
+    def __init__(self, appRecordUid: _Optional[bytes] = ..., users: _Optional[_Iterable[_Union[AppUserAddEntry, _Mapping]]] = ...) -> None: ...
+
+class AppUserAddEntry(_message.Message):
+    __slots__ = ("userId", "canManageUsers", "canManageShares", "encryptedAppKey", "recordKeyType", "canManageDevices")
+    USERID_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGEUSERS_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGESHARES_FIELD_NUMBER: _ClassVar[int]
+    ENCRYPTEDAPPKEY_FIELD_NUMBER: _ClassVar[int]
+    RECORDKEYTYPE_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGEDEVICES_FIELD_NUMBER: _ClassVar[int]
+    userId: int
+    canManageUsers: bool
+    canManageShares: bool
+    encryptedAppKey: bytes
+    recordKeyType: int
+    canManageDevices: bool
+    def __init__(self, userId: _Optional[int] = ..., canManageUsers: _Optional[bool] = ..., canManageShares: _Optional[bool] = ..., encryptedAppKey: _Optional[bytes] = ..., recordKeyType: _Optional[int] = ..., canManageDevices: _Optional[bool] = ...) -> None: ...
+
+class AppUserAddResponse(_message.Message):
+    __slots__ = ("statuses",)
+    STATUSES_FIELD_NUMBER: _ClassVar[int]
+    statuses: _containers.RepeatedCompositeFieldContainer[AppUserAddStatus]
+    def __init__(self, statuses: _Optional[_Iterable[_Union[AppUserAddStatus, _Mapping]]] = ...) -> None: ...
+
+class AppUserAddStatus(_message.Message):
+    __slots__ = ("userId", "status", "message")
+    USERID_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    userId: int
+    status: str
+    message: str
+    def __init__(self, userId: _Optional[int] = ..., status: _Optional[str] = ..., message: _Optional[str] = ...) -> None: ...
+
+class AppUserUpdateRequest(_message.Message):
+    __slots__ = ("appRecordUid", "users")
+    APPRECORDUID_FIELD_NUMBER: _ClassVar[int]
+    USERS_FIELD_NUMBER: _ClassVar[int]
+    appRecordUid: bytes
+    users: _containers.RepeatedCompositeFieldContainer[AppUserUpdateEntry]
+    def __init__(self, appRecordUid: _Optional[bytes] = ..., users: _Optional[_Iterable[_Union[AppUserUpdateEntry, _Mapping]]] = ...) -> None: ...
+
+class AppUserUpdateEntry(_message.Message):
+    __slots__ = ("userId", "canManageUsers", "canManageShares", "canManageDevices")
+    USERID_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGEUSERS_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGESHARES_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGEDEVICES_FIELD_NUMBER: _ClassVar[int]
+    userId: int
+    canManageUsers: bool
+    canManageShares: bool
+    canManageDevices: bool
+    def __init__(self, userId: _Optional[int] = ..., canManageUsers: _Optional[bool] = ..., canManageShares: _Optional[bool] = ..., canManageDevices: _Optional[bool] = ...) -> None: ...
+
+class AppUserUpdateResponse(_message.Message):
+    __slots__ = ("statuses",)
+    STATUSES_FIELD_NUMBER: _ClassVar[int]
+    statuses: _containers.RepeatedCompositeFieldContainer[AppUserUpdateStatus]
+    def __init__(self, statuses: _Optional[_Iterable[_Union[AppUserUpdateStatus, _Mapping]]] = ...) -> None: ...
+
+class AppUserUpdateStatus(_message.Message):
+    __slots__ = ("userId", "status", "message")
+    USERID_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    userId: int
+    status: str
+    message: str
+    def __init__(self, userId: _Optional[int] = ..., status: _Optional[str] = ..., message: _Optional[str] = ...) -> None: ...
+
+class AppUserRemoveRequest(_message.Message):
+    __slots__ = ("appRecordUid", "userIds")
+    APPRECORDUID_FIELD_NUMBER: _ClassVar[int]
+    USERIDS_FIELD_NUMBER: _ClassVar[int]
+    appRecordUid: bytes
+    userIds: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, appRecordUid: _Optional[bytes] = ..., userIds: _Optional[_Iterable[int]] = ...) -> None: ...
+
+class AppUserRemoveResponse(_message.Message):
+    __slots__ = ("statuses",)
+    STATUSES_FIELD_NUMBER: _ClassVar[int]
+    statuses: _containers.RepeatedCompositeFieldContainer[AppUserRemoveStatus]
+    def __init__(self, statuses: _Optional[_Iterable[_Union[AppUserRemoveStatus, _Mapping]]] = ...) -> None: ...
+
+class AppUserRemoveStatus(_message.Message):
+    __slots__ = ("userId", "status", "message")
+    USERID_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    userId: int
+    status: str
+    message: str
+    def __init__(self, userId: _Optional[int] = ..., status: _Optional[str] = ..., message: _Optional[str] = ...) -> None: ...
+
+class AppTeamAddRequest(_message.Message):
+    __slots__ = ("appRecordUid", "teams")
+    APPRECORDUID_FIELD_NUMBER: _ClassVar[int]
+    TEAMS_FIELD_NUMBER: _ClassVar[int]
+    appRecordUid: bytes
+    teams: _containers.RepeatedCompositeFieldContainer[AppTeamAddEntry]
+    def __init__(self, appRecordUid: _Optional[bytes] = ..., teams: _Optional[_Iterable[_Union[AppTeamAddEntry, _Mapping]]] = ...) -> None: ...
+
+class AppTeamAddEntry(_message.Message):
+    __slots__ = ("teamUid", "canManageUsers", "canManageShares", "encryptedAppKey", "recordKeyType", "canManageDevices")
+    TEAMUID_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGEUSERS_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGESHARES_FIELD_NUMBER: _ClassVar[int]
+    ENCRYPTEDAPPKEY_FIELD_NUMBER: _ClassVar[int]
+    RECORDKEYTYPE_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGEDEVICES_FIELD_NUMBER: _ClassVar[int]
+    teamUid: bytes
+    canManageUsers: bool
+    canManageShares: bool
+    encryptedAppKey: bytes
+    recordKeyType: int
+    canManageDevices: bool
+    def __init__(self, teamUid: _Optional[bytes] = ..., canManageUsers: _Optional[bool] = ..., canManageShares: _Optional[bool] = ..., encryptedAppKey: _Optional[bytes] = ..., recordKeyType: _Optional[int] = ..., canManageDevices: _Optional[bool] = ...) -> None: ...
+
+class AppTeamAddResponse(_message.Message):
+    __slots__ = ("statuses",)
+    STATUSES_FIELD_NUMBER: _ClassVar[int]
+    statuses: _containers.RepeatedCompositeFieldContainer[AppTeamAddStatus]
+    def __init__(self, statuses: _Optional[_Iterable[_Union[AppTeamAddStatus, _Mapping]]] = ...) -> None: ...
+
+class AppTeamAddStatus(_message.Message):
+    __slots__ = ("teamUid", "status", "message")
+    TEAMUID_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    teamUid: bytes
+    status: str
+    message: str
+    def __init__(self, teamUid: _Optional[bytes] = ..., status: _Optional[str] = ..., message: _Optional[str] = ...) -> None: ...
+
+class AppTeamUpdateRequest(_message.Message):
+    __slots__ = ("appRecordUid", "teams")
+    APPRECORDUID_FIELD_NUMBER: _ClassVar[int]
+    TEAMS_FIELD_NUMBER: _ClassVar[int]
+    appRecordUid: bytes
+    teams: _containers.RepeatedCompositeFieldContainer[AppTeamUpdateEntry]
+    def __init__(self, appRecordUid: _Optional[bytes] = ..., teams: _Optional[_Iterable[_Union[AppTeamUpdateEntry, _Mapping]]] = ...) -> None: ...
+
+class AppTeamUpdateEntry(_message.Message):
+    __slots__ = ("teamUid", "canManageUsers", "canManageShares", "canManageDevices")
+    TEAMUID_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGEUSERS_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGESHARES_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGEDEVICES_FIELD_NUMBER: _ClassVar[int]
+    teamUid: bytes
+    canManageUsers: bool
+    canManageShares: bool
+    canManageDevices: bool
+    def __init__(self, teamUid: _Optional[bytes] = ..., canManageUsers: _Optional[bool] = ..., canManageShares: _Optional[bool] = ..., canManageDevices: _Optional[bool] = ...) -> None: ...
+
+class AppTeamUpdateResponse(_message.Message):
+    __slots__ = ("statuses",)
+    STATUSES_FIELD_NUMBER: _ClassVar[int]
+    statuses: _containers.RepeatedCompositeFieldContainer[AppTeamUpdateStatus]
+    def __init__(self, statuses: _Optional[_Iterable[_Union[AppTeamUpdateStatus, _Mapping]]] = ...) -> None: ...
+
+class AppTeamUpdateStatus(_message.Message):
+    __slots__ = ("teamUid", "status", "message")
+    TEAMUID_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    teamUid: bytes
+    status: str
+    message: str
+    def __init__(self, teamUid: _Optional[bytes] = ..., status: _Optional[str] = ..., message: _Optional[str] = ...) -> None: ...
+
+class AppTeamRemoveRequest(_message.Message):
+    __slots__ = ("appRecordUid", "teamUids")
+    APPRECORDUID_FIELD_NUMBER: _ClassVar[int]
+    TEAMUIDS_FIELD_NUMBER: _ClassVar[int]
+    appRecordUid: bytes
+    teamUids: _containers.RepeatedScalarFieldContainer[bytes]
+    def __init__(self, appRecordUid: _Optional[bytes] = ..., teamUids: _Optional[_Iterable[bytes]] = ...) -> None: ...
+
+class AppTeamRemoveResponse(_message.Message):
+    __slots__ = ("statuses",)
+    STATUSES_FIELD_NUMBER: _ClassVar[int]
+    statuses: _containers.RepeatedCompositeFieldContainer[AppTeamRemoveStatus]
+    def __init__(self, statuses: _Optional[_Iterable[_Union[AppTeamRemoveStatus, _Mapping]]] = ...) -> None: ...
+
+class AppTeamRemoveStatus(_message.Message):
+    __slots__ = ("teamUid", "status", "message")
+    TEAMUID_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    teamUid: bytes
+    status: str
+    message: str
+    def __init__(self, teamUid: _Optional[bytes] = ..., status: _Optional[str] = ..., message: _Optional[str] = ...) -> None: ...
+
 class RemoveAppClientsRequest(_message.Message):
     __slots__ = ("appRecordUid", "clients")
     APPRECORDUID_FIELD_NUMBER: _ClassVar[int]
@@ -2039,6 +2242,16 @@ class RemoveAppClientsRequest(_message.Message):
     appRecordUid: bytes
     clients: _containers.RepeatedScalarFieldContainer[bytes]
     def __init__(self, appRecordUid: _Optional[bytes] = ..., clients: _Optional[_Iterable[bytes]] = ...) -> None: ...
+
+class SetAppClientLockedRequest(_message.Message):
+    __slots__ = ("appRecordUid", "clientId", "locked")
+    APPRECORDUID_FIELD_NUMBER: _ClassVar[int]
+    CLIENTID_FIELD_NUMBER: _ClassVar[int]
+    LOCKED_FIELD_NUMBER: _ClassVar[int]
+    appRecordUid: bytes
+    clientId: bytes
+    locked: bool
+    def __init__(self, appRecordUid: _Optional[bytes] = ..., clientId: _Optional[bytes] = ..., locked: _Optional[bool] = ...) -> None: ...
 
 class AddExternalShareRequest(_message.Message):
     __slots__ = ("recordUid", "encryptedRecordKey", "clientId", "accessExpireOn", "id", "isSelfDestruct", "isEditable")
@@ -2059,7 +2272,7 @@ class AddExternalShareRequest(_message.Message):
     def __init__(self, recordUid: _Optional[bytes] = ..., encryptedRecordKey: _Optional[bytes] = ..., clientId: _Optional[bytes] = ..., accessExpireOn: _Optional[int] = ..., id: _Optional[str] = ..., isSelfDestruct: _Optional[bool] = ..., isEditable: _Optional[bool] = ...) -> None: ...
 
 class AppClient(_message.Message):
-    __slots__ = ("id", "clientId", "createdOn", "firstAccess", "lastAccess", "publicKey", "lockIp", "ipAddress", "firstAccessExpireOn", "accessExpireOn", "appClientType", "canEdit", "authType", "oauthBinding", "allowedAccessType")
+    __slots__ = ("id", "clientId", "createdOn", "firstAccess", "lastAccess", "publicKey", "lockIp", "ipAddress", "firstAccessExpireOn", "accessExpireOn", "appClientType", "canEdit", "locked", "userId", "authType", "oauthBinding", "allowedAccessType")
     ID_FIELD_NUMBER: _ClassVar[int]
     CLIENTID_FIELD_NUMBER: _ClassVar[int]
     CREATEDON_FIELD_NUMBER: _ClassVar[int]
@@ -2072,6 +2285,8 @@ class AppClient(_message.Message):
     ACCESSEXPIREON_FIELD_NUMBER: _ClassVar[int]
     APPCLIENTTYPE_FIELD_NUMBER: _ClassVar[int]
     CANEDIT_FIELD_NUMBER: _ClassVar[int]
+    LOCKED_FIELD_NUMBER: _ClassVar[int]
+    USERID_FIELD_NUMBER: _ClassVar[int]
     AUTHTYPE_FIELD_NUMBER: _ClassVar[int]
     OAUTHBINDING_FIELD_NUMBER: _ClassVar[int]
     ALLOWEDACCESSTYPE_FIELD_NUMBER: _ClassVar[int]
@@ -2087,10 +2302,12 @@ class AppClient(_message.Message):
     accessExpireOn: int
     appClientType: _enterprise_pb2.AppClientType
     canEdit: bool
+    locked: bool
+    userId: int
     authType: AppClientAuthType
     oauthBinding: OAuthClaimBinding
     allowedAccessType: AppClientAccessType
-    def __init__(self, id: _Optional[str] = ..., clientId: _Optional[bytes] = ..., createdOn: _Optional[int] = ..., firstAccess: _Optional[int] = ..., lastAccess: _Optional[int] = ..., publicKey: _Optional[bytes] = ..., lockIp: _Optional[bool] = ..., ipAddress: _Optional[str] = ..., firstAccessExpireOn: _Optional[int] = ..., accessExpireOn: _Optional[int] = ..., appClientType: _Optional[_Union[_enterprise_pb2.AppClientType, str]] = ..., canEdit: _Optional[bool] = ..., authType: _Optional[_Union[AppClientAuthType, str]] = ..., oauthBinding: _Optional[_Union[OAuthClaimBinding, _Mapping]] = ..., allowedAccessType: _Optional[_Union[AppClientAccessType, str]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., clientId: _Optional[bytes] = ..., createdOn: _Optional[int] = ..., firstAccess: _Optional[int] = ..., lastAccess: _Optional[int] = ..., publicKey: _Optional[bytes] = ..., lockIp: _Optional[bool] = ..., ipAddress: _Optional[str] = ..., firstAccessExpireOn: _Optional[int] = ..., accessExpireOn: _Optional[int] = ..., appClientType: _Optional[_Union[_enterprise_pb2.AppClientType, str]] = ..., canEdit: _Optional[bool] = ..., locked: _Optional[bool] = ..., userId: _Optional[int] = ..., authType: _Optional[_Union[AppClientAuthType, str]] = ..., oauthBinding: _Optional[_Union[OAuthClaimBinding, _Mapping]] = ..., allowedAccessType: _Optional[_Union[AppClientAccessType, str]] = ...) -> None: ...
 
 class GetAppInfoRequest(_message.Message):
     __slots__ = ("appRecordUid",)
@@ -2098,17 +2315,47 @@ class GetAppInfoRequest(_message.Message):
     appRecordUid: _containers.RepeatedScalarFieldContainer[bytes]
     def __init__(self, appRecordUid: _Optional[_Iterable[bytes]] = ...) -> None: ...
 
+class AppUserMember(_message.Message):
+    __slots__ = ("userId", "canManageUsers", "canManageShares", "canManageDevices", "isOwner")
+    USERID_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGEUSERS_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGESHARES_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGEDEVICES_FIELD_NUMBER: _ClassVar[int]
+    ISOWNER_FIELD_NUMBER: _ClassVar[int]
+    userId: int
+    canManageUsers: bool
+    canManageShares: bool
+    canManageDevices: bool
+    isOwner: bool
+    def __init__(self, userId: _Optional[int] = ..., canManageUsers: _Optional[bool] = ..., canManageShares: _Optional[bool] = ..., canManageDevices: _Optional[bool] = ..., isOwner: _Optional[bool] = ...) -> None: ...
+
+class AppTeamMember(_message.Message):
+    __slots__ = ("teamUid", "canManageUsers", "canManageShares", "canManageDevices")
+    TEAMUID_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGEUSERS_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGESHARES_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGEDEVICES_FIELD_NUMBER: _ClassVar[int]
+    teamUid: bytes
+    canManageUsers: bool
+    canManageShares: bool
+    canManageDevices: bool
+    def __init__(self, teamUid: _Optional[bytes] = ..., canManageUsers: _Optional[bool] = ..., canManageShares: _Optional[bool] = ..., canManageDevices: _Optional[bool] = ...) -> None: ...
+
 class AppInfo(_message.Message):
-    __slots__ = ("appRecordUid", "shares", "clients", "isExternalShare")
+    __slots__ = ("appRecordUid", "shares", "clients", "isExternalShare", "users", "teams")
     APPRECORDUID_FIELD_NUMBER: _ClassVar[int]
     SHARES_FIELD_NUMBER: _ClassVar[int]
     CLIENTS_FIELD_NUMBER: _ClassVar[int]
     ISEXTERNALSHARE_FIELD_NUMBER: _ClassVar[int]
+    USERS_FIELD_NUMBER: _ClassVar[int]
+    TEAMS_FIELD_NUMBER: _ClassVar[int]
     appRecordUid: bytes
     shares: _containers.RepeatedCompositeFieldContainer[AppShare]
     clients: _containers.RepeatedCompositeFieldContainer[AppClient]
     isExternalShare: bool
-    def __init__(self, appRecordUid: _Optional[bytes] = ..., shares: _Optional[_Iterable[_Union[AppShare, _Mapping]]] = ..., clients: _Optional[_Iterable[_Union[AppClient, _Mapping]]] = ..., isExternalShare: _Optional[bool] = ...) -> None: ...
+    users: _containers.RepeatedCompositeFieldContainer[AppUserMember]
+    teams: _containers.RepeatedCompositeFieldContainer[AppTeamMember]
+    def __init__(self, appRecordUid: _Optional[bytes] = ..., shares: _Optional[_Iterable[_Union[AppShare, _Mapping]]] = ..., clients: _Optional[_Iterable[_Union[AppClient, _Mapping]]] = ..., isExternalShare: _Optional[bool] = ..., users: _Optional[_Iterable[_Union[AppUserMember, _Mapping]]] = ..., teams: _Optional[_Iterable[_Union[AppTeamMember, _Mapping]]] = ...) -> None: ...
 
 class GetAppInfoResponse(_message.Message):
     __slots__ = ("appInfo",)

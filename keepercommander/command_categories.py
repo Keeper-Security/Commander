@@ -10,7 +10,7 @@ COMMAND_CATEGORIES = {
         'record-history', 'totp', 'download-attachment', 'upload-attachment', 'delete-attachment',
         'file-report', 'list-sf', 'list-team', 'add', 'edit', 'rm', 'find-duplicate',
         'shortcut', 'trash', 'transform-folder', 'password-report', 'find-ownerless',
-        'rmdir', 'rndir', 'record-add', 'mv', 'mkdir', 'record-update', 'append-notes',
+        'rmdir', 'rndir', 'record-add', 'record-duplicate', 'mv', 'mkdir', 'record-update', 'append-notes',
         'verify-records', 'verify-shared-folders', 'delete-all', 'blank-records', 'delete-corrupted',
         'ln'
     },
@@ -84,6 +84,7 @@ COMMAND_CATEGORIES = {
     'Service Mode REST API': {
         'service-create', 'service-add-config', 'service-start', 'service-stop', 'service-status',
         'service-config-add', 'service-docker-setup', 'terraform-app-setup',
+        'service-now-app-setup',
         'slack-app-setup', 'teams-app-setup',
         'sailpoint-app-setup', 'gchat-app-setup'
     },

@@ -388,6 +388,9 @@ class TestSetNested(unittest.TestCase):
         self.assertEqual(d['a']['new_key'], 'new_value')
 
 
+# execute() sleeps between extend batches to avoid server throttling
+# (12s+ per gap); no-op it so the pipeline tests run instantly.
+@patch('keepercommander.commands.pam_import.kcm_import.time.sleep', new=lambda *args, **kwargs: None)
 class TestE2EExecuteDryRun(unittest.TestCase):
     """E2E: full execute() pipeline with dry-run (mocked DB, no vault changes)."""
 

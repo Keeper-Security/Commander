@@ -26,12 +26,25 @@ class RecordRotationStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     RRST_IN_PROGRESS: _ClassVar[RecordRotationStatus]
     RRST_SUCCESS: _ClassVar[RecordRotationStatus]
     RRST_FAILURE: _ClassVar[RecordRotationStatus]
+
+class RecordReminderState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    UPCOMING: _ClassVar[RecordReminderState]
+    TRIGGERED: _ClassVar[RecordReminderState]
+    DISMISSED: _ClassVar[RecordReminderState]
+    TODAY: _ClassVar[RecordReminderState]
+    OVERDUE: _ClassVar[RecordReminderState]
 KEEP: CacheStatus
 CLEAR: CacheStatus
 RRST_NOT_ROTATED: RecordRotationStatus
 RRST_IN_PROGRESS: RecordRotationStatus
 RRST_SUCCESS: RecordRotationStatus
 RRST_FAILURE: RecordRotationStatus
+UPCOMING: RecordReminderState
+TRIGGERED: RecordReminderState
+DISMISSED: RecordReminderState
+TODAY: RecordReminderState
+OVERDUE: RecordReminderState
 
 class SyncDownRequest(_message.Message):
     __slots__ = ("continuationToken", "dataVersion", "debug")
@@ -44,7 +57,7 @@ class SyncDownRequest(_message.Message):
     def __init__(self, continuationToken: _Optional[bytes] = ..., dataVersion: _Optional[int] = ..., debug: _Optional[bool] = ...) -> None: ...
 
 class SyncDownResponse(_message.Message):
-    __slots__ = ("continuationToken", "hasMore", "cacheStatus", "userFolders", "sharedFolders", "userFolderSharedFolders", "sharedFolderFolders", "records", "recordMetaData", "nonSharedData", "recordLinks", "userFolderRecords", "sharedFolderRecords", "sharedFolderFolderRecords", "sharedFolderUsers", "sharedFolderTeams", "recordAddAuditData", "teams", "sharingChanges", "profile", "profilePic", "pendingTeamMembers", "breachWatchRecords", "userAuths", "breachWatchSecurityData", "reusedPasswords", "removedUserFolders", "removedSharedFolders", "removedUserFolderSharedFolders", "removedSharedFolderFolders", "removedRecords", "removedRecordLinks", "removedUserFolderRecords", "removedSharedFolderRecords", "removedSharedFolderFolderRecords", "removedSharedFolderUsers", "removedSharedFolderTeams", "removedTeams", "ksmAppShares", "ksmAppClients", "shareInvitations", "diagnostics", "recordRotations", "users", "removedUsers", "securityScoreData", "notificationSync", "keeperDriveData")
+    __slots__ = ("continuationToken", "hasMore", "cacheStatus", "userFolders", "sharedFolders", "userFolderSharedFolders", "sharedFolderFolders", "records", "recordMetaData", "nonSharedData", "recordLinks", "userFolderRecords", "sharedFolderRecords", "sharedFolderFolderRecords", "sharedFolderUsers", "sharedFolderTeams", "recordAddAuditData", "teams", "sharingChanges", "profile", "profilePic", "pendingTeamMembers", "breachWatchRecords", "userAuths", "breachWatchSecurityData", "reusedPasswords", "removedUserFolders", "removedSharedFolders", "removedUserFolderSharedFolders", "removedSharedFolderFolders", "removedRecords", "removedRecordLinks", "removedUserFolderRecords", "removedSharedFolderRecords", "removedSharedFolderFolderRecords", "removedSharedFolderUsers", "removedSharedFolderTeams", "removedTeams", "ksmAppShares", "ksmAppClients", "shareInvitations", "diagnostics", "recordRotations", "users", "removedUsers", "securityScoreData", "notificationSync", "keeperDriveData", "ksmAppUsers", "ksmAppTeams", "recordReminders", "removedRecordReminders")
     CONTINUATIONTOKEN_FIELD_NUMBER: _ClassVar[int]
     HASMORE_FIELD_NUMBER: _ClassVar[int]
     CACHESTATUS_FIELD_NUMBER: _ClassVar[int]
@@ -93,6 +106,10 @@ class SyncDownResponse(_message.Message):
     SECURITYSCOREDATA_FIELD_NUMBER: _ClassVar[int]
     NOTIFICATIONSYNC_FIELD_NUMBER: _ClassVar[int]
     KEEPERDRIVEDATA_FIELD_NUMBER: _ClassVar[int]
+    KSMAPPUSERS_FIELD_NUMBER: _ClassVar[int]
+    KSMAPPTEAMS_FIELD_NUMBER: _ClassVar[int]
+    RECORDREMINDERS_FIELD_NUMBER: _ClassVar[int]
+    REMOVEDRECORDREMINDERS_FIELD_NUMBER: _ClassVar[int]
     continuationToken: bytes
     hasMore: bool
     cacheStatus: CacheStatus
@@ -141,7 +158,11 @@ class SyncDownResponse(_message.Message):
     securityScoreData: _containers.RepeatedCompositeFieldContainer[SecurityScoreData]
     notificationSync: _containers.RepeatedCompositeFieldContainer[_NotificationCenter_pb2.NotificationWrapper]
     keeperDriveData: KeeperDriveData
-    def __init__(self, continuationToken: _Optional[bytes] = ..., hasMore: _Optional[bool] = ..., cacheStatus: _Optional[_Union[CacheStatus, str]] = ..., userFolders: _Optional[_Iterable[_Union[UserFolder, _Mapping]]] = ..., sharedFolders: _Optional[_Iterable[_Union[SharedFolder, _Mapping]]] = ..., userFolderSharedFolders: _Optional[_Iterable[_Union[UserFolderSharedFolder, _Mapping]]] = ..., sharedFolderFolders: _Optional[_Iterable[_Union[SharedFolderFolder, _Mapping]]] = ..., records: _Optional[_Iterable[_Union[Record, _Mapping]]] = ..., recordMetaData: _Optional[_Iterable[_Union[RecordMetaData, _Mapping]]] = ..., nonSharedData: _Optional[_Iterable[_Union[NonSharedData, _Mapping]]] = ..., recordLinks: _Optional[_Iterable[_Union[RecordLink, _Mapping]]] = ..., userFolderRecords: _Optional[_Iterable[_Union[UserFolderRecord, _Mapping]]] = ..., sharedFolderRecords: _Optional[_Iterable[_Union[SharedFolderRecord, _Mapping]]] = ..., sharedFolderFolderRecords: _Optional[_Iterable[_Union[SharedFolderFolderRecord, _Mapping]]] = ..., sharedFolderUsers: _Optional[_Iterable[_Union[SharedFolderUser, _Mapping]]] = ..., sharedFolderTeams: _Optional[_Iterable[_Union[SharedFolderTeam, _Mapping]]] = ..., recordAddAuditData: _Optional[_Iterable[bytes]] = ..., teams: _Optional[_Iterable[_Union[Team, _Mapping]]] = ..., sharingChanges: _Optional[_Iterable[_Union[SharingChange, _Mapping]]] = ..., profile: _Optional[_Union[Profile, _Mapping]] = ..., profilePic: _Optional[_Union[ProfilePic, _Mapping]] = ..., pendingTeamMembers: _Optional[_Iterable[_Union[PendingTeamMember, _Mapping]]] = ..., breachWatchRecords: _Optional[_Iterable[_Union[BreachWatchRecord, _Mapping]]] = ..., userAuths: _Optional[_Iterable[_Union[UserAuth, _Mapping]]] = ..., breachWatchSecurityData: _Optional[_Iterable[_Union[BreachWatchSecurityData, _Mapping]]] = ..., reusedPasswords: _Optional[_Union[ReusedPasswords, _Mapping]] = ..., removedUserFolders: _Optional[_Iterable[bytes]] = ..., removedSharedFolders: _Optional[_Iterable[bytes]] = ..., removedUserFolderSharedFolders: _Optional[_Iterable[_Union[UserFolderSharedFolder, _Mapping]]] = ..., removedSharedFolderFolders: _Optional[_Iterable[_Union[SharedFolderFolder, _Mapping]]] = ..., removedRecords: _Optional[_Iterable[bytes]] = ..., removedRecordLinks: _Optional[_Iterable[_Union[RecordLink, _Mapping]]] = ..., removedUserFolderRecords: _Optional[_Iterable[_Union[UserFolderRecord, _Mapping]]] = ..., removedSharedFolderRecords: _Optional[_Iterable[_Union[SharedFolderRecord, _Mapping]]] = ..., removedSharedFolderFolderRecords: _Optional[_Iterable[_Union[SharedFolderFolderRecord, _Mapping]]] = ..., removedSharedFolderUsers: _Optional[_Iterable[_Union[SharedFolderUser, _Mapping]]] = ..., removedSharedFolderTeams: _Optional[_Iterable[_Union[SharedFolderTeam, _Mapping]]] = ..., removedTeams: _Optional[_Iterable[bytes]] = ..., ksmAppShares: _Optional[_Iterable[_Union[KsmChange, _Mapping]]] = ..., ksmAppClients: _Optional[_Iterable[_Union[KsmChange, _Mapping]]] = ..., shareInvitations: _Optional[_Iterable[_Union[ShareInvitation, _Mapping]]] = ..., diagnostics: _Optional[_Union[SyncDiagnostics, _Mapping]] = ..., recordRotations: _Optional[_Iterable[_Union[RecordRotation, _Mapping]]] = ..., users: _Optional[_Iterable[_Union[User, _Mapping]]] = ..., removedUsers: _Optional[_Iterable[bytes]] = ..., securityScoreData: _Optional[_Iterable[_Union[SecurityScoreData, _Mapping]]] = ..., notificationSync: _Optional[_Iterable[_Union[_NotificationCenter_pb2.NotificationWrapper, _Mapping]]] = ..., keeperDriveData: _Optional[_Union[KeeperDriveData, _Mapping]] = ...) -> None: ...
+    ksmAppUsers: _containers.RepeatedCompositeFieldContainer[AppUserChange]
+    ksmAppTeams: _containers.RepeatedCompositeFieldContainer[AppTeamChange]
+    recordReminders: _containers.RepeatedCompositeFieldContainer[RecordReminder]
+    removedRecordReminders: _containers.RepeatedCompositeFieldContainer[RemovedRecordReminder]
+    def __init__(self, continuationToken: _Optional[bytes] = ..., hasMore: _Optional[bool] = ..., cacheStatus: _Optional[_Union[CacheStatus, str]] = ..., userFolders: _Optional[_Iterable[_Union[UserFolder, _Mapping]]] = ..., sharedFolders: _Optional[_Iterable[_Union[SharedFolder, _Mapping]]] = ..., userFolderSharedFolders: _Optional[_Iterable[_Union[UserFolderSharedFolder, _Mapping]]] = ..., sharedFolderFolders: _Optional[_Iterable[_Union[SharedFolderFolder, _Mapping]]] = ..., records: _Optional[_Iterable[_Union[Record, _Mapping]]] = ..., recordMetaData: _Optional[_Iterable[_Union[RecordMetaData, _Mapping]]] = ..., nonSharedData: _Optional[_Iterable[_Union[NonSharedData, _Mapping]]] = ..., recordLinks: _Optional[_Iterable[_Union[RecordLink, _Mapping]]] = ..., userFolderRecords: _Optional[_Iterable[_Union[UserFolderRecord, _Mapping]]] = ..., sharedFolderRecords: _Optional[_Iterable[_Union[SharedFolderRecord, _Mapping]]] = ..., sharedFolderFolderRecords: _Optional[_Iterable[_Union[SharedFolderFolderRecord, _Mapping]]] = ..., sharedFolderUsers: _Optional[_Iterable[_Union[SharedFolderUser, _Mapping]]] = ..., sharedFolderTeams: _Optional[_Iterable[_Union[SharedFolderTeam, _Mapping]]] = ..., recordAddAuditData: _Optional[_Iterable[bytes]] = ..., teams: _Optional[_Iterable[_Union[Team, _Mapping]]] = ..., sharingChanges: _Optional[_Iterable[_Union[SharingChange, _Mapping]]] = ..., profile: _Optional[_Union[Profile, _Mapping]] = ..., profilePic: _Optional[_Union[ProfilePic, _Mapping]] = ..., pendingTeamMembers: _Optional[_Iterable[_Union[PendingTeamMember, _Mapping]]] = ..., breachWatchRecords: _Optional[_Iterable[_Union[BreachWatchRecord, _Mapping]]] = ..., userAuths: _Optional[_Iterable[_Union[UserAuth, _Mapping]]] = ..., breachWatchSecurityData: _Optional[_Iterable[_Union[BreachWatchSecurityData, _Mapping]]] = ..., reusedPasswords: _Optional[_Union[ReusedPasswords, _Mapping]] = ..., removedUserFolders: _Optional[_Iterable[bytes]] = ..., removedSharedFolders: _Optional[_Iterable[bytes]] = ..., removedUserFolderSharedFolders: _Optional[_Iterable[_Union[UserFolderSharedFolder, _Mapping]]] = ..., removedSharedFolderFolders: _Optional[_Iterable[_Union[SharedFolderFolder, _Mapping]]] = ..., removedRecords: _Optional[_Iterable[bytes]] = ..., removedRecordLinks: _Optional[_Iterable[_Union[RecordLink, _Mapping]]] = ..., removedUserFolderRecords: _Optional[_Iterable[_Union[UserFolderRecord, _Mapping]]] = ..., removedSharedFolderRecords: _Optional[_Iterable[_Union[SharedFolderRecord, _Mapping]]] = ..., removedSharedFolderFolderRecords: _Optional[_Iterable[_Union[SharedFolderFolderRecord, _Mapping]]] = ..., removedSharedFolderUsers: _Optional[_Iterable[_Union[SharedFolderUser, _Mapping]]] = ..., removedSharedFolderTeams: _Optional[_Iterable[_Union[SharedFolderTeam, _Mapping]]] = ..., removedTeams: _Optional[_Iterable[bytes]] = ..., ksmAppShares: _Optional[_Iterable[_Union[KsmChange, _Mapping]]] = ..., ksmAppClients: _Optional[_Iterable[_Union[KsmChange, _Mapping]]] = ..., shareInvitations: _Optional[_Iterable[_Union[ShareInvitation, _Mapping]]] = ..., diagnostics: _Optional[_Union[SyncDiagnostics, _Mapping]] = ..., recordRotations: _Optional[_Iterable[_Union[RecordRotation, _Mapping]]] = ..., users: _Optional[_Iterable[_Union[User, _Mapping]]] = ..., removedUsers: _Optional[_Iterable[bytes]] = ..., securityScoreData: _Optional[_Iterable[_Union[SecurityScoreData, _Mapping]]] = ..., notificationSync: _Optional[_Iterable[_Union[_NotificationCenter_pb2.NotificationWrapper, _Mapping]]] = ..., keeperDriveData: _Optional[_Union[KeeperDriveData, _Mapping]] = ..., ksmAppUsers: _Optional[_Iterable[_Union[AppUserChange, _Mapping]]] = ..., ksmAppTeams: _Optional[_Iterable[_Union[AppTeamChange, _Mapping]]] = ..., recordReminders: _Optional[_Iterable[_Union[RecordReminder, _Mapping]]] = ..., removedRecordReminders: _Optional[_Iterable[_Union[RemovedRecordReminder, _Mapping]]] = ...) -> None: ...
 
 class DriveRecord(_message.Message):
     __slots__ = ("recordUid", "revision", "version", "shared", "clientModifiedTime", "fileSize", "thumbnailSize")
@@ -330,7 +351,7 @@ class Team(_message.Message):
     def __init__(self, teamUid: _Optional[bytes] = ..., name: _Optional[str] = ..., teamKey: _Optional[bytes] = ..., teamKeyType: _Optional[_Union[_record_pb2.RecordKeyType, str]] = ..., teamPrivateKey: _Optional[bytes] = ..., restrictEdit: _Optional[bool] = ..., restrictShare: _Optional[bool] = ..., restrictView: _Optional[bool] = ..., removedSharedFolders: _Optional[_Iterable[bytes]] = ..., sharedFolderKeys: _Optional[_Iterable[_Union[SharedFolderKey, _Mapping]]] = ..., teamEccPrivateKey: _Optional[bytes] = ..., teamEccPublicKey: _Optional[bytes] = ...) -> None: ...
 
 class Record(_message.Message):
-    __slots__ = ("recordUid", "revision", "version", "shared", "clientModifiedTime", "data", "extra", "udata", "fileSize", "thumbnailSize")
+    __slots__ = ("recordUid", "revision", "version", "shared", "clientModifiedTime", "data", "extra", "udata", "fileSize", "thumbnailSize", "lastUnshared")
     RECORDUID_FIELD_NUMBER: _ClassVar[int]
     REVISION_FIELD_NUMBER: _ClassVar[int]
     VERSION_FIELD_NUMBER: _ClassVar[int]
@@ -341,6 +362,7 @@ class Record(_message.Message):
     UDATA_FIELD_NUMBER: _ClassVar[int]
     FILESIZE_FIELD_NUMBER: _ClassVar[int]
     THUMBNAILSIZE_FIELD_NUMBER: _ClassVar[int]
+    LASTUNSHARED_FIELD_NUMBER: _ClassVar[int]
     recordUid: bytes
     revision: int
     version: int
@@ -351,7 +373,8 @@ class Record(_message.Message):
     udata: str
     fileSize: int
     thumbnailSize: int
-    def __init__(self, recordUid: _Optional[bytes] = ..., revision: _Optional[int] = ..., version: _Optional[int] = ..., shared: _Optional[bool] = ..., clientModifiedTime: _Optional[int] = ..., data: _Optional[bytes] = ..., extra: _Optional[bytes] = ..., udata: _Optional[str] = ..., fileSize: _Optional[int] = ..., thumbnailSize: _Optional[int] = ...) -> None: ...
+    lastUnshared: int
+    def __init__(self, recordUid: _Optional[bytes] = ..., revision: _Optional[int] = ..., version: _Optional[int] = ..., shared: _Optional[bool] = ..., clientModifiedTime: _Optional[int] = ..., data: _Optional[bytes] = ..., extra: _Optional[bytes] = ..., udata: _Optional[str] = ..., fileSize: _Optional[int] = ..., thumbnailSize: _Optional[int] = ..., lastUnshared: _Optional[int] = ...) -> None: ...
 
 class RecordLink(_message.Message):
     __slots__ = ("parentRecordUid", "childRecordUid", "recordKey", "revision")
@@ -420,12 +443,14 @@ class RecordMetaData(_message.Message):
     def __init__(self, recordUid: _Optional[bytes] = ..., owner: _Optional[bool] = ..., recordKey: _Optional[bytes] = ..., recordKeyType: _Optional[_Union[_record_pb2.RecordKeyType, str]] = ..., canShare: _Optional[bool] = ..., canEdit: _Optional[bool] = ..., ownerAccountUid: _Optional[bytes] = ..., expiration: _Optional[int] = ..., expirationNotificationType: _Optional[_Union[_record_pb2.TimerNotificationType, str]] = ..., ownerUsername: _Optional[str] = ...) -> None: ...
 
 class SharingChange(_message.Message):
-    __slots__ = ("recordUid", "shared")
+    __slots__ = ("recordUid", "shared", "lastUnshared")
     RECORDUID_FIELD_NUMBER: _ClassVar[int]
     SHARED_FIELD_NUMBER: _ClassVar[int]
+    LASTUNSHARED_FIELD_NUMBER: _ClassVar[int]
     recordUid: bytes
     shared: bool
-    def __init__(self, recordUid: _Optional[bytes] = ..., shared: _Optional[bool] = ...) -> None: ...
+    lastUnshared: int
+    def __init__(self, recordUid: _Optional[bytes] = ..., shared: _Optional[bool] = ..., lastUnshared: _Optional[int] = ...) -> None: ...
 
 class Profile(_message.Message):
     __slots__ = ("data", "profileName", "revision")
@@ -578,18 +603,62 @@ class SharedFolderTeam(_message.Message):
     def __init__(self, sharedFolderUid: _Optional[bytes] = ..., teamUid: _Optional[bytes] = ..., name: _Optional[str] = ..., manageRecords: _Optional[bool] = ..., manageUsers: _Optional[bool] = ..., expiration: _Optional[int] = ..., expirationNotificationType: _Optional[_Union[_record_pb2.TimerNotificationType, str]] = ..., rotateOnExpiration: _Optional[bool] = ...) -> None: ...
 
 class KsmChange(_message.Message):
-    __slots__ = ("appRecordUid", "detailId", "removed", "appClientType", "expiration")
+    __slots__ = ("appRecordUid", "detailId", "removed", "appClientType", "expiration", "locked")
     APPRECORDUID_FIELD_NUMBER: _ClassVar[int]
     DETAILID_FIELD_NUMBER: _ClassVar[int]
     REMOVED_FIELD_NUMBER: _ClassVar[int]
     APPCLIENTTYPE_FIELD_NUMBER: _ClassVar[int]
     EXPIRATION_FIELD_NUMBER: _ClassVar[int]
+    LOCKED_FIELD_NUMBER: _ClassVar[int]
     appRecordUid: bytes
     detailId: bytes
     removed: bool
     appClientType: _enterprise_pb2.AppClientType
     expiration: int
-    def __init__(self, appRecordUid: _Optional[bytes] = ..., detailId: _Optional[bytes] = ..., removed: _Optional[bool] = ..., appClientType: _Optional[_Union[_enterprise_pb2.AppClientType, str]] = ..., expiration: _Optional[int] = ...) -> None: ...
+    locked: bool
+    def __init__(self, appRecordUid: _Optional[bytes] = ..., detailId: _Optional[bytes] = ..., removed: _Optional[bool] = ..., appClientType: _Optional[_Union[_enterprise_pb2.AppClientType, str]] = ..., expiration: _Optional[int] = ..., locked: _Optional[bool] = ...) -> None: ...
+
+class AppUserChange(_message.Message):
+    __slots__ = ("appRecordUid", "username", "canManageUsers", "canManageShares", "removed", "canManageDevices", "recordKey", "recordKeyType", "isOwner")
+    APPRECORDUID_FIELD_NUMBER: _ClassVar[int]
+    USERNAME_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGEUSERS_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGESHARES_FIELD_NUMBER: _ClassVar[int]
+    REMOVED_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGEDEVICES_FIELD_NUMBER: _ClassVar[int]
+    RECORDKEY_FIELD_NUMBER: _ClassVar[int]
+    RECORDKEYTYPE_FIELD_NUMBER: _ClassVar[int]
+    ISOWNER_FIELD_NUMBER: _ClassVar[int]
+    appRecordUid: bytes
+    username: str
+    canManageUsers: bool
+    canManageShares: bool
+    removed: bool
+    canManageDevices: bool
+    recordKey: bytes
+    recordKeyType: _record_pb2.RecordKeyType
+    isOwner: bool
+    def __init__(self, appRecordUid: _Optional[bytes] = ..., username: _Optional[str] = ..., canManageUsers: _Optional[bool] = ..., canManageShares: _Optional[bool] = ..., removed: _Optional[bool] = ..., canManageDevices: _Optional[bool] = ..., recordKey: _Optional[bytes] = ..., recordKeyType: _Optional[_Union[_record_pb2.RecordKeyType, str]] = ..., isOwner: _Optional[bool] = ...) -> None: ...
+
+class AppTeamChange(_message.Message):
+    __slots__ = ("appRecordUid", "teamUid", "canManageUsers", "canManageShares", "removed", "canManageDevices", "recordKey", "recordKeyType")
+    APPRECORDUID_FIELD_NUMBER: _ClassVar[int]
+    TEAMUID_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGEUSERS_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGESHARES_FIELD_NUMBER: _ClassVar[int]
+    REMOVED_FIELD_NUMBER: _ClassVar[int]
+    CANMANAGEDEVICES_FIELD_NUMBER: _ClassVar[int]
+    RECORDKEY_FIELD_NUMBER: _ClassVar[int]
+    RECORDKEYTYPE_FIELD_NUMBER: _ClassVar[int]
+    appRecordUid: bytes
+    teamUid: bytes
+    canManageUsers: bool
+    canManageShares: bool
+    removed: bool
+    canManageDevices: bool
+    recordKey: bytes
+    recordKeyType: _record_pb2.RecordKeyType
+    def __init__(self, appRecordUid: _Optional[bytes] = ..., teamUid: _Optional[bytes] = ..., canManageUsers: _Optional[bool] = ..., canManageShares: _Optional[bool] = ..., removed: _Optional[bool] = ..., canManageDevices: _Optional[bool] = ..., recordKey: _Optional[bytes] = ..., recordKeyType: _Optional[_Union[_record_pb2.RecordKeyType, str]] = ...) -> None: ...
 
 class ShareInvitation(_message.Message):
     __slots__ = ("username",)
@@ -672,3 +741,31 @@ class GetAccountUidMapResponse(_message.Message):
     USERS_FIELD_NUMBER: _ClassVar[int]
     users: _containers.RepeatedCompositeFieldContainer[User]
     def __init__(self, users: _Optional[_Iterable[_Union[User, _Mapping]]] = ...) -> None: ...
+
+class RecordReminder(_message.Message):
+    __slots__ = ("reminderUid", "recordUid", "data", "revision", "schedule", "recordReminderState", "nextTime", "previousTime")
+    REMINDERUID_FIELD_NUMBER: _ClassVar[int]
+    RECORDUID_FIELD_NUMBER: _ClassVar[int]
+    DATA_FIELD_NUMBER: _ClassVar[int]
+    REVISION_FIELD_NUMBER: _ClassVar[int]
+    SCHEDULE_FIELD_NUMBER: _ClassVar[int]
+    RECORDREMINDERSTATE_FIELD_NUMBER: _ClassVar[int]
+    NEXTTIME_FIELD_NUMBER: _ClassVar[int]
+    PREVIOUSTIME_FIELD_NUMBER: _ClassVar[int]
+    reminderUid: bytes
+    recordUid: bytes
+    data: bytes
+    revision: int
+    schedule: str
+    recordReminderState: RecordReminderState
+    nextTime: int
+    previousTime: int
+    def __init__(self, reminderUid: _Optional[bytes] = ..., recordUid: _Optional[bytes] = ..., data: _Optional[bytes] = ..., revision: _Optional[int] = ..., schedule: _Optional[str] = ..., recordReminderState: _Optional[_Union[RecordReminderState, str]] = ..., nextTime: _Optional[int] = ..., previousTime: _Optional[int] = ...) -> None: ...
+
+class RemovedRecordReminder(_message.Message):
+    __slots__ = ("reminderUid", "recordUid")
+    REMINDERUID_FIELD_NUMBER: _ClassVar[int]
+    RECORDUID_FIELD_NUMBER: _ClassVar[int]
+    reminderUid: bytes
+    recordUid: bytes
+    def __init__(self, reminderUid: _Optional[bytes] = ..., recordUid: _Optional[bytes] = ...) -> None: ...

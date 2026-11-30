@@ -1,3 +1,4 @@
+import enterprise_pb2 as _enterprise_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
 from google.protobuf import descriptor as _descriptor
@@ -15,24 +16,36 @@ RECORD: BreachWatchInfoType
 ALTERNATE_PASSWORD: BreachWatchInfoType
 
 class BreachWatchRecordRequest(_message.Message):
-    __slots__ = ("recordUid", "encryptedData", "breachWatchInfoType", "updateUserWhoScanned")
+    __slots__ = ("recordUid", "encryptedData", "breachWatchInfoType", "updateUserWhoScanned", "breachWatchRecordRevision", "securityScoreRevision", "recordRevision", "securityScoreData", "securityData")
     RECORDUID_FIELD_NUMBER: _ClassVar[int]
     ENCRYPTEDDATA_FIELD_NUMBER: _ClassVar[int]
     BREACHWATCHINFOTYPE_FIELD_NUMBER: _ClassVar[int]
     UPDATEUSERWHOSCANNED_FIELD_NUMBER: _ClassVar[int]
+    BREACHWATCHRECORDREVISION_FIELD_NUMBER: _ClassVar[int]
+    SECURITYSCOREREVISION_FIELD_NUMBER: _ClassVar[int]
+    RECORDREVISION_FIELD_NUMBER: _ClassVar[int]
+    SECURITYSCOREDATA_FIELD_NUMBER: _ClassVar[int]
+    SECURITYDATA_FIELD_NUMBER: _ClassVar[int]
     recordUid: bytes
     encryptedData: bytes
     breachWatchInfoType: BreachWatchInfoType
     updateUserWhoScanned: bool
-    def __init__(self, recordUid: _Optional[bytes] = ..., encryptedData: _Optional[bytes] = ..., breachWatchInfoType: _Optional[_Union[BreachWatchInfoType, str]] = ..., updateUserWhoScanned: _Optional[bool] = ...) -> None: ...
+    breachWatchRecordRevision: int
+    securityScoreRevision: int
+    recordRevision: int
+    securityScoreData: bytes
+    securityData: bytes
+    def __init__(self, recordUid: _Optional[bytes] = ..., encryptedData: _Optional[bytes] = ..., breachWatchInfoType: _Optional[_Union[BreachWatchInfoType, str]] = ..., updateUserWhoScanned: _Optional[bool] = ..., breachWatchRecordRevision: _Optional[int] = ..., securityScoreRevision: _Optional[int] = ..., recordRevision: _Optional[int] = ..., securityScoreData: _Optional[bytes] = ..., securityData: _Optional[bytes] = ...) -> None: ...
 
 class BreachWatchUpdateRequest(_message.Message):
-    __slots__ = ("breachWatchRecordRequest", "encryptedData")
+    __slots__ = ("breachWatchRecordRequest", "encryptedData", "encryptionType")
     BREACHWATCHRECORDREQUEST_FIELD_NUMBER: _ClassVar[int]
     ENCRYPTEDDATA_FIELD_NUMBER: _ClassVar[int]
+    ENCRYPTIONTYPE_FIELD_NUMBER: _ClassVar[int]
     breachWatchRecordRequest: _containers.RepeatedCompositeFieldContainer[BreachWatchRecordRequest]
     encryptedData: bytes
-    def __init__(self, breachWatchRecordRequest: _Optional[_Iterable[_Union[BreachWatchRecordRequest, _Mapping]]] = ..., encryptedData: _Optional[bytes] = ...) -> None: ...
+    encryptionType: _enterprise_pb2.EncryptedKeyType
+    def __init__(self, breachWatchRecordRequest: _Optional[_Iterable[_Union[BreachWatchRecordRequest, _Mapping]]] = ..., encryptedData: _Optional[bytes] = ..., encryptionType: _Optional[_Union[_enterprise_pb2.EncryptedKeyType, str]] = ...) -> None: ...
 
 class BreachWatchRecordStatus(_message.Message):
     __slots__ = ("recordUid", "status", "reason")
@@ -45,10 +58,12 @@ class BreachWatchRecordStatus(_message.Message):
     def __init__(self, recordUid: _Optional[bytes] = ..., status: _Optional[str] = ..., reason: _Optional[str] = ...) -> None: ...
 
 class BreachWatchUpdateResponse(_message.Message):
-    __slots__ = ("breachWatchRecordStatus",)
+    __slots__ = ("breachWatchRecordStatus", "breachWatchUserStatus")
     BREACHWATCHRECORDSTATUS_FIELD_NUMBER: _ClassVar[int]
+    BREACHWATCHUSERSTATUS_FIELD_NUMBER: _ClassVar[int]
     breachWatchRecordStatus: _containers.RepeatedCompositeFieldContainer[BreachWatchRecordStatus]
-    def __init__(self, breachWatchRecordStatus: _Optional[_Iterable[_Union[BreachWatchRecordStatus, _Mapping]]] = ...) -> None: ...
+    breachWatchUserStatus: BreachWatchRecordStatus
+    def __init__(self, breachWatchRecordStatus: _Optional[_Iterable[_Union[BreachWatchRecordStatus, _Mapping]]] = ..., breachWatchUserStatus: _Optional[_Union[BreachWatchRecordStatus, _Mapping]] = ...) -> None: ...
 
 class BreachWatchTokenRequest(_message.Message):
     __slots__ = ("breachWatchToken",)

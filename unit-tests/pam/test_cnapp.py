@@ -229,7 +229,6 @@ class TestQueueHelpers(unittest.TestCase):
                 pwd_complexity='{"len":24}',
                 controller_uid='gateway-1',
                 message_uid=RECORD_UID,
-                group_name='Admins',
             )
         rq = post.call_args.kwargs['rq_proto']
         self.assertEqual(post.call_args.args[1], 'cnapp/queue/remediate')
@@ -238,7 +237,6 @@ class TestQueueHelpers(unittest.TestCase):
         self.assertEqual(rq.provider, cnapp_pb2.CNAPP_PROVIDER_WIZ)
         self.assertEqual(rq.pwdComplexity, '{"len":24}')
         self.assertEqual(rq.controllerUid, 'gateway-1')
-        self.assertEqual(rq.groupName, 'Admins')
 
     def test_remediate_minimal_fields(self):
         """No optional fields — only queueId and actionType must be set on the wire."""
@@ -250,7 +248,6 @@ class TestQueueHelpers(unittest.TestCase):
         self.assertEqual(rq.provider, 0)
         self.assertEqual(rq.pwdComplexity, '')
         self.assertEqual(rq.controllerUid, '')
-        self.assertEqual(rq.groupName, '')
 
     def test_set_status_with_reason(self):
         with self._patch_post(return_value=cnapp_pb2.CnappSetStatusResponse(cnappQueueStatusId=3)) as post:

@@ -1,4 +1,4 @@
-from . import folder_pb2 as _folder_pb2
+import folder_pb2 as _folder_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
 from google.protobuf import descriptor as _descriptor
@@ -26,6 +26,7 @@ class RoleUserModifyStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     INVALID_ROLE_ID: _ClassVar[RoleUserModifyStatus]
     PAM_LICENSE_SEAT_EXCEEDED: _ClassVar[RoleUserModifyStatus]
     WOULD_LOCK_SELF: _ClassVar[RoleUserModifyStatus]
+    REMOVED: _ClassVar[RoleUserModifyStatus]
 
 class EnterpriseType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -66,6 +67,7 @@ class EnterpriseDataEntity(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     USER_ALIASES: _ClassVar[EnterpriseDataEntity]
     COMPLIANCE_REPORT_CRITERIA_AND_FILTER: _ClassVar[EnterpriseDataEntity]
     COMPLIANCE_REPORTS: _ClassVar[EnterpriseDataEntity]
+    QUEUED_ROLE_USERS: _ClassVar[EnterpriseDataEntity]
 
 class CacheStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -108,6 +110,7 @@ class EnterpriseFlagType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     SHOW_USER_ONBOARD: _ClassVar[EnterpriseFlagType]
     FORBID_KEY_TYPE_1: _ClassVar[EnterpriseFlagType]
     KEEPER_DRIVE: _ClassVar[EnterpriseFlagType]
+    LOCK_ALERTS_SIEMS_CONFIGS: _ClassVar[EnterpriseFlagType]
 
 class UserUpdateStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -154,12 +157,6 @@ class ClearSecurityDataType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     FORCE_CLIENT_CHECK_FOR_MISSING_DATA: _ClassVar[ClearSecurityDataType]
     FORCE_CLIENT_RESEND_SECURITY_DATA: _ClassVar[ClearSecurityDataType]
 
-class ReserveDomainAction(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
-    __slots__ = ()
-    DOMAIN_TOKEN: _ClassVar[ReserveDomainAction]
-    DOMAIN_ADD: _ClassVar[ReserveDomainAction]
-    DOMAIN_DELETE: _ClassVar[ReserveDomainAction]
-
 class UserLockStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     UNKNOWN_LOCK_STATUS: _ClassVar[UserLockStatus]
@@ -169,12 +166,20 @@ class UserLockStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     DELETED: _ClassVar[UserLockStatus]
     CANT_BE_PENDING: _ClassVar[UserLockStatus]
 
+class ReserveDomainAction(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    DOMAIN_TOKEN: _ClassVar[ReserveDomainAction]
+    DOMAIN_ADD: _ClassVar[ReserveDomainAction]
+    DOMAIN_DELETE: _ClassVar[ReserveDomainAction]
+
 class ExternalCloudSecretsStoreType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     UNKNOWN_STORE_TYPE: _ClassVar[ExternalCloudSecretsStoreType]
     AWS_SECRETS_MANAGER: _ClassVar[ExternalCloudSecretsStoreType]
     AZURE_KEY_VAULT: _ClassVar[ExternalCloudSecretsStoreType]
     GOOGLE_SECRET_MANAGER: _ClassVar[ExternalCloudSecretsStoreType]
+    GITHUB_SECRETS: _ClassVar[ExternalCloudSecretsStoreType]
+    HASHICORP_VAULT: _ClassVar[ExternalCloudSecretsStoreType]
 RSA: KeyType
 ECC: KeyType
 ROLE_EXISTS: RoleUserModifyStatus
@@ -188,6 +193,7 @@ MUST_HAVE_ONE_USER_ADMIN: RoleUserModifyStatus
 INVALID_ROLE_ID: RoleUserModifyStatus
 PAM_LICENSE_SEAT_EXCEEDED: RoleUserModifyStatus
 WOULD_LOCK_SELF: RoleUserModifyStatus
+REMOVED: RoleUserModifyStatus
 ENTERPRISE_STANDARD: EnterpriseType
 ENTERPRISE_MSP: EnterpriseType
 UNDEFINED: TransferAcceptanceStatus
@@ -219,6 +225,7 @@ DEVICES_REQUEST_FOR_ADMIN_APPROVAL: EnterpriseDataEntity
 USER_ALIASES: EnterpriseDataEntity
 COMPLIANCE_REPORT_CRITERIA_AND_FILTER: EnterpriseDataEntity
 COMPLIANCE_REPORTS: EnterpriseDataEntity
+QUEUED_ROLE_USERS: EnterpriseDataEntity
 KEEP: CacheStatus
 CLEAR: CacheStatus
 NO_KEY: BackupKeyType
@@ -246,6 +253,7 @@ NPS_POPUP_OPT_OUT: EnterpriseFlagType
 SHOW_USER_ONBOARD: EnterpriseFlagType
 FORBID_KEY_TYPE_1: EnterpriseFlagType
 KEEPER_DRIVE: EnterpriseFlagType
+LOCK_ALERTS_SIEMS_CONFIGS: EnterpriseFlagType
 USER_UPDATE_OK: UserUpdateStatus
 USER_UPDATE_ACCESS_DENIED: UserUpdateStatus
 USER_UPDATE_EXCEEDED_LICENSE_SEATS: UserUpdateStatus
@@ -273,19 +281,21 @@ ERROR: DeleteEnterpriseUsersResult
 RECALCULATE_SUMMARY_REPORT: ClearSecurityDataType
 FORCE_CLIENT_CHECK_FOR_MISSING_DATA: ClearSecurityDataType
 FORCE_CLIENT_RESEND_SECURITY_DATA: ClearSecurityDataType
-DOMAIN_TOKEN: ReserveDomainAction
-DOMAIN_ADD: ReserveDomainAction
-DOMAIN_DELETE: ReserveDomainAction
 UNKNOWN_LOCK_STATUS: UserLockStatus
 LOCKED: UserLockStatus
 DISABLED: UserLockStatus
 UNLOCKED: UserLockStatus
 DELETED: UserLockStatus
 CANT_BE_PENDING: UserLockStatus
+DOMAIN_TOKEN: ReserveDomainAction
+DOMAIN_ADD: ReserveDomainAction
+DOMAIN_DELETE: ReserveDomainAction
 UNKNOWN_STORE_TYPE: ExternalCloudSecretsStoreType
 AWS_SECRETS_MANAGER: ExternalCloudSecretsStoreType
 AZURE_KEY_VAULT: ExternalCloudSecretsStoreType
 GOOGLE_SECRET_MANAGER: ExternalCloudSecretsStoreType
+GITHUB_SECRETS: ExternalCloudSecretsStoreType
+HASHICORP_VAULT: ExternalCloudSecretsStoreType
 
 class EnterpriseKeyPairRequest(_message.Message):
     __slots__ = ("enterprisePublicKey", "encryptedEnterprisePrivateKey", "keyType")
@@ -398,18 +408,22 @@ class RoleTeam(_message.Message):
     def __init__(self, role_id: _Optional[int] = ..., teamUid: _Optional[bytes] = ...) -> None: ...
 
 class RoleTeams(_message.Message):
-    __slots__ = ("role_team",)
+    __slots__ = ("role_team", "userTreeKey")
     ROLE_TEAM_FIELD_NUMBER: _ClassVar[int]
+    USERTREEKEY_FIELD_NUMBER: _ClassVar[int]
     role_team: _containers.RepeatedCompositeFieldContainer[RoleTeam]
-    def __init__(self, role_team: _Optional[_Iterable[_Union[RoleTeam, _Mapping]]] = ...) -> None: ...
+    userTreeKey: _containers.RepeatedCompositeFieldContainer[UserTreeKey]
+    def __init__(self, role_team: _Optional[_Iterable[_Union[RoleTeam, _Mapping]]] = ..., userTreeKey: _Optional[_Iterable[_Union[UserTreeKey, _Mapping]]] = ...) -> None: ...
 
 class TeamsByRole(_message.Message):
-    __slots__ = ("role_id", "teamUid")
+    __slots__ = ("role_id", "teamUid", "userTreeKey")
     ROLE_ID_FIELD_NUMBER: _ClassVar[int]
     TEAMUID_FIELD_NUMBER: _ClassVar[int]
+    USERTREEKEY_FIELD_NUMBER: _ClassVar[int]
     role_id: int
     teamUid: _containers.RepeatedScalarFieldContainer[bytes]
-    def __init__(self, role_id: _Optional[int] = ..., teamUid: _Optional[_Iterable[bytes]] = ...) -> None: ...
+    userTreeKey: _containers.RepeatedCompositeFieldContainer[UserTreeKey]
+    def __init__(self, role_id: _Optional[int] = ..., teamUid: _Optional[_Iterable[bytes]] = ..., userTreeKey: _Optional[_Iterable[_Union[UserTreeKey, _Mapping]]] = ...) -> None: ...
 
 class ManagedNodesByRole(_message.Message):
     __slots__ = ("role_id", "managedNodeId")
@@ -418,6 +432,34 @@ class ManagedNodesByRole(_message.Message):
     role_id: int
     managedNodeId: _containers.RepeatedScalarFieldContainer[int]
     def __init__(self, role_id: _Optional[int] = ..., managedNodeId: _Optional[_Iterable[int]] = ...) -> None: ...
+
+class AddManagedNodesToRoleRequest(_message.Message):
+    __slots__ = ("role_id", "managedNodePrivileges", "userTreeKey")
+    ROLE_ID_FIELD_NUMBER: _ClassVar[int]
+    MANAGEDNODEPRIVILEGES_FIELD_NUMBER: _ClassVar[int]
+    USERTREEKEY_FIELD_NUMBER: _ClassVar[int]
+    role_id: int
+    managedNodePrivileges: _containers.RepeatedCompositeFieldContainer[ManagedNodePrivileges]
+    userTreeKey: _containers.RepeatedCompositeFieldContainer[UserTreeKey]
+    def __init__(self, role_id: _Optional[int] = ..., managedNodePrivileges: _Optional[_Iterable[_Union[ManagedNodePrivileges, _Mapping]]] = ..., userTreeKey: _Optional[_Iterable[_Union[UserTreeKey, _Mapping]]] = ...) -> None: ...
+
+class ManagedNodePrivileges(_message.Message):
+    __slots__ = ("managedNodeId", "cascade", "privilege")
+    MANAGEDNODEID_FIELD_NUMBER: _ClassVar[int]
+    CASCADE_FIELD_NUMBER: _ClassVar[int]
+    PRIVILEGE_FIELD_NUMBER: _ClassVar[int]
+    managedNodeId: int
+    cascade: bool
+    privilege: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, managedNodeId: _Optional[int] = ..., cascade: _Optional[bool] = ..., privilege: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class ManagedNodesByRoleResponse(_message.Message):
+    __slots__ = ("missingEccKeys", "missingKeys")
+    MISSINGECCKEYS_FIELD_NUMBER: _ClassVar[int]
+    MISSINGKEYS_FIELD_NUMBER: _ClassVar[int]
+    missingEccKeys: _containers.RepeatedCompositeFieldContainer[UserPublicKey]
+    missingKeys: _containers.RepeatedCompositeFieldContainer[UserPublicKey]
+    def __init__(self, missingEccKeys: _Optional[_Iterable[_Union[UserPublicKey, _Mapping]]] = ..., missingKeys: _Optional[_Iterable[_Union[UserPublicKey, _Mapping]]] = ...) -> None: ...
 
 class RoleUserAddKeys(_message.Message):
     __slots__ = ("enterpriseUserId", "treeKey", "roleAdminKey", "typedTreeKey")
@@ -430,6 +472,32 @@ class RoleUserAddKeys(_message.Message):
     roleAdminKey: str
     typedTreeKey: TypedKey
     def __init__(self, enterpriseUserId: _Optional[int] = ..., treeKey: _Optional[str] = ..., roleAdminKey: _Optional[str] = ..., typedTreeKey: _Optional[_Union[TypedKey, _Mapping]] = ...) -> None: ...
+
+class UserTreeKey(_message.Message):
+    __slots__ = ("enterpriseUserId", "encryptedTreeKey")
+    ENTERPRISEUSERID_FIELD_NUMBER: _ClassVar[int]
+    ENCRYPTEDTREEKEY_FIELD_NUMBER: _ClassVar[int]
+    enterpriseUserId: int
+    encryptedTreeKey: TypedKey
+    def __init__(self, enterpriseUserId: _Optional[int] = ..., encryptedTreeKey: _Optional[_Union[TypedKey, _Mapping]] = ...) -> None: ...
+
+class UserPublicKey(_message.Message):
+    __slots__ = ("enterpriseUserId", "publicKey")
+    ENTERPRISEUSERID_FIELD_NUMBER: _ClassVar[int]
+    PUBLICKEY_FIELD_NUMBER: _ClassVar[int]
+    enterpriseUserId: int
+    publicKey: bytes
+    def __init__(self, enterpriseUserId: _Optional[int] = ..., publicKey: _Optional[bytes] = ...) -> None: ...
+
+class RoleTeamResponse(_message.Message):
+    __slots__ = ("success", "missingEccKeys", "missingKeys")
+    SUCCESS_FIELD_NUMBER: _ClassVar[int]
+    MISSINGECCKEYS_FIELD_NUMBER: _ClassVar[int]
+    MISSINGKEYS_FIELD_NUMBER: _ClassVar[int]
+    success: bool
+    missingEccKeys: _containers.RepeatedCompositeFieldContainer[UserPublicKey]
+    missingKeys: _containers.RepeatedCompositeFieldContainer[UserPublicKey]
+    def __init__(self, success: _Optional[bool] = ..., missingEccKeys: _Optional[_Iterable[_Union[UserPublicKey, _Mapping]]] = ..., missingKeys: _Optional[_Iterable[_Union[UserPublicKey, _Mapping]]] = ...) -> None: ...
 
 class RoleUserAdd(_message.Message):
     __slots__ = ("role_id", "roleUserAddKeys")
@@ -1132,12 +1200,14 @@ class QueuedTeam(_message.Message):
     def __init__(self, teamUid: _Optional[bytes] = ..., name: _Optional[str] = ..., nodeId: _Optional[int] = ..., encryptedData: _Optional[str] = ...) -> None: ...
 
 class QueuedTeamUser(_message.Message):
-    __slots__ = ("teamUid", "users")
+    __slots__ = ("teamUid", "users", "teamIsLinkedToAdminRole")
     TEAMUID_FIELD_NUMBER: _ClassVar[int]
     USERS_FIELD_NUMBER: _ClassVar[int]
+    TEAMISLINKEDTOADMINROLE_FIELD_NUMBER: _ClassVar[int]
     teamUid: bytes
     users: _containers.RepeatedScalarFieldContainer[int]
-    def __init__(self, teamUid: _Optional[bytes] = ..., users: _Optional[_Iterable[int]] = ...) -> None: ...
+    teamIsLinkedToAdminRole: bool
+    def __init__(self, teamUid: _Optional[bytes] = ..., users: _Optional[_Iterable[int]] = ..., teamIsLinkedToAdminRole: _Optional[bool] = ...) -> None: ...
 
 class TeamsAddResult(_message.Message):
     __slots__ = ("successfulTeamAdd", "unsuccessfulTeamAdd", "result", "errorMessage")
@@ -1345,6 +1415,58 @@ class GetEnterpriseDataKeysResponse(_message.Message):
     treeKey: TreeKey
     def __init__(self, reEncryptedRoleKey: _Optional[_Iterable[_Union[ReEncryptedRoleKey, _Mapping]]] = ..., roleKey: _Optional[_Iterable[_Union[RoleKey, _Mapping]]] = ..., mspKey: _Optional[_Union[MspKey, _Mapping]] = ..., enterpriseKeys: _Optional[_Union[EnterpriseKeys, _Mapping]] = ..., treeKey: _Optional[_Union[TreeKey, _Mapping]] = ...) -> None: ...
 
+class GetMCsInfoRequest(_message.Message):
+    __slots__ = ("mcEnterpriseId", "includePrivateKeys")
+    MCENTERPRISEID_FIELD_NUMBER: _ClassVar[int]
+    INCLUDEPRIVATEKEYS_FIELD_NUMBER: _ClassVar[int]
+    mcEnterpriseId: _containers.RepeatedScalarFieldContainer[int]
+    includePrivateKeys: bool
+    def __init__(self, mcEnterpriseId: _Optional[_Iterable[int]] = ..., includePrivateKeys: _Optional[bool] = ...) -> None: ...
+
+class GetMCsInfoKRouterRequest(_message.Message):
+    __slots__ = ("mspEnterpriseUserId", "mcEnterpriseId")
+    MSPENTERPRISEUSERID_FIELD_NUMBER: _ClassVar[int]
+    MCENTERPRISEID_FIELD_NUMBER: _ClassVar[int]
+    mspEnterpriseUserId: int
+    mcEnterpriseId: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, mspEnterpriseUserId: _Optional[int] = ..., mcEnterpriseId: _Optional[_Iterable[int]] = ...) -> None: ...
+
+class GetMCsInfoResponse(_message.Message):
+    __slots__ = ("mcInfo",)
+    MCINFO_FIELD_NUMBER: _ClassVar[int]
+    mcInfo: _containers.RepeatedCompositeFieldContainer[MCInfo]
+    def __init__(self, mcInfo: _Optional[_Iterable[_Union[MCInfo, _Mapping]]] = ...) -> None: ...
+
+class MCInfo(_message.Message):
+    __slots__ = ("enterpriseId", "rsaEncryptedPrivateKey", "eccEncryptedPrivateKey", "treeKey")
+    ENTERPRISEID_FIELD_NUMBER: _ClassVar[int]
+    RSAENCRYPTEDPRIVATEKEY_FIELD_NUMBER: _ClassVar[int]
+    ECCENCRYPTEDPRIVATEKEY_FIELD_NUMBER: _ClassVar[int]
+    TREEKEY_FIELD_NUMBER: _ClassVar[int]
+    enterpriseId: int
+    rsaEncryptedPrivateKey: bytes
+    eccEncryptedPrivateKey: bytes
+    treeKey: TypedKey
+    def __init__(self, enterpriseId: _Optional[int] = ..., rsaEncryptedPrivateKey: _Optional[bytes] = ..., eccEncryptedPrivateKey: _Optional[bytes] = ..., treeKey: _Optional[_Union[TypedKey, _Mapping]] = ...) -> None: ...
+
+class GetMCsInfoKRouterResponse(_message.Message):
+    __slots__ = ("mcEnterpriseId",)
+    MCENTERPRISEID_FIELD_NUMBER: _ClassVar[int]
+    mcEnterpriseId: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, mcEnterpriseId: _Optional[_Iterable[int]] = ...) -> None: ...
+
+class GetMSPInfoKRouterRequest(_message.Message):
+    __slots__ = ("mcEnterpriseId",)
+    MCENTERPRISEID_FIELD_NUMBER: _ClassVar[int]
+    mcEnterpriseId: int
+    def __init__(self, mcEnterpriseId: _Optional[int] = ...) -> None: ...
+
+class GetMSPInfoKRouterResponse(_message.Message):
+    __slots__ = ("mspAdminUserId",)
+    MSPADMINUSERID_FIELD_NUMBER: _ClassVar[int]
+    mspAdminUserId: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, mspAdminUserId: _Optional[_Iterable[int]] = ...) -> None: ...
+
 class RoleKey(_message.Message):
     __slots__ = ("roleId", "encryptedKey", "keyType")
     ROLEID_FIELD_NUMBER: _ClassVar[int]
@@ -1362,6 +1484,14 @@ class MspKey(_message.Message):
     encryptedMspTreeKey: str
     encryptedMspTreeKeyType: EncryptedKeyType
     def __init__(self, encryptedMspTreeKey: _Optional[str] = ..., encryptedMspTreeKeyType: _Optional[_Union[EncryptedKeyType, str]] = ...) -> None: ...
+
+class MspTreeKeyBytes(_message.Message):
+    __slots__ = ("encryptedMspTreeKey", "encryptedMspTreeKeyType")
+    ENCRYPTEDMSPTREEKEY_FIELD_NUMBER: _ClassVar[int]
+    ENCRYPTEDMSPTREEKEYTYPE_FIELD_NUMBER: _ClassVar[int]
+    encryptedMspTreeKey: bytes
+    encryptedMspTreeKeyType: EncryptedKeyType
+    def __init__(self, encryptedMspTreeKey: _Optional[bytes] = ..., encryptedMspTreeKeyType: _Optional[_Union[EncryptedKeyType, str]] = ...) -> None: ...
 
 class EnterpriseKeys(_message.Message):
     __slots__ = ("rsaPublicKey", "rsaEncryptedPrivateKey", "eccPublicKey", "eccEncryptedPrivateKey")
@@ -1408,26 +1538,6 @@ class SetRestrictVisibilityRequest(_message.Message):
     NODEID_FIELD_NUMBER: _ClassVar[int]
     nodeId: int
     def __init__(self, nodeId: _Optional[int] = ...) -> None: ...
-
-class UserAddRequest(_message.Message):
-    __slots__ = ("enterpriseUserId", "nodeId", "encryptedData", "keyType", "fullName", "jobTitle", "email", "suppressEmailInvite")
-    ENTERPRISEUSERID_FIELD_NUMBER: _ClassVar[int]
-    NODEID_FIELD_NUMBER: _ClassVar[int]
-    ENCRYPTEDDATA_FIELD_NUMBER: _ClassVar[int]
-    KEYTYPE_FIELD_NUMBER: _ClassVar[int]
-    FULLNAME_FIELD_NUMBER: _ClassVar[int]
-    JOBTITLE_FIELD_NUMBER: _ClassVar[int]
-    EMAIL_FIELD_NUMBER: _ClassVar[int]
-    SUPPRESSEMAILINVITE_FIELD_NUMBER: _ClassVar[int]
-    enterpriseUserId: int
-    nodeId: int
-    encryptedData: bytes
-    keyType: EncryptedKeyType
-    fullName: str
-    jobTitle: str
-    email: str
-    suppressEmailInvite: bool
-    def __init__(self, enterpriseUserId: _Optional[int] = ..., nodeId: _Optional[int] = ..., encryptedData: _Optional[bytes] = ..., keyType: _Optional[_Union[EncryptedKeyType, str]] = ..., fullName: _Optional[str] = ..., jobTitle: _Optional[str] = ..., email: _Optional[str] = ..., suppressEmailInvite: _Optional[bool] = ...) -> None: ...
 
 class UserUpdateRequest(_message.Message):
     __slots__ = ("users",)
@@ -1606,21 +1716,23 @@ class ComplianceReportCriteria(_message.Message):
     def __init__(self, jobTitles: _Optional[_Iterable[str]] = ..., enterpriseUserIds: _Optional[_Iterable[int]] = ..., includeNonShared: _Optional[bool] = ...) -> None: ...
 
 class ComplianceReportFilter(_message.Message):
-    __slots__ = ("recordTitles", "recordUids", "jobTitles", "urls", "recordTypes")
+    __slots__ = ("recordTitles", "recordUids", "jobTitles", "urls", "recordTypes", "sharedFolderUids")
     RECORDTITLES_FIELD_NUMBER: _ClassVar[int]
     RECORDUIDS_FIELD_NUMBER: _ClassVar[int]
     JOBTITLES_FIELD_NUMBER: _ClassVar[int]
     URLS_FIELD_NUMBER: _ClassVar[int]
     RECORDTYPES_FIELD_NUMBER: _ClassVar[int]
+    SHAREDFOLDERUIDS_FIELD_NUMBER: _ClassVar[int]
     recordTitles: _containers.RepeatedScalarFieldContainer[str]
     recordUids: _containers.RepeatedScalarFieldContainer[bytes]
     jobTitles: _containers.RepeatedScalarFieldContainer[str]
     urls: _containers.RepeatedScalarFieldContainer[str]
     recordTypes: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, recordTitles: _Optional[_Iterable[str]] = ..., recordUids: _Optional[_Iterable[bytes]] = ..., jobTitles: _Optional[_Iterable[str]] = ..., urls: _Optional[_Iterable[str]] = ..., recordTypes: _Optional[_Iterable[str]] = ...) -> None: ...
+    sharedFolderUids: _containers.RepeatedScalarFieldContainer[bytes]
+    def __init__(self, recordTitles: _Optional[_Iterable[str]] = ..., recordUids: _Optional[_Iterable[bytes]] = ..., jobTitles: _Optional[_Iterable[str]] = ..., urls: _Optional[_Iterable[str]] = ..., recordTypes: _Optional[_Iterable[str]] = ..., sharedFolderUids: _Optional[_Iterable[bytes]] = ...) -> None: ...
 
 class ComplianceReportResponse(_message.Message):
-    __slots__ = ("dateGenerated", "runByUserName", "reportName", "reportUid", "complianceReportRun", "userProfiles", "auditTeams", "auditRecords", "userRecords", "sharedFolderRecords", "sharedFolderUsers", "sharedFolderTeams", "auditTeamUsers", "auditRoles", "linkedRecords")
+    __slots__ = ("dateGenerated", "runByUserName", "reportName", "reportUid", "complianceReportRun", "userProfiles", "auditTeams", "auditRecords", "userRecords", "sharedFolderRecords", "sharedFolderUsers", "sharedFolderTeams", "auditTeamUsers", "auditRoles", "linkedRecords", "auditFolders", "auditFolderAccessors")
     DATEGENERATED_FIELD_NUMBER: _ClassVar[int]
     RUNBYUSERNAME_FIELD_NUMBER: _ClassVar[int]
     REPORTNAME_FIELD_NUMBER: _ClassVar[int]
@@ -1636,6 +1748,8 @@ class ComplianceReportResponse(_message.Message):
     AUDITTEAMUSERS_FIELD_NUMBER: _ClassVar[int]
     AUDITROLES_FIELD_NUMBER: _ClassVar[int]
     LINKEDRECORDS_FIELD_NUMBER: _ClassVar[int]
+    AUDITFOLDERS_FIELD_NUMBER: _ClassVar[int]
+    AUDITFOLDERACCESSORS_FIELD_NUMBER: _ClassVar[int]
     dateGenerated: int
     runByUserName: str
     reportName: str
@@ -1651,7 +1765,9 @@ class ComplianceReportResponse(_message.Message):
     auditTeamUsers: _containers.RepeatedCompositeFieldContainer[AuditTeamUser]
     auditRoles: _containers.RepeatedCompositeFieldContainer[AuditRole]
     linkedRecords: _containers.RepeatedCompositeFieldContainer[LinkedRecord]
-    def __init__(self, dateGenerated: _Optional[int] = ..., runByUserName: _Optional[str] = ..., reportName: _Optional[str] = ..., reportUid: _Optional[bytes] = ..., complianceReportRun: _Optional[_Union[ComplianceReportRun, _Mapping]] = ..., userProfiles: _Optional[_Iterable[_Union[UserProfile, _Mapping]]] = ..., auditTeams: _Optional[_Iterable[_Union[AuditTeam, _Mapping]]] = ..., auditRecords: _Optional[_Iterable[_Union[AuditRecord, _Mapping]]] = ..., userRecords: _Optional[_Iterable[_Union[UserRecord, _Mapping]]] = ..., sharedFolderRecords: _Optional[_Iterable[_Union[SharedFolderRecord, _Mapping]]] = ..., sharedFolderUsers: _Optional[_Iterable[_Union[SharedFolderUser, _Mapping]]] = ..., sharedFolderTeams: _Optional[_Iterable[_Union[SharedFolderTeam, _Mapping]]] = ..., auditTeamUsers: _Optional[_Iterable[_Union[AuditTeamUser, _Mapping]]] = ..., auditRoles: _Optional[_Iterable[_Union[AuditRole, _Mapping]]] = ..., linkedRecords: _Optional[_Iterable[_Union[LinkedRecord, _Mapping]]] = ...) -> None: ...
+    auditFolders: _containers.RepeatedCompositeFieldContainer[AuditFolder]
+    auditFolderAccessors: _containers.RepeatedCompositeFieldContainer[AuditFolderAccessor]
+    def __init__(self, dateGenerated: _Optional[int] = ..., runByUserName: _Optional[str] = ..., reportName: _Optional[str] = ..., reportUid: _Optional[bytes] = ..., complianceReportRun: _Optional[_Union[ComplianceReportRun, _Mapping]] = ..., userProfiles: _Optional[_Iterable[_Union[UserProfile, _Mapping]]] = ..., auditTeams: _Optional[_Iterable[_Union[AuditTeam, _Mapping]]] = ..., auditRecords: _Optional[_Iterable[_Union[AuditRecord, _Mapping]]] = ..., userRecords: _Optional[_Iterable[_Union[UserRecord, _Mapping]]] = ..., sharedFolderRecords: _Optional[_Iterable[_Union[SharedFolderRecord, _Mapping]]] = ..., sharedFolderUsers: _Optional[_Iterable[_Union[SharedFolderUser, _Mapping]]] = ..., sharedFolderTeams: _Optional[_Iterable[_Union[SharedFolderTeam, _Mapping]]] = ..., auditTeamUsers: _Optional[_Iterable[_Union[AuditTeamUser, _Mapping]]] = ..., auditRoles: _Optional[_Iterable[_Union[AuditRole, _Mapping]]] = ..., linkedRecords: _Optional[_Iterable[_Union[LinkedRecord, _Mapping]]] = ..., auditFolders: _Optional[_Iterable[_Union[AuditFolder, _Mapping]]] = ..., auditFolderAccessors: _Optional[_Iterable[_Union[AuditFolderAccessor, _Mapping]]] = ...) -> None: ...
 
 class AuditRecord(_message.Message):
     __slots__ = ("recordUid", "auditData", "hasAttachments", "inTrash", "treeLeft", "treeRight", "isDriveRecord")
@@ -1670,6 +1786,18 @@ class AuditRecord(_message.Message):
     treeRight: int
     isDriveRecord: bool
     def __init__(self, recordUid: _Optional[bytes] = ..., auditData: _Optional[bytes] = ..., hasAttachments: _Optional[bool] = ..., inTrash: _Optional[bool] = ..., treeLeft: _Optional[int] = ..., treeRight: _Optional[int] = ..., isDriveRecord: _Optional[bool] = ...) -> None: ...
+
+class AuditFolder(_message.Message):
+    __slots__ = ("folderUid", "encryptedAuditData", "parentFolderUid", "isDriveFolder")
+    FOLDERUID_FIELD_NUMBER: _ClassVar[int]
+    ENCRYPTEDAUDITDATA_FIELD_NUMBER: _ClassVar[int]
+    PARENTFOLDERUID_FIELD_NUMBER: _ClassVar[int]
+    ISDRIVEFOLDER_FIELD_NUMBER: _ClassVar[int]
+    folderUid: bytes
+    encryptedAuditData: bytes
+    parentFolderUid: bytes
+    isDriveFolder: bool
+    def __init__(self, folderUid: _Optional[bytes] = ..., encryptedAuditData: _Optional[bytes] = ..., parentFolderUid: _Optional[bytes] = ..., isDriveFolder: _Optional[bool] = ...) -> None: ...
 
 class AuditRole(_message.Message):
     __slots__ = ("roleId", "encryptedData", "restrictShareOutsideEnterprise", "restrictShareAll", "restrictShareOfAttachments", "restrictMaskPasswordsWhileEditing", "roleNodeManagements")
@@ -1726,7 +1854,7 @@ class RecordPermission(_message.Message):
     def __init__(self, recordUid: _Optional[bytes] = ..., permissionBits: _Optional[int] = ..., drive: _Optional[_Union[DrivePermission, _Mapping]] = ...) -> None: ...
 
 class DrivePermission(_message.Message):
-    __slots__ = ("owner", "denied", "canEdit", "canShare", "isShareAdmin", "accessType", "folderPermissions")
+    __slots__ = ("owner", "denied", "canEdit", "canShare", "isShareAdmin", "accessType", "folderPermissions", "canViewTitle", "canView", "canListAccess", "canDelete", "canChangeOwnership", "canRequestAccess", "canApproveAccess")
     OWNER_FIELD_NUMBER: _ClassVar[int]
     DENIED_FIELD_NUMBER: _ClassVar[int]
     CANEDIT_FIELD_NUMBER: _ClassVar[int]
@@ -1734,6 +1862,13 @@ class DrivePermission(_message.Message):
     ISSHAREADMIN_FIELD_NUMBER: _ClassVar[int]
     ACCESSTYPE_FIELD_NUMBER: _ClassVar[int]
     FOLDERPERMISSIONS_FIELD_NUMBER: _ClassVar[int]
+    CANVIEWTITLE_FIELD_NUMBER: _ClassVar[int]
+    CANVIEW_FIELD_NUMBER: _ClassVar[int]
+    CANLISTACCESS_FIELD_NUMBER: _ClassVar[int]
+    CANDELETE_FIELD_NUMBER: _ClassVar[int]
+    CANCHANGEOWNERSHIP_FIELD_NUMBER: _ClassVar[int]
+    CANREQUESTACCESS_FIELD_NUMBER: _ClassVar[int]
+    CANAPPROVEACCESS_FIELD_NUMBER: _ClassVar[int]
     owner: bool
     denied: bool
     canEdit: bool
@@ -1741,7 +1876,14 @@ class DrivePermission(_message.Message):
     isShareAdmin: bool
     accessType: _folder_pb2.AccessType
     folderPermissions: _folder_pb2.FolderPermissions
-    def __init__(self, owner: _Optional[bool] = ..., denied: _Optional[bool] = ..., canEdit: _Optional[bool] = ..., canShare: _Optional[bool] = ..., isShareAdmin: _Optional[bool] = ..., accessType: _Optional[_Union[_folder_pb2.AccessType, str]] = ..., folderPermissions: _Optional[_Union[_folder_pb2.FolderPermissions, _Mapping]] = ...) -> None: ...
+    canViewTitle: bool
+    canView: bool
+    canListAccess: bool
+    canDelete: bool
+    canChangeOwnership: bool
+    canRequestAccess: bool
+    canApproveAccess: bool
+    def __init__(self, owner: _Optional[bool] = ..., denied: _Optional[bool] = ..., canEdit: _Optional[bool] = ..., canShare: _Optional[bool] = ..., isShareAdmin: _Optional[bool] = ..., accessType: _Optional[_Union[_folder_pb2.AccessType, str]] = ..., folderPermissions: _Optional[_Union[_folder_pb2.FolderPermissions, _Mapping]] = ..., canViewTitle: _Optional[bool] = ..., canView: _Optional[bool] = ..., canListAccess: _Optional[bool] = ..., canDelete: _Optional[bool] = ..., canChangeOwnership: _Optional[bool] = ..., canRequestAccess: _Optional[bool] = ..., canApproveAccess: _Optional[bool] = ...) -> None: ...
 
 class UserRecord(_message.Message):
     __slots__ = ("enterpriseUserId", "recordPermissions")
@@ -1804,6 +1946,20 @@ class SharedFolderTeam(_message.Message):
     sharedFolderUid: bytes
     teamUids: _containers.RepeatedScalarFieldContainer[bytes]
     def __init__(self, sharedFolderUid: _Optional[bytes] = ..., teamUids: _Optional[_Iterable[bytes]] = ...) -> None: ...
+
+class AuditFolderAccessor(_message.Message):
+    __slots__ = ("folderUid", "accessType", "enterpriseUserId", "teamUid", "permissions")
+    FOLDERUID_FIELD_NUMBER: _ClassVar[int]
+    ACCESSTYPE_FIELD_NUMBER: _ClassVar[int]
+    ENTERPRISEUSERID_FIELD_NUMBER: _ClassVar[int]
+    TEAMUID_FIELD_NUMBER: _ClassVar[int]
+    PERMISSIONS_FIELD_NUMBER: _ClassVar[int]
+    folderUid: bytes
+    accessType: _folder_pb2.AccessType
+    enterpriseUserId: int
+    teamUid: bytes
+    permissions: _folder_pb2.FolderPermissions
+    def __init__(self, folderUid: _Optional[bytes] = ..., accessType: _Optional[_Union[_folder_pb2.AccessType, str]] = ..., enterpriseUserId: _Optional[int] = ..., teamUid: _Optional[bytes] = ..., permissions: _Optional[_Union[_folder_pb2.FolderPermissions, _Mapping]] = ...) -> None: ...
 
 class GetComplianceReportRequest(_message.Message):
     __slots__ = ("reportUid",)
@@ -1888,16 +2044,18 @@ class TeamsEnterpriseUsersAddTeamRequest(_message.Message):
     def __init__(self, teamUid: _Optional[bytes] = ..., users: _Optional[_Iterable[_Union[TeamsEnterpriseUsersAddUserRequest, _Mapping]]] = ...) -> None: ...
 
 class TeamsEnterpriseUsersAddUserRequest(_message.Message):
-    __slots__ = ("enterpriseUserId", "userType", "teamKey", "typedTeamKey")
+    __slots__ = ("enterpriseUserId", "userType", "teamKey", "typedTeamKey", "encryptedTreeKey")
     ENTERPRISEUSERID_FIELD_NUMBER: _ClassVar[int]
     USERTYPE_FIELD_NUMBER: _ClassVar[int]
     TEAMKEY_FIELD_NUMBER: _ClassVar[int]
     TYPEDTEAMKEY_FIELD_NUMBER: _ClassVar[int]
+    ENCRYPTEDTREEKEY_FIELD_NUMBER: _ClassVar[int]
     enterpriseUserId: int
     userType: TeamUserType
     teamKey: str
     typedTeamKey: TypedKey
-    def __init__(self, enterpriseUserId: _Optional[int] = ..., userType: _Optional[_Union[TeamUserType, str]] = ..., teamKey: _Optional[str] = ..., typedTeamKey: _Optional[_Union[TypedKey, _Mapping]] = ...) -> None: ...
+    encryptedTreeKey: TypedKey
+    def __init__(self, enterpriseUserId: _Optional[int] = ..., userType: _Optional[_Union[TeamUserType, str]] = ..., teamKey: _Optional[str] = ..., typedTeamKey: _Optional[_Union[TypedKey, _Mapping]] = ..., encryptedTreeKey: _Optional[_Union[TypedKey, _Mapping]] = ...) -> None: ...
 
 class TypedKey(_message.Message):
     __slots__ = ("key", "keyType")
@@ -1932,20 +2090,22 @@ class TeamsEnterpriseUsersAddTeamResponse(_message.Message):
     def __init__(self, teamUid: _Optional[bytes] = ..., users: _Optional[_Iterable[_Union[TeamsEnterpriseUsersAddUserResponse, _Mapping]]] = ..., success: _Optional[bool] = ..., message: _Optional[str] = ..., resultCode: _Optional[str] = ..., additionalInfo: _Optional[str] = ...) -> None: ...
 
 class TeamsEnterpriseUsersAddUserResponse(_message.Message):
-    __slots__ = ("enterpriseUserId", "revision", "success", "message", "resultCode", "additionalInfo")
+    __slots__ = ("enterpriseUserId", "revision", "success", "message", "resultCode", "additionalInfo", "publicKey")
     ENTERPRISEUSERID_FIELD_NUMBER: _ClassVar[int]
     REVISION_FIELD_NUMBER: _ClassVar[int]
     SUCCESS_FIELD_NUMBER: _ClassVar[int]
     MESSAGE_FIELD_NUMBER: _ClassVar[int]
     RESULTCODE_FIELD_NUMBER: _ClassVar[int]
     ADDITIONALINFO_FIELD_NUMBER: _ClassVar[int]
+    PUBLICKEY_FIELD_NUMBER: _ClassVar[int]
     enterpriseUserId: int
     revision: int
     success: bool
     message: str
     resultCode: str
     additionalInfo: str
-    def __init__(self, enterpriseUserId: _Optional[int] = ..., revision: _Optional[int] = ..., success: _Optional[bool] = ..., message: _Optional[str] = ..., resultCode: _Optional[str] = ..., additionalInfo: _Optional[str] = ...) -> None: ...
+    publicKey: bytes
+    def __init__(self, enterpriseUserId: _Optional[int] = ..., revision: _Optional[int] = ..., success: _Optional[bool] = ..., message: _Optional[str] = ..., resultCode: _Optional[str] = ..., additionalInfo: _Optional[str] = ..., publicKey: _Optional[bytes] = ...) -> None: ...
 
 class TeamEnterpriseUserRemove(_message.Message):
     __slots__ = ("teamUid", "enterpriseUserId")
@@ -1956,10 +2116,12 @@ class TeamEnterpriseUserRemove(_message.Message):
     def __init__(self, teamUid: _Optional[bytes] = ..., enterpriseUserId: _Optional[int] = ...) -> None: ...
 
 class TeamEnterpriseUserRemovesRequest(_message.Message):
-    __slots__ = ("teamEnterpriseUserRemove",)
+    __slots__ = ("teamEnterpriseUserRemove", "forceRemoveShare")
     TEAMENTERPRISEUSERREMOVE_FIELD_NUMBER: _ClassVar[int]
+    FORCEREMOVESHARE_FIELD_NUMBER: _ClassVar[int]
     teamEnterpriseUserRemove: _containers.RepeatedCompositeFieldContainer[TeamEnterpriseUserRemove]
-    def __init__(self, teamEnterpriseUserRemove: _Optional[_Iterable[_Union[TeamEnterpriseUserRemove, _Mapping]]] = ...) -> None: ...
+    forceRemoveShare: bool
+    def __init__(self, teamEnterpriseUserRemove: _Optional[_Iterable[_Union[TeamEnterpriseUserRemove, _Mapping]]] = ..., forceRemoveShare: _Optional[bool] = ...) -> None: ...
 
 class TeamEnterpriseUserRemovesResponse(_message.Message):
     __slots__ = ("teamEnterpriseUserRemoveResponse",)
@@ -2177,33 +2339,15 @@ class ClearSecurityDataRequest(_message.Message):
     type: ClearSecurityDataType
     def __init__(self, enterpriseUserId: _Optional[_Iterable[int]] = ..., allUsers: _Optional[bool] = ..., type: _Optional[_Union[ClearSecurityDataType, str]] = ...) -> None: ...
 
-class ListDomainsResponse(_message.Message):
-    __slots__ = ("domain",)
-    DOMAIN_FIELD_NUMBER: _ClassVar[int]
-    domain: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, domain: _Optional[_Iterable[str]] = ...) -> None: ...
-
-class ReserveDomainRequest(_message.Message):
-    __slots__ = ("reserveDomainAction", "domain")
-    RESERVEDOMAINACTION_FIELD_NUMBER: _ClassVar[int]
-    DOMAIN_FIELD_NUMBER: _ClassVar[int]
-    reserveDomainAction: ReserveDomainAction
-    domain: str
-    def __init__(self, reserveDomainAction: _Optional[_Union[ReserveDomainAction, str]] = ..., domain: _Optional[str] = ...) -> None: ...
-
-class ReserveDomainResponse(_message.Message):
-    __slots__ = ("token",)
-    TOKEN_FIELD_NUMBER: _ClassVar[int]
-    token: str
-    def __init__(self, token: _Optional[str] = ...) -> None: ...
-
 class RolesByTeam(_message.Message):
-    __slots__ = ("teamUid", "roleId")
+    __slots__ = ("teamUid", "roleId", "userTreeKey")
     TEAMUID_FIELD_NUMBER: _ClassVar[int]
     ROLEID_FIELD_NUMBER: _ClassVar[int]
+    USERTREEKEY_FIELD_NUMBER: _ClassVar[int]
     teamUid: bytes
     roleId: _containers.RepeatedScalarFieldContainer[int]
-    def __init__(self, teamUid: _Optional[bytes] = ..., roleId: _Optional[_Iterable[int]] = ...) -> None: ...
+    userTreeKey: _containers.RepeatedCompositeFieldContainer[UserTreeKey]
+    def __init__(self, teamUid: _Optional[bytes] = ..., roleId: _Optional[_Iterable[int]] = ..., userTreeKey: _Optional[_Iterable[_Union[UserTreeKey, _Mapping]]] = ...) -> None: ...
 
 class LockUsersRequest(_message.Message):
     __slots__ = ("lockEnterpriseUserIds", "disableEnterpriseUserIds", "unlockEnterpriseUserIds", "deleteIfPending")
@@ -2232,3 +2376,63 @@ class LockUserResponse(_message.Message):
     status: UserLockStatus
     errorMessage: str
     def __init__(self, enterpriseUserId: _Optional[int] = ..., status: _Optional[_Union[UserLockStatus, str]] = ..., errorMessage: _Optional[str] = ...) -> None: ...
+
+class ListDomainsResponse(_message.Message):
+    __slots__ = ("domain",)
+    DOMAIN_FIELD_NUMBER: _ClassVar[int]
+    domain: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, domain: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class ReserveDomainRequest(_message.Message):
+    __slots__ = ("reserveDomainAction", "domain")
+    RESERVEDOMAINACTION_FIELD_NUMBER: _ClassVar[int]
+    DOMAIN_FIELD_NUMBER: _ClassVar[int]
+    reserveDomainAction: ReserveDomainAction
+    domain: str
+    def __init__(self, reserveDomainAction: _Optional[_Union[ReserveDomainAction, str]] = ..., domain: _Optional[str] = ...) -> None: ...
+
+class ReserveDomainResponse(_message.Message):
+    __slots__ = ("token",)
+    TOKEN_FIELD_NUMBER: _ClassVar[int]
+    token: str
+    def __init__(self, token: _Optional[str] = ...) -> None: ...
+
+class GetEnterpriseTrendDataRequest(_message.Message):
+    __slots__ = ("fromDate", "toDate")
+    FROMDATE_FIELD_NUMBER: _ClassVar[int]
+    TODATE_FIELD_NUMBER: _ClassVar[int]
+    fromDate: int
+    toDate: int
+    def __init__(self, fromDate: _Optional[int] = ..., toDate: _Optional[int] = ...) -> None: ...
+
+class GetEnterpriseTrendDataResponse(_message.Message):
+    __slots__ = ("trendData",)
+    TRENDDATA_FIELD_NUMBER: _ClassVar[int]
+    trendData: _containers.RepeatedCompositeFieldContainer[EnterpriseTrendData]
+    def __init__(self, trendData: _Optional[_Iterable[_Union[EnterpriseTrendData, _Mapping]]] = ...) -> None: ...
+
+class EnterpriseTrendData(_message.Message):
+    __slots__ = ("snapshotDate", "userSeatsConsumed", "pamSeatsConsumed", "securityScore", "breachWatchScore")
+    SNAPSHOTDATE_FIELD_NUMBER: _ClassVar[int]
+    USERSEATSCONSUMED_FIELD_NUMBER: _ClassVar[int]
+    PAMSEATSCONSUMED_FIELD_NUMBER: _ClassVar[int]
+    SECURITYSCORE_FIELD_NUMBER: _ClassVar[int]
+    BREACHWATCHSCORE_FIELD_NUMBER: _ClassVar[int]
+    snapshotDate: int
+    userSeatsConsumed: int
+    pamSeatsConsumed: int
+    securityScore: int
+    breachWatchScore: int
+    def __init__(self, snapshotDate: _Optional[int] = ..., userSeatsConsumed: _Optional[int] = ..., pamSeatsConsumed: _Optional[int] = ..., securityScore: _Optional[int] = ..., breachWatchScore: _Optional[int] = ...) -> None: ...
+
+class UpdateSecurityScoreRequest(_message.Message):
+    __slots__ = ("securityScore",)
+    SECURITYSCORE_FIELD_NUMBER: _ClassVar[int]
+    securityScore: int
+    def __init__(self, securityScore: _Optional[int] = ...) -> None: ...
+
+class UpdateBreachWatchScoreRequest(_message.Message):
+    __slots__ = ("breachWatchScore",)
+    BREACHWATCHSCORE_FIELD_NUMBER: _ClassVar[int]
+    breachWatchScore: int
+    def __init__(self, breachWatchScore: _Optional[int] = ...) -> None: ...

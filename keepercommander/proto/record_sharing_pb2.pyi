@@ -19,6 +19,9 @@ class SharingStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     NOT_ALLOWED_TO_SHARE: _ClassVar[SharingStatus]
     ACCESS_DENIED: _ClassVar[SharingStatus]
     NOT_ALLOWED_TO_SET_PERMISSIONS: _ClassVar[SharingStatus]
+    FORBIDDEN_KEY_TYPE: _ClassVar[SharingStatus]
+    INVALID_RECORD_KEY: _ClassVar[SharingStatus]
+    SERVER_ERROR: _ClassVar[SharingStatus]
 SUCCESS: SharingStatus
 PENDING_ACCEPT: SharingStatus
 USER_NOT_FOUND: SharingStatus
@@ -26,6 +29,9 @@ ALREADY_SHARED: SharingStatus
 NOT_ALLOWED_TO_SHARE: SharingStatus
 ACCESS_DENIED: SharingStatus
 NOT_ALLOWED_TO_SET_PERMISSIONS: SharingStatus
+FORBIDDEN_KEY_TYPE: SharingStatus
+INVALID_RECORD_KEY: SharingStatus
+SERVER_ERROR: SharingStatus
 
 class Request(_message.Message):
     __slots__ = ("createSharingPermissions", "updateSharingPermissions", "revokeSharingPermissions", "echo")
@@ -84,13 +90,15 @@ class RevokedAccess(_message.Message):
     def __init__(self, recordUid: _Optional[bytes] = ..., actorUid: _Optional[bytes] = ...) -> None: ...
 
 class RecordSharingState(_message.Message):
-    __slots__ = ("recordUid", "isDirectlyShared", "isIndirectlyShared", "isShared")
+    __slots__ = ("recordUid", "isDirectlyShared", "isIndirectlyShared", "isShared", "lastUnshared")
     RECORDUID_FIELD_NUMBER: _ClassVar[int]
     ISDIRECTLYSHARED_FIELD_NUMBER: _ClassVar[int]
     ISINDIRECTLYSHARED_FIELD_NUMBER: _ClassVar[int]
     ISSHARED_FIELD_NUMBER: _ClassVar[int]
+    LASTUNSHARED_FIELD_NUMBER: _ClassVar[int]
     recordUid: bytes
     isDirectlyShared: bool
     isIndirectlyShared: bool
     isShared: bool
-    def __init__(self, recordUid: _Optional[bytes] = ..., isDirectlyShared: _Optional[bool] = ..., isIndirectlyShared: _Optional[bool] = ..., isShared: _Optional[bool] = ...) -> None: ...
+    lastUnshared: int
+    def __init__(self, recordUid: _Optional[bytes] = ..., isDirectlyShared: _Optional[bool] = ..., isIndirectlyShared: _Optional[bool] = ..., isShared: _Optional[bool] = ..., lastUnshared: _Optional[int] = ...) -> None: ...

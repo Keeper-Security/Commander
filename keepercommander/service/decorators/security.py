@@ -14,7 +14,6 @@ import os
 from functools import wraps
 from flask import request, jsonify
 from ..util.config_reader import ConfigReader
-from ..config.config_validation import ConfigValidator, ValidationError
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from ..decorators.logging import logger
@@ -79,6 +78,9 @@ def _validated_rate_limit(value, source):
     """Validate and return rate limit, or None if invalid."""
     if not value:
         return None
+    # Imported lazily: config_validation imports ..decorators.logging, which runs
+    # decorators/__init__ -> this module; a top-level import here is circular.
+    from ..config.config_validation import ConfigValidator, ValidationError
     try:
         return ConfigValidator.validate_rate_limit(value.strip())
     except ValidationError as e:

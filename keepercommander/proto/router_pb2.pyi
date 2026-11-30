@@ -1,6 +1,7 @@
 import pam_pb2 as _pam_pb2
 import APIRequest_pb2 as _APIRequest_pb2
 import folder_pb2 as _folder_pb2
+import record_endpoints_pb2 as _record_endpoints_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
 from google.protobuf import descriptor as _descriptor
@@ -108,7 +109,7 @@ class RouterControllerMessage(_message.Message):
     def __init__(self, messageType: _Optional[_Union[_pam_pb2.ControllerMessageType, str]] = ..., messageUid: _Optional[bytes] = ..., controllerUid: _Optional[bytes] = ..., streamResponse: _Optional[bool] = ..., payload: _Optional[bytes] = ..., timeout: _Optional[int] = ...) -> None: ...
 
 class RouterUserAuth(_message.Message):
-    __slots__ = ("transmissionKey", "sessionToken", "userId", "enterpriseUserId", "deviceName", "deviceToken", "clientVersionId", "needUsername", "username", "mspEnterpriseId", "isPedmAdmin", "mcEnterpriseId", "deviceId")
+    __slots__ = ("transmissionKey", "sessionToken", "userId", "enterpriseUserId", "deviceName", "deviceToken", "clientVersionId", "needUsername", "username", "mspEnterpriseId", "isPedmAdmin", "mcEnterpriseId", "deviceId", "allowConsumerAuth")
     TRANSMISSIONKEY_FIELD_NUMBER: _ClassVar[int]
     SESSIONTOKEN_FIELD_NUMBER: _ClassVar[int]
     USERID_FIELD_NUMBER: _ClassVar[int]
@@ -122,6 +123,7 @@ class RouterUserAuth(_message.Message):
     ISPEDMADMIN_FIELD_NUMBER: _ClassVar[int]
     MCENTERPRISEID_FIELD_NUMBER: _ClassVar[int]
     DEVICEID_FIELD_NUMBER: _ClassVar[int]
+    ALLOWCONSUMERAUTH_FIELD_NUMBER: _ClassVar[int]
     transmissionKey: bytes
     sessionToken: bytes
     userId: int
@@ -135,7 +137,8 @@ class RouterUserAuth(_message.Message):
     isPedmAdmin: bool
     mcEnterpriseId: int
     deviceId: int
-    def __init__(self, transmissionKey: _Optional[bytes] = ..., sessionToken: _Optional[bytes] = ..., userId: _Optional[int] = ..., enterpriseUserId: _Optional[int] = ..., deviceName: _Optional[str] = ..., deviceToken: _Optional[bytes] = ..., clientVersionId: _Optional[int] = ..., needUsername: _Optional[bool] = ..., username: _Optional[str] = ..., mspEnterpriseId: _Optional[int] = ..., isPedmAdmin: _Optional[bool] = ..., mcEnterpriseId: _Optional[int] = ..., deviceId: _Optional[int] = ...) -> None: ...
+    allowConsumerAuth: bool
+    def __init__(self, transmissionKey: _Optional[bytes] = ..., sessionToken: _Optional[bytes] = ..., userId: _Optional[int] = ..., enterpriseUserId: _Optional[int] = ..., deviceName: _Optional[str] = ..., deviceToken: _Optional[bytes] = ..., clientVersionId: _Optional[int] = ..., needUsername: _Optional[bool] = ..., username: _Optional[str] = ..., mspEnterpriseId: _Optional[int] = ..., isPedmAdmin: _Optional[bool] = ..., mcEnterpriseId: _Optional[int] = ..., deviceId: _Optional[int] = ..., allowConsumerAuth: _Optional[bool] = ...) -> None: ...
 
 class RouterDeviceAuth(_message.Message):
     __slots__ = ("clientId", "clientVersion", "signature", "enterpriseId", "nodeId", "deviceName", "deviceToken", "controllerName", "controllerUid", "ownerUser", "challenge", "ownerId", "maxInstanceCount")
@@ -222,7 +225,7 @@ class RouterRotationInfo(_message.Message):
     def __init__(self, status: _Optional[_Union[RouterRotationStatus, str]] = ..., configurationUid: _Optional[bytes] = ..., resourceUid: _Optional[bytes] = ..., nodeId: _Optional[int] = ..., controllerUid: _Optional[bytes] = ..., controllerName: _Optional[str] = ..., scriptName: _Optional[str] = ..., pwdComplexity: _Optional[str] = ..., disabled: _Optional[bool] = ..., scripts: _Optional[_Iterable[bytes]] = ...) -> None: ...
 
 class RouterRecordRotationRequest(_message.Message):
-    __slots__ = ("recordUid", "revision", "configurationUid", "resourceUid", "schedule", "enterpriseUserId", "pwdComplexity", "disabled", "remoteAddress", "clientVersionId", "noop", "saasConfiguration", "updateServices", "serviceResources")
+    __slots__ = ("recordUid", "revision", "configurationUid", "resourceUid", "schedule", "enterpriseUserId", "pwdComplexity", "disabled", "remoteAddress", "clientVersionId", "noop", "saasConfiguration", "updateServices", "serviceResources", "serviceNames")
     RECORDUID_FIELD_NUMBER: _ClassVar[int]
     REVISION_FIELD_NUMBER: _ClassVar[int]
     CONFIGURATIONUID_FIELD_NUMBER: _ClassVar[int]
@@ -237,6 +240,7 @@ class RouterRecordRotationRequest(_message.Message):
     SAASCONFIGURATION_FIELD_NUMBER: _ClassVar[int]
     UPDATESERVICES_FIELD_NUMBER: _ClassVar[int]
     SERVICERESOURCES_FIELD_NUMBER: _ClassVar[int]
+    SERVICENAMES_FIELD_NUMBER: _ClassVar[int]
     recordUid: bytes
     revision: int
     configurationUid: bytes
@@ -251,15 +255,26 @@ class RouterRecordRotationRequest(_message.Message):
     saasConfiguration: bytes
     updateServices: bool
     serviceResources: _pam_pb2.UidList
-    def __init__(self, recordUid: _Optional[bytes] = ..., revision: _Optional[int] = ..., configurationUid: _Optional[bytes] = ..., resourceUid: _Optional[bytes] = ..., schedule: _Optional[str] = ..., enterpriseUserId: _Optional[int] = ..., pwdComplexity: _Optional[bytes] = ..., disabled: _Optional[bool] = ..., remoteAddress: _Optional[str] = ..., clientVersionId: _Optional[int] = ..., noop: _Optional[bool] = ..., saasConfiguration: _Optional[bytes] = ..., updateServices: _Optional[bool] = ..., serviceResources: _Optional[_Union[_pam_pb2.UidList, _Mapping]] = ...) -> None: ...
+    serviceNames: _containers.RepeatedCompositeFieldContainer[_pam_pb2.PAMServiceNames]
+    def __init__(self, recordUid: _Optional[bytes] = ..., revision: _Optional[int] = ..., configurationUid: _Optional[bytes] = ..., resourceUid: _Optional[bytes] = ..., schedule: _Optional[str] = ..., enterpriseUserId: _Optional[int] = ..., pwdComplexity: _Optional[bytes] = ..., disabled: _Optional[bool] = ..., remoteAddress: _Optional[str] = ..., clientVersionId: _Optional[int] = ..., noop: _Optional[bool] = ..., saasConfiguration: _Optional[bytes] = ..., updateServices: _Optional[bool] = ..., serviceResources: _Optional[_Union[_pam_pb2.UidList, _Mapping]] = ..., serviceNames: _Optional[_Iterable[_Union[_pam_pb2.PAMServiceNames, _Mapping]]] = ...) -> None: ...
+
+class RouterRecordAddRequest(_message.Message):
+    __slots__ = ("enterpriseUserId", "request")
+    ENTERPRISEUSERID_FIELD_NUMBER: _ClassVar[int]
+    REQUEST_FIELD_NUMBER: _ClassVar[int]
+    enterpriseUserId: int
+    request: _record_endpoints_pb2.RecordsAddRequest
+    def __init__(self, enterpriseUserId: _Optional[int] = ..., request: _Optional[_Union[_record_endpoints_pb2.RecordsAddRequest, _Mapping]] = ...) -> None: ...
 
 class UserRecordAccessRequest(_message.Message):
-    __slots__ = ("userId", "recordUid")
+    __slots__ = ("userId", "recordUid", "includeShareAdmin")
     USERID_FIELD_NUMBER: _ClassVar[int]
     RECORDUID_FIELD_NUMBER: _ClassVar[int]
+    INCLUDESHAREADMIN_FIELD_NUMBER: _ClassVar[int]
     userId: int
     recordUid: bytes
-    def __init__(self, userId: _Optional[int] = ..., recordUid: _Optional[bytes] = ...) -> None: ...
+    includeShareAdmin: bool
+    def __init__(self, userId: _Optional[int] = ..., recordUid: _Optional[bytes] = ..., includeShareAdmin: _Optional[bool] = ...) -> None: ...
 
 class UserRecordAccessResponse(_message.Message):
     __slots__ = ("recordUid", "accessLevel", "isShareAdmin")
@@ -528,21 +543,45 @@ class CreateEphemeralSecretRequest(_message.Message):
     def __init__(self, encryptedSecret: _Optional[bytes] = ..., secretKeyHash: _Optional[bytes] = ..., ttl: _Optional[int] = ...) -> None: ...
 
 class UserAccessLoweredEvent(_message.Message):
-    __slots__ = ("eventType", "enterpriseUserIds", "recordUids", "deviceId", "enforcementTypeId")
+    __slots__ = ("eventType", "enterpriseUserIds", "recordUids", "deviceId", "enforcementTypeId", "rotationTargets")
     EVENTTYPE_FIELD_NUMBER: _ClassVar[int]
     ENTERPRISEUSERIDS_FIELD_NUMBER: _ClassVar[int]
     RECORDUIDS_FIELD_NUMBER: _ClassVar[int]
     DEVICEID_FIELD_NUMBER: _ClassVar[int]
     ENFORCEMENTTYPEID_FIELD_NUMBER: _ClassVar[int]
+    ROTATIONTARGETS_FIELD_NUMBER: _ClassVar[int]
     eventType: UserAccessLoweredEventType
     enterpriseUserIds: _containers.RepeatedScalarFieldContainer[int]
     recordUids: _containers.RepeatedScalarFieldContainer[bytes]
     deviceId: int
     enforcementTypeId: int
-    def __init__(self, eventType: _Optional[_Union[UserAccessLoweredEventType, str]] = ..., enterpriseUserIds: _Optional[_Iterable[int]] = ..., recordUids: _Optional[_Iterable[bytes]] = ..., deviceId: _Optional[int] = ..., enforcementTypeId: _Optional[int] = ...) -> None: ...
+    rotationTargets: _containers.RepeatedCompositeFieldContainer[RotationTarget]
+    def __init__(self, eventType: _Optional[_Union[UserAccessLoweredEventType, str]] = ..., enterpriseUserIds: _Optional[_Iterable[int]] = ..., recordUids: _Optional[_Iterable[bytes]] = ..., deviceId: _Optional[int] = ..., enforcementTypeId: _Optional[int] = ..., rotationTargets: _Optional[_Iterable[_Union[RotationTarget, _Mapping]]] = ...) -> None: ...
+
+class RotationTarget(_message.Message):
+    __slots__ = ("recordUid", "configurationUid", "resourceUid", "controllerUid", "pwdComplexity", "scripts")
+    RECORDUID_FIELD_NUMBER: _ClassVar[int]
+    CONFIGURATIONUID_FIELD_NUMBER: _ClassVar[int]
+    RESOURCEUID_FIELD_NUMBER: _ClassVar[int]
+    CONTROLLERUID_FIELD_NUMBER: _ClassVar[int]
+    PWDCOMPLEXITY_FIELD_NUMBER: _ClassVar[int]
+    SCRIPTS_FIELD_NUMBER: _ClassVar[int]
+    recordUid: bytes
+    configurationUid: bytes
+    resourceUid: bytes
+    controllerUid: bytes
+    pwdComplexity: str
+    scripts: _containers.RepeatedScalarFieldContainer[bytes]
+    def __init__(self, recordUid: _Optional[bytes] = ..., configurationUid: _Optional[bytes] = ..., resourceUid: _Optional[bytes] = ..., controllerUid: _Optional[bytes] = ..., pwdComplexity: _Optional[str] = ..., scripts: _Optional[_Iterable[bytes]] = ...) -> None: ...
 
 class UserAccessLoweredEventsRequest(_message.Message):
     __slots__ = ("events",)
     EVENTS_FIELD_NUMBER: _ClassVar[int]
     events: _containers.RepeatedCompositeFieldContainer[UserAccessLoweredEvent]
     def __init__(self, events: _Optional[_Iterable[_Union[UserAccessLoweredEvent, _Mapping]]] = ...) -> None: ...
+
+class RecordsChangedRequest(_message.Message):
+    __slots__ = ("sharedFolderUids",)
+    SHAREDFOLDERUIDS_FIELD_NUMBER: _ClassVar[int]
+    sharedFolderUids: _containers.RepeatedScalarFieldContainer[bytes]
+    def __init__(self, sharedFolderUids: _Optional[_Iterable[bytes]] = ...) -> None: ...

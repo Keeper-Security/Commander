@@ -155,10 +155,14 @@ ln_parser.error = raise_parse_exception
 ln_parser.exit = suppress_exit
 
 
-shortcut_list_parser = argparse.ArgumentParser(prog='shortcut-list', parents=[base.report_output_parser])
+shortcut_list_parser = argparse.ArgumentParser(
+    prog='shortcut-list', parents=[base.report_output_parser],
+    description='List linked record shortcuts across folders in the vault.')
 shortcut_list_parser.add_argument('target', nargs='?', help='Full record or folder path')
 
-shortcut_keep_parser = argparse.ArgumentParser(prog='shortcut-keep')
+shortcut_keep_parser = argparse.ArgumentParser(
+    prog='shortcut-keep',
+    description='Retain a single target record shortcut and remove all other shortcuts to that record.')
 shortcut_keep_parser.add_argument('target', nargs='?', help='Full record or folder path')
 shortcut_keep_parser.add_argument('folder', nargs='?', help='Optional. Folder name or UID. Overwrites current folder.')
 
@@ -418,14 +422,10 @@ class FolderCdCommand(Command):
                         params, folder_name, raise_on_ambiguous=True)
                 except FolderPathAmbiguousError as e:
                     raise CommandError('cd', str(e))
-                if rs is not None:
-                    folder, pattern = rs
-                    if len(pattern) == 0:
-                        params.current_folder = folder.uid
-                    else:
-                        raise CommandError('cd', 'Folder {0} not found'.format(folder_name))
-                else:
+                if rs is None or len(rs[1]) != 0:
                     raise CommandError('cd', 'Folder {0} not found'.format(folder_name))
+                folder, _ = rs
+                params.current_folder = folder.uid
 
 
 class FolderTreeCommand(Command):

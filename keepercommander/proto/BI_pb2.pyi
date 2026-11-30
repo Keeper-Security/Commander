@@ -1054,3 +1054,23 @@ class NhiMetricsRequest(_message.Message):
     endTime: int
     enterprises: _containers.RepeatedCompositeFieldContainer[NhiEnterpriseRequest]
     def __init__(self, enterpriseIds: _Optional[_Iterable[int]] = ..., startTime: _Optional[int] = ..., endTime: _Optional[int] = ..., enterprises: _Optional[_Iterable[_Union[NhiEnterpriseRequest, _Mapping]]] = ...) -> None: ...
+
+class BulkActivePamCountRequest(_message.Message):
+    __slots__ = ("enterpriseIds",)
+    ENTERPRISEIDS_FIELD_NUMBER: _ClassVar[int]
+    enterpriseIds: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, enterpriseIds: _Optional[_Iterable[int]] = ...) -> None: ...
+
+class ActivePamCountEntry(_message.Message):
+    __slots__ = ("enterpriseId", "pamCount")
+    ENTERPRISEID_FIELD_NUMBER: _ClassVar[int]
+    PAMCOUNT_FIELD_NUMBER: _ClassVar[int]
+    enterpriseId: int
+    pamCount: int
+    def __init__(self, enterpriseId: _Optional[int] = ..., pamCount: _Optional[int] = ...) -> None: ...
+
+class BulkActivePamCountResponse(_message.Message):
+    __slots__ = ("entries",)
+    ENTRIES_FIELD_NUMBER: _ClassVar[int]
+    entries: _containers.RepeatedCompositeFieldContainer[ActivePamCountEntry]
+    def __init__(self, entries: _Optional[_Iterable[_Union[ActivePamCountEntry, _Mapping]]] = ...) -> None: ...

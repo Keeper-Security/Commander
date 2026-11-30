@@ -233,7 +233,9 @@ class TestImporterUtils(TestCase):
             file_name = temp_file.name
 
         try:
-            KeepassExporter().do_export(file_name, [record], file_password='password')
+            # 'none' = no key file; None would prompt for one on stdin (parse_auth)
+            KeepassExporter().do_export(file_name, [record], file_password='password',
+                                        kbdx_key_file='none')
             with PyKeePass(file_name, password='password') as kdb:
                 self.assertEqual(len(kdb.entries), 1)
                 entry = kdb.entries[0]

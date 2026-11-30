@@ -8,7 +8,7 @@ right place. Imported by:
 """
 from typing import Iterable, Optional
 
-from keepercommander.keeper_dag.proto import GraphSync_pb2 as gs_pb2
+from keepercommander.proto import GraphSync_pb2 as gs_pb2
 from keepercommander.keeper_dag.types import PamEndpoints
 
 

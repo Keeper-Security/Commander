@@ -26,6 +26,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import Enum
 from urllib3.exceptions import InsecureRequestWarning
 
 import xml.etree.ElementTree as ET
@@ -48,22 +49,99 @@ from ... import record_types, vault, api
 # or the lookup still omits them.
 DELINEA_RESTRICTED_SECRET_PERMISSION = 'View Restricted Secret'
 
-# Sent on GET /v1/secrets/{id} and /v1/secrets/{id}/fields/{slug} only when a
-# plain read fails. For secrets that require checkout or a comment, they check
-# the secret out, read it, check it back in, and supply the comment. Secrets
-# that do not need them are read without a checkout or an audit comment.
-SECRET_ACCESS_PARAMS = (
-    ('autoCheckout', 'true'),
-    ('autoCheckIn', 'true'),
-    ('autoComment', 'Checking out'),
-)
-
-
-SECRET_ACCESS_PARAM_NAMES = frozenset(name for name, _ in SECRET_ACCESS_PARAMS)
 
 # SSH key validation limits (in bytes when decoded)
 SSH_KEY_MIN_LENGTH = 30
 SSH_KEY_MAX_LENGTH = 5000
+
+# Query parameter names used on secret and secret-field reads.
+PARAM_AUTO_CHECKOUT = 'autoCheckout'
+PARAM_AUTO_CHECKIN = 'autoCheckIn'
+PARAM_AUTO_COMMENT = 'autoComment'
+PARAM_NO_AUTO_CHECKOUT = 'noAutoCheckout'
+
+# Audit comment sent with every secret and secret-field read.
+# Kept outside SecretAccessMode: an Enum class body would treat a plain
+# assignment as another member, and member values are fixed at definition.
+DEFAULT_SECRET_ACCESS_COMMENT = 'Checking out for Keeper Import'
+
+# Delinea error code returned (HTTP 400) when a secret must be checked out
+# before it can be read.
+SECRET_REQUIRES_CHECKOUT_ERROR = 'API_SecretRequiresCheckout'
+
+# First Secret Server version with GET /api/v2/secrets. Older 11.x servers
+# read secrets with GET /api/v1/secrets instead.
+V2_SECRETS_MIN_VERSION = (11, 3)
+
+# Parameters that check a secret out or in. A read URL replaces any of these
+# already present so the chosen checkout mode is the only one sent.
+SECRET_ACCESS_PARAM_NAMES = frozenset((
+    PARAM_AUTO_CHECKOUT, PARAM_AUTO_CHECKIN, PARAM_AUTO_COMMENT, PARAM_NO_AUTO_CHECKOUT,
+))
+
+class SecretAccessMode(Enum):
+    """How a secret or secret field is read, with the query parameters each mode sends."""
+    # Plain read: the server must not check the secret out.
+    # autoComment's value is filled from the comment passed to params().
+    PLAIN = (
+        (PARAM_AUTO_CHECKOUT, 'false'),
+        (PARAM_AUTO_COMMENT, DEFAULT_SECRET_ACCESS_COMMENT),
+        (PARAM_NO_AUTO_CHECKOUT, 'true'),
+    )
+    # Checkout read: the secret is checked out and checked back in after the response.
+    CHECKOUT = (
+        (PARAM_AUTO_CHECKOUT, 'true'),
+        (PARAM_AUTO_CHECKIN, 'true'),
+        (PARAM_AUTO_COMMENT, DEFAULT_SECRET_ACCESS_COMMENT),
+    )
+
+    def params(self, comment=None):  # type: (Optional[str]) -> Tuple[Tuple[str, str], ...]
+        comment = normalize_checkout_comment(comment)
+        return tuple(
+            (key, comment if key == PARAM_AUTO_COMMENT else value)
+            for key, value in self.value
+        )
+
+
+def normalize_checkout_comment(comment):  # type: (Optional[str]) -> str
+    """Return the stripped comment. A blank or missing comment gives the default."""
+    if isinstance(comment, str) and comment.strip():
+        return comment.strip()
+    return DEFAULT_SECRET_ACCESS_COMMENT
+
+
+@dataclass(frozen=True)
+class _EntityResponse:
+    """Result of a JSON GET. data is set on success; otherwise status and message describe the failure."""
+    data: Optional[dict] = None
+    status: Optional[Union[int, str]] = None  # HTTP status code, or 'N/A' when no response was received
+    message: Optional[str] = None
+    error_code: Optional[str] = None  # BadRequestResponse errorCode, or '' when the body has none
+
+
+@dataclass(frozen=True)
+class ReadSecretError:
+    status: Union[int, str]  # HTTP status code, or 'N/A' when no response was received
+    message: str
+
+
+@dataclass(frozen=True)
+class ReadSecretResult:
+    """Outcome of a secret read. Exactly one of secret or error is set."""
+    secret: Optional[dict] = None
+    error: Optional[ReadSecretError] = None
+
+    def __post_init__(self):
+        if (self.secret is None) == (self.error is None):
+            raise ValueError('ReadSecretResult requires exactly one of secret or error')
+
+    @classmethod
+    def ok(cls, secret):  # type: (dict) -> ReadSecretResult
+        return cls(secret=secret)
+
+    @classmethod
+    def failed(cls, status, message):  # type: (Union[int, str], str) -> ReadSecretResult
+        return cls(error=ReadSecretError(status, message))
 
 
 def _replace_query(endpoint, params):
@@ -73,8 +151,8 @@ def _replace_query(endpoint, params):
     return urlunparse(parts._replace(query=urlencode(params, quote_via=quote)))
 
 
-def with_secret_access_params(endpoint):
-    # type: (str) -> str
+def with_secret_access_params(endpoint, mode=SecretAccessMode.PLAIN, comment=None):
+    # type: (str, SecretAccessMode, Optional[str]) -> str
     """Add checkout and comment parameters to a secret read URL.
 
     Existing query parameters are kept. Any existing checkout or comment
@@ -82,9 +160,8 @@ def with_secret_access_params(endpoint):
     """
     query = parse_qsl(urlparse(endpoint).query, keep_blank_values=True)
     params = [(k, v) for k, v in query if k not in SECRET_ACCESS_PARAM_NAMES]
-    params.extend(SECRET_ACCESS_PARAMS)
+    params.extend(mode.params(comment))
     return _replace_query(endpoint, params)
-
 
 
 def build_secrets_lookup_query(folder_id=None, include_restricted=True):
@@ -103,6 +180,16 @@ def build_secrets_lookup_query(folder_id=None, include_restricted=True):
         f'/v1/secrets/lookup?filter.folderId={folder_id}'
         f'&filter.includeSubFolders=true&filter.includeRestricted={restricted}'
     )
+
+
+def build_secrets_search_query(include_restricted=True):
+    # type: (bool) -> str
+    """GET /v2/secrets summary search. Each record has id, name, folderId, and inheritsPermissions.
+
+    The search does not return field values and does not check a secret out.
+    """
+    restricted = 'true' if include_restricted else 'false'
+    return f'/v2/secrets?filter.includeRestricted={restricted}'
 
 
 def _ids_from_lookup_response(response):
@@ -129,6 +216,15 @@ def lookup_secret_ids(search, folder_ids=None, include_restricted=True):
         return list(dict.fromkeys(secret_ids))
     query = build_secrets_lookup_query(include_restricted=include_restricted)
     return _ids_from_lookup_response(search(query))
+
+
+def select_secret_read_endpoint(auth, secret_id):
+    # type: (Any, Any) -> str
+    """Secret read for this server: /v2/secrets/{id}, or /v1/secrets/{id} when that route is absent."""
+    # Mock auth objects invent attributes, so only a real ThycoticAuth picks the versioned route.
+    if isinstance(auth, ThycoticAuth):
+        return auth.build_secret_read_endpoint(secret_id)
+    return '/v1/secrets/{0}'.format(secret_id)
 
 
 DEFAULT_SECRET_SHARE_WORKERS = 4
@@ -718,7 +814,7 @@ class ThycoticMixin:
         """
         folder_id = secret.get('folderId') if isinstance(secret, dict) else None
         secret_id = secret.get('id') if isinstance(secret, dict) else None
-        inherits = isinstance(secret, dict) and secret.get('inheritPermissions') is True
+        inherits = isinstance(secret, dict) and secret.get('inheritsPermissions') is True
 
         if inherits:
             rows = ThycoticMixin.folder_permission_rows(auth, folders, folder_id, folder_cache)
@@ -746,26 +842,15 @@ class ThycoticMixin:
         return rows if isinstance(rows, list) else []
 
     @staticmethod
-    def _fetch_secret_permissions(auth, folders, secret_id, folder_cache, secret_permissions=None):
-        # type: (ThycoticAuth, Dict, Any, Dict, Optional[Dict[Any, list]]) -> Tuple[Optional[dict], list]
-        """Fetch one secret and its permission rows. Runs on a worker thread."""
-        secret = auth.thycotic_entity('/v1/secrets/{0}'.format(secret_id)) or {}
-        if not isinstance(secret, dict):
-            return None, []
-        secret['id'] = secret.get('id') or secret_id
-        return secret, ThycoticMixin.permission_rows_for_secret(
-            auth, folders, secret, folder_cache, secret_permissions)
-
-    @staticmethod
-    def _fetch_secret_entry(auth, folders, folder_cache, secret_permissions, entry):
-        # type: (ThycoticAuth, Dict, FolderPermissionCache, Optional[Dict[Any, list]], Tuple[dict, Any]) -> Tuple[Optional[dict], list, Optional[Exception]]
-        """Worker task: (secret, rows, None) on success, (None, [], error) on failure. Never raises."""
+    def _load_secret_permissions(auth, folders, folder_cache, secret_permissions, secret):
+        # type: (ThycoticAuth, Dict, FolderPermissionCache, Optional[Dict[Any, list]], dict) -> Tuple[list, Optional[Exception]]
+        """Worker task: (rows, None) on success, ([], error) on failure. Never raises."""
         try:
-            secret, rows = ThycoticMixin._fetch_secret_permissions(
-                auth, folders, entry[1], folder_cache, secret_permissions)
-            return secret, rows, None
+            rows = ThycoticMixin.permission_rows_for_secret(
+                auth, folders, secret, folder_cache, secret_permissions)
+            return rows, None
         except Exception as exc:
-            return None, [], exc
+            return [], exc
 
     @staticmethod
     def secret_share_workers(value):
@@ -876,26 +961,27 @@ class ThycoticMixin:
         emails = ThycoticMixin.provisioned_emails(auth)
         groups = None
         try:
-            lookup = auth.thycotic_search('/v1/secrets/lookup') or []
+            secrets = auth.thycotic_search(build_secrets_search_query()) or []
         except Exception as exc:
-            logging.warning('secret lookup for permissions: %s', exc)
+            logging.warning('secret search for permissions: %s', exc)
             return
-        if not isinstance(lookup, list):
-            lookup = []
+        if not isinstance(secrets, list):
+            secrets = []
         folders = folders or {}
-        entries = [(row, row.get('id')) for row in lookup if isinstance(row, dict) and row.get('id')]
+        valid_secrets = [row for row in secrets if isinstance(row, dict) and isinstance(row.get('id'), int)]
         written = 0
         seen = 0
         unmapped = 0
         failed = 0
         custom_role_secrets = 0
         folder_cache = FolderPermissionCache()
-        secret_permissions = ThycoticMixin.all_secret_permission_rows(auth) if entries else None
-        workers = min(ThycoticMixin.secret_share_workers(workers), max(len(entries), 1))
-        logging.info('Loading secret permissions for %d secrets (%d worker(s))', len(entries), workers)
+        secret_permissions = ThycoticMixin.all_secret_permission_rows(auth) if valid_secrets else None
+        workers = min(ThycoticMixin.secret_share_workers(workers), max(len(valid_secrets), 1))
+        logging.info('Loading secret permissions for %d secrets (%d worker(s))', len(valid_secrets), workers)
 
-        fetch = functools.partial(ThycoticMixin._fetch_secret_entry, auth, folders, folder_cache, secret_permissions)
-        for (row, secret_id), (secret, perm_rows, error) in ThycoticMixin._fetch_in_order(fetch, entries, workers):
+        fetch = functools.partial(ThycoticMixin._load_secret_permissions, auth, folders, folder_cache, secret_permissions)
+        for secret, (perm_rows, error) in ThycoticMixin._fetch_in_order(fetch, valid_secrets, workers):
+            secret_id = secret.get('id')
             if error is not None:
                 logging.warning('Secret %s permissions skipped: %s', secret_id, error)
                 failed += 1
@@ -903,8 +989,9 @@ class ThycoticMixin:
             if secret is None:
                 continue
             seen += 1
-            title = secret.get('name') or row.get('name') or ''
+            title = secret.get('name') or ''
             if not title:
+                logging.warning('Secret %s has no name in /v2/secrets response, skipping', secret_id)
                 continue
             if ThycoticMixin._warn_unmapped_roles(title, secret_id, perm_rows):
                 custom_role_secrets += 1
@@ -1445,9 +1532,9 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             failed += len(active_users)
             active_users = []
 
-        requests = []
+        all_requests = []
         for user in queued_users:
-            requests.append({
+            all_requests.append({
                 'command': 'team_queue_user',
                 'team_uid': team_uid,
                 'enterprise_user_id': user.get('enterprise_user_id'),
@@ -1455,14 +1542,14 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         for user in active_users:
             request = EnterpriseTeamCommand._create_add_user_request(params, team_uid, team_key, user, '')
             if request:
-                requests.append(request)
+                all_requests.append(request)
             else:
                 failed += 1
 
         added = 0
         queued = 0
-        for offset in range(0, len(requests), _TEAM_BATCH_SIZE):
-            chunk = requests[offset:offset + _TEAM_BATCH_SIZE]
+        for offset in range(0, len(all_requests), _TEAM_BATCH_SIZE):
+            chunk = all_requests[offset:offset + _TEAM_BATCH_SIZE]
             try:
                 responses = api.execute_batch(params, chunk) or []
             except Exception as e:
@@ -1673,7 +1760,7 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         if not password:
             raise Exception('Import canceled')
 
-        auth = ThycoticAuth(host)
+        auth = ThycoticAuth(host, checkout_comment=kwargs.get('checkout_comment'))
         auth.proxy = params.rest_context.proxies if params else None
         auth.authenticate(username, password, ThycoticImporter.request_totp)
 
@@ -1789,12 +1876,12 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         skipped_secrets = []
         skipped_fields = []
         for secret_id in secrets_ids:
-            secret, error = auth.thycotic_secret(f'/v1/secrets/{secret_id}')
-            if secret is None:
-                status, message = error or ('N/A', 'Empty response')
-                skipped_secrets.append({'ID': secret_id, 'Status': status, 'Message': message})
+            result = auth.read_secret(secret_id)
+            if result.error is not None:
+                skipped_secrets.append({'ID': secret_id, 'Status': result.error.status,
+                                        'Message': result.error.message})
                 continue
-            secrets.append(secret)
+            secrets.append(result.secret)
             if len(secrets) % 10 == 9:
                 print('.', flush=True, end='')
             if len(secrets) % 100 == 99:
@@ -1893,10 +1980,9 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                 if not file_name:
                     continue
 
-                endpoint = f'/v1/secrets/{secret_id}/fields/{slug}'
                 if slug in ('private-key', 'public-key') and skip_ssh_key is not True:
                     try:
-                        with auth.thycotic_secret_get(endpoint) as rs:
+                        with auth.read_secret_field(secret_id, slug) as rs:
                             if rs.status_code == 200:
                                 try:
                                     key_text = rs.content.decode()
@@ -1911,7 +1997,7 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                                     attachment = BytesAttachment(file_name, key_text.encode('utf-8'))
                                     record.attachments.append(attachment)
                             else:
-                                status, message = ThycoticAuth.response_error(rs)
+                                status, message = auth.response_error(rs)
                                 skipped_fields.append({'ID': secret_id, 'Secret': record.title, 'Field': slug,
                                                        'Status': status, 'Message': message})
                     except requests.exceptions.RequestException as e:
@@ -1920,7 +2006,7 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                 else:
                     if not isinstance(record.attachments, list):
                         record.attachments = []
-                    attachment = ThycoticAttachment(auth, endpoint, file_name)
+                    attachment = ThycoticAttachment(auth, secret_id, slug, file_name)
                     record.attachments.append(attachment)
                     del items[slug]
 
@@ -2164,17 +2250,21 @@ class ThycoticAuth:
     max_throttle_retries = 3
     throttle_backoff_seconds = 5
     max_throttle_wait_seconds = 300
+    page_size = 1000
 
-    def __init__(self, base_url):    # type: (str) -> None
+    def __init__(self, base_url, checkout_comment=None):    # type: (str, Optional[str]) -> None
         if not base_url.endswith('/'):
             base_url += '/'
         self.base_url = base_url
+        self.checkout_comment = normalize_checkout_comment(checkout_comment)
         self.access_token = ''
         self.expires_in = 0
         self.refresh_token = ''
         self.last_login = 0
         self.proxy = None
         self._token_lock = threading.Lock()
+        self._supports_v2_secrets = None  # type: Optional[bool]
+        self._version_lock = threading.Lock()
         warnings.simplefilter('ignore', InsecureRequestWarning)
 
     def authenticate(self, username, password, on_totp=None):  # type: (str, str, Optional[Callable[[], str]]) -> None
@@ -2273,12 +2363,16 @@ class ThycoticAuth:
         }
 
         urlp = urlparse(self.base_url + 'api' + endpoint)
-        queries = tuple(x for x in urlp.query.split(sep='&') if x)
+        base_params = tuple(x for x in urlp.query.split(sep='&') if x)
+        page_params = [x for x in base_params if not x.partition('=')[0].lower() in ('take', 'skip')]
         result = []
         skip = 0
+        page_num = 0
+        status = 'finished'
         while True:
-            q = list(queries)
-            q.append('take=1000')
+            page_num += 1
+            q = list(page_params)
+            q.append(f'take={self.page_size}')
             if skip > 0:
                 q.append(f'skip={skip}')
             url = urlunparse((urlp.scheme or 'https', urlp.netloc, urlp.path, None, '&'.join(q), None))
@@ -2289,16 +2383,43 @@ class ThycoticAuth:
                 rs = self._get(url, headers=headers)
             if rs.status_code != 200:
                 raise Exception(self._error_message(rs))
-            chunk_rs = rs.json()
-            records = chunk_rs.get('records')
-            if isinstance(records, list):
-                result.extend(records)
-            else:
+            try:
+                payload = rs.json()
+            except (ValueError, UnicodeDecodeError) as e:
+                logging.warning('Secret Server page %d %s JSON decode error: %s, stopping pagination', page_num, endpoint, str(e))
+                status = 'truncated'
                 break
-            if chunk_rs.get('hasNext') is True:
-                skip = chunk_rs['nextSkip']
-            else:
+            if not isinstance(payload, dict):
+                logging.warning('Secret Server page %d %s response is not an object, stopping pagination', page_num, endpoint)
+                status = 'truncated'
                 break
+            records = payload.get('records')
+            is_records_list = isinstance(records, list)
+            has_next = payload.get('hasNext') is True
+            next_skip = payload.get('nextSkip')
+            record_count = len(records) if is_records_list else None
+            logging.debug(
+                'Secret Server page %d %s skip=%s take=%s records=%s total=%s hasNext=%s nextSkip=%s accumulated=%s',
+                page_num, endpoint, skip, self.page_size, record_count, payload.get('total'), has_next, next_skip, len(result) + (record_count or 0))
+            if not is_records_list:
+                logging.warning('Secret Server page %d %s has no records list, stopping pagination', page_num, endpoint)
+                status = 'truncated'
+                break
+            result.extend(records)
+            if record_count < self.page_size:
+                logging.debug(
+                    'Secret Server page %d %s short page records=%d take=%d hasNext=%s',
+                    page_num, endpoint, record_count, self.page_size, has_next)
+            if not has_next:
+                break
+            if isinstance(next_skip, bool) or not isinstance(next_skip, int) or next_skip <= skip:
+                logging.warning(
+                    'Secret Server page %d %s hasNext but nextSkip=%s does not advance from skip=%s, stopping pagination',
+                    page_num, endpoint, next_skip, skip)
+                status = 'truncated'
+                break
+            skip = next_skip
+        logging.info('Secret Server %s pagination %s, %d record(s) in %d page(s)', endpoint, status, len(result), page_num)
         return result
 
     @staticmethod
@@ -2342,60 +2463,196 @@ class ThycoticAuth:
             message = (rs.text or '').strip().replace('\n', ' ')[:300] or rs.reason or ''
         return rs.status_code, message
 
-    def thycotic_secret(self, endpoint):  # type: (str) -> Tuple[Optional[dict], Optional[Tuple[Any, str]]]
-        """Read a secret, adding checkout parameters only if the plain read fails.
+    @staticmethod
+    def _is_checkout_required(status, error_code, message):
+        # type: (Any, Optional[str], Optional[str]) -> bool
+        """True when the server refused a read because the secret must be checked out."""
+        return status == 400 and SECRET_REQUIRES_CHECKOUT_ERROR in (error_code, message)
 
-        Returns (secret, None) on success, or (None, (status, message)) describing
-        the last failed attempt.
+    def _read_with_checkout_retry(self, endpoint, fetch, needs_checkout, discard=None):
+        # type: (ThycoticAuth, str, Callable[[str], Any], Callable[[Any], bool], Optional[Callable[[Any], None]]) -> Any
+        """Shared plain-then-checkout read policy.
+
+        Calls fetch with the plain-read URL. Only when needs_checkout says the
+        server refused because the secret must be checked out is fetch called
+        again with autoCheckout and autoCheckIn. discard, if given, releases the
+        first response before the retry.
         """
-        secret = None
-        first_error = None
+        result = fetch(with_secret_access_params(endpoint, SecretAccessMode.PLAIN, self.checkout_comment))
+        if needs_checkout(result):
+            if discard is not None:
+                discard(result)
+            result = fetch(with_secret_access_params(endpoint, SecretAccessMode.CHECKOUT, self.checkout_comment))
+        return result
+
+    @staticmethod
+    def parse_secret_server_version(raw_version):  # type: (Any) -> Optional[Tuple[int, int]]
+        """Return (major, minor) from a version such as '11.10.000000', or None.
+
+        The build is not read. Comparison with (11, 3) only needs these two numbers.
+        """
+        if not isinstance(raw_version, str):
+            return None
+        major, dot, rest = raw_version.strip().partition('.')
+        if not dot or not major or not all('0' <= ch <= '9' for ch in major):
+            return None
+        idx = 0
+        while idx < len(rest) and '0' <= rest[idx] <= '9':
+            idx += 1
+        if idx == 0 or (idx < len(rest) and rest[idx].isalnum()):
+            return None
+        return int(major), int(rest[:idx])
+
+    def get_secret_server_version(self):  # type: () -> Optional[Tuple[int, int]]
+        """Ask GET /api/v1/version which Secret Server version is running.
+
+        The answer looks like {"success": true, "model": {"version": "11.10.000000"}}.
+        Returns the parsed version, or None when the body cannot be read or the
+        account lacks access (e.g. 403/404). A request error, 401, 408, 429, or
+        5xx propagates so the caller can ask again.
+        """
+        self.ensure_auth_token()
+        headers = {
+            'Accept': 'application/json',
+            'Authorization': 'Bearer {0}'.format(self.access_token),
+        }
+        rs = self._get(self.api_url('/v1/version'), headers=headers)
+        # Transient failures are retried on later reads. 403, 404, and unreadable 200 fall back and cache.
+        if rs.status_code in (401, 408, 429) or rs.status_code >= 500:
+            raise requests.exceptions.HTTPError('HTTP {0} from /v1/version'.format(rs.status_code))
+        if rs.status_code != 200:
+            logging.info('"/v1/version" error: %s', self._error_message(rs))
+            return None
         try:
-            secret, first_error = self._read_entity(endpoint)
+            payload = rs.json()
+        except ValueError:
+            payload = None
+        raw_version = None
+        if isinstance(payload, dict):
+            model = payload.get('model')
+            if isinstance(model, dict):
+                raw_version = model.get('version')
+            if raw_version is None:
+                raw_version = payload.get('version')
+        version = self.parse_secret_server_version(raw_version)
+        if version is None:
+            logging.info('Could not read the Secret Server version from /v1/version: %s',
+                         (rs.text or '').strip()[:300])
+        return version
+
+    def _v2_secrets_supported(self):  # type: () -> bool
+        """True when the server is Secret Server 11.3 or later, so GET /api/v2/secrets exists.
+
+        The version comes from GET /api/v1/version. 11.0 through 11.2 have no
+        /v2/secrets and use /v1/secrets for the same secret read. When the
+        version cannot be read, /v2/secrets is assumed. The answer is kept for
+        the session, except after a request error, 401, 408, 429, or 5xx,
+        which is tried again.
+        """
+        if self._supports_v2_secrets is not None:
+            return self._supports_v2_secrets
+        # Workers share this auth object. Own lock, not the token lock: the version
+        # request refreshes the token, and one lock would deadlock.
+        with self._version_lock:
+            if self._supports_v2_secrets is not None:
+                return self._supports_v2_secrets
+            try:
+                version = self.get_secret_server_version()
+            except requests.exceptions.RequestException as exc:
+                # Do not remember this. A blip must not lock an 11.0 server onto /v2/secrets.
+                logging.info('Could not read the Secret Server version, will try again: %s', exc)
+                return True
+            if version is None:
+                logging.info('Secret Server version unknown; using /v2/secrets')
+                self._supports_v2_secrets = True
+            else:
+                self._supports_v2_secrets = version >= V2_SECRETS_MIN_VERSION
+                logging.info('Secret Server version %s; using %s', '.'.join(str(v) for v in version),
+                             '/v2/secrets' if self._supports_v2_secrets else '/v1/secrets')
+            return self._supports_v2_secrets
+
+    def build_secret_read_endpoint(self, secret_id):  # type: (Any) -> str
+        """GET /v2/secrets/{id} when that route exists, else GET /v1/secrets/{id}."""
+        if self._v2_secrets_supported():
+            return '/v2/secrets/{0}'.format(secret_id)
+        return '/v1/secrets/{0}'.format(secret_id)
+
+    def read_secret(self, secret_id):  # type: (Union[int, str]) -> ReadSecretResult
+        """Read a secret with GET /v2/secrets/{id}, or GET /v1/secrets/{id} on 11.0-11.2.
+
+        The first read is sent without checkout. Only when the server answers
+        400 with API_SecretRequiresCheckout is it sent again with autoCheckout
+        and autoCheckIn.
+        """
+        endpoint = self.build_secret_read_endpoint(secret_id)
+        try:
+            entity = self._read_with_checkout_retry(
+                endpoint, self._read_entity,
+                lambda e: self._is_checkout_required(e.status, e.error_code, e.message))
         except Exception as e:
             logging.info('"%s" error: %s', endpoint, str(e))
-            first_error = ('N/A', str(e))
-        if secret is not None:
-            return secret, None
-        checkout = with_secret_access_params(endpoint)
-        logging.info('Reading "%s" with checkout parameters', checkout)
-        try:
-            secret, error = self._read_entity(checkout)
-            if secret is not None:
-                return secret, None
-            return None, error or first_error
-        except Exception as e:
-            logging.info('"%s" error: %s', checkout, str(e))
-            return None, ('N/A', str(e))
+            return ReadSecretResult.failed('N/A', str(e))
+        if entity.data is not None:
+            return ReadSecretResult.ok(entity.data)
+        return ReadSecretResult.failed(entity.status, entity.message)
+
+    def read_secret_field(self, secret_id, slug):  # type: (Union[int, str], str) -> requests.Response
+        """Read one secret field with GET /v1/secrets/{id}/fields/{slug}.
+
+        The first read is sent without checkout. Only when the server answers
+        400 with API_SecretRequiresCheckout is it sent again with autoCheckout
+        and autoCheckIn. Request errors propagate to the caller.
+        """
+        endpoint = f'/v1/secrets/{secret_id}/fields/{slug}'
+
+        def needs_checkout(rs):  # type: (requests.Response) -> bool
+            # Only a 400 can mean checkout is required; skip body parsing otherwise so
+            # 200 OK streamed responses (attachments, SSH keys) are not read eagerly.
+            return rs.status_code == 400 and self._is_checkout_required(
+                rs.status_code, self._json_message(rs, 'errorCode'), self._json_message(rs, 'message'))
+
+        return self._read_with_checkout_retry(endpoint, self.thycotic_get, needs_checkout,
+                                              discard=lambda rs: rs.close())
+
+    def api_url(self, endpoint):  # type: (str) -> str
+        return self.base_url + 'api' + endpoint
 
     def thycotic_entity(self, endpoint):  # type: (str) -> Optional[dict]
-        return self._read_entity(endpoint)[0]
+        return self._read_entity(endpoint).data
 
-    def _read_entity(self, endpoint):  # type: (str) -> Tuple[Optional[dict], Optional[Tuple[Any, str]]]
+    def _read_entity(self, endpoint):
+        # type: (str) -> _EntityResponse
+        """GET an API endpoint and parse the JSON body.
+
+        On success only data is set. On failure status, message and error_code
+        describe it (see _EntityResponse).
+        """
         self.ensure_auth_token()
         headers = {
             'Accept': 'application/json',
             'Authorization': f'Bearer {self.access_token}'
         }
         try:
-            rs = self._get(self.base_url + 'api' + endpoint, headers=headers)
+            rs = self._get(self.api_url(endpoint), headers=headers)
         except Exception as e:
             logging.warning('"%s" error: %s', endpoint, str(e))
             time.sleep(10)
             try:
-                rs = self._get(self.base_url + 'api' + endpoint, headers=headers)
+                rs = self._get(self.api_url(endpoint), headers=headers)
             except Exception as e:
                 logging.warning('Another "%s" error: %s', endpoint, str(e))
                 time.sleep(10)
-                return None, ('N/A', str(e))
+                return _EntityResponse(status='N/A', message=str(e), error_code='')
         if rs.status_code != 200:
             self._log_thycotic_response(endpoint, rs, f'returned {rs.status_code}')
-            return None, self.response_error(rs)
+            status, message = self.response_error(rs)
+            return _EntityResponse(status=status, message=message,
+                                   error_code=self._json_message(rs, 'errorCode'))
         try:
-            return rs.json(), None
+            return _EntityResponse(data=rs.json())
         except ValueError as e:
             self._log_thycotic_response(endpoint, rs, f'invalid JSON: {e}')
-            return None, (rs.status_code, 'Response is not valid JSON')
+            return _EntityResponse(status=rs.status_code, message='Response is not valid JSON', error_code='')
 
     def thycotic_get(self, endpoint):    # type: (str) -> requests.Response
         self.ensure_auth_token()
@@ -2410,28 +2667,13 @@ class ThycoticAuth:
             rs = self._get(self.base_url + 'api' + endpoint, headers=headers, stream=True)
         return rs
 
-    def thycotic_secret_get(self, endpoint):    # type: (str) -> requests.Response
-        """Read a secret field, adding checkout parameters only if the plain read fails.
-
-        This handles restricted secrets that require checkout parameters.
-        """
-        try:
-            rs = self.thycotic_get(endpoint)
-            if rs.status_code == 200:
-                return rs
-            rs.close()
-        except Exception as e:
-            logging.info('"%s" error: %s', endpoint, str(e))
-        checkout = with_secret_access_params(endpoint)
-        logging.info('Reading "%s" with checkout parameters', checkout)
-        return self.thycotic_get(checkout)
-
 
 class ThycoticAttachment(Attachment):
-    def __init__(self, auth, endpoint, name):     # type: (ThycoticAuth, str, str) -> None
+    def __init__(self, auth, secret_id, slug, name):  # type: (ThycoticAuth, Any, str, str) -> None
         super().__init__()
         self.auth = auth
-        self.endpoint = endpoint
+        self.secret_id = secret_id
+        self.slug = slug
         self.name = name
         self._file_content = b''
 
@@ -2444,7 +2686,7 @@ class ThycoticAttachment(Attachment):
         # Runs during upload, after the import summary is printed, so failures
         # are reported here as warnings instead of in the skipped fields table.
         try:
-            with self.auth.thycotic_secret_get(self.endpoint) as rs:
+            with self.auth.read_secret_field(self.secret_id, self.slug) as rs:
                 if rs.status_code == 200:
                     length = rs.headers.get('Content-Length', 0)
                     try:
@@ -2453,11 +2695,12 @@ class ThycoticAttachment(Attachment):
                         pass
                     self._file_content = rs.content
                 else:
-                    status, message = ThycoticAuth.response_error(rs)
-                    logging.error('Attachment "%s" (%s) was not imported: HTTP %s %s',
-                                  self.name, self.endpoint, status, message)
+                    status, message = self.auth.response_error(rs)
+                    logging.error('Attachment "%s" (secret %s, field %s) was not imported: HTTP %s %s',
+                                  self.name, self.secret_id, self.slug, status, message)
         except requests.exceptions.RequestException as e:
-            logging.error('Attachment "%s" (%s) was not imported: %s', self.name, self.endpoint, str(e))
+            logging.error('Attachment "%s" (secret %s, field %s) was not imported: %s',
+                          self.name, self.secret_id, self.slug, str(e))
 
 
 class ThycoticMembershipDownload(BaseDownloadMembership, ThycoticMixin):
