@@ -231,6 +231,13 @@ class TestTailscaleSidecar(TestCase):
                 )
             os.chmod(stub_path, os.stat(stub_path).st_mode | stat.S_IEXEC)
 
+            # No-op `sleep` so the hook's poll loop (8 x `sleep 1`) runs every
+            # iteration without real waiting.
+            sleep_stub_path = os.path.join(bin_dir, 'sleep')
+            with open(sleep_stub_path, 'w') as f:
+                f.write("#!/bin/sh\nexit 0\n")
+            os.chmod(sleep_stub_path, os.stat(sleep_stub_path).st_mode | stat.S_IEXEC)
+
             script = self._hook().replace('$$', '$').replace('/proc/1/fd/1', sink)
             env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
             subprocess.run(['sh', '-c', script], env=env, timeout=15)

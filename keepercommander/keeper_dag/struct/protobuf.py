@@ -1,10 +1,10 @@
 from __future__ import annotations
 from . import DataStructBase
-from ..proto import GraphSync_pb2 as gs_pb2
-from ..types import RefType, EdgeType, Ref, SyncData, SyncDataItem
 from ..crypto import generate_random_bytes, urlsafe_str_to_bytes, bytes_to_urlsafe_str
 from typing import Optional, List
 
+from . import gs_pb2
+from ..types import RefType, EdgeType, Ref, SyncData, SyncDataItem
 
 class DataStruct(DataStructBase):
 

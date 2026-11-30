@@ -147,7 +147,7 @@ CAT_CHAT_MOBILE: ClientTypeCategory
 CAT_SECRETS_MANAGER: ClientTypeCategory
 
 class Device(_message.Message):
-    __slots__ = ("encryptedDeviceToken", "deviceName", "devicePlatform", "deviceStatus", "loginState", "clientVersion", "clientType", "clientTypeCategory", "clientFormFactor", "lastModifiedTime")
+    __slots__ = ("encryptedDeviceToken", "deviceName", "devicePlatform", "deviceStatus", "loginState", "clientVersion", "clientType", "clientTypeCategory", "clientFormFactor", "lastModifiedTime", "ipAddress", "location")
     ENCRYPTEDDEVICETOKEN_FIELD_NUMBER: _ClassVar[int]
     DEVICENAME_FIELD_NUMBER: _ClassVar[int]
     DEVICEPLATFORM_FIELD_NUMBER: _ClassVar[int]
@@ -158,6 +158,8 @@ class Device(_message.Message):
     CLIENTTYPECATEGORY_FIELD_NUMBER: _ClassVar[int]
     CLIENTFORMFACTOR_FIELD_NUMBER: _ClassVar[int]
     LASTMODIFIEDTIME_FIELD_NUMBER: _ClassVar[int]
+    IPADDRESS_FIELD_NUMBER: _ClassVar[int]
+    LOCATION_FIELD_NUMBER: _ClassVar[int]
     encryptedDeviceToken: bytes
     deviceName: str
     devicePlatform: str
@@ -168,7 +170,9 @@ class Device(_message.Message):
     clientTypeCategory: ClientTypeCategory
     clientFormFactor: _APIRequest_pb2.ClientFormFactor
     lastModifiedTime: int
-    def __init__(self, encryptedDeviceToken: _Optional[bytes] = ..., deviceName: _Optional[str] = ..., devicePlatform: _Optional[str] = ..., deviceStatus: _Optional[_Union[_APIRequest_pb2.DeviceStatus, str]] = ..., loginState: _Optional[_Union[_APIRequest_pb2.LoginState, str]] = ..., clientVersion: _Optional[str] = ..., clientType: _Optional[_Union[ClientType, str]] = ..., clientTypeCategory: _Optional[_Union[ClientTypeCategory, str]] = ..., clientFormFactor: _Optional[_Union[_APIRequest_pb2.ClientFormFactor, str]] = ..., lastModifiedTime: _Optional[int] = ...) -> None: ...
+    ipAddress: str
+    location: str
+    def __init__(self, encryptedDeviceToken: _Optional[bytes] = ..., deviceName: _Optional[str] = ..., devicePlatform: _Optional[str] = ..., deviceStatus: _Optional[_Union[_APIRequest_pb2.DeviceStatus, str]] = ..., loginState: _Optional[_Union[_APIRequest_pb2.LoginState, str]] = ..., clientVersion: _Optional[str] = ..., clientType: _Optional[_Union[ClientType, str]] = ..., clientTypeCategory: _Optional[_Union[ClientTypeCategory, str]] = ..., clientFormFactor: _Optional[_Union[_APIRequest_pb2.ClientFormFactor, str]] = ..., lastModifiedTime: _Optional[int] = ..., ipAddress: _Optional[str] = ..., location: _Optional[str] = ...) -> None: ...
 
 class DeviceGroup(_message.Message):
     __slots__ = ("devices",)
@@ -299,3 +303,21 @@ class DeviceAdminActionResult(_message.Message):
     encryptedDeviceToken: _containers.RepeatedScalarFieldContainer[bytes]
     deviceActionStatus: DeviceActionStatus
     def __init__(self, deviceActionType: _Optional[_Union[DeviceActionType, str]] = ..., enterpriseUserId: _Optional[int] = ..., encryptedDeviceToken: _Optional[_Iterable[bytes]] = ..., deviceActionStatus: _Optional[_Union[DeviceActionStatus, str]] = ...) -> None: ...
+
+class DeviceBulkDeleteRequest(_message.Message):
+    __slots__ = ("beforeDateTime", "onlyClientTypes", "preview")
+    BEFOREDATETIME_FIELD_NUMBER: _ClassVar[int]
+    ONLYCLIENTTYPES_FIELD_NUMBER: _ClassVar[int]
+    PREVIEW_FIELD_NUMBER: _ClassVar[int]
+    beforeDateTime: int
+    onlyClientTypes: _containers.RepeatedScalarFieldContainer[ClientType]
+    preview: bool
+    def __init__(self, beforeDateTime: _Optional[int] = ..., onlyClientTypes: _Optional[_Iterable[_Union[ClientType, str]]] = ..., preview: _Optional[bool] = ...) -> None: ...
+
+class DeviceBulkDeleteResponse(_message.Message):
+    __slots__ = ("affectedCount", "message")
+    AFFECTEDCOUNT_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    affectedCount: int
+    message: str
+    def __init__(self, affectedCount: _Optional[int] = ..., message: _Optional[str] = ...) -> None: ...

@@ -16,6 +16,7 @@ class MCTransferStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     STATUS_APPROVED: _ClassVar[MCTransferStatus]
     STATUS_DENIED: _ClassVar[MCTransferStatus]
     STATUS_READY: _ClassVar[MCTransferStatus]
+    STATUS_COMPLETED: _ClassVar[MCTransferStatus]
 STATUS_INVALID: MCTransferStatus
 STATUS_REQUESTED: MCTransferStatus
 STATUS_ACCEPTED: MCTransferStatus
@@ -23,6 +24,7 @@ STATUS_PENDING_APPROVAL: MCTransferStatus
 STATUS_APPROVED: MCTransferStatus
 STATUS_DENIED: MCTransferStatus
 STATUS_READY: MCTransferStatus
+STATUS_COMPLETED: MCTransferStatus
 
 class MCTransferRequest(_message.Message):
     __slots__ = ("enterpriseName", "enterpriseContactEmail", "mcTransferTreeKeys")
@@ -45,14 +47,16 @@ class MCTransferTreeKey(_message.Message):
     def __init__(self, enterpriseId: _Optional[int] = ..., treeKey: _Optional[bytes] = ..., treeKeyTypeId: _Optional[int] = ...) -> None: ...
 
 class MCTransferApproveDenyRequest(_message.Message):
-    __slots__ = ("enterpriseId", "message", "transferDate")
+    __slots__ = ("enterpriseId", "message", "transferDate", "transferInstanceId")
     ENTERPRISEID_FIELD_NUMBER: _ClassVar[int]
     MESSAGE_FIELD_NUMBER: _ClassVar[int]
     TRANSFERDATE_FIELD_NUMBER: _ClassVar[int]
+    TRANSFERINSTANCEID_FIELD_NUMBER: _ClassVar[int]
     enterpriseId: int
     message: str
     transferDate: int
-    def __init__(self, enterpriseId: _Optional[int] = ..., message: _Optional[str] = ..., transferDate: _Optional[int] = ...) -> None: ...
+    transferInstanceId: int
+    def __init__(self, enterpriseId: _Optional[int] = ..., message: _Optional[str] = ..., transferDate: _Optional[int] = ..., transferInstanceId: _Optional[int] = ...) -> None: ...
 
 class MCTransferApproveDenyResponse(_message.Message):
     __slots__ = ("mcTransferState",)
@@ -61,10 +65,16 @@ class MCTransferApproveDenyResponse(_message.Message):
     def __init__(self, mcTransferState: _Optional[_Union[MCTransferState, _Mapping]] = ...) -> None: ...
 
 class MCTransferListResponse(_message.Message):
-    __slots__ = ("mcTransferStates",)
+    __slots__ = ("mcTransferStates", "nextCursor", "hasMore", "pageSize")
     MCTRANSFERSTATES_FIELD_NUMBER: _ClassVar[int]
+    NEXTCURSOR_FIELD_NUMBER: _ClassVar[int]
+    HASMORE_FIELD_NUMBER: _ClassVar[int]
+    PAGESIZE_FIELD_NUMBER: _ClassVar[int]
     mcTransferStates: _containers.RepeatedCompositeFieldContainer[MCTransferState]
-    def __init__(self, mcTransferStates: _Optional[_Iterable[_Union[MCTransferState, _Mapping]]] = ...) -> None: ...
+    nextCursor: str
+    hasMore: bool
+    pageSize: int
+    def __init__(self, mcTransferStates: _Optional[_Iterable[_Union[MCTransferState, _Mapping]]] = ..., nextCursor: _Optional[str] = ..., hasMore: _Optional[bool] = ..., pageSize: _Optional[int] = ...) -> None: ...
 
 class MCTransferEnterprise(_message.Message):
     __slots__ = ("enterpriseId", "enterpriseName")
@@ -75,7 +85,7 @@ class MCTransferEnterprise(_message.Message):
     def __init__(self, enterpriseId: _Optional[int] = ..., enterpriseName: _Optional[str] = ...) -> None: ...
 
 class MCTransferState(_message.Message):
-    __slots__ = ("movingEnterpriseId", "movingEnterpriseName", "movingEnterpriseAdminEmail", "receivingEnterpriseName", "receivingEnterpriseAdminEmail", "transferStatus", "comments", "transferDate", "mcTransferEnterprises")
+    __slots__ = ("movingEnterpriseId", "movingEnterpriseName", "movingEnterpriseAdminEmail", "receivingEnterpriseName", "receivingEnterpriseAdminEmail", "transferStatus", "comments", "transferDate", "mcTransferEnterprises", "completionDate", "transferInstanceId")
     MOVINGENTERPRISEID_FIELD_NUMBER: _ClassVar[int]
     MOVINGENTERPRISENAME_FIELD_NUMBER: _ClassVar[int]
     MOVINGENTERPRISEADMINEMAIL_FIELD_NUMBER: _ClassVar[int]
@@ -85,6 +95,8 @@ class MCTransferState(_message.Message):
     COMMENTS_FIELD_NUMBER: _ClassVar[int]
     TRANSFERDATE_FIELD_NUMBER: _ClassVar[int]
     MCTRANSFERENTERPRISES_FIELD_NUMBER: _ClassVar[int]
+    COMPLETIONDATE_FIELD_NUMBER: _ClassVar[int]
+    TRANSFERINSTANCEID_FIELD_NUMBER: _ClassVar[int]
     movingEnterpriseId: int
     movingEnterpriseName: str
     movingEnterpriseAdminEmail: str
@@ -94,16 +106,30 @@ class MCTransferState(_message.Message):
     comments: str
     transferDate: int
     mcTransferEnterprises: _containers.RepeatedCompositeFieldContainer[MCTransferEnterprise]
-    def __init__(self, movingEnterpriseId: _Optional[int] = ..., movingEnterpriseName: _Optional[str] = ..., movingEnterpriseAdminEmail: _Optional[str] = ..., receivingEnterpriseName: _Optional[str] = ..., receivingEnterpriseAdminEmail: _Optional[str] = ..., transferStatus: _Optional[_Union[MCTransferStatus, str]] = ..., comments: _Optional[str] = ..., transferDate: _Optional[int] = ..., mcTransferEnterprises: _Optional[_Iterable[_Union[MCTransferEnterprise, _Mapping]]] = ...) -> None: ...
+    completionDate: int
+    transferInstanceId: int
+    def __init__(self, movingEnterpriseId: _Optional[int] = ..., movingEnterpriseName: _Optional[str] = ..., movingEnterpriseAdminEmail: _Optional[str] = ..., receivingEnterpriseName: _Optional[str] = ..., receivingEnterpriseAdminEmail: _Optional[str] = ..., transferStatus: _Optional[_Union[MCTransferStatus, str]] = ..., comments: _Optional[str] = ..., transferDate: _Optional[int] = ..., mcTransferEnterprises: _Optional[_Iterable[_Union[MCTransferEnterprise, _Mapping]]] = ..., completionDate: _Optional[int] = ..., transferInstanceId: _Optional[int] = ...) -> None: ...
+
+class MCTransferCallbackRequest(_message.Message):
+    __slots__ = ("enterpriseId", "transferInstanceId")
+    ENTERPRISEID_FIELD_NUMBER: _ClassVar[int]
+    TRANSFERINSTANCEID_FIELD_NUMBER: _ClassVar[int]
+    enterpriseId: int
+    transferInstanceId: int
+    def __init__(self, enterpriseId: _Optional[int] = ..., transferInstanceId: _Optional[int] = ...) -> None: ...
 
 class MCTransferListRequest(_message.Message):
-    __slots__ = ("enterpriseId", "enterpriseName", "enterpriseAdminEmail", "transferStatus")
+    __slots__ = ("enterpriseId", "enterpriseName", "enterpriseAdminEmail", "transferStatus", "pageSize", "continuationCursor")
     ENTERPRISEID_FIELD_NUMBER: _ClassVar[int]
     ENTERPRISENAME_FIELD_NUMBER: _ClassVar[int]
     ENTERPRISEADMINEMAIL_FIELD_NUMBER: _ClassVar[int]
     TRANSFERSTATUS_FIELD_NUMBER: _ClassVar[int]
+    PAGESIZE_FIELD_NUMBER: _ClassVar[int]
+    CONTINUATIONCURSOR_FIELD_NUMBER: _ClassVar[int]
     enterpriseId: int
     enterpriseName: str
     enterpriseAdminEmail: str
     transferStatus: MCTransferStatus
-    def __init__(self, enterpriseId: _Optional[int] = ..., enterpriseName: _Optional[str] = ..., enterpriseAdminEmail: _Optional[str] = ..., transferStatus: _Optional[_Union[MCTransferStatus, str]] = ...) -> None: ...
+    pageSize: int
+    continuationCursor: str
+    def __init__(self, enterpriseId: _Optional[int] = ..., enterpriseName: _Optional[str] = ..., enterpriseAdminEmail: _Optional[str] = ..., transferStatus: _Optional[_Union[MCTransferStatus, str]] = ..., pageSize: _Optional[int] = ..., continuationCursor: _Optional[str] = ...) -> None: ...

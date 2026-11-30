@@ -217,8 +217,8 @@ def associate_cnapp_record(params, cnapp_queue_id, record_uid):
 def remediate_cnapp_queue_item(params, cnapp_queue_id, action_type, provider=None,
                                cnapp_config_record_uid=None, resource_ref=None,
                                pwd_complexity=None, controller_uid=None,
-                               message_uid=None, group_name=None):
-    # type: (KeeperParams, int, int, Optional[int], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]) -> cnapp_pb2.CnappRemediateResponse
+                               message_uid=None):
+    # type: (KeeperParams, int, int, Optional[int], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]) -> cnapp_pb2.CnappRemediateResponse
     """Trigger a remediation action against the gateway for a queued issue.
 
     Currently krouter only dispatches `ROTATE_CREDENTIALS`; other actions return
@@ -239,8 +239,6 @@ def remediate_cnapp_queue_item(params, cnapp_queue_id, action_type, provider=Non
         rq.controllerUid = controller_uid
     if message_uid:
         rq.messageUid = _to_uid_bytes(message_uid)
-    if group_name:
-        rq.groupName = group_name
     return _post_request_to_router(params, 'cnapp/queue/remediate', rq_proto=rq,
                                    rs_type=cnapp_pb2.CnappRemediateResponse)
 

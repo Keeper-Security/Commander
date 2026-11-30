@@ -3,7 +3,8 @@ from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import message as _message
-from typing import ClassVar as _ClassVar, Iterable as _Iterable, Mapping as _Mapping, Optional as _Optional, Union as _Union
+from collections.abc import Iterable as _Iterable, Mapping as _Mapping
+from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 
 DESCRIPTOR: _descriptor.FileDescriptor
 
@@ -45,6 +46,7 @@ class NotificationType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     NT_SSL_CERTIFICATE_EXPIRED: _ClassVar[NotificationType]
     NT_RECORD_REMINDER: _ClassVar[NotificationType]
     NT_PEDM_APPROVAL_REQUEST: _ClassVar[NotificationType]
+    NT_EDITABLE_SHARE_RECORD_UPDATED: _ClassVar[NotificationType]
 
 class NotificationReadStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -94,6 +96,7 @@ NT_SSL_CERTIFICATE_EXPIRES_SOON: NotificationType
 NT_SSL_CERTIFICATE_EXPIRED: NotificationType
 NT_RECORD_REMINDER: NotificationType
 NT_PEDM_APPROVAL_REQUEST: NotificationType
+NT_EDITABLE_SHARE_RECORD_UPDATED: NotificationType
 NRS_UNSPECIFIED: NotificationReadStatus
 NRS_LAST: NotificationReadStatus
 NRS_READ: NotificationReadStatus
@@ -167,7 +170,7 @@ class NotificationContent(_message.Message):
     trimmingPoint: bool
     clientTypeIDs: _containers.RepeatedScalarFieldContainer[int]
     deviceIDs: _containers.RepeatedScalarFieldContainer[int]
-    def __init__(self, notification: _Optional[_Union[Notification, _Mapping]] = ..., readStatus: _Optional[_Union[NotificationReadStatus, str]] = ..., approvalStatus: _Optional[_Union[NotificationApprovalStatus, str]] = ..., trimmingPoint: bool = ..., clientTypeIDs: _Optional[_Iterable[int]] = ..., deviceIDs: _Optional[_Iterable[int]] = ...) -> None: ...
+    def __init__(self, notification: _Optional[_Union[Notification, _Mapping]] = ..., readStatus: _Optional[_Union[NotificationReadStatus, str]] = ..., approvalStatus: _Optional[_Union[NotificationApprovalStatus, str]] = ..., trimmingPoint: _Optional[bool] = ..., clientTypeIDs: _Optional[_Iterable[int]] = ..., deviceIDs: _Optional[_Iterable[int]] = ...) -> None: ...
 
 class NotificationWrapper(_message.Message):
     __slots__ = ("uid", "content", "timestamp")
@@ -187,7 +190,7 @@ class NotificationSync(_message.Message):
     data: _containers.RepeatedCompositeFieldContainer[NotificationWrapper]
     syncPoint: int
     hasMore: bool
-    def __init__(self, data: _Optional[_Iterable[_Union[NotificationWrapper, _Mapping]]] = ..., syncPoint: _Optional[int] = ..., hasMore: bool = ...) -> None: ...
+    def __init__(self, data: _Optional[_Iterable[_Union[NotificationWrapper, _Mapping]]] = ..., syncPoint: _Optional[int] = ..., hasMore: _Optional[bool] = ...) -> None: ...
 
 class ReadStatusUpdate(_message.Message):
     __slots__ = ("notificationUid", "status")

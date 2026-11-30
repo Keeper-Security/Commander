@@ -550,8 +550,6 @@ class PAMCnappQueueRemediateCommand(Command):
                         help='Override gateway UID.')
     parser.add_argument('--message-uid', required=False, dest='message_uid',
                         help='Client-generated conversation UID for streaming responses.')
-    parser.add_argument('--group-name', required=False, dest='group_name',
-                        help='Group name (remove_standing_privilege only).')
 
     def get_parser(self):
         return PAMCnappQueueRemediateCommand.parser
@@ -571,7 +569,6 @@ class PAMCnappQueueRemediateCommand(Command):
             pwd_complexity=kwargs.get('pwd_complexity'),
             controller_uid=kwargs.get('controller_uid'),
             message_uid=kwargs.get('message_uid'),
-            group_name=kwargs.get('group_name'),
         )
         if response is None:
             print(f"{bcolors.OKGREEN}Remediation dispatched.{bcolors.ENDC}")

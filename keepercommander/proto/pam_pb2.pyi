@@ -370,6 +370,20 @@ class PAMConfigurationController(_message.Message):
     controllerUid: bytes
     def __init__(self, configurationUid: _Optional[bytes] = ..., controllerUid: _Optional[bytes] = ...) -> None: ...
 
+class PAMConfigurationControllerInfo(_message.Message):
+    __slots__ = ("configurationUid", "controller")
+    CONFIGURATIONUID_FIELD_NUMBER: _ClassVar[int]
+    CONTROLLER_FIELD_NUMBER: _ClassVar[int]
+    configurationUid: bytes
+    controller: PAMController
+    def __init__(self, configurationUid: _Optional[bytes] = ..., controller: _Optional[_Union[PAMController, _Mapping]] = ...) -> None: ...
+
+class PAMConfigurationControllersResponse(_message.Message):
+    __slots__ = ("configurationControllers",)
+    CONFIGURATIONCONTROLLERS_FIELD_NUMBER: _ClassVar[int]
+    configurationControllers: _containers.RepeatedCompositeFieldContainer[PAMConfigurationControllerInfo]
+    def __init__(self, configurationControllers: _Optional[_Iterable[_Union[PAMConfigurationControllerInfo, _Mapping]]] = ...) -> None: ...
+
 class ConfigurationAddRequest(_message.Message):
     __slots__ = ("configurationUid", "recordKey", "data", "recordLinks", "audit")
     CONFIGURATIONUID_FIELD_NUMBER: _ClassVar[int]
@@ -555,7 +569,7 @@ class GitHubConfig(_message.Message):
     def __init__(self, scope: _Optional[_Union[GitHubScope, str]] = ..., owner: _Optional[bytes] = ..., organizationVisibility: _Optional[_Union[GitHubOrganizationVisibility, str]] = ..., repos: _Optional[_Iterable[_Union[GitHubRepository, _Mapping]]] = ...) -> None: ...
 
 class PAMUniversalSyncConfig(_message.Message):
-    __slots__ = ("networkUid", "enabled", "dryRunEnabled", "folders", "syncIdentity", "vaultName", "github", "objectStorageBucket")
+    __slots__ = ("networkUid", "enabled", "dryRunEnabled", "folders", "syncIdentity", "vaultName", "github")
     NETWORKUID_FIELD_NUMBER: _ClassVar[int]
     ENABLED_FIELD_NUMBER: _ClassVar[int]
     DRYRUNENABLED_FIELD_NUMBER: _ClassVar[int]
@@ -563,7 +577,6 @@ class PAMUniversalSyncConfig(_message.Message):
     SYNCIDENTITY_FIELD_NUMBER: _ClassVar[int]
     VAULTNAME_FIELD_NUMBER: _ClassVar[int]
     GITHUB_FIELD_NUMBER: _ClassVar[int]
-    OBJECTSTORAGEBUCKET_FIELD_NUMBER: _ClassVar[int]
     networkUid: bytes
     enabled: bool
     dryRunEnabled: bool
@@ -571,8 +584,275 @@ class PAMUniversalSyncConfig(_message.Message):
     syncIdentity: bytes
     vaultName: bytes
     github: GitHubConfig
-    objectStorageBucket: bytes
-    def __init__(self, networkUid: _Optional[bytes] = ..., enabled: _Optional[bool] = ..., dryRunEnabled: _Optional[bool] = ..., folders: _Optional[_Iterable[_Union[PAMUniversalSyncFolder, _Mapping]]] = ..., syncIdentity: _Optional[bytes] = ..., vaultName: _Optional[bytes] = ..., github: _Optional[_Union[GitHubConfig, _Mapping]] = ..., objectStorageBucket: _Optional[bytes] = ...) -> None: ...
+    def __init__(self, networkUid: _Optional[bytes] = ..., enabled: _Optional[bool] = ..., dryRunEnabled: _Optional[bool] = ..., folders: _Optional[_Iterable[_Union[PAMUniversalSyncFolder, _Mapping]]] = ..., syncIdentity: _Optional[bytes] = ..., vaultName: _Optional[bytes] = ..., github: _Optional[_Union[GitHubConfig, _Mapping]] = ...) -> None: ...
+
+class PAMUniversalSyncPreCheckRequest(_message.Message):
+    __slots__ = ("networkUid", "folderUids")
+    NETWORKUID_FIELD_NUMBER: _ClassVar[int]
+    FOLDERUIDS_FIELD_NUMBER: _ClassVar[int]
+    networkUid: bytes
+    folderUids: _containers.RepeatedScalarFieldContainer[bytes]
+    def __init__(self, networkUid: _Optional[bytes] = ..., folderUids: _Optional[_Iterable[bytes]] = ...) -> None: ...
+
+class PAMUniversalSyncPreCheckResult(_message.Message):
+    __slots__ = ("folderUid", "isUsed")
+    FOLDERUID_FIELD_NUMBER: _ClassVar[int]
+    ISUSED_FIELD_NUMBER: _ClassVar[int]
+    folderUid: bytes
+    isUsed: bool
+    def __init__(self, folderUid: _Optional[bytes] = ..., isUsed: _Optional[bool] = ...) -> None: ...
+
+class PAMUniversalSyncPreCheckResponse(_message.Message):
+    __slots__ = ("results",)
+    RESULTS_FIELD_NUMBER: _ClassVar[int]
+    results: _containers.RepeatedCompositeFieldContainer[PAMUniversalSyncPreCheckResult]
+    def __init__(self, results: _Optional[_Iterable[_Union[PAMUniversalSyncPreCheckResult, _Mapping]]] = ...) -> None: ...
+
+class CnappWebhookRequest(_message.Message):
+    __slots__ = ("networkUid", "provider", "clientId", "clientSecret", "apiEndpointUrl", "authUrl", "encryptionRecordKeyId", "controllerUid", "webhookId")
+    NETWORKUID_FIELD_NUMBER: _ClassVar[int]
+    PROVIDER_FIELD_NUMBER: _ClassVar[int]
+    CLIENTID_FIELD_NUMBER: _ClassVar[int]
+    CLIENTSECRET_FIELD_NUMBER: _ClassVar[int]
+    APIENDPOINTURL_FIELD_NUMBER: _ClassVar[int]
+    AUTHURL_FIELD_NUMBER: _ClassVar[int]
+    ENCRYPTIONRECORDKEYID_FIELD_NUMBER: _ClassVar[int]
+    CONTROLLERUID_FIELD_NUMBER: _ClassVar[int]
+    WEBHOOKID_FIELD_NUMBER: _ClassVar[int]
+    networkUid: bytes
+    provider: str
+    clientId: str
+    clientSecret: str
+    apiEndpointUrl: str
+    authUrl: str
+    encryptionRecordKeyId: bytes
+    controllerUid: bytes
+    webhookId: str
+    def __init__(self, networkUid: _Optional[bytes] = ..., provider: _Optional[str] = ..., clientId: _Optional[str] = ..., clientSecret: _Optional[str] = ..., apiEndpointUrl: _Optional[str] = ..., authUrl: _Optional[str] = ..., encryptionRecordKeyId: _Optional[bytes] = ..., controllerUid: _Optional[bytes] = ..., webhookId: _Optional[str] = ...) -> None: ...
+
+class CnappWebhookResponse(_message.Message):
+    __slots__ = ("webhookId", "webhookUrl", "webhookToken")
+    WEBHOOKID_FIELD_NUMBER: _ClassVar[int]
+    WEBHOOKURL_FIELD_NUMBER: _ClassVar[int]
+    WEBHOOKTOKEN_FIELD_NUMBER: _ClassVar[int]
+    webhookId: str
+    webhookUrl: str
+    webhookToken: str
+    def __init__(self, webhookId: _Optional[str] = ..., webhookUrl: _Optional[str] = ..., webhookToken: _Optional[str] = ...) -> None: ...
+
+class CnappDeleteWebhookRequest(_message.Message):
+    __slots__ = ("networkUid",)
+    NETWORKUID_FIELD_NUMBER: _ClassVar[int]
+    networkUid: bytes
+    def __init__(self, networkUid: _Optional[bytes] = ...) -> None: ...
+
+class CnappTestCredentialsRequest(_message.Message):
+    __slots__ = ("provider", "clientId", "clientSecret", "apiEndpointUrl", "authUrl")
+    PROVIDER_FIELD_NUMBER: _ClassVar[int]
+    CLIENTID_FIELD_NUMBER: _ClassVar[int]
+    CLIENTSECRET_FIELD_NUMBER: _ClassVar[int]
+    APIENDPOINTURL_FIELD_NUMBER: _ClassVar[int]
+    AUTHURL_FIELD_NUMBER: _ClassVar[int]
+    provider: str
+    clientId: str
+    clientSecret: str
+    apiEndpointUrl: str
+    authUrl: str
+    def __init__(self, provider: _Optional[str] = ..., clientId: _Optional[str] = ..., clientSecret: _Optional[str] = ..., apiEndpointUrl: _Optional[str] = ..., authUrl: _Optional[str] = ...) -> None: ...
+
+class CnappTestCredentialsResponse(_message.Message):
+    __slots__ = ("valid", "error", "message")
+    VALID_FIELD_NUMBER: _ClassVar[int]
+    ERROR_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    valid: bool
+    error: str
+    message: str
+    def __init__(self, valid: _Optional[bool] = ..., error: _Optional[str] = ..., message: _Optional[str] = ...) -> None: ...
+
+class CnappQueueListRequest(_message.Message):
+    __slots__ = ("networkUid", "statusFilter", "limit", "offset")
+    NETWORKUID_FIELD_NUMBER: _ClassVar[int]
+    STATUSFILTER_FIELD_NUMBER: _ClassVar[int]
+    LIMIT_FIELD_NUMBER: _ClassVar[int]
+    OFFSET_FIELD_NUMBER: _ClassVar[int]
+    networkUid: bytes
+    statusFilter: int
+    limit: int
+    offset: int
+    def __init__(self, networkUid: _Optional[bytes] = ..., statusFilter: _Optional[int] = ..., limit: _Optional[int] = ..., offset: _Optional[int] = ...) -> None: ...
+
+class CnappQueueItem(_message.Message):
+    __slots__ = ("cnappQueueId", "controlKey", "cnappProviderId", "cnappQueueStatusId", "receivedAt", "resolvedAt", "recordUid", "payload")
+    CNAPPQUEUEID_FIELD_NUMBER: _ClassVar[int]
+    CONTROLKEY_FIELD_NUMBER: _ClassVar[int]
+    CNAPPPROVIDERID_FIELD_NUMBER: _ClassVar[int]
+    CNAPPQUEUESTATUSID_FIELD_NUMBER: _ClassVar[int]
+    RECEIVEDAT_FIELD_NUMBER: _ClassVar[int]
+    RESOLVEDAT_FIELD_NUMBER: _ClassVar[int]
+    RECORDUID_FIELD_NUMBER: _ClassVar[int]
+    PAYLOAD_FIELD_NUMBER: _ClassVar[int]
+    cnappQueueId: str
+    controlKey: str
+    cnappProviderId: int
+    cnappQueueStatusId: int
+    receivedAt: int
+    resolvedAt: int
+    recordUid: bytes
+    payload: bytes
+    def __init__(self, cnappQueueId: _Optional[str] = ..., controlKey: _Optional[str] = ..., cnappProviderId: _Optional[int] = ..., cnappQueueStatusId: _Optional[int] = ..., receivedAt: _Optional[int] = ..., resolvedAt: _Optional[int] = ..., recordUid: _Optional[bytes] = ..., payload: _Optional[bytes] = ...) -> None: ...
+
+class CnappQueueListResponse(_message.Message):
+    __slots__ = ("items", "total", "encryptionRecordKeyId")
+    ITEMS_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_FIELD_NUMBER: _ClassVar[int]
+    ENCRYPTIONRECORDKEYID_FIELD_NUMBER: _ClassVar[int]
+    items: _containers.RepeatedCompositeFieldContainer[CnappQueueItem]
+    total: int
+    encryptionRecordKeyId: bytes
+    def __init__(self, items: _Optional[_Iterable[_Union[CnappQueueItem, _Mapping]]] = ..., total: _Optional[int] = ..., encryptionRecordKeyId: _Optional[bytes] = ...) -> None: ...
+
+class CnappQueueItemResponse(_message.Message):
+    __slots__ = ("cnappQueueId", "controlKey", "cnappProviderId", "cnappQueueStatusId", "receivedAt", "resolvedAt", "recordUid", "payload", "controllerUid", "networkId", "encryptionRecordKeyId")
+    CNAPPQUEUEID_FIELD_NUMBER: _ClassVar[int]
+    CONTROLKEY_FIELD_NUMBER: _ClassVar[int]
+    CNAPPPROVIDERID_FIELD_NUMBER: _ClassVar[int]
+    CNAPPQUEUESTATUSID_FIELD_NUMBER: _ClassVar[int]
+    RECEIVEDAT_FIELD_NUMBER: _ClassVar[int]
+    RESOLVEDAT_FIELD_NUMBER: _ClassVar[int]
+    RECORDUID_FIELD_NUMBER: _ClassVar[int]
+    PAYLOAD_FIELD_NUMBER: _ClassVar[int]
+    CONTROLLERUID_FIELD_NUMBER: _ClassVar[int]
+    NETWORKID_FIELD_NUMBER: _ClassVar[int]
+    ENCRYPTIONRECORDKEYID_FIELD_NUMBER: _ClassVar[int]
+    cnappQueueId: str
+    controlKey: str
+    cnappProviderId: int
+    cnappQueueStatusId: int
+    receivedAt: int
+    resolvedAt: int
+    recordUid: bytes
+    payload: bytes
+    controllerUid: bytes
+    networkId: bytes
+    encryptionRecordKeyId: bytes
+    def __init__(self, cnappQueueId: _Optional[str] = ..., controlKey: _Optional[str] = ..., cnappProviderId: _Optional[int] = ..., cnappQueueStatusId: _Optional[int] = ..., receivedAt: _Optional[int] = ..., resolvedAt: _Optional[int] = ..., recordUid: _Optional[bytes] = ..., payload: _Optional[bytes] = ..., controllerUid: _Optional[bytes] = ..., networkId: _Optional[bytes] = ..., encryptionRecordKeyId: _Optional[bytes] = ...) -> None: ...
+
+class CnappAssociateRequest(_message.Message):
+    __slots__ = ("recordUid", "executeAfterSetup")
+    RECORDUID_FIELD_NUMBER: _ClassVar[int]
+    EXECUTEAFTERSETUP_FIELD_NUMBER: _ClassVar[int]
+    recordUid: bytes
+    executeAfterSetup: bool
+    def __init__(self, recordUid: _Optional[bytes] = ..., executeAfterSetup: _Optional[bool] = ...) -> None: ...
+
+class CnappAssociateResponse(_message.Message):
+    __slots__ = ("status", "remediationTriggered")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    REMEDIATIONTRIGGERED_FIELD_NUMBER: _ClassVar[int]
+    status: str
+    remediationTriggered: bool
+    def __init__(self, status: _Optional[str] = ..., remediationTriggered: _Optional[bool] = ...) -> None: ...
+
+class CnappResolveRequest(_message.Message):
+    __slots__ = ("resolutionNotes",)
+    RESOLUTIONNOTES_FIELD_NUMBER: _ClassVar[int]
+    resolutionNotes: str
+    def __init__(self, resolutionNotes: _Optional[str] = ...) -> None: ...
+
+class CnappRemediateRequest(_message.Message):
+    __slots__ = ("actionType",)
+    ACTIONTYPE_FIELD_NUMBER: _ClassVar[int]
+    actionType: str
+    def __init__(self, actionType: _Optional[str] = ...) -> None: ...
+
+class CnappRemediateResponse(_message.Message):
+    __slots__ = ("status", "actionType", "result", "executionTimeMs")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    ACTIONTYPE_FIELD_NUMBER: _ClassVar[int]
+    RESULT_FIELD_NUMBER: _ClassVar[int]
+    EXECUTIONTIMEMS_FIELD_NUMBER: _ClassVar[int]
+    status: str
+    actionType: str
+    result: str
+    executionTimeMs: int
+    def __init__(self, status: _Optional[str] = ..., actionType: _Optional[str] = ..., result: _Optional[str] = ..., executionTimeMs: _Optional[int] = ...) -> None: ...
+
+class CnappIgnoreRequest(_message.Message):
+    __slots__ = ("reason",)
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    reason: str
+    def __init__(self, reason: _Optional[str] = ...) -> None: ...
+
+class CnappDefaultBehaviorRequest(_message.Message):
+    __slots__ = ("networkId", "cnappProviderId", "controlKey", "cnappActionTypeId", "autoExecute")
+    NETWORKID_FIELD_NUMBER: _ClassVar[int]
+    CNAPPPROVIDERID_FIELD_NUMBER: _ClassVar[int]
+    CONTROLKEY_FIELD_NUMBER: _ClassVar[int]
+    CNAPPACTIONTYPEID_FIELD_NUMBER: _ClassVar[int]
+    AUTOEXECUTE_FIELD_NUMBER: _ClassVar[int]
+    networkId: bytes
+    cnappProviderId: int
+    controlKey: str
+    cnappActionTypeId: int
+    autoExecute: bool
+    def __init__(self, networkId: _Optional[bytes] = ..., cnappProviderId: _Optional[int] = ..., controlKey: _Optional[str] = ..., cnappActionTypeId: _Optional[int] = ..., autoExecute: _Optional[bool] = ...) -> None: ...
+
+class CnappDefaultBehaviorResponse(_message.Message):
+    __slots__ = ("cnappDefaultBehaviorId",)
+    CNAPPDEFAULTBEHAVIORID_FIELD_NUMBER: _ClassVar[int]
+    cnappDefaultBehaviorId: int
+    def __init__(self, cnappDefaultBehaviorId: _Optional[int] = ...) -> None: ...
+
+class CnappBehaviorListRequest(_message.Message):
+    __slots__ = ("networkUid",)
+    NETWORKUID_FIELD_NUMBER: _ClassVar[int]
+    networkUid: bytes
+    def __init__(self, networkUid: _Optional[bytes] = ...) -> None: ...
+
+class CnappBehaviorListResponse(_message.Message):
+    __slots__ = ("items",)
+    ITEMS_FIELD_NUMBER: _ClassVar[int]
+    items: _containers.RepeatedCompositeFieldContainer[CnappDefaultBehaviorItem]
+    def __init__(self, items: _Optional[_Iterable[_Union[CnappDefaultBehaviorItem, _Mapping]]] = ...) -> None: ...
+
+class CnappDefaultBehaviorItem(_message.Message):
+    __slots__ = ("id", "networkId", "cnappProviderId", "controlKey", "cnappActionTypeId", "autoExecute", "enabled")
+    ID_FIELD_NUMBER: _ClassVar[int]
+    NETWORKID_FIELD_NUMBER: _ClassVar[int]
+    CNAPPPROVIDERID_FIELD_NUMBER: _ClassVar[int]
+    CONTROLKEY_FIELD_NUMBER: _ClassVar[int]
+    CNAPPACTIONTYPEID_FIELD_NUMBER: _ClassVar[int]
+    AUTOEXECUTE_FIELD_NUMBER: _ClassVar[int]
+    ENABLED_FIELD_NUMBER: _ClassVar[int]
+    id: int
+    networkId: bytes
+    cnappProviderId: int
+    controlKey: str
+    cnappActionTypeId: int
+    autoExecute: bool
+    enabled: bool
+    def __init__(self, id: _Optional[int] = ..., networkId: _Optional[bytes] = ..., cnappProviderId: _Optional[int] = ..., controlKey: _Optional[str] = ..., cnappActionTypeId: _Optional[int] = ..., autoExecute: _Optional[bool] = ..., enabled: _Optional[bool] = ...) -> None: ...
+
+class CnappBehaviorUpdateRequest(_message.Message):
+    __slots__ = ("cnappDefaultBehaviorId", "controlKey", "cnappActionTypeId", "autoExecute", "enabled")
+    CNAPPDEFAULTBEHAVIORID_FIELD_NUMBER: _ClassVar[int]
+    CONTROLKEY_FIELD_NUMBER: _ClassVar[int]
+    CNAPPACTIONTYPEID_FIELD_NUMBER: _ClassVar[int]
+    AUTOEXECUTE_FIELD_NUMBER: _ClassVar[int]
+    ENABLED_FIELD_NUMBER: _ClassVar[int]
+    cnappDefaultBehaviorId: int
+    controlKey: str
+    cnappActionTypeId: int
+    autoExecute: bool
+    enabled: bool
+    def __init__(self, cnappDefaultBehaviorId: _Optional[int] = ..., controlKey: _Optional[str] = ..., cnappActionTypeId: _Optional[int] = ..., autoExecute: _Optional[bool] = ..., enabled: _Optional[bool] = ...) -> None: ...
+
+class CnappBehaviorDeleteRequest(_message.Message):
+    __slots__ = ("cnappDefaultBehaviorId",)
+    CNAPPDEFAULTBEHAVIORID_FIELD_NUMBER: _ClassVar[int]
+    cnappDefaultBehaviorId: int
+    def __init__(self, cnappDefaultBehaviorId: _Optional[int] = ...) -> None: ...
 
 class NhiMetricsRequest(_message.Message):
     __slots__ = ("startTime", "endTime")
@@ -685,25 +965,3 @@ class GetNhiKsmEffectiveDateResponse(_message.Message):
     effectiveDate: int
     defaultDate: int
     def __init__(self, effectiveDate: _Optional[int] = ..., defaultDate: _Optional[int] = ...) -> None: ...
-
-class PAMUniversalSyncPreCheckRequest(_message.Message):
-    __slots__ = ("networkUid", "folderUids")
-    NETWORKUID_FIELD_NUMBER: _ClassVar[int]
-    FOLDERUIDS_FIELD_NUMBER: _ClassVar[int]
-    networkUid: bytes
-    folderUids: _containers.RepeatedScalarFieldContainer[bytes]
-    def __init__(self, networkUid: _Optional[bytes] = ..., folderUids: _Optional[_Iterable[bytes]] = ...) -> None: ...
-
-class PAMUniversalSyncPreCheckResult(_message.Message):
-    __slots__ = ("folderUid", "isUsed")
-    FOLDERUID_FIELD_NUMBER: _ClassVar[int]
-    ISUSED_FIELD_NUMBER: _ClassVar[int]
-    folderUid: bytes
-    isUsed: bool
-    def __init__(self, folderUid: _Optional[bytes] = ..., isUsed: _Optional[bool] = ...) -> None: ...
-
-class PAMUniversalSyncPreCheckResponse(_message.Message):
-    __slots__ = ("results",)
-    RESULTS_FIELD_NUMBER: _ClassVar[int]
-    results: _containers.RepeatedCompositeFieldContainer[PAMUniversalSyncPreCheckResult]
-    def __init__(self, results: _Optional[_Iterable[_Union[PAMUniversalSyncPreCheckResult, _Mapping]]] = ...) -> None: ...
