@@ -48,6 +48,7 @@ from .. import crypto, utils
 SNAPSHOT_VERSION = 2
 AUTH_TIMEOUT_SECONDS = 60
 _KDF_INFO = b'keeper-commander-offline-vault-v1'
+_RESTRICTED_MESSAGE = 'Offline access is restricted by your administrator (RESTRICT_OFFLINE_ACCESS enforcement).'
 
 # KeeperParams attributes that make up the vault.
 _CACHE_ATTRS = (
@@ -262,6 +263,14 @@ def _build_payload(params):   # type: (Any) -> bytes
     return json.dumps(payload, separators=(',', ':')).encode('utf-8')
 
 
+def _restricted_by_enforcement(enforcements):   # type: (Any) -> bool
+    """True when the RESTRICT_OFFLINE_ACCESS role enforcement is set."""
+    if not isinstance(enforcements, dict):
+        return False
+    return any(x.get('key') == 'restrict_offline_access' and x.get('value')
+               for x in enforcements.get('booleans') or [])
+
+
 def snapshot_age(params):   # type: (Any) -> Optional[int]
     path = snapshot_path(params)
     return int(os.path.getmtime(path)) if os.path.isfile(path) else None
@@ -273,9 +282,17 @@ def refresh_snapshot(params):   # type: (Any) -> None
     try:
         if getattr(params, 'offline', False) or not params.user or not params.data_key:
             return
+        path = snapshot_path(params)
+        if _restricted_by_enforcement(params.enforcements):
+            # Checked online, where the enforcement is authoritative: never keep vault data. Leave a
+            # data-less marker so `login --offline` can explain why there is no offline vault.
+            if platform.system() == 'Darwin':
+                marker = {'version': SNAPSHOT_VERSION, 'user': params.user.lower(), 'restricted': True}
+                _write_private_file(path, json.dumps(marker).encode('utf-8'))
+                logging.debug('Offline vault removed: RESTRICT_OFFLINE_ACCESS enforcement is set')
+            return
         if platform.system() != 'Darwin' or not _biometric_is_set(params.user):
             return
-        path = snapshot_path(params)
         location = None
         if os.path.isfile(path):
             try:
@@ -317,9 +334,11 @@ def load_offline_session(params, user):   # type: (Any, str) -> None
     if not os.path.isfile(path):
         raise OfflineError('No offline vault found for {0}. Log in online once (with biometric login set up) '
                            'to create it.'.format(user))
+    doc = _read_snapshot_file(path)
+    if doc.get('restricted'):
+        raise OfflineError(_RESTRICTED_MESSAGE)
     if not _biometric_is_set(user):
         raise OfflineError('Biometric login is not set for {0}.'.format(user))
-    doc = _read_snapshot_file(path)
     if doc.get('user') != user:
         raise OfflineError('The offline vault belongs to a different account.')
 
@@ -333,6 +352,9 @@ def load_offline_session(params, user):   # type: (Any, str) -> None
                            'protects the offline vault, or the vault is corrupted.')
     if payload.get('user') != user:
         raise OfflineError('The offline vault belongs to a different account.')
+    # Offline we cannot ask the server, so honour the enforcement as of the last online sync.
+    if _restricted_by_enforcement(_decode(payload.get('state', {}).get('enforcements'))):
+        raise OfflineError(_RESTRICTED_MESSAGE)
 
     commands = list(params.commands)
     params.clear_session()

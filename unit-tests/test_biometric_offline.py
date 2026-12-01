@@ -245,3 +245,33 @@ def test_login_offline_flag_and_command(env):
     q.session_token = 'real'
     with pytest.raises(CommandError, match='Already logged in'):
         LoginCommand().execute(q, email=online.user, offline=True)
+
+
+class TestRestrictOfflineAccess:
+    def test_enforcement_detection(self):
+        from keepercommander.biometric import offline
+        on = {'booleans': [{'key': 'restrict_offline_access', 'value': True}]}
+        off = {'booleans': [{'key': 'restrict_offline_access', 'value': False}]}
+        assert offline._restricted_by_enforcement(on)
+        assert not offline._restricted_by_enforcement(off)
+        assert not offline._restricted_by_enforcement({})
+        assert not offline._restricted_by_enforcement(None)
+
+
+def test_restricted_enforcement_leaves_marker_and_blocks_offline_login(env):
+    online, _, touch_id = env
+    offline.refresh_snapshot(online)
+    assert 'data' in json.load(open(offline.snapshot_path(online)))
+
+    online.enforcements = {'booleans': [{'key': 'restrict_offline_access', 'value': True}]}
+    offline.refresh_snapshot(online)
+    doc = json.load(open(offline.snapshot_path(online)))
+    assert doc.get('restricted') and 'data' not in doc
+
+    with pytest.raises(offline.OfflineError, match='restricted'):
+        offline.load_offline_session(_offline_params(online), online.user)
+    assert touch_id == []
+
+    online.enforcements = {'booleans': []}      # policy lifted: next online sync recreates the vault
+    offline.refresh_snapshot(online)
+    assert 'data' in json.load(open(offline.snapshot_path(online)))
