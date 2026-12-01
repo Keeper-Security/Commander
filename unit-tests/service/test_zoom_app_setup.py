@@ -109,12 +109,11 @@ class TestZoomAppSetupCommand(unittest.TestCase):
         self.assertFalse(is_valid_zoom_jid('@example.com'))
         self.assertFalse(is_valid_zoom_jid('bot@'))
 
-    def test_collects_zoom_values_commands_and_optional_features(self):
+    def test_collects_zoom_values_and_optional_features_without_command_ids(self):
         responses = [
             '', 'client-id',
             'bot@example.com',
             '3301',
-            '11', '12', '13', '14',
             'approvals@example.com',
             'https://abc123.ngrok.app/zoom/webhook',
             'y', '60',
@@ -138,10 +137,6 @@ class TestZoomAppSetupCommand(unittest.TestCase):
             approvals_channel_jid='approvals@example.com',
             public_endpoint_url='https://abc123.ngrok.app/zoom/webhook',
             host_bot_port=3301,
-            chat_command_request_record_id='11',
-            chat_command_request_folder_id='12',
-            chat_command_external_share_id='13',
-            chat_command_create_secret_id='14',
             pedm_enabled=True,
             pedm_polling_interval=60,
             device_approval_enabled=True,
@@ -150,22 +145,17 @@ class TestZoomAppSetupCommand(unittest.TestCase):
         self.assertEqual(config, expected)
         self.assertEqual(input_prompt.call_count, len(responses))
         prompts = [call.args[0] for call in input_prompt.call_args_list]
-        self.assertTrue(any('/keeper-one-time-share' in prompt for prompt in prompts))
-        self.assertTrue(any('/keeper-create-secret' in prompt for prompt in prompts))
-        self.assertFalse(any('/keeper-external-share' in prompt for prompt in prompts))
+        self.assertFalse(any('command ID' in prompt for prompt in prompts))
         self.assertEqual(secret_prompt.call_count, 2)
         self.assertIn('Client Secret:', secret_prompt.call_args_list[0].args[0])
         self.assertIn('Secret Token:', secret_prompt.call_args_list[1].args[0])
-
-    def test_command_id_must_be_positive_integer(self):
-        with mock.patch('builtins.input', side_effect=['0', '3']):
-            self.assertEqual(self.command._prompt_command_id('/keeper-command', '1'), '3')
 
     def test_builds_vault_record_fields_with_secrets_protected(self):
         fields = {
             field.label: field.get_default_value()
             for field in self.command.build_record_custom_fields(self._config())
         }
+        self.assertFalse(any(label.startswith('chat_command_') for label in fields))
         self.assertEqual(fields[ZoomConstants.FIELD_CLIENT_ID], 'client-id')
         self.assertEqual(fields[ZoomConstants.FIELD_CLIENT_SECRET], 'client-secret')
         self.assertEqual(fields[ZoomConstants.FIELD_BOT_JID], 'bot@example.com')
@@ -177,22 +167,6 @@ class TestZoomAppSetupCommand(unittest.TestCase):
         self.assertEqual(
             fields[ZoomConstants.FIELD_PUBLIC_ENDPOINT_URL],
             'https://abc123.ngrok.app/zoom/webhook',
-        )
-        self.assertEqual(
-            fields[ZoomConstants.FIELD_COMMAND_REQUEST_RECORD_ID],
-            ZoomConstants.DEFAULT_COMMAND_REQUEST_RECORD_ID,
-        )
-        self.assertEqual(
-            fields[ZoomConstants.FIELD_COMMAND_REQUEST_FOLDER_ID],
-            ZoomConstants.DEFAULT_COMMAND_REQUEST_FOLDER_ID,
-        )
-        self.assertEqual(
-            fields[ZoomConstants.FIELD_COMMAND_EXTERNAL_SHARE_ID],
-            ZoomConstants.DEFAULT_COMMAND_EXTERNAL_SHARE_ID,
-        )
-        self.assertEqual(
-            fields[ZoomConstants.FIELD_COMMAND_CREATE_SECRET_ID],
-            ZoomConstants.DEFAULT_COMMAND_CREATE_SECRET_ID,
         )
         self.assertEqual(fields[ZoomConstants.FIELD_PEDM_ENABLED], 'false')
         self.assertEqual(fields[ZoomConstants.FIELD_PEDM_POLLING_INTERVAL], '120')
