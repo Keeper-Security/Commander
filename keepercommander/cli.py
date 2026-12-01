@@ -869,7 +869,7 @@ def read_command_with_continuation(prompt_session, params):
     return result
 
 
-def loop(params, skip_init=False, suppress_goodbye=False, new_login=False):  # type: (KeeperParams, bool, bool, bool) -> int  # suppress_goodbye kept for API compat
+def loop(params, skip_init=False, suppress_goodbye=False, new_login=False, offline=False):  # type: (KeeperParams, bool, bool, bool, bool) -> int  # suppress_goodbye kept for API compat
     global prompt_session
     error_no = 0
     suppress_errno = False
@@ -901,9 +901,10 @@ def loop(params, skip_init=False, suppress_goodbye=False, new_login=False):  # t
                 display.show_government_warning()
 
     if not params.batch_mode and not skip_init:
-        if params.user:
+        if params.user or offline:
             try:
-                LoginCommand().execute(params, email=params.user, password=params.password, new_login=new_login)
+                LoginCommand().execute(params, email=params.user, password=params.password, new_login=new_login,
+                                       offline=offline)
             except KeyboardInterrupt:
                 logging.info('')
             except EOFError:

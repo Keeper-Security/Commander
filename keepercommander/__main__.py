@@ -169,6 +169,8 @@ fail_on_throttle_help = 'Disable default client-side pausing of command executio
 parser.add_argument('--fail-on-throttle', action='store_true', help=fail_on_throttle_help)
 parser.add_argument('--data-dir', dest='data_dir', action='store', help='Directory to use for Commander data (config, cache, etc.). Overrides environment variables.')
 parser.add_argument('--new-login', dest='new_login', action='store_true', help='Force full login flow (bypass persistent login)')
+parser.add_argument('--offline', dest='offline', action='store_true',
+                    help='Unlock the local offline vault with Touch ID instead of logging in online (macOS only)')
 parser.add_argument('--config-file', dest='config_file', action='store_true',
                     help='Store credentials in config.json instead of the OS-native keychain')
 parser.add_argument('command', nargs='?', type=str, action='store', help='Command')
@@ -241,7 +243,7 @@ def main(from_package=False):
                                           '--data-dir', '-ks', '-ku', '-kp', '-lwsc']
                 bool_main_parser_args = ['--version', '--debug', '--silent', '--batch-mode',
                                          '--unmask-all', '--fail-on-throttle',
-                                         '--new-login', '--config-file', '--skip-scan']
+                                         '--new-login', '--config-file', '--skip-scan', '--offline']
                 main_parser_args = value_main_parser_args + bool_main_parser_args
 
                 is_main_parser_arg = False
@@ -382,6 +384,8 @@ def main(from_package=False):
                         login_flags += ' --new-login'
                     if opts.config_file:
                         login_flags += ' --config-file'
+                    if opts.offline:
+                        login_flags += ' --offline'
                     if login_flags:
                         rest = sub_cmd[len('login'):].strip()
                         sub_cmd = f'login{login_flags} {rest}'.strip()
@@ -406,12 +410,16 @@ def main(from_package=False):
                     options = '--new-login ' + options if options else '--new-login'
                 if opts.command == 'login' and opts.config_file:
                     options = '--config-file ' + options if options else '--config-file'
+                if opts.command == 'login' and opts.offline:
+                    options = '--offline ' + options if options else '--offline'
                 command = ' '.join([opts.command or '', options]).strip()
                 params.commands.append(command)
             params.commands.append('q')
             params.batch_mode = True
 
-        errno = cli.loop(params, new_login=opts.new_login)
+        # `keeper shell --offline` (no explicit login sub-command): unlock the offline vault at startup.
+        offline_startup = bool(opts.offline and opts.command in {'shell', None, ''} and not original_args_after_command)
+        errno = cli.loop(params, new_login=opts.new_login, offline=offline_startup)
 
     sys.exit(errno)
 
