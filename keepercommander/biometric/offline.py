@@ -23,13 +23,18 @@ private key. ``login --offline`` then:
 
 The session is read-only: every request to the Keeper server is refused.
 
-Limits: only passkeys whose private key lives in the macOS Keychain (Touch ID passkeys
-created by Commander) can be used. Windows Hello and USB security-key passkeys keep their
-private key in hardware and cannot be used for offline unlock. The copy holds decrypted
-vault key material, so the OS user account is the trust boundary.
+Windows: Windows Hello passkeys keep their private key in the TPM, so there is nothing to derive
+a key from. Instead a random secret is sealed with DPAPI (bound to the Windows user) and stored in
+the file, and ``login --offline`` requires a Windows Hello prompt first. The prompt is a gate
+in Commander, not part of the encryption.
+
+Limits: on macOS only Touch ID passkeys created by Commander can be used; USB security-key
+passkeys cannot. The copy holds decrypted vault key material, so the OS user account is the
+trust boundary.
 """
 
 import base64
+import ctypes
 import hashlib
 import json
 import logging
@@ -48,6 +53,7 @@ from .. import crypto, utils
 SNAPSHOT_VERSION = 2
 AUTH_TIMEOUT_SECONDS = 60
 _KDF_INFO = b'keeper-commander-offline-vault-v1'
+_SUPPORTED_PLATFORMS = ('Darwin', 'Windows')
 _RESTRICTED_MESSAGE = 'Offline access is restricted by your administrator (RESTRICT_OFFLINE_ACCESS enforcement).'
 
 # KeeperParams attributes that make up the vault.
@@ -155,9 +161,7 @@ def snapshot_path(params, user=None):   # type: (Any, Optional[str]) -> str
 
 def _keychain_manager():
     if platform.system() != 'Darwin':
-        raise OfflineError('Offline login uses the passkey stored in the macOS Keychain, so it is only '
-                           'available on macOS. Windows Hello and security-key passkeys cannot be read '
-                           'for offline use.')
+        raise OfflineError('The macOS Keychain passkey is only available on macOS.')
     from .platforms.macos.keychain import MacOSKeychainManager
     return MacOSKeychainManager()
 
@@ -168,8 +172,51 @@ def _load_passkey_key(credential_id, rp_id):   # type: (str, str) -> bytes
     if private_key is None:
         raise OfflineError('The biometric passkey was not found in the local Keychain. '
                            'Offline login needs the passkey registered on this Mac.')
-    secret = crypto.unload_ec_private_key(private_key)
+    return _derive_vault_key(crypto.unload_ec_private_key(private_key))
+
+
+class _DataBlob(ctypes.Structure):
+    _fields_ = [('cbData', ctypes.c_uint32), ('pbData', ctypes.POINTER(ctypes.c_char))]
+
+
+def _dpapi(function, data):   # type: (str, bytes) -> bytes
+    """Windows DPAPI (CryptProtectData / CryptUnprotectData), bound to the current Windows user."""
+    buffer = ctypes.create_string_buffer(data, len(data))
+    source = _DataBlob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
+    entropy_buffer = ctypes.create_string_buffer(_KDF_INFO, len(_KDF_INFO))
+    entropy = _DataBlob(len(_KDF_INFO), ctypes.cast(entropy_buffer, ctypes.POINTER(ctypes.c_char)))
+    result = _DataBlob()
+    crypt_ui_forbidden = 0x1
+    ok = getattr(ctypes.windll.crypt32, function)(ctypes.byref(source), None, ctypes.byref(entropy), None, None,
+                                                  crypt_ui_forbidden, ctypes.byref(result))
+    if not ok:
+        raise OfflineError('Windows DPAPI failed (error {0}).'.format(ctypes.GetLastError()))
+    try:
+        return ctypes.string_at(result.pbData, result.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        ctypes.windll.kernel32.LocalFree(ctypes.cast(result.pbData, ctypes.c_void_p))
+
+
+def _derive_vault_key(secret):   # type: (bytes) -> bytes
     return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=_KDF_INFO).derive(secret)
+
+
+def _windows_key(wrapped):   # type: (Optional[str]) -> Any
+    """Return (key, wrapped_key_b64). Reuses the DPAPI-sealed secret when it still unseals, else makes a new one."""
+    if wrapped:
+        try:
+            return _derive_vault_key(_dpapi('CryptUnprotectData', base64.b64decode(wrapped))), wrapped
+        except Exception as e:
+            logging.debug('Offline vault: cannot unseal the stored key, creating a new one: %s', e)
+    secret = os.urandom(32)
+    sealed = base64.b64encode(_dpapi('CryptProtectData', secret)).decode('ascii')
+    return _derive_vault_key(secret), sealed
+
+
+def _windows_key_for_load(doc):   # type: (Dict[str, Any]) -> Any
+    secret = _dpapi('CryptUnprotectData', base64.b64decode(doc['wrapped_key']))
+    return _derive_vault_key(secret), doc['wrapped_key']
 
 
 def _find_local_passkey(params):   # type: (Any) -> Optional[Dict[str, str]]
@@ -191,7 +238,31 @@ def _find_local_passkey(params):   # type: (Any) -> Optional[Dict[str, str]]
     return None
 
 
+def _verify_windows_hello(reason):   # type: (str) -> None
+    import asyncio
+    try:
+        from winrt.windows.security.credentials.ui import (
+            UserConsentVerifier, UserConsentVerifierAvailability, UserConsentVerificationResult)
+
+        async def _ask():
+            if await UserConsentVerifier.check_availability_async() != UserConsentVerifierAvailability.AVAILABLE:
+                raise OfflineError('Windows Hello is not available or not set up on this PC.')
+            print('Windows Hello: {0}'.format(reason))
+            return await UserConsentVerifier.request_verification_async(reason)
+
+        result = asyncio.run(_ask())
+    except OfflineError:
+        raise
+    except Exception as e:
+        raise OfflineError('Windows Hello authentication failed: {0}'.format(e))
+    if result != UserConsentVerificationResult.VERIFIED:
+        raise OfflineError('Windows Hello authentication failed.')
+
+
 def verify_touch_id(reason):   # type: (str) -> None
+    """Biometric prompt for the current platform (Touch ID on macOS, Windows Hello on Windows)."""
+    if platform.system() == 'Windows':
+        return _verify_windows_hello(reason)
     try:
         from .platforms.macos.webauthn import MacOSTouchIDWebAuthnClient
         client = MacOSTouchIDWebAuthnClient(None, None)
@@ -286,33 +357,37 @@ def refresh_snapshot(params):   # type: (Any) -> None
         if _restricted_by_enforcement(params.enforcements):
             # Checked online, where the enforcement is authoritative: never keep vault data. Leave a
             # data-less marker so `login --offline` can explain why there is no offline vault.
-            if platform.system() == 'Darwin':
+            if platform.system() in _SUPPORTED_PLATFORMS:
                 marker = {'version': SNAPSHOT_VERSION, 'user': params.user.lower(), 'restricted': True}
                 _write_private_file(path, json.dumps(marker).encode('utf-8'))
                 logging.debug('Offline vault removed: RESTRICT_OFFLINE_ACCESS enforcement is set')
             return
-        if platform.system() != 'Darwin' or not _biometric_is_set(params.user):
+        if platform.system() not in _SUPPORTED_PLATFORMS or not _biometric_is_set(params.user):
             return
-        location = None
+        existing = {}   # type: Dict[str, Any]
         if os.path.isfile(path):
             try:
-                doc = _read_snapshot_file(path)
-                location = {'rp_id': doc['rp_id'], 'credential_id': doc['credential_id']}
+                existing = _read_snapshot_file(path)
             except Exception:
-                location = None
-        if location is None:
-            location = _find_local_passkey(params)
-        if location is None:
-            logging.debug('Offline vault: no biometric passkey for this account in the local Keychain')
-            return
-        key = _load_passkey_key(location['credential_id'], location['rp_id'])
-        doc = {
-            'version': SNAPSHOT_VERSION,
-            'user': params.user.lower(),
-            'rp_id': location['rp_id'],
-            'credential_id': location['credential_id'],
-            'data': base64.b64encode(crypto.encrypt_aes_v2(_build_payload(params), key)).decode('ascii'),
-        }
+                existing = {}
+        doc = {'version': SNAPSHOT_VERSION, 'user': params.user.lower()}
+        if platform.system() == 'Windows':
+            key, wrapped = _windows_key(existing.get('wrapped_key'))
+            doc['platform'] = 'windows'
+            doc['wrapped_key'] = wrapped
+        else:
+            location = None
+            if 'rp_id' in existing and 'credential_id' in existing:
+                location = {'rp_id': existing['rp_id'], 'credential_id': existing['credential_id']}
+            if location is None:
+                location = _find_local_passkey(params)
+            if location is None:
+                logging.debug('Offline vault: no biometric passkey for this account in the local Keychain')
+                return
+            key = _load_passkey_key(location['credential_id'], location['rp_id'])
+            doc['rp_id'] = location['rp_id']
+            doc['credential_id'] = location['credential_id']
+        doc['data'] = base64.b64encode(crypto.encrypt_aes_v2(_build_payload(params), key)).decode('ascii')
         _write_private_file(path, json.dumps(doc).encode('utf-8'))
         logging.debug('Offline vault updated')
     except Exception as e:
@@ -342,9 +417,19 @@ def load_offline_session(params, user):   # type: (Any, str) -> None
     if doc.get('user') != user:
         raise OfflineError('The offline vault belongs to a different account.')
 
-    _keychain_manager()      # fail early on unsupported platforms
-    verify_touch_id('unlock the Keeper vault offline')
-    key = _load_passkey_key(doc['credential_id'], doc['rp_id'])
+    if doc.get('platform') == 'windows':
+        if platform.system() != 'Windows':
+            raise OfflineError('This offline vault was created on Windows and cannot be opened on this system.')
+        verify_touch_id('unlock the Keeper vault offline')
+        try:
+            key, _ = _windows_key_for_load(doc)
+        except Exception:
+            raise OfflineError('Could not unseal the offline vault key. It belongs to a different Windows user '
+                               'or PC. Log in online to recreate it.')
+    else:
+        _keychain_manager()      # fail early on unsupported platforms
+        verify_touch_id('unlock the Keeper vault offline')
+        key = _load_passkey_key(doc['credential_id'], doc['rp_id'])
     try:
         payload = json.loads(crypto.decrypt_aes_v2(base64.b64decode(doc['data']), key).decode('utf-8'))
     except Exception:
