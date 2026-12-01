@@ -1,10 +1,11 @@
 """
-Unit tests for PAM Connection Edit `--ignore-server-cert` and `--security-mode` flags.
+Unit tests for PAM Connection Edit security and recording-option validation.
 
 Covers argument parsing and the up-front validation that runs before any DAG /
 record mutation: allowed record types (pamMachine, pamDatabase, pamDirectory),
 allowed protocols per flag (rdp/kubernetes for cert, rdp-only for security mode),
-and the record mutation itself (connection.ignoreCert / connection.security).
+TypeScript-recording rejection for pamRemoteBrowser, and the record mutation
+itself (connection.ignoreCert / connection.security).
 """
 
 import unittest
@@ -138,6 +139,18 @@ class TestPamConnectionEditSecurityValidation(unittest.TestCase):
         msg = str(ctx.exception)
         self.assertIn('--ignore-server-cert is only supported for pamMachine, pamDatabase, and pamDirectory', msg)
         self.assertIn('pam rbi edit', msg)
+
+    def test_typescript_recording_pam_remote_browser_rejected_before_gateway_lookup(self):
+        rec = self._mock_record('pamRemoteBrowser', 'http')
+        with mock.patch(
+            'keepercommander.commands.tunnel_and_connections.get_keeper_tokens'
+        ) as get_tokens:
+            with self.assertRaises(CommandError) as ctx:
+                self._execute(rec, typescriptrecording='on')
+
+        self.assertIn('--typescript-recording is not supported for pamRemoteBrowser', str(ctx.exception))
+        self.assertIn('pam rbi edit', str(ctx.exception))
+        get_tokens.assert_not_called()
 
     def test_ignore_server_cert_pam_network_configuration_rejected(self):
         rec = self._mock_record('pamNetworkConfiguration', None)

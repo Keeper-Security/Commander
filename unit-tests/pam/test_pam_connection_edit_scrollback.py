@@ -1,9 +1,11 @@
 """
-Unit tests for PAM Connection Edit `--scrollback` flag.
+Unit tests for the PAM Connection Edit `--scrollback` flag and cloud-resource support.
 
 Covers argument parsing and the up-front validation that runs before any DAG /
 record mutation: allowed record types (pamDatabase, pamMachine, pamDirectory),
-allowed protocols per type, and value parsing (int / empty string / invalid).
+allowed protocols per type, and value parsing (integer, empty string, or invalid).
+Also covers connecting `pamCloudResource` records to an explicitly specified or
+already-linked PAM Configuration.
 """
 
 import unittest
@@ -39,6 +41,7 @@ try:
     from keepercommander.commands.tunnel_and_connections import PAMConnectionEditCommand
     from keepercommander.error import CommandError
     from keepercommander import vault
+    MODULE = 'keepercommander.commands.tunnel_and_connections'
 except ImportError as e:
     skip_tests = True
     skip_reason = f"Cannot import tunnel_and_connections: {e}"
@@ -245,17 +248,13 @@ class TestPamConnectionEditScrollbackValidation(unittest.TestCase):
             self._execute(rec, scrollback='100', connections='on', protocol='rdp')
         self.assertIn('not supported for protocol "rdp"', str(ctx.exception))
 
-    def test_protocol_change_without_connections_uses_existing(self):
-        """--protocol is only honored alongside --connections=on; without it,
-        validation uses the existing record protocol."""
+    def test_protocol_change_without_connections_is_rejected(self):
+        """A protocol override without --connections=on fails fast instead of
+        silently ignoring the protocol and continuing to the DAG layer."""
         rec = self._mock_record('pamMachine', 'ssh')
-        # Without --connections=on, the bogus --protocol is ignored, existing
-        # 'ssh' wins. Validation should not raise (it gets past the protocol
-        # check); we expect it to proceed to the DAG layer and fail there.
-        # We just assert the error is NOT the scrollback-protocol error.
-        with self.assertRaises(Exception) as ctx:
+        with self.assertRaises(CommandError) as ctx:
             self._execute(rec, scrollback='100', protocol='rdp')
-        self.assertNotIn('not supported for protocol', str(ctx.exception))
+        self.assertIn('--protocol must be used with --connections=on', str(ctx.exception))
 
 
 @mock_sync_decorator
@@ -409,6 +408,100 @@ class TestPamConnectionEditScrollbackEarlyReturn(unittest.TestCase):
             pass  # downstream DAG edits on the mocked TunnelDAG may fail; not under test here
         mock_get_config_uid.assert_called_once()
         mock_tdag.assert_called()
+
+
+@unittest.skipIf(skip_tests, skip_reason)
+class TestPamConnectionEditCloudResource(unittest.TestCase):
+
+    def _run_cloud_connection_edit(self, explicit_configuration, connection_options=None):
+        record = mock.MagicMock(spec=vault.TypedRecord)
+        record.record_uid = 'cloud-resource-uid'
+        record.record_type = 'pamCloudResource'
+        record.version = 6
+        record.title = 'Cloud Resource'
+        record.fields = []
+        record.custom = []
+        record.get_record_type.return_value = 'pamCloudResource'
+
+        def get_typed_field(field_type):
+            return next((field for field in record.fields + record.custom
+                         if field.type == field_type), None)
+
+        record.get_typed_field.side_effect = get_typed_field
+
+        configuration = mock.MagicMock(spec=vault.TypedRecord)
+        configuration.record_uid = 'configuration-uid'
+        dag = mock.MagicMock()
+        dag.linking_dag.has_graph = True
+        dag.check_tunneling_enabled_config.return_value = True
+        dag.is_tunneling_config_set_up.return_value = True
+        dag.check_if_resource_allowed.return_value = False
+
+        resolved_records = [record, configuration if explicit_configuration else None, None]
+        params = mock.MagicMock()
+        with mock.patch(f'{MODULE}.sync_down_preserving_nsf_keys'), \
+                mock.patch(f'{MODULE}.RecordMixin.resolve_single_record',
+                           side_effect=resolved_records), \
+                mock.patch(f'{MODULE}.get_keeper_tokens', return_value=(b'token', b'tkey', b'key')), \
+                mock.patch(f'{MODULE}.get_config_uid',
+                           return_value=None if explicit_configuration else configuration.record_uid), \
+                mock.patch(f'{MODULE}.TunnelDAG', return_value=dag), \
+                mock.patch(f'{MODULE}.update_pam_record', return_value=False), \
+                mock.patch(f'{MODULE}.reload_pam_record_if_nsf_updated', return_value=record):
+            kwargs = {
+                'record': record.record_uid,
+                'connections': 'on',
+                'protocol': 'http',
+                'silent': True,
+            }
+            if explicit_configuration:
+                kwargs['config'] = configuration.record_uid
+            kwargs.update(connection_options or {})
+            PAMConnectionEditCommand().execute(params, **kwargs)
+
+        settings = get_typed_field('pamSettings')
+        self.assertIsNotNone(settings)
+        self.assertEqual(settings.value[0]['connection']['protocol'], 'http')
+        dag.set_resource_allowed.assert_called_once()
+        return record, dag
+
+    def test_cloud_resource_can_be_connected_to_explicit_configuration(self):
+        record, dag = self._run_cloud_connection_edit(explicit_configuration=True)
+        dag.link_resource_to_config.assert_called_once_with(record.record_uid)
+
+    def test_cloud_resource_uses_linked_configuration_when_not_specified(self):
+        _, dag = self._run_cloud_connection_edit(explicit_configuration=False)
+        dag.link_resource_to_config.assert_not_called()
+
+    def test_cloud_resource_supports_general_connection_settings(self):
+        record, dag = self._run_cloud_connection_edit(
+            explicit_configuration=True,
+            connection_options={
+                'key_events': 'on',
+                'recording': 'on',
+                'typescriptrecording': 'on',
+                'connections_override_port': '2122',
+            },
+        )
+        settings = next(field for field in record.custom if field.type == 'pamSettings')
+        connection = settings.value[0]['connection']
+        self.assertEqual(connection['port'], 2122)
+        self.assertEqual(connection['recordingIncludeKeys'], True)
+        dag.set_resource_allowed.assert_called_once()
+        self.assertEqual(dag.set_resource_allowed.call_args.kwargs['session_recording'], 'on')
+        self.assertEqual(dag.set_resource_allowed.call_args.kwargs['typescript_recording'], 'on')
+
+    def test_connection_override_port_requires_connections_on(self):
+        with self.assertRaises(CommandError) as ctx:
+            self._run_cloud_connection_edit(
+                explicit_configuration=True,
+                connection_options={
+                    'connections': None,
+                    'protocol': None,
+                    'connections_override_port': '2122',
+                },
+            )
+        self.assertIn('--connections-override-port must be used with --connections=on', str(ctx.exception))
 
 
 if __name__ == '__main__':
