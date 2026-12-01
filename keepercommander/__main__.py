@@ -170,7 +170,7 @@ parser.add_argument('--fail-on-throttle', action='store_true', help=fail_on_thro
 parser.add_argument('--data-dir', dest='data_dir', action='store', help='Directory to use for Commander data (config, cache, etc.). Overrides environment variables.')
 parser.add_argument('--new-login', dest='new_login', action='store_true', help='Force full login flow (bypass persistent login)')
 parser.add_argument('--offline', dest='offline', action='store_true',
-                    help='Unlock the local offline vault with Touch ID instead of logging in online (macOS only)')
+                    help='Unlock the local offline vault with Touch ID / Windows Hello instead of logging in online')
 parser.add_argument('--config-file', dest='config_file', action='store_true',
                     help='Store credentials in config.json instead of the OS-native keychain')
 parser.add_argument('command', nargs='?', type=str, action='store', help='Command')

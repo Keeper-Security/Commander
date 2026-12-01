@@ -285,9 +285,11 @@ requires Touch ID, loads the passkey from the Keychain, decrypts the copy and op
 **read-only** session; commands that need Keeper fail until you `logout` and log in online.
 `biometric unregister` deletes the copy.
 
-macOS only: Windows Hello and USB security-key passkeys keep their private key in hardware,
-so they cannot unlock the vault offline. The copy holds decrypted key material; the OS
-user account is the trust boundary. Changes made elsewhere appear after the next online sync.
+On Windows, Windows Hello passkeys keep their private key in the TPM, so the copy is instead
+sealed with a random secret protected by Windows DPAPI (tied to your Windows user), and
+`login --offline` requires a Windows Hello prompt first. The Hello prompt is a gate in
+Commander, not part of the encryption. USB security-key passkeys cannot be used. The copy
+holds decrypted key material; the OS user account is the trust boundary. Changes made elsewhere appear after the next online sync.
 
 ### Update Name Command
 

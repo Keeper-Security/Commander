@@ -310,7 +310,7 @@ login_parser.add_argument('--skip-scan', dest='skip_scan', action='store_true',
                                'vault/enterprise sync still runs.')
 login_parser.add_argument('--offline', dest='offline', action='store_true',
                           help='Unlock the vault copy saved by the last online login with Touch ID, without contacting '
-                               'Keeper, using the biometric passkey stored in the macOS Keychain (macOS only).')
+                               'Keeper, using the biometric passkey in the macOS Keychain (Touch ID) or Windows Hello on Windows.')
 login_parser.add_argument('email', nargs='?', type=str, help='account email')
 login_parser.error = raise_parse_exception
 login_parser.exit = suppress_exit

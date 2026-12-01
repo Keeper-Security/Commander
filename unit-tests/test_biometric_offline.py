@@ -275,3 +275,21 @@ def test_restricted_enforcement_leaves_marker_and_blocks_offline_login(env):
     online.enforcements = {'booleans': []}      # policy lifted: next online sync recreates the vault
     offline.refresh_snapshot(online)
     assert 'data' in json.load(open(offline.snapshot_path(online)))
+
+
+def test_windows_roundtrip_uses_dpapi_and_hello(env, tmp_path):
+    online, _, touch_id = env
+    fake_dpapi = lambda fn, data: data[::-1]      # stands in for CryptProtectData / CryptUnprotectData
+    with mock.patch.object(offline.platform, 'system', return_value='Windows'), \
+            mock.patch.object(offline, '_dpapi', side_effect=fake_dpapi):
+        offline.refresh_snapshot(online)
+        doc = json.load(open(offline.snapshot_path(online)))
+        assert doc['platform'] == 'windows' and 'wrapped_key' in doc and 'credential_id' not in doc
+
+        offline.refresh_snapshot(online)          # second sync reuses the sealed secret
+        assert json.load(open(offline.snapshot_path(online)))['wrapped_key'] == doc['wrapped_key']
+
+        restored = _offline_params(online)
+        offline.load_offline_session(restored, online.user)
+        assert restored.offline and restored.record_cache == online.record_cache
+        assert touch_id == ['unlock the Keeper vault offline']
