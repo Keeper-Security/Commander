@@ -1,7 +1,6 @@
 from __future__ import annotations
 import logging
 from ..__version__ import __version__
-from ..proto import GraphSync_pb2 as gs_pb2
 from ..exceptions import DAGException, DAGConnectionException
 from ..types import SyncQuery, DataPayload
 from ..utils import value_to_boolean, kotlin_bytes
@@ -24,8 +23,10 @@ if TYPE_CHECKING:  # pragma: no cover
 # Try to import the Commander first, then fallback to router_abbr_pb2.
 try:
     # noinspection PyUnresolvedReferences
+    from ...proto import GraphSync_pb2 as gs_pb2   # type: ignore[import]
     from ...proto import router_pb2 as router_pb2  # type: ignore[import]
 except (Exception,):
+    from ..proto import GraphSync_pb2 as gs_pb2
     from ..proto import router_abbr_pb2 as router_pb2
 
 

@@ -71,14 +71,26 @@ class FolderMoveRequest(_message.Message):
     def __init__(self, moves: _Optional[_Iterable[_Union[FolderMove, _Mapping]]] = ...) -> None: ...
 
 class FolderMove(_message.Message):
-    __slots__ = ("folder_uid", "target_parent_uid", "encrypted_folder_key")
+    __slots__ = ("folder_uid", "target_parent_uid", "encrypted_folder_key", "accessor_folder_keys")
     FOLDER_UID_FIELD_NUMBER: _ClassVar[int]
     TARGET_PARENT_UID_FIELD_NUMBER: _ClassVar[int]
     ENCRYPTED_FOLDER_KEY_FIELD_NUMBER: _ClassVar[int]
+    ACCESSOR_FOLDER_KEYS_FIELD_NUMBER: _ClassVar[int]
     folder_uid: bytes
     target_parent_uid: bytes
     encrypted_folder_key: bytes
-    def __init__(self, folder_uid: _Optional[bytes] = ..., target_parent_uid: _Optional[bytes] = ..., encrypted_folder_key: _Optional[bytes] = ...) -> None: ...
+    accessor_folder_keys: _containers.RepeatedCompositeFieldContainer[AccessorFolderKey]
+    def __init__(self, folder_uid: _Optional[bytes] = ..., target_parent_uid: _Optional[bytes] = ..., encrypted_folder_key: _Optional[bytes] = ..., accessor_folder_keys: _Optional[_Iterable[_Union[AccessorFolderKey, _Mapping]]] = ...) -> None: ...
+
+class AccessorFolderKey(_message.Message):
+    __slots__ = ("accessor_uid", "access_type", "encrypted_folder_key")
+    ACCESSOR_UID_FIELD_NUMBER: _ClassVar[int]
+    ACCESS_TYPE_FIELD_NUMBER: _ClassVar[int]
+    ENCRYPTED_FOLDER_KEY_FIELD_NUMBER: _ClassVar[int]
+    accessor_uid: bytes
+    access_type: _folder_pb2.AccessType
+    encrypted_folder_key: _folder_pb2.EncryptedDataKey
+    def __init__(self, accessor_uid: _Optional[bytes] = ..., access_type: _Optional[_Union[_folder_pb2.AccessType, str]] = ..., encrypted_folder_key: _Optional[_Union[_folder_pb2.EncryptedDataKey, _Mapping]] = ...) -> None: ...
 
 class FolderMoveResponse(_message.Message):
     __slots__ = ("results",)

@@ -33,6 +33,8 @@ from ....subfolder import try_resolve_path
 from .... import crypto, utils, rest_api, api
 from ....constants import get_relay_host
 
+from ....proto import GraphSync_pb2 as gs_pb2
+
 # Import the websockets library for async WebSocket communication
 # Support both websockets 15.0.1+ (asyncio) and legacy 11.0.3 (sync) versions
 try:
@@ -902,7 +904,6 @@ def get_config_uid_via_pam_link(params, record_uid):
     failure / no link.
     """
     try:
-        from ....keeper_dag.proto import GraphSync_pb2 as gs_pb2
         from ...pam.router_helper import _post_request_to_router
         record_uid_bytes = url_safe_str_to_bytes(record_uid)
         rq = gs_pb2.GraphSyncLeafsQuery(vertices=[record_uid_bytes])

@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 importlib.import_module('keepercommander.commands.pam_import.keeper_ai_settings')
 
 from keepercommander.keeper_dag.dag import DAG  # noqa: E402
-from keepercommander.keeper_dag.proto import GraphSync_pb2 as gs_pb2  # noqa: E402
+from keepercommander.proto import GraphSync_pb2 as gs_pb2  # noqa: E402
 from keepercommander.keeper_dag.types import PamEndpoints  # noqa: E402
 from keepercommander.keeper_dag.crypto import bytes_to_urlsafe_str  # noqa: E402
 

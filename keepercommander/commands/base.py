@@ -133,16 +133,15 @@ def register_commands(commands, aliases, command_info):
     command_info['email-config'] = 'Email provider configuration management'
 
     # SuperShell requires textual library - only register if available
-    if sys.version_info.major > 3 or (sys.version_info.major == 3 and sys.version_info.minor >= 9):
-        try:
-            from .supershell import SuperShellCommand
-            commands['supershell'] = SuperShellCommand()
-            command_info['supershell'] = 'Launch full terminal vault UI with vim navigation'
-            aliases['ss'] = 'supershell'
-        except ImportError as e:
-            logging.debug(f"SuperShell not available: {e}")
-        except Exception as e:
-            logging.error(f"SuperShell import error: {e}")
+    try:
+        from .supershell import SuperShellCommand
+        commands['supershell'] = SuperShellCommand()
+        command_info['supershell'] = 'Launch full terminal vault UI with vim navigation'
+        aliases['ss'] = 'supershell'
+    except ImportError as e:
+        logging.debug(f"SuperShell not available: {e}")
+    except Exception as e:
+        logging.error(f"SuperShell import error: {e}")
 
     from . import credential_provision
     credential_provision.register_commands(commands)
@@ -222,13 +221,12 @@ def register_enterprise_commands(commands, aliases, command_info):
     sso_cloud.register_commands(commands)
     sso_cloud.register_command_info(aliases, command_info)
 
-    if sys.version_info.major > 3 or (sys.version_info.major == 3 and sys.version_info.minor >= 9):
-        from.pedm import pedm_admin
-        pedm_command = pedm_admin.PedmCommand()
-        commands['epm'] = pedm_command
-        command_info['epm'] = pedm_command.description
-        aliases['pedm'] = 'epm'
-        aliases['kepm'] = 'epm'
+    from .pedm import pedm_admin
+    pedm_command = pedm_admin.PedmCommand()
+    commands['epm'] = pedm_command
+    command_info['epm'] = pedm_command.description
+    aliases['pedm'] = 'epm'
+    aliases['kepm'] = 'epm'
 
 
 def register_msp_commands(commands, aliases, command_info):

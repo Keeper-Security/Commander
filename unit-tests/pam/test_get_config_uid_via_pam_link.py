@@ -12,7 +12,7 @@ skip_tests = False
 skip_reason = ""
 try:
     from keepercommander.commands.tunnel.port_forward.tunnel_helpers import get_config_uid_via_pam_link
-    from keepercommander.keeper_dag.proto import GraphSync_pb2 as gs_pb2
+    from keepercommander.proto import GraphSync_pb2 as gs_pb2
     from keepercommander import utils
 except ImportError as e:
     skip_tests = True

@@ -327,7 +327,7 @@ class SsoCloudServiceProviderConfigurationListResponse(_message.Message):
     def __init__(self, configurationItem: _Optional[_Iterable[_Union[ConfigurationListItem, _Mapping]]] = ...) -> None: ...
 
 class SsoCloudRequest(_message.Message):
-    __slots__ = ("messageSessionUid", "clientVersion", "embedded", "json", "dest", "idpSessionId", "forceLogin", "username", "detached")
+    __slots__ = ("messageSessionUid", "clientVersion", "embedded", "json", "dest", "idpSessionId", "forceLogin", "username", "detached", "fromSessionToken")
     MESSAGESESSIONUID_FIELD_NUMBER: _ClassVar[int]
     CLIENTVERSION_FIELD_NUMBER: _ClassVar[int]
     EMBEDDED_FIELD_NUMBER: _ClassVar[int]
@@ -337,6 +337,7 @@ class SsoCloudRequest(_message.Message):
     FORCELOGIN_FIELD_NUMBER: _ClassVar[int]
     USERNAME_FIELD_NUMBER: _ClassVar[int]
     DETACHED_FIELD_NUMBER: _ClassVar[int]
+    FROMSESSIONTOKEN_FIELD_NUMBER: _ClassVar[int]
     messageSessionUid: bytes
     clientVersion: str
     embedded: bool
@@ -346,7 +347,8 @@ class SsoCloudRequest(_message.Message):
     forceLogin: bool
     username: str
     detached: bool
-    def __init__(self, messageSessionUid: _Optional[bytes] = ..., clientVersion: _Optional[str] = ..., embedded: _Optional[bool] = ..., json: _Optional[bool] = ..., dest: _Optional[str] = ..., idpSessionId: _Optional[str] = ..., forceLogin: _Optional[bool] = ..., username: _Optional[str] = ..., detached: _Optional[bool] = ...) -> None: ...
+    fromSessionToken: bytes
+    def __init__(self, messageSessionUid: _Optional[bytes] = ..., clientVersion: _Optional[str] = ..., embedded: _Optional[bool] = ..., json: _Optional[bool] = ..., dest: _Optional[str] = ..., idpSessionId: _Optional[str] = ..., forceLogin: _Optional[bool] = ..., username: _Optional[str] = ..., detached: _Optional[bool] = ..., fromSessionToken: _Optional[bytes] = ...) -> None: ...
 
 class SsoCloudResponse(_message.Message):
     __slots__ = ("command", "messageSessionUid", "email", "encryptedLoginToken", "providerName", "idpSessionId", "encryptedSessionToken", "errorToken")
@@ -379,7 +381,7 @@ class SsoCloudLogRequest(_message.Message):
     def __init__(self, ssoServiceProviderId: _Optional[int] = ..., serviceName: _Optional[str] = ..., serviceId: _Optional[int] = ...) -> None: ...
 
 class SamlRelayState(_message.Message):
-    __slots__ = ("messageSessionUid", "username", "embedded", "json", "destId", "keyId", "supportedLanguage", "checksum", "isGeneratedUid", "deviceId", "detached")
+    __slots__ = ("messageSessionUid", "username", "embedded", "json", "destId", "keyId", "supportedLanguage", "checksum", "isGeneratedUid", "deviceId", "detached", "fromUserId")
     MESSAGESESSIONUID_FIELD_NUMBER: _ClassVar[int]
     USERNAME_FIELD_NUMBER: _ClassVar[int]
     EMBEDDED_FIELD_NUMBER: _ClassVar[int]
@@ -391,6 +393,7 @@ class SamlRelayState(_message.Message):
     ISGENERATEDUID_FIELD_NUMBER: _ClassVar[int]
     DEVICEID_FIELD_NUMBER: _ClassVar[int]
     DETACHED_FIELD_NUMBER: _ClassVar[int]
+    FROMUSERID_FIELD_NUMBER: _ClassVar[int]
     messageSessionUid: bytes
     username: str
     embedded: bool
@@ -402,7 +405,8 @@ class SamlRelayState(_message.Message):
     isGeneratedUid: bool
     deviceId: int
     detached: bool
-    def __init__(self, messageSessionUid: _Optional[bytes] = ..., username: _Optional[str] = ..., embedded: _Optional[bool] = ..., json: _Optional[bool] = ..., destId: _Optional[int] = ..., keyId: _Optional[int] = ..., supportedLanguage: _Optional[_Union[_APIRequest_pb2.SupportedLanguage, str]] = ..., checksum: _Optional[int] = ..., isGeneratedUid: _Optional[bool] = ..., deviceId: _Optional[int] = ..., detached: _Optional[bool] = ...) -> None: ...
+    fromUserId: int
+    def __init__(self, messageSessionUid: _Optional[bytes] = ..., username: _Optional[str] = ..., embedded: _Optional[bool] = ..., json: _Optional[bool] = ..., destId: _Optional[int] = ..., keyId: _Optional[int] = ..., supportedLanguage: _Optional[_Union[_APIRequest_pb2.SupportedLanguage, str]] = ..., checksum: _Optional[int] = ..., isGeneratedUid: _Optional[bool] = ..., deviceId: _Optional[int] = ..., detached: _Optional[bool] = ..., fromUserId: _Optional[int] = ...) -> None: ...
 
 class SsoCloudMigrationStatusRequest(_message.Message):
     __slots__ = ("nodeId", "fullStatus", "includeMigratedUsers", "limit")
