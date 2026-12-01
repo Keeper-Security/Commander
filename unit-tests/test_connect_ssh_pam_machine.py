@@ -128,7 +128,7 @@ class TestFindActivePamTunnels(unittest.TestCase):
 
 class TestSshExecuteRouting(unittest.TestCase):
     def _execute(self, record, **kwargs):
-        cmd = ConnectSshCommand()
+        cmd = self.cmd = ConnectSshCommand()
         params = mock.Mock()
         params.record_cache = {record.record_uid: {}}
         with mock.patch.object(connect.KeeperRecord, 'load', return_value=record), \
@@ -164,16 +164,26 @@ class TestSshExecuteRouting(unittest.TestCase):
         pam.assert_not_called()
         shell.assert_called_once()
 
-    def test_server_credentials_unchanged(self):
+    def _assert_generic(self, type_name, uid):
         rec = TypedRecord()
-        rec.record_uid = 'srv1'
-        rec.type_name = 'serverCredentials'
-        rec.title = 'Server'
+        rec.record_uid = uid
+        rec.type_name = type_name
+        rec.title = type_name
         rec.fields.append(TypedField.new_field('login', 'root'))
         rec.fields.append(TypedField.new_field('host', {'hostName': 'example.com', 'port': '22'}))
         pam, shell = self._execute(rec)
         pam.assert_not_called()
         shell.assert_called_once()
+        self.assertEqual(self.cmd.command, 'ssh root@example.com -p 22')
+
+    def test_server_credentials_unchanged(self):
+        self._assert_generic('serverCredentials', 'srv1')
+
+    def test_ssh_keys_unchanged(self):
+        self._assert_generic('sshKeys', 'key1')
+
+    def test_pam_user_unchanged(self):
+        self._assert_generic('pamUser', 'usr1')
 
 
 if __name__ == '__main__':
