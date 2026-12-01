@@ -3183,6 +3183,20 @@ class PAMConnectionEditCommand(Command):
             except ValueError:
                 raise CommandError('connection edit', '--connections-override-port must be an integer')
 
+        protocol_arg = kwargs.get('protocol')
+        if ((protocol_arg is not None or kwargs.get('connections_override_port') is not None)
+                and kwargs.get('connections') not in ('on', True)):
+            options = []
+            if protocol_arg is not None:
+                options.append('--protocol')
+            if kwargs.get('connections_override_port') is not None:
+                options.append('--connections-override-port')
+            raise CommandError(
+                'pam connection edit',
+                f'{bcolors.FAIL}{" and ".join(options)} must be used with --connections=on in the same command.'
+                f'{bcolors.ENDC}'
+            )
+
         record_name = kwargs.get('record')
         if not record_name:
             raise CommandError('pam connection edit', 'Record parameter is required.')
@@ -3199,18 +3213,28 @@ class PAMConnectionEditCommand(Command):
         # config parameter is optional and maybe (auto)resolved from PAM record
         config_name = kwargs.get('config', None)
         cfg_rec = RecordMixin.resolve_single_record(params, config_name)
-        if not cfg_rec and record.version == 6:
+        if (not cfg_rec and record.version == 6
+                and record.record_type in ('pamNetworkConfiguration', 'pamAwsConfiguration',
+                                           'pamAzureConfiguration')):
             cfg_rec = record  # trying to edit PAM Config itself
         config_uid = cfg_rec.record_uid if cfg_rec else None
 
         record_uid = record.record_uid
         record_type = record.record_type
         if record_type not in ("pamMachine pamDatabase pamDirectory pamNetworkConfiguration pamAwsConfiguration "
-                               "pamRemoteBrowser pamAzureConfiguration").split():
+                               "pamRemoteBrowser pamAzureConfiguration pamCloudResource").split():
             raise CommandError('', f"{bcolors.FAIL}This record's type is not supported for connections. "
                                    f"Connections are only supported on pamMachine, pamDatabase, pamDirectory, "
-                                   f"pamRemoteBrowser, pamNetworkConfiguration pamAwsConfiguration, and "
-                                   f"pamAzureConfiguration records{bcolors.ENDC}")
+                                   f"pamRemoteBrowser, pamNetworkConfiguration, pamAwsConfiguration, "
+                                   f"pamAzureConfiguration, and pamCloudResource records{bcolors.ENDC}")
+
+        if record_type == 'pamRemoteBrowser' and kwargs.get('typescriptrecording') is not None:
+            raise CommandError(
+                'pam connection edit',
+                f'{bcolors.FAIL}--typescript-recording is not supported for pamRemoteBrowser records. '
+                f'For browser session recording, use `pam rbi edit --record {record_uid} '
+                f'--connections-recording on` instead.{bcolors.ENDC}'
+            )
 
         # Effective protocol (existing, or the one being set by this same call via
         # --connections=on --protocol) — shared by --scrollback, --ignore-server-cert,
@@ -3325,9 +3349,6 @@ class PAMConnectionEditCommand(Command):
                         pre_settings["connection"]["port"] = connection_override_port
                     if protocol:
                         pre_settings["connection"]["protocol"] = protocol
-                elif protocol or connection_override_port:
-                    logging.warning(f'Connection override port and protocol can be set only when connections are enabled '
-                            f'with {bcolors.OKGREEN}--connections=on{bcolors.ENDC} option')
                 if pre_settings:
                     pam_settings = vault.TypedField.new_field('pamSettings', pre_settings, "")
                     record.custom.append(pam_settings)
@@ -3353,9 +3374,6 @@ class PAMConnectionEditCommand(Command):
                     elif protocol is not None:  # empty string means remove protocol
                         pam_settings.value[0]["connection"].pop("protocol", None)
                     dirty = True
-                elif protocol or connection_override_port:
-                    logging.warning(f'Connection override port and protocol can be set only when connections are enabled '
-                            f'with {bcolors.OKGREEN}--connections=on{bcolors.ENDC} option')
 
             # pam_settings.value already initialized above
             key_events = kwargs.get('key_events')  # on/off/default

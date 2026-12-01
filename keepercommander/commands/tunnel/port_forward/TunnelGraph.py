@@ -33,11 +33,23 @@ def get_vertex_content(vertex, path=META_PATH):
         edge = vertex.get_data(path=path, path_aware=True)
         if edge is None and path == META_PATH:
             edge = vertex.get_data(path=None, path_aware=True)
-        return edge.content_as_dict if edge is not None else None
+        content = edge.content_as_dict if edge is not None else None
+        if content is not None and not isinstance(content, dict):
+            logging.warning("Ignoring non-object DAG %s content (%s)", path, type(content).__name__)
+            return None
+        return content
     except Exception as e:
         import logging
         logging.debug(f"Error getting vertex content: {e}")
         return None
+
+
+def _get_allowed_settings(content, settings_name='allowedSettings'):
+    """Return an allowed-settings object, ignoring malformed non-object values."""
+    if not isinstance(content, dict):
+        return {}
+    settings = content.get(settings_name)
+    return settings if isinstance(settings, dict) else {}
 
 
 # Resource meta version (int). Vault uses version >= 1 to read launch credentials from ACL.
@@ -165,10 +177,10 @@ class TunnelDAG:
             return False
         config_vertex = self.linking_dag.get_vertex(self.record.record_uid)
         content = get_vertex_content(config_vertex)
-        if content is None or not content.get('allowedSettings'):
+        allowed_settings = _get_allowed_settings(content)
+        if not allowed_settings:
             return False
 
-        allowed_settings = content['allowedSettings']
         if enable_connections and not allowed_settings.get("connections"):
             return False
         if enable_tunneling and not allowed_settings.get("portForwards"):
@@ -216,14 +228,16 @@ class TunnelDAG:
         if config_vertex.vertex_type != RefType.PAM_NETWORK:
             config_vertex.vertex_type = RefType.PAM_NETWORK
         content = get_vertex_content(config_vertex)
-        if content and content.get('allowedSettings'):
-            allowed_settings = dict(content['allowedSettings'])
-            del content['allowedSettings']
-            content = {'allowedSettings': allowed_settings}
+        if content and _get_allowed_settings(content):
+            content = {'allowedSettings': dict(_get_allowed_settings(content))}
 
-        if content is None:
+        if not isinstance(content, dict):
             content = {'allowedSettings': {}}
         if 'allowedSettings' not in content:
+            content['allowedSettings'] = {}
+        elif not isinstance(content['allowedSettings'], dict):
+            logging.warning("Ignoring malformed allowedSettings on PAM Configuration %s",
+                            self.record.record_uid)
             content['allowedSettings'] = {}
 
         allowed_settings = content['allowedSettings']
@@ -911,7 +925,7 @@ class TunnelDAG:
     def check_if_resource_allowed(self, resource_uid, setting):
         resource_vertex = self.linking_dag.get_vertex(resource_uid)
         content = get_vertex_content(resource_vertex)
-        return content.get('allowedSettings', {}).get(setting, False) if content else False
+        return _get_allowed_settings(content).get(setting, False)
 
     def get_resource_setting(self, resource_uid: str, settings_name: str, setting: str) -> str:
         # Settings are tri-state (on|off|default) mapped to true|false|missing in JSON
@@ -965,10 +979,15 @@ class TunnelDAG:
             resource_vertex.vertex_type = RefType.PAM_NETWORK
         dirty = False
         content = get_vertex_content(resource_vertex)
-        if content is None:
+        if not isinstance(content, dict):
             content = {allowed_settings_name: {}}
             dirty = True
         if allowed_settings_name not in content:
+            content[allowed_settings_name] = {}
+            dirty = True
+        elif not isinstance(content[allowed_settings_name], dict):
+            logging.warning("Ignoring malformed %s on PAM resource %s",
+                            allowed_settings_name, resource_uid)
             content[allowed_settings_name] = {}
             dirty = True
 
@@ -1168,8 +1187,8 @@ class TunnelDAG:
         vertex = self.linking_dag.get_vertex(record_uid)
         content = get_vertex_content(vertex)
         config_id = config_uid if config_uid else pam_settings.value[0].get('configUid') if pam_settings else None
-        if content and content.get('allowedSettings'):
-            allowed_settings = content['allowedSettings']
+        allowed_settings = _get_allowed_settings(content)
+        if allowed_settings:
             print(f"{bcolors.OKGREEN}Settings configured for {record_uid}{bcolors.ENDC}")
             port_forwarding = f"{bcolors.OKBLUE}Enabled" if allowed_settings.get('portForwards') else \
                 f"{bcolors.WARNING}Disabled"
@@ -1187,8 +1206,8 @@ class TunnelDAG:
             if config_id is not None:
                 config_vertex = self.linking_dag.get_vertex(self.record.record_uid)
                 config_content = get_vertex_content(config_vertex)
-                if config_content and config_content.get('allowedSettings'):
-                    config_allowed_settings = config_content['allowedSettings']
+                config_allowed_settings = _get_allowed_settings(config_content)
+                if config_allowed_settings:
                     config_port_forwarding = f"{bcolors.OKBLUE}Enabled" if (
                         config_allowed_settings.get('portForwards')) else \
                         f"{bcolors.WARNING}Disabled"
