@@ -24,7 +24,7 @@ readonly MONITOR_INTERVAL="30"   # Config monitoring interval in seconds
 
 # Function to log messages with timestamp
 log() {
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >&2
 }
 
 # Function to run keeper service with intelligent lifecycle management.
