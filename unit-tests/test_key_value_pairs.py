@@ -78,7 +78,9 @@ class TestKeyValuePairParsers(TestCase):
         self.assertEqual(key_value_pairs.from_object([{'key': 'a', 'value': 'b', 'notes': 'n'}]),
                          [_pair('a', 'b', 'n')])
         self.assertEqual(key_value_pairs.from_object({'a': 1, 'b': True, 'c': None, 'd': {'x': 1}}),
-                         [_pair('a', '1'), _pair('b', 'true'), _pair('c', ''), _pair('d', '{"x":1}')])
+                         [_pair('a', '1'), _pair('b', 'true'), _pair('c', ''), _pair('d.x', '1')])
+        self.assertEqual(key_value_pairs.from_object({'tags': ['a', 'b'], 'empty': {}, 'none': []}),
+                         [_pair('tags[0]', 'a'), _pair('tags[1]', 'b'), _pair('empty', ''), _pair('none', '')])
         with self.assertRaises(ValueError):
             key_value_pairs.from_object([{'name': 'a'}])
         with self.assertRaises(ValueError):
@@ -141,7 +143,19 @@ class TestKeyValuePairParsers(TestCase):
                 self.skipTest('No TOML parser available')
         path = self.files.write('app.toml', 'title = "demo"\nport = 443\n[db]\nhost = "x"\n')
         self.assertEqual(key_value_pairs.parse_file(path),
-                         [_pair('title', 'demo'), _pair('port', '443'), _pair('db', '{"host":"x"}')])
+                         [_pair('title', 'demo'), _pair('port', '443'), _pair('db.host', 'x')])
+
+    def test_password_keys(self):
+        for key in ('password', 'DB_PASSWORD', 'db-pass', 'pwd', 'apiKey', 'API_KEY', 'client_secret',
+                    'secretKey', 'auth.token', 'PRIVATE_KEY', 'aws_access_key_id', 'passphrase'):
+            self.assertTrue(key_value_pairs.is_password_key(key), key)
+        for key in ('connections', 'key-events', 'connections-override-port', 'name', 'email',
+                    'isActive', 'passport', 'bypass', 'keyboard', 'address.city', 'monkey'):
+            self.assertFalse(key_value_pairs.is_password_key(key), key)
+        plain, passwords = key_value_pairs.split_password_pairs(
+            [_pair('host', 'db'), _pair('DB_PASSWORD', 's3cr3t')])
+        self.assertEqual(plain, [_pair('host', 'db')])
+        self.assertEqual(passwords, [_pair('DB_PASSWORD', 's3cr3t')])
 
     def test_parse_file_errors(self):
         with self.assertRaises(ValueError):
@@ -200,11 +214,12 @@ class TestPropertyFileRecordAdd(TestCase):
                 params, title='UK-P01', record_type='propertyFile', fields=fields, **kwargs)
         return captured.get('record')
 
-    @staticmethod
-    def _main_pairs(record):
-        return next(f for f in record.fields if f.type == 'keyValuePairs').value
+    def _ui_pairs(self, record):
+        """Pairs as the Vault UI stores them: main keyValuePairs field empty, pairs in an unlabeled custom field."""
+        self.assertEqual(next(f for f in record.fields if f.type == 'keyValuePairs').value, [])
+        return next(f for f in record.custom if f.type == 'keyValuePairs' and not f.label).value
 
-    def test_inline_pairs_go_to_main_field(self):
+    def test_inline_pairs_stored_like_vault_ui(self):
         for labels in (None, 'on', 'off'):
             kwargs = {'force': True}
             if labels:
@@ -212,29 +227,29 @@ class TestPropertyFileRecordAdd(TestCase):
             record = self._run_add(['keyValuePairs=connections=on; key-events=on'], **kwargs)
             self.assertIsNotNone(record, labels)
             self.assertEqual(record.type_name, 'propertyFile')
-            self.assertEqual(self._main_pairs(record), [_pair('connections', 'on'), _pair('key-events', 'on')])
-            self.assertEqual(record.custom, [])
+            self.assertEqual(self._ui_pairs(record), [_pair('connections', 'on'), _pair('key-events', 'on')])
+            self.assertEqual(len(record.custom), 1)
 
     def test_json_value(self):
         record = self._run_add([
             'keyValuePairs=$JSON:[{"key": "connections", "value": "on", "notes": ""},'
             ' {"key": "typescript-recording", "value": "off"}]'], force=True)
-        self.assertEqual(self._main_pairs(record),
+        self.assertEqual(self._ui_pairs(record),
                          [_pair('connections', 'on'), _pair('typescript-recording', 'off')])
 
         record = self._run_add(['keyValuePairs=$JSON:{"connections": "on"}'], force=True)
-        self.assertEqual(self._main_pairs(record), [_pair('connections', 'on')])
+        self.assertEqual(self._ui_pairs(record), [_pair('connections', 'on')])
 
     def test_load_from_file(self):
         path = self.files.write('connections.env', 'connections=on\nconnections-override-port=443\n')
         record = self._run_add([f'keyValuePairs=@{path}'], force=True)
-        self.assertEqual(self._main_pairs(record),
+        self.assertEqual(self._ui_pairs(record),
                          [_pair('connections', 'on'), _pair('connections-override-port', '443')])
 
     def test_labeled_custom_pairs_and_totp(self):
         record = self._run_add(['keyValuePairs=a=1', 'keyValuePairs.Extra=b=2', 'oneTimeCode=$GEN',
                                 'text.Owner=ops'], force=True)
-        self.assertEqual(self._main_pairs(record), [_pair('a', '1')])
+        self.assertEqual(self._ui_pairs(record), [_pair('a', '1')])
         extra = record.get_typed_field('keyValuePairs', 'Extra')
         self.assertIn(extra, record.custom)
         self.assertEqual(extra.value, [_pair('b', '2')])
@@ -242,8 +257,57 @@ class TestPropertyFileRecordAdd(TestCase):
         self.assertEqual(record.get_typed_field('text', 'Owner').get_default_value(str), 'ops')
 
         data = vault_extensions.extract_typed_record_data(record)
-        kvp = next(x for x in data['fields'] if x['type'] == 'keyValuePairs')
+        self.assertEqual(next(x for x in data['fields'] if x['type'] == 'keyValuePairs')['value'], [])
+        kvp = next(x for x in data['custom'] if x['type'] == 'keyValuePairs' and not x.get('label'))
         self.assertEqual(kvp['value'], [_pair('a', '1')])
+
+    def test_nested_json_file_is_flattened(self):
+        path = self.files.write('example.json', json.dumps({
+            'name': 'John Doe', 'email': 'john.doe@example.com',
+            'address': {'street': '123 Maple Street', 'city': 'New York'},
+            'isActive': True}))
+        record = self._run_add([f'keyValuePairs=@{path}'], force=True)
+        self.assertEqual(self._ui_pairs(record), [
+            _pair('name', 'John Doe'), _pair('email', 'john.doe@example.com'),
+            _pair('address.street', '123 Maple Street'), _pair('address.city', 'New York'),
+            _pair('isActive', 'true')])
+
+    def test_json_map_value(self):
+        record = self._run_add(['keyValuePairs=$JSON:{"name": "John Doe", "phone": "+1-202-555-0147", '
+                                '"isActive": true}'], force=True)
+        self.assertEqual(self._ui_pairs(record), [
+            _pair('name', 'John Doe'), _pair('phone', '+1-202-555-0147'), _pair('isActive', 'true')])
+
+    def test_password_pairs_become_password_fields(self):
+        path = self.files.write('db.env', 'DB_HOST=localhost\nDB_PASSWORD=s3cr3t\nAPI_KEY=abc123\n')
+        record = self._run_add([f'keyValuePairs=@{path}', 'keyValuePairs.Extra=token=t0k; mode=on'],
+                               force=True)
+        self.assertEqual(self._ui_pairs(record), [_pair('DB_HOST', 'localhost')])
+        self.assertEqual(record.get_typed_field('keyValuePairs', 'Extra').value, [_pair('mode', 'on')])
+        for label, secret in (('DB_PASSWORD', 's3cr3t'), ('API_KEY', 'abc123'), ('token', 't0k')):
+            field = record.get_typed_field('password', label)
+            self.assertIsNotNone(field, label)
+            self.assertIn(field, record.custom)
+            self.assertEqual(field.value, [secret])
+
+        data = vault_extensions.extract_typed_record_data(record)
+        custom = [(x['type'], x.get('label'), x['value']) for x in data['custom']]
+        self.assertIn(('password', 'DB_PASSWORD', ['s3cr3t']), custom)
+
+    def test_password_fields_are_masked_in_get(self):
+        rec = Record()
+        rec.load({'type': 'propertyFile', 'title': 'P', 'fields': [], 'custom': [
+            {'type': 'password', 'label': 'DB_PASSWORD', 'value': ['s3cr3t']},
+            {'type': 'password', 'label': 'API_KEY', 'value': ['abc123']}]}, version=3)
+        for unmask, visible in ((False, False), (True, True)):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rec.display(unmask=unmask)
+            text = out.getvalue()
+            self.assertIn('DB_PASSWORD', text)
+            self.assertIn('API_KEY', text)
+            self.assertEqual('s3cr3t' in text, visible)
+            self.assertEqual('abc123' in text, visible)
 
     def test_missing_file_aborts(self):
         with self.assertLogs(level='WARNING'):
@@ -276,12 +340,16 @@ class TestPropertyFileNsfRecordAdd(TestCase):
                                         'message': '', 'success': True, 'revision': 1}
             NestedShareRecordAddCommand().execute(
                 _make_params(record_type_cache={}), title='UK-P01', record_type='propertyFile', force=True,
-                fields=['keyValuePairs=connections=on; connections-recording=on', 'keyValuePairs.Extra=x=y'])
+                fields=['keyValuePairs=connections=on; connections-recording=on; admin_password=pw1',
+                        'keyValuePairs.Extra=x=y'])
 
         mock_create.assert_called_once()
         data = mock_create.call_args.kwargs['record_data']
         self.assertEqual(data['type'], 'propertyFile')
         self.assertEqual([f['type'] for f in data['fields']], ['keyValuePairs', 'oneTimeCode', 'fileRef'])
-        self.assertEqual(data['fields'][0]['value'],
-                         [_pair('connections', 'on'), _pair('connections-recording', 'on')])
-        self.assertEqual(data['custom'], [{'type': 'keyValuePairs', 'label': 'Extra', 'value': [_pair('x', 'y')]}])
+        self.assertEqual(data['fields'][0]['value'], [])
+        self.assertEqual(data['custom'], [
+            {'type': 'keyValuePairs', 'label': '',
+             'value': [_pair('connections', 'on'), _pair('connections-recording', 'on')]},
+            {'type': 'password', 'label': 'admin_password', 'value': ['pw1']},
+            {'type': 'keyValuePairs', 'label': 'Extra', 'value': [_pair('x', 'y')]}])
