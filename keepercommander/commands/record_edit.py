@@ -26,6 +26,7 @@ from urllib.parse import urlunparse
 from .base import Command, RecordMixin, FolderMixin
 from .helpers.timeout import parse_timeout
 from .. import api, utils, vault, record_types, generator, crypto, attachment, record_facades, record_management
+from .. import key_value_pairs
 from ..breachwatch import BreachWatch
 from ..commands import recordv3
 from ..enforcement import PasswordComplexityEnforcer, RecordTypeEnforcer
@@ -183,6 +184,10 @@ paymentCard       Payment Card           object         {"cardNumber": "", "card
 bankAccount       Bank Account           object         {"accountType": "", "routingNumber": "", "accountNumber": ""}
                                                         Checking: 123456789 987654321
 keyPair           Key Pair               object         {"publicKey": "", "privateKey": ""}
+keyValuePairs     Key/Value pairs        array of       [{"key": "", "value": "", "notes": ""}]
+                  (propertyFile)         objects        connections=on; connections-override-port=443
+                                                        @config.env (load from .env | .properties | .json |
+                                                                     .yaml | .yml | .toml file)
 
 oneTimeCode       TOTP URL               string         otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP&issuer=Keeper
 note              Masked multiline text  string
@@ -795,7 +800,14 @@ class RecordEditMixin:
                         value = action_params[0]
                 elif self.is_json_value(parsed_field.value, action_params):
                     if len(action_params) > 0:
-                        value = self.validate_json_value(record_field.type, action_params[0])
+                        if record_field.type == 'keyValuePairs':
+                            try:
+                                value = key_value_pairs.from_object(action_params[0])
+                            except ValueError as e:
+                                self.on_error(f'Field "{record_field.type}": {e}')
+                                continue
+                        else:
+                            value = self.validate_json_value(record_field.type, action_params[0])
                 else:
                     rf = record_types.RecordFields[record_field.type]
                     ft = record_types.FieldTypes.get(rf.type)
@@ -847,6 +859,15 @@ class RecordEditMixin:
                             value = vault.TypedField.import_ssh_key_field(parsed_field.value)
                         elif ft.name == 'schedule':
                             value = vault.TypedField.import_schedule_field(parsed_field.value)
+                        elif ft.name == 'keyValuePairs':
+                            try:
+                                value = vault.TypedField.import_key_value_pairs_field(parsed_field.value)
+                            except ValueError as e:
+                                self.on_error(f'Field "{record_field.type}": {e}')
+                                continue
+                            if not value:
+                                self.on_warning(f'Field "{record_field.type}": no key/value pairs found '
+                                                f'in "{parsed_field.value}"')
                         else:
                             self.on_warning(f'Unsupported field type: {record_field.type}')
                 if value is not None:

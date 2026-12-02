@@ -272,6 +272,20 @@ class Record:
                         if relying_party:
                             print('{0:>28s}: {1}'.format('Relying Party', relying_party))
                         continue
+                # keyValuePairs (propertyFile records): one "key: value" line per pair
+                kvp_type, _, kvp_label = field_name.partition(':')
+                if kvp_type == 'keyValuePairs':
+                    kvp_value = c['value']
+                    pairs = kvp_value if isinstance(kvp_value, list) else [kvp_value]
+                    pairs = [x for x in pairs if isinstance(x, dict) and (x.get('key') or x.get('value'))]
+                    if pairs:
+                        print('{0:>20s}:'.format(kvp_label or 'Key Value Pairs'))
+                        for pair in pairs:
+                            line = str(pair.get('value') or '')
+                            if pair.get('notes'):
+                                line += f'  ({pair.get("notes")})'
+                            print('{0:>28s}: {1}'.format(str(pair.get('key') or ''), line))
+                    continue
                 # Strip type prefixes from field names (e.g., "text:Sign-In Address" -> "Sign-In Address")
                 field_type_prefixes = ('text:', 'multiline:', 'url:', 'phone:', 'email:', 'secret:', 'date:', 'name:', 'host:', 'address:')
                 display_name = field_name

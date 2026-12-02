@@ -494,6 +494,11 @@ class RecordV3:
             '$id': 'passkey',
             'type': 'passkey'
         },
+        'keyValuePairs': {
+            '$id': 'keyValuePairs',
+            'type': 'keyValuePairs',
+            'multiple': 'optional'
+        },
         # 'custom: {
         #   '$id': 'custom',
         #   'type': 'custom'
@@ -670,6 +675,15 @@ class RecordV3:
                 'relyingParty': '',   # utf8; i.e. "keepersecurity.com"
                 'username': '',       # user.name from webauthn create request
                 'createdDate': 0,     # unix timestamp
+            }
+        },
+        'keyValuePairs': {
+            'type': 'keyValuePairs',
+            'value_description': 'list of key/value pairs (property file)',
+            'value': {  # object; the field value is an array of these
+                'key': '',    # string
+                'value': '',  # string
+                'notes': ''   # string
             }
         }
     }
