@@ -110,6 +110,13 @@ class RestApiContext:
             }
             
             qrc_key_id = qrc_key_map.get(hostname)
+            if qrc_key_id is None:
+                from .rest_api import is_keeper_cloud_host, get_self_managed_mlkem_key
+                if not is_keeper_cloud_host(hostname):
+                    # A self-managed server publishes its ML-KEM key with its EC key.
+                    mlkem = get_self_managed_mlkem_key(self)
+                    self.__qrc_key_id = mlkem[0] if mlkem else None
+                    return
             if qrc_key_id is None and 'govcloud.keepersecurity.us' in hostname:
                 qrc_key_id = 148 if hostname.startswith('dev.') else 160
             if qrc_key_id is None and 'il5.keepersecurity.us' in hostname:
