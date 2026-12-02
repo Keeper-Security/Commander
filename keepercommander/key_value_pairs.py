@@ -21,14 +21,19 @@ Values can be supplied as inline text, as JSON, or loaded from a property file
 
 import json
 import os
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
-PAIR_PROPERTIES = ('key', 'value', 'notes')
-SUPPORTED_FILE_EXTENSIONS = ('.env', '.properties', '.json', '.yaml', '.yml', '.toml')
+Pair = Dict[str, str]
 
+_PAIR_PROPERTIES = ('key', 'value', 'notes')
 
-def new_pair(key, value='', notes=''):   # type: (Any, Any, Any) -> Dict[str, str]
-    return {'key': _to_str(key).strip(), 'value': _to_str(value), 'notes': _to_str(notes)}
+_PASSWORD_WORDS = frozenset((
+    'password', 'passwd', 'pwd', 'pass', 'passphrase', 'secret', 'token', 'apikey',
+    'credential', 'credentials', 'privatekey', 'secretkey', 'accesskey',
+))
+_PASSWORD_WORD_PAIRS = frozenset((
+    ('api', 'key'), ('private', 'key'), ('secret', 'key'), ('access', 'key'), ('client', 'secret'),
+))
 
 
 def _to_str(value):   # type: (Any) -> str
@@ -43,51 +48,61 @@ def _to_str(value):   # type: (Any) -> str
     return str(value)
 
 
+def _new_pair(key, value='', notes=''):   # type: (Any, Any, Any) -> Pair
+    return {'key': _to_str(key).strip(), 'value': _to_str(value), 'notes': _to_str(notes)}
+
+
 def _is_pair_object(obj):   # type: (Any) -> bool
-    return isinstance(obj, dict) and 'key' in obj and set(obj.keys()).issubset(PAIR_PROPERTIES)
+    return isinstance(obj, dict) and 'key' in obj and set(obj.keys()).issubset(_PAIR_PROPERTIES)
 
 
-def from_object(obj):   # type: (Any) -> List[Dict[str, str]]
+def _flatten(prefix, value, pairs):   # type: (str, Any, List[Pair]) -> None
+    """{"address": {"city": "NY"}, "tags": ["a"]} -> address.city=NY, tags[0]=a"""
+    if isinstance(value, dict) and value:
+        for k, v in value.items():
+            _flatten(f'{prefix}.{k}' if prefix else str(k), v, pairs)
+    elif isinstance(value, (list, tuple)) and value:
+        for i, v in enumerate(value):
+            _flatten(f'{prefix}[{i}]', v, pairs)
+    elif prefix:
+        pairs.append(_new_pair(prefix, '' if isinstance(value, (dict, list, tuple)) else value))
+
+
+def from_object(obj):   # type: (Any) -> List[Pair]
     """Convert parsed JSON/YAML/TOML content into a list of pairs.
 
     Accepted shapes:
-      * a pair object:            {"key": "k", "value": "v", "notes": ""}
-      * a list of pair objects:   [{"key": "k", "value": "v"}, ...]
-      * a mapping of key -> value: {"k1": "v1", "k2": "v2"}
-    Nested values (objects/arrays) are stored as compact JSON text.
+      * a pair object:             {"key": "k", "value": "v", "notes": ""}
+      * a list of pair objects:    [{"key": "k", "value": "v"}, ...]
+      * a mapping of key -> value: {"k1": "v1", "k2": {"nested": "v"}}  (nested keys are flattened)
     """
     if _is_pair_object(obj):
-        return [new_pair(obj.get('key'), obj.get('value'), obj.get('notes'))]
-    if isinstance(obj, dict):
-        return [new_pair(k, v) for k, v in obj.items()]
+        obj = [obj]
     if isinstance(obj, list):
+        invalid = next((x for x in obj if not _is_pair_object(x)), None)
+        if invalid is not None:
+            raise ValueError(f'Invalid key/value pair: {json.dumps(invalid, default=str)}. '
+                             'Expected an object like {"key": "...", "value": "..."}')
+        return [_new_pair(x.get('key'), x.get('value'), x.get('notes')) for x in obj]
+    if isinstance(obj, dict):
         pairs = []
-        for item in obj:
-            if _is_pair_object(item):
-                pairs.append(new_pair(item.get('key'), item.get('value'), item.get('notes')))
-            else:
-                raise ValueError(
-                    f'Invalid key/value pair: {json.dumps(item, default=str)}. '
-                    'Expected an object like {"key": "...", "value": "..."}')
+        _flatten('', obj, pairs)
         return pairs
     raise ValueError('Expected an object or an array of {"key": "...", "value": "..."} objects')
 
 
-def parse_text(text):   # type: (str) -> List[Dict[str, str]]
+def parse_text(text):   # type: (str) -> List[Pair]
     """Parse inline ``KEY=VALUE`` entries separated by ``;`` or new lines."""
     pairs = []
-    if not isinstance(text, str):
-        return pairs
     for line in text.splitlines():
         for entry in line.split(';'):
             entry = entry.strip()
             if not entry:
                 continue
             key, sep, value = entry.partition('=')
-            key = key.strip()
-            if not key:
+            if not key.strip():
                 raise ValueError(f'Invalid key/value pair "{entry}": key cannot be empty')
-            pairs.append(new_pair(key, value.strip() if sep else ''))
+            pairs.append(_new_pair(key, value.strip() if sep else ''))
     return pairs
 
 
@@ -100,8 +115,8 @@ def _unquote(value):   # type: (str) -> str
     return value
 
 
-def parse_env(text):   # type: (str) -> List[Dict[str, str]]
-    """Parse dotenv content: ``KEY=VALUE`` lines, ``#`` comments, optional ``export`` prefix."""
+def _parse_env(text):   # type: (str) -> List[Pair]
+    """dotenv: ``KEY=VALUE`` lines, ``#`` comments, optional ``export`` prefix."""
     pairs = []
     for line in text.splitlines():
         line = line.strip()
@@ -110,8 +125,7 @@ def parse_env(text):   # type: (str) -> List[Dict[str, str]]
         if line.startswith('export '):
             line = line[len('export '):].lstrip()
         key, sep, value = line.partition('=')
-        key = key.strip()
-        if not sep or not key:
+        if not sep or not key.strip():
             continue
         value = value.strip()
         if value[:1] in ('"', "'"):
@@ -119,35 +133,39 @@ def parse_env(text):   # type: (str) -> List[Dict[str, str]]
             end = value.find(quote, 1)
             while end > 0 and quote == '"' and value[end - 1] == '\\':
                 end = value.find(quote, end + 1)
-            value = _unquote(value[:end + 1]) if end > 0 else value
+            if end > 0:
+                value = _unquote(value[:end + 1])
         else:
             comment = value.find(' #')
             if comment >= 0:
                 value = value[:comment].rstrip()
-        pairs.append(new_pair(key, value))
+        pairs.append(_new_pair(key, value))
     return pairs
 
 
-def parse_properties(text):   # type: (str) -> List[Dict[str, str]]
-    """Parse Java-style .properties content (``=`` or ``:`` separators, ``#``/``!`` comments,
-    trailing-backslash line continuation)."""
-    logical_lines = []
+def _join_continued_lines(text):   # type: (str) -> List[str]
+    """Skip comments and join lines ending with an odd number of backslashes."""
+    lines = []
     buffer = ''
     for raw in text.splitlines():
-        line = raw.lstrip() if not buffer else raw.strip()
+        line = raw.strip() if buffer else raw.lstrip()
         if not buffer and (not line or line[0] in ('#', '!')):
             continue
         trailing = len(line) - len(line.rstrip('\\'))
         if trailing % 2 == 1:
             buffer += line[:-1]
             continue
-        logical_lines.append(buffer + line)
+        lines.append(buffer + line)
         buffer = ''
     if buffer:
-        logical_lines.append(buffer)
+        lines.append(buffer)
+    return lines
 
+
+def _parse_properties(text):   # type: (str) -> List[Pair]
+    """Java .properties: ``=``, ``:`` or whitespace separators, ``#``/``!`` comments, line continuation."""
     pairs = []
-    for line in logical_lines:
+    for line in _join_continued_lines(text):
         key_end = len(line)
         i = 0
         while i < len(line):
@@ -159,57 +177,59 @@ def parse_properties(text):   # type: (str) -> List[Dict[str, str]]
                 key_end = i
                 break
             i += 1
-        key = line[:key_end]
         rest = line[key_end:].lstrip()
         if rest[:1] in ('=', ':'):
             rest = rest[1:].lstrip()
-        key = key.replace('\\=', '=').replace('\\:', ':').replace('\\ ', ' ')
-        value = rest.replace('\\n', '\n').replace('\\t', '\t')
+        key = line[:key_end].replace('\\=', '=').replace('\\:', ':').replace('\\ ', ' ')
         if key:
-            pairs.append(new_pair(key, value))
+            pairs.append(_new_pair(key, rest.replace('\\n', '\n').replace('\\t', '\t')))
     return pairs
 
 
-def parse_content(content, extension):   # type: (str, str) -> List[Dict[str, str]]
-    extension = (extension or '').lower()
-    if extension == '.env':
-        return parse_env(content)
-    if extension == '.properties':
-        return parse_properties(content)
-    if extension == '.json':
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError as e:
-            raise ValueError(f'Invalid JSON: {e}')
-        return from_object(data)
-    if extension in ('.yaml', '.yml'):
-        try:
-            import yaml
-        except ImportError:
-            raise ValueError('YAML files require the PyYAML package: pip install pyyaml')
-        try:
-            data = yaml.safe_load(content)
-        except yaml.YAMLError as e:
-            raise ValueError(f'Invalid YAML: {e}')
-        return from_object(data) if data is not None else []
-    if extension == '.toml':
-        try:
-            import tomllib as toml_parser
-        except ImportError:
-            try:
-                import tomli as toml_parser
-            except ImportError:
-                raise ValueError('TOML files require Python 3.11+ or the tomli package: pip install tomli')
-        try:
-            data = toml_parser.loads(content)
-        except Exception as e:
-            raise ValueError(f'Invalid TOML: {e}')
-        return from_object(data)
-    raise ValueError(f'Unsupported property file type "{extension or "(none)"}". '
-                     f'Supported: {", ".join(SUPPORTED_FILE_EXTENSIONS)}')
+def _parse_json(text):   # type: (str) -> List[Pair]
+    try:
+        return from_object(json.loads(text))
+    except json.JSONDecodeError as e:
+        raise ValueError(f'Invalid JSON: {e}')
 
 
-def parse_file(file_name):   # type: (str) -> List[Dict[str, str]]
+def _parse_yaml(text):   # type: (str) -> List[Pair]
+    try:
+        import yaml
+    except ImportError:
+        raise ValueError('YAML files require the PyYAML package: pip install pyyaml')
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        raise ValueError(f'Invalid YAML: {e}')
+    return from_object(data) if data is not None else []
+
+
+def _parse_toml(text):   # type: (str) -> List[Pair]
+    try:
+        import tomllib as toml_parser
+    except ImportError:
+        try:
+            import tomli as toml_parser
+        except ImportError:
+            raise ValueError('TOML files require Python 3.11+ or the tomli package: pip install tomli')
+    try:
+        return from_object(toml_parser.loads(text))
+    except toml_parser.TOMLDecodeError as e:
+        raise ValueError(f'Invalid TOML: {e}')
+
+
+_FILE_PARSERS = {
+    '.env': _parse_env,
+    '.properties': _parse_properties,
+    '.json': _parse_json,
+    '.yaml': _parse_yaml,
+    '.yml': _parse_yaml,
+    '.toml': _parse_toml,
+}
+
+
+def parse_file(file_name):   # type: (str) -> List[Pair]
     """Load key/value pairs from a property file; the format is selected by file extension."""
     path = os.path.expanduser(file_name)
     if not os.path.isfile(path):
@@ -217,12 +237,53 @@ def parse_file(file_name):   # type: (str) -> List[Dict[str, str]]
     _, extension = os.path.splitext(path)
     if not extension and os.path.basename(path).lower() == '.env':
         extension = '.env'
+    parser = _FILE_PARSERS.get(extension.lower())
+    if parser is None:
+        raise ValueError(f'Property file "{file_name}": unsupported type "{extension or "(none)"}". '
+                         f'Supported: {", ".join(_FILE_PARSERS)}')
     with open(path, 'r', encoding='utf-8-sig') as f:
         content = f.read()
     try:
-        return parse_content(content, extension)
+        return parser(content)
     except ValueError as e:
         raise ValueError(f'Property file "{file_name}": {e}')
+
+
+def _key_words(key):   # type: (str) -> List[str]
+    """Split a key on non-alphanumerics and camelCase: 'dbAdmin_PASSWORD' -> ['db', 'admin', 'password']"""
+    words = []
+    current = ''
+    prev = ''
+    for ch in key:
+        if not ch.isalnum():
+            if current:
+                words.append(current)
+            current = ''
+        elif ch.isupper() and prev.islower() and current:
+            words.append(current)
+            current = ch
+        else:
+            current += ch
+        prev = ch
+    if current:
+        words.append(current)
+    return [w.lower() for w in words]
+
+
+def is_password_key(key):   # type: (str) -> bool
+    """True when the key names a password-type value, e.g. DB_PASSWORD, apiKey, client-secret."""
+    words = _key_words(key)
+    return (any(w in _PASSWORD_WORDS for w in words) or
+            any(pair in _PASSWORD_WORD_PAIRS for pair in zip(words, words[1:])))
+
+
+def split_password_pairs(pairs):   # type: (List[Pair]) -> Tuple[List[Pair], List[Pair]]
+    """Split pairs into (plain pairs, password pairs) based on the key name."""
+    plain = []
+    passwords = []
+    for pair in pairs:
+        (passwords if is_password_key(pair['key']) else plain).append(pair)
+    return plain, passwords
 
 
 def export_pair(pair):   # type: (Any) -> str

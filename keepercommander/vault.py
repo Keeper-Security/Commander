@@ -532,9 +532,8 @@ class TypedField(object):
             return f'{minute} {hour} {day} {month} {week_day}'
 
     @staticmethod
-    def export_key_value_pair_field(value):   # type: (dict) -> Optional[str]
-        if isinstance(value, dict):
-            return key_value_pairs.export_pair(value)
+    def export_key_value_pair_field(value):   # type: (dict) -> str
+        return key_value_pairs.export_pair(value)
 
     @staticmethod
     def import_key_value_pairs_field(value):   # type: (str) -> Optional[List[dict]]
