@@ -19,7 +19,7 @@ import zipfile
 from contextlib import contextmanager
 from typing import List, Optional, Union, Dict, Iterable, Type, Any
 
-from .. import vault, record_types
+from .. import vault, record_types, key_value_pairs
 from ..error import CommandError
 from ..params import KeeperParams
 
@@ -417,6 +417,13 @@ class BaseImporter(abc.ABC):
                     v = vault.TypedField.import_account_field(str_value)
                 elif field_type == 'schedule':
                     v = vault.TypedField.import_schedule_field(str_value)
+                elif field_type == 'keyValuePairs':
+                    # inline text only: never read local files from import data
+                    try:
+                        values.extend(key_value_pairs.parse_text(str_value))
+                    except ValueError:
+                        pass
+                    continue
                 else:
                     if value_type == int:
                         try:
