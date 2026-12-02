@@ -21,6 +21,7 @@ from itertools import chain
 from pathlib import Path
 from typing import Any, Dict, Optional, List, Union
 
+from ..pam.jit_utils import parse_elevation_expiry
 from ..pam.vault_target import execute_record_add_in_folder
 from ..workflow.helpers import RecordResolver, WorkflowFormatter
 from ... import api, attachment, utils, vault, vault_extensions, \
@@ -767,6 +768,9 @@ class DagJitSettingsObject():
         self.ephemeral_account_type: Optional[str] = None  # Omit if missing
         self.pam_directory_record: Optional[str] = None  # Title of pamDirectory from pam_data.resources[], resolved to UID
         self.pam_directory_uid: Optional[str] = None  # Resolved pamDirectory record UID (set in process_data)
+        # "Expire privilege after" in ms (JSON: default_elevation_time, e.g. "1d12h30m"). Stored on the resource meta
+        # (defaultElevationTime), NOT in the encrypted jit_settings blob, so it is not part of to_dag_dict().
+        self.default_elevation_time_ms: Optional[int] = None
 
     @classmethod
     def validate_enum_value(cls, value: str, allowed_values: List[str], field_name: str) -> Optional[str]:
@@ -848,13 +852,29 @@ class DagJitSettingsObject():
             obj.pam_directory_record = str(pam_directory_record).strip()
             has_valid_fields = True
 
+        # Parse default_elevation_time ("Expire privilege after": "30m", "2h", "1d12h30m" or a whole number of minutes).
+        # An invalid or out-of-range value is skipped with a warning so the import itself still succeeds. A valid value
+        # is kept even without elevate=true (with a warning): the Web Vault does not show the setting then.
+        default_elevation_time = data.get("default_elevation_time", None)
+        if default_elevation_time is not None and str(default_elevation_time).strip() != "":
+            try:
+                elevation_ms = parse_elevation_expiry(default_elevation_time)
+            except ValueError as e:
+                logging.warning(f"jit_settings.default_elevation_time skipped: {e}")
+            else:
+                obj.default_elevation_time_ms = elevation_ms
+                has_valid_fields = True
+                if not obj.elevate:
+                    logging.warning('jit_settings.default_elevation_time is set but "elevate" is not true: '
+                                    'the Web Vault does not show this setting.')
+
         # Silently ignore any other unknown fields (permissive parsing)
 
         # Return None if no valid fields were found (empty object)
         return obj if has_valid_fields else None
 
     def to_dag_dict(self) -> Dict[str, Any]:
-        """Convert to DAG JSON format (camelCase)."""
+        """Convert to DAG JSON format (camelCase). The elevation expiry is NOT included: it lives on the meta edge."""
         result = {
             "createEphemeral": self.create_ephemeral,
             "elevate": self.elevate,

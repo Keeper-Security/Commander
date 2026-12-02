@@ -352,6 +352,8 @@ JIT and KeeperAI settings below are shared across all resource types (pamMachine
         "_comment_method": "elevation methods: <group|role>",
         "elevation_method": "group",
         "elevation_string": "arn:aws:iam::12345:role/Admin",
+        "_comment_default_elevation_time": "Expire privilege after: <n>d<n>h<n>m or a whole number of minutes, 5m..365d; omit to leave unset",
+        "default_elevation_time": "1d",
         "base_distinguished_name": "OU=Users,DC=example,DC=net",
         "_comment_ephemeral_account_types": "<linux|mac|windows|domain>",
         "ephemeral_account_type": "linux",
@@ -360,6 +362,8 @@ JIT and KeeperAI settings below are shared across all resource types (pamMachine
     }
 }
 ```
+
+`default_elevation_time` is the Web Vault's "Expire privilege after" (same setting as `pam connection jit --elevation-expiry`): a duration written as `<n>d<n>h<n>m` (units in that order, no spaces, no seconds) or as a whole number of minutes, from `5m` to `365d`, e.g. `30`, `30m`, `2h`, `1d`, `1d12h30m`, `364d23h59m`. Only the leading unit may exceed the next unit's size: minutes must be 0-59 and hours following days 0-23 (`36h36m` is valid, `36h60m` and `1d25h` are not). An invalid or out-of-range value is skipped with a warning and the import continues. Without `"elevate": true` the value is still written, with a warning, because the Web Vault does not show the setting then. When omitted, nothing is set. It is stored in milliseconds on the resource meta (not in the encrypted JIT settings) and is read by the Gateway for elevation. When a Workflow is configured, the workflow access time takes precedence for privilege elevation.
 </details>
 <details>
 <summary>KeeperAI</summary>
