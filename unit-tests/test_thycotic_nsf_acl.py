@@ -620,6 +620,80 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         self.assertEqual(shares, {('priya@example.com', 'full-manager')})
         self.assertEqual(self.importer._nsf_revoked_access, [])
 
+    def _apply_cached(self, secret, folder_id, folders, **cache):
+        """Helper to call _apply_nsf_secret_acl with cache overrides."""
+        record = Record()
+        record.title = secret.get('name') or 'secret'
+        self.importer._apply_nsf_secret_acl(
+            record, secret, secret['id'], folder_id, folders, USERS, self.auth,
+            groups_by_id=GROUPS, **cache)
+        return record
+
+    def test_cached_lookups_are_not_reloaded_per_secret(self):
+        """Cached users/groups are used; get_*_lookup not called."""
+        secret1 = {'id': 1, 'name': 'Secret 1', 'enableInheritPermissions': False}
+        secret2 = {'id': 2, 'name': 'Secret 2', 'enableInheritPermissions': False}
+        folders = {}
+        secret_perms = {
+            1: [{'userId': 2, 'secretAccessRoleName': 'Owner'}],
+            2: [{'userId': 3, 'secretAccessRoleName': 'View'}],
+        }
+
+        with patch.object(ThycoticImporter, 'get_user_lookup') as mock_get_users, \
+                patch.object(ThycoticImporter, 'get_group_lookup') as mock_get_groups, \
+                patch.object(self.importer, '_permission_rows_for_secret') as mock_perm_rows:
+            mock_perm_rows.side_effect = lambda auth, sid: []
+
+            # Call with caches for both secrets
+            self._apply_cached(secret1, None, folders, secret_permissions=secret_perms)
+            self._apply_cached(secret2, None, folders, secret_permissions=secret_perms)
+
+        # get_user_lookup and get_group_lookup should NOT be called (caches used instead)
+        mock_get_users.assert_not_called()
+        mock_get_groups.assert_not_called()
+
+    def test_per_secret_fetch_only_when_bulk_missing(self):
+        """When secret_permissions=None, per-secret fetch used as fallback."""
+        secret = {'id': 99, 'name': 'Secret', 'enableInheritPermissions': False}
+        folders = {}
+        secret_rows = [{'userId': 2, 'secretAccessRoleName': 'Edit'}]
+
+        with patch.object(self.importer, '_permission_rows_for_secret', return_value=secret_rows) as mock_perm:
+            # Case 1: bulk map None → per-secret fetch
+            self._apply_cached(secret, None, folders, secret_permissions=None)
+            mock_perm.assert_called_once()
+
+        with patch.object(self.importer, '_permission_rows_for_secret', return_value=secret_rows) as mock_perm:
+            # Case 2: bulk map present but secret missing → per-secret fetch
+            self._apply_cached(secret, None, folders, secret_permissions={999: []})
+            mock_perm.assert_called_once()
+
+        with patch.object(self.importer, '_permission_rows_for_secret', return_value=secret_rows) as mock_perm:
+            # Case 3: bulk map has secret → no per-secret fetch
+            self._apply_cached(secret, None, folders, secret_permissions={99: secret_rows})
+            mock_perm.assert_not_called()
+
+    def test_folder_permissions_fetched_once_per_folder(self):
+        """FolderPermissionCache ensures each folder is fetched at most once."""
+        from keepercommander.importer.thycotic.thycotic import FolderPermissionCache
+
+        secret1 = {'id': 1, 'name': 'Secret 1', 'enableInheritPermissions': False}
+        secret2 = {'id': 2, 'name': 'Secret 2', 'enableInheritPermissions': False}
+        folder_perms = [{'userId': 2, 'secretAccessRoleName': 'Owner'}]
+        folders = {
+            10: {'id': 10, 'folderPath': 'Shared', 'inheritPermissions': False, 'parentFolderId': None},
+        }
+        cache = FolderPermissionCache()
+
+        with patch.object(self.importer, '_permission_rows_for_secret', return_value=[]) as mock_perm, \
+                patch.object(self.importer, '_folder_permission_rows_for_folder', return_value=folder_perms) as mock_folder:
+            # Apply ACL for two secrets in the same folder
+            self._apply_cached(secret1, 10, folders, folder_cache=cache, secret_permissions={})
+            self._apply_cached(secret2, 10, folders, folder_cache=cache, secret_permissions={})
+
+        # Folder permissions should be fetched exactly once (cached on second call)
+        mock_folder.assert_called_once_with(self.auth, 10)
+
 
 class TestPamRevokedOverride(unittest.TestCase):
     def test_record_revoked_override_finding(self):

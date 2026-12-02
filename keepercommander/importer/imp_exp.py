@@ -39,6 +39,7 @@ from .importer import (importer_for_format, exporter_for_format, path_components
                        SharedFolder as ImportSharedFolder, Permission as ImportPermission, BytesAttachment,
                        Attachment as ImportAttachment, RecordSchemaField, File as ImportFile, Team as ImportTeam,
                        RecordReferences, FIELD_TYPE_ONE_TIME_CODE, TWO_FACTOR_CODE)
+from .nsf_import import apply_nsf_folder_permissions, apply_nsf_record_permissions
 from .. import api, sync_down, utils, crypto, vault, vault_extensions, record_types, generator, attachment, record_management
 from ..commands import base
 from ..display import bcolors
@@ -1616,11 +1617,12 @@ def _import(params, file_format, filename, **kwargs):
         if len(v3_atts) > 0:
             upload_v3_attachments(params, v3_atts)
 
-    if use_nsf and declared_nsf_folders and not dry_run:
-        from .nsf_import import apply_nsf_folder_permissions, apply_nsf_record_permissions
-        apply_nsf_folder_permissions(
-            params, declared_nsf_folders, manage_users, manage_records, can_edit, can_share)
-        apply_nsf_record_permissions(params, records, dry_run=dry_run)
+    if use_nsf and not dry_run:
+        if declared_nsf_folders:
+            apply_nsf_folder_permissions(
+                params, declared_nsf_folders, manage_users, manage_records, can_edit, can_share)
+        if records:
+            apply_nsf_record_permissions(params, records, dry_run=dry_run)
 
     if hasattr(importer, 'cleanup') and callable(importer.cleanup):
         importer.cleanup()

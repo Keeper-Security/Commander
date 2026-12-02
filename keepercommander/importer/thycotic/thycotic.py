@@ -1896,15 +1896,22 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
 
         self._send_keep_alive_if_needed(params)
 
-        # NSF: yield shared folders with NSF ACL before secrets
+        # NSF: load caches once, yield shared folders with NSF ACL before secrets
+        users_by_id = {}
+        groups_by_id = {}
+        nsf_folder_cache = None
+        nsf_secret_permissions = None
         if use_nsf:
             users_by_id = ThycoticMixin.get_user_lookup(auth) or {}
             groups_by_id = ThycoticMixin.get_group_lookup(auth) or {}
+            nsf_folder_cache = FolderPermissionCache()
+            users_only = kwargs.get('users_only') or False
+            if not users_only:
+                nsf_secret_permissions = ThycoticMixin.all_secret_permission_rows(auth)
             for shared_folder in self._yield_nsf_shared_folders(auth, folders, users_by_id, groups_by_id, **kwargs):
                 yield shared_folder
 
             # If users_only mode, skip record import
-            users_only = kwargs.get('users_only') or False
             if users_only:
                 return
 
@@ -2269,7 +2276,9 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
 
             if use_nsf and secret_id:
                 self._apply_nsf_secret_acl(
-                    record, secret, secret_id, folder_id, folders, users_by_id, auth, **kwargs)
+                    record, secret, secret_id, folder_id, folders, users_by_id, auth,
+                    groups_by_id=groups_by_id, folder_cache=nsf_folder_cache,
+                    secret_permissions=nsf_secret_permissions, **kwargs)
 
             yield record
         print(' Done', flush=True)
@@ -2422,8 +2431,9 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             logging.warning('Failed to fetch folder permissions for folder %d: %s', folder_id, exc)
             return []
 
-    def _apply_nsf_secret_acl(self, record, secret, secret_id, folder_id, folders, users_by_id, auth, **kwargs):
-        # type: (Record, Dict, int, Optional[int], Dict[int, Dict], Dict[int, Dict], ThycoticAuth, ...) -> None
+    def _apply_nsf_secret_acl(self, record, secret, secret_id, folder_id, folders, users_by_id, auth,
+                              groups_by_id=None, folder_cache=None, secret_permissions=None, **kwargs):
+        # type: (Record, Dict, int, Optional[int], Dict[int, Dict], Dict[int, Dict], ThycoticAuth, Optional[Dict[int, Dict]], Optional[FolderPermissionCache], Optional[Dict[Any, list]], ...) -> None
         """Queue NSF record shares where the Delinea secret role differs from the Keeper folder role.
 
         Folder role comes from folderAccessRoleName of the effective folder ACL.
@@ -2434,8 +2444,8 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         old_domain = kwargs.get('old_domain')
         new_domain = kwargs.get('new_domain')
         params = kwargs.get('params')
-        users_lookup = ThycoticImporter.get_user_lookup(auth) or users_by_id or {}
-        groups_lookup = ThycoticImporter.get_group_lookup(auth) or {}
+        users_lookup = users_by_id if users_by_id else (ThycoticImporter.get_user_lookup(auth) or {})
+        groups_lookup = groups_by_id if groups_by_id is not None else (ThycoticImporter.get_group_lookup(auth) or {})
 
         title = record.title or ''
         inherit_raw = (
@@ -2445,7 +2455,10 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         )
         secret_inherits = parse_secret_inherit_permissions(secret)
 
-        secret_rows = self._permission_rows_for_secret(auth, secret_id)
+        if secret_permissions is not None and secret_id in secret_permissions:
+            secret_rows = secret_permissions[secret_id]
+        else:
+            secret_rows = self._permission_rows_for_secret(auth, secret_id)
         nsf_acl_log(
             'secret id=%s title=%r enableInheritPermissions/raw=%r parsed_inherit=%s secret_rows=%d',
             secret_id, title, inherit_raw, secret_inherits, len(secret_rows))
@@ -2454,7 +2467,15 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         baseline_rows = self._effective_folder_rows(folders, folder_id) if in_folder else []
         folder_rows = baseline_rows
         if in_folder and not folder_rows:
-            folder_rows = self._folder_permission_rows_for_folder(auth, folder_id)
+            if folder_cache is not None:
+                cached = folder_cache.get(folder_id)
+                if cached is None:
+                    cached = self._folder_permission_rows_for_folder(auth, folder_id)
+                    if isinstance(cached, list) and cached:
+                        cached = folder_cache.put(folder_id, cached)
+                folder_rows = cached
+            else:
+                folder_rows = self._folder_permission_rows_for_folder(auth, folder_id)
 
         if secret_inherits and secret_rows and folder_rows \
                 and secret_acl_differs_from_folder_rows(secret_rows, folder_rows):

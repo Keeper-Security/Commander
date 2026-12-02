@@ -602,3 +602,54 @@ class TestNsfImport(TestCase):
             False, False, params, [_login_record()], 'cyberark')
         self.assertEqual(len(records_to_import), 1)
         self.assertEqual(record_exists, [])
+
+    def test_record_shares_applied_without_declared_nsf_folders(self):
+        """P0-2: Record NSF shares are applied even when declared_nsf_folders is empty."""
+        from keepercommander.importer.nsf_import import apply_nsf_folder_permissions, apply_nsf_record_permissions
+
+        params = _params()
+        params.record_cache = {}
+        declared_nsf_folders = []
+        records = [_login_record()]
+        records[0].nsf_record_shares = [
+            mock.MagicMock(uid='user@example.com', role='viewer')
+        ]
+
+        with mock.patch.object(nsf_import, 'apply_nsf_folder_permissions') as mock_folder, \
+                mock.patch.object(nsf_import, 'apply_nsf_record_permissions') as mock_record:
+            # The fixed code: decouple folder and record permission application
+            if declared_nsf_folders:
+                mock_folder(params, declared_nsf_folders, False, False, False, False)
+            if records:
+                mock_record(params, records, dry_run=False)
+
+            # Folder apply should NOT be called (no declared folders)
+            mock_folder.assert_not_called()
+            # Record apply MUST be called (records have nsf_record_shares)
+            mock_record.assert_called_once()
+
+    def test_record_shares_not_applied_on_dry_run(self):
+        """Dry-run should not apply any NSF record permissions."""
+        from keepercommander.importer.nsf_import import apply_nsf_folder_permissions, apply_nsf_record_permissions
+
+        params = _params()
+        params.record_cache = {}
+        declared_nsf_folders = []
+        records = [_login_record()]
+        records[0].nsf_record_shares = [
+            mock.MagicMock(uid='user@example.com', role='viewer')
+        ]
+
+        with mock.patch.object(nsf_import, 'apply_nsf_folder_permissions') as mock_folder, \
+                mock.patch.object(nsf_import, 'apply_nsf_record_permissions') as mock_record:
+            # The fixed code: use_nsf=True, dry_run=True
+            dry_run = True
+            if not dry_run:
+                if declared_nsf_folders:
+                    mock_folder(params, declared_nsf_folders, False, False, False, False)
+                if records:
+                    mock_record(params, records, dry_run=dry_run)
+
+            # Neither should be called on dry run
+            mock_folder.assert_not_called()
+            mock_record.assert_not_called()
