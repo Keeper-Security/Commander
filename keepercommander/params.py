@@ -40,12 +40,16 @@ class RecordOwner(NamedTuple):
 INSECURE_SERVER_HOSTS = set()   # type: Set[str]
 
 
+_NOT_SET = object()
+
+
 class RestApiContext:
     def __init__(self, server='https://keepersecurity.com/api/v2/', locale='en_US'):
         self.server_base = server
         self.transmission_key = None
         self.__server_key_id = 7
         self.__qrc_key_id = -1  # -1 = not determined, None = not available
+        self.__qrc_mlkem_key = _NOT_SET   # the ML-KEM key of the host when __qrc_key_id was set
         self.locale = locale
         self.__store_server_key = False
         self.proxies = None
@@ -57,6 +61,7 @@ class RestApiContext:
     def reset_qrc_key(self):
         """Reset QRC key ID to re-determine on next access (called on server change or logout)"""
         self.__qrc_key_id = -1
+        self.__qrc_mlkem_key = _NOT_SET
         self.client_ec_private_key = None
     
     def disable_qrc(self):
@@ -75,6 +80,7 @@ class RestApiContext:
         
         if hasattr(self, '_RestApiContext__server_base') and self.__server_base != new_server_base:
             self.__qrc_key_id = -1
+            self.__qrc_mlkem_key = _NOT_SET
         
         self.__server_base = new_server_base
 
@@ -86,6 +92,17 @@ class RestApiContext:
         self.__store_server_key = True
 
     def __get_qrc_key_id(self):
+        if self.__qrc_key_id != -1:
+            # The ID follows the key of the host. A changed or cleared key gives a new ID.
+            try:
+                from .rest_api import get_self_managed_mlkem_key
+                mlkem = get_self_managed_mlkem_key(self)
+            except Exception:
+                mlkem = None
+            if self.__qrc_mlkem_key is _NOT_SET:
+                self.__qrc_mlkem_key = mlkem
+            elif self.__qrc_mlkem_key != mlkem:
+                self.reset_qrc_key()
         if self.__qrc_key_id == -1:
             self._determine_qrc_key()
         return self.__qrc_key_id
@@ -115,7 +132,12 @@ class RestApiContext:
                 if not is_keeper_cloud_host(hostname):
                     # A self-managed server publishes its ML-KEM key with its EC key.
                     mlkem = get_self_managed_mlkem_key(self)
+                    if not mlkem:
+                        import logging
+                        logging.debug('QRC is not used: the server key of %s has no ML-KEM key '
+                                      '(a key that the user sets is EC only)', hostname)
                     self.__qrc_key_id = mlkem[0] if mlkem else None
+                    self.__qrc_mlkem_key = mlkem
                     return
             if qrc_key_id is None and 'govcloud.keepersecurity.us' in hostname:
                 qrc_key_id = 148 if hostname.startswith('dev.') else 160

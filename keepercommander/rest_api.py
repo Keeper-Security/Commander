@@ -333,16 +333,19 @@ def get_discovered_router_url(server):   # type: (str) -> Optional[str]
 
 def _with_mlkem_key(key, server_key):   # type: (SelfManagedServerKey, dict) -> SelfManagedServerKey
     """Add the ML-KEM key of a server reply. A missing or invalid ML-KEM key leaves the EC key alone."""
+    from .qrc.qrc_crypto import MLKEM_1024_KEY_SIZE, MLKEM_768_KEY_SIZE
     key_id = server_key.get('mlKemPublicKeyId')
     public_key = server_key.get('mlKemPublicKey')
     if key_id is None and public_key is None:
         return key
     try:
+        if key_id is None or public_key is None:
+            raise ValueError('the reply has only one of mlKemPublicKeyId and mlKemPublicKey')
         if isinstance(key_id, bool) or not isinstance(key_id, int) or key_id < 100:
             raise ValueError('the key ID is not an integer of 100 or more')
         mlkem_key = utils.base64_url_decode(public_key)
-        if len(mlkem_key) not in (1568, 1184):
-            raise ValueError(f'the key has {len(mlkem_key)} bytes, not 1568 or 1184')
+        if len(mlkem_key) not in (MLKEM_1024_KEY_SIZE, MLKEM_768_KEY_SIZE):
+            raise ValueError(f'the key has {len(mlkem_key)} bytes, not {MLKEM_1024_KEY_SIZE} or {MLKEM_768_KEY_SIZE}')
     except Exception as e:
         logging.warning('The ML-KEM key of the server is ignored: %s', e)
         return key
@@ -521,10 +524,12 @@ def execute_rest(context, endpoint, payload, timeout=None):
         
         # Try QRC encryption if qrc_key_id is available
         if context.qrc_key_id and context.qrc_key_id >= 100:
-            qrc_mlkem_key = SERVER_PUBLIC_KEYS.get(context.qrc_key_id)
-            self_managed_mlkem = get_self_managed_mlkem_key(context)
-            if self_managed_mlkem and self_managed_mlkem[0] == context.qrc_key_id:
-                qrc_mlkem_key = self_managed_mlkem[1]
+            if is_keeper_cloud_host(context.server_base):
+                qrc_mlkem_key = SERVER_PUBLIC_KEYS.get(context.qrc_key_id)
+            else:
+                # A self-managed host never uses a built-in key: only the key that it published.
+                self_managed_mlkem = get_self_managed_mlkem_key(context)
+                qrc_mlkem_key = self_managed_mlkem[1] if self_managed_mlkem and self_managed_mlkem[0] == context.qrc_key_id else None
             if qrc_mlkem_key and isinstance(qrc_mlkem_key, bytes):
                 try:
                     logging.debug(f"Using QRC hybrid encryption (ML-KEM key ID: {context.qrc_key_id}, EC key ID: {context.server_key_id})")
@@ -604,7 +609,14 @@ def execute_rest(context, endpoint, payload, timeout=None):
                 if rs.status_code == 401:
                     if failure.get('error') == 'key':
                         if qrc_success and not is_keeper_cloud_host(context.server_base):
-                            # The server may not accept QRC. Send the request again with EC only.
+                            # The server key may have changed. Look for it once, and send QRC again with it.
+                            # Without a new key, the server may not accept QRC. Send EC only.
+                            if not server_key_refetched:
+                                server_key_refetched = True
+                                if refetch_server_key(context) is not None:
+                                    context.reset_qrc_key()
+                                    run_request = True
+                                    continue
                             context.disable_qrc()
                             run_request = True
                             continue

@@ -509,20 +509,124 @@ class TestQrcDiscovery(SelfManagedKeyTestCase):
         ctx = self.new_context()
         request = self.send(mock_post, ctx)
         self.assertEqual(mock_post.call_count, 2)
+        self.assertEqual(mock_get.call_count, 2)   # the first fetch and one refetch
         self.assertFalse(ctx.qrc_key_id)
         self.assertEqual(request.publicKeyId, 7)
         self.assertFalse(request.HasField('qrcMessageKey'))
 
+    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.get')
+    def test_rejected_qrc_request_retries_qrc_with_a_rotated_key(self, mock_get, mock_post):
+        _new_private_key, new_public_key = make_key_pair()
+        rotated = make_qrc_server_key_response(new_public_key, make_mlkem_key(), 102)
+        rotated.json.return_value['serverPublicKeyId'] = 8
+        mock_get.side_effect = [make_qrc_server_key_response(self.public_key, make_mlkem_key(), 101), rotated]
+        mock_post.side_effect = [make_key_error_response(), make_success_response()]
+        ctx = self.new_context()
+        request = self.send(mock_post, ctx)
+        self.assertEqual(mock_post.call_count, 2)
+        self.assertEqual(ctx.qrc_key_id, 102)
+        self.assertEqual(request.publicKeyId, 102)
+        self.assertTrue(request.HasField('qrcMessageKey'))
+        self.assertEqual(request.qrcMessageKey.ecKeyId, 8)
+
+    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.get')
+    def test_self_managed_host_never_uses_a_cloud_ml_kem_key(self, mock_get, mock_post):
+        from unittest.mock import PropertyMock
+        mock_get.return_value = make_server_key_response(self.public_key)
+        mock_post.return_value = make_success_response()
+        with patch.object(RestApiContext, 'qrc_key_id', new_callable=PropertyMock, return_value=136):
+            request = self.send(mock_post, self.new_context())
+        self.assertEqual(request.publicKeyId, 7)
+        self.assertFalse(request.HasField('qrcMessageKey'))
+
+    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.get')
+    def test_cloud_hosts_use_the_cloud_1024_key(self, mock_get, mock_post):
+        mock_post.return_value = make_success_response()
+        for host, key_id in (('qa.keepersecurity.com', 107), ('staging.keepersecurity.com', 124),
+                             ('keepersecurity.com', 136)):
+            ctx = RestApiContext(server=host, locale='en_US')
+            request = self.send(mock_post, ctx)
+            self.assertEqual(request.publicKeyId, key_id, host)
+            self.assertEqual(len(request.qrcMessageKey.mlKemEncapsulatedKey), 1568, host)
+        mock_get.assert_not_called()
+
+    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.get')
+    def test_pinned_key_uses_ec_only_and_says_why(self, mock_get, mock_post):
+        os.environ['KEEPER_SERVER_PUBLIC_KEY'] = self.public_key
+        mock_post.return_value = make_success_response()
+        with self.assertLogs(level='DEBUG') as logs:
+            request = self.send(mock_post, self.new_context())
+        self.assertEqual(request.publicKeyId, 7)
+        self.assertFalse(request.HasField('qrcMessageKey'))
+        self.assertIn('ML-KEM', '\n'.join(logs.output))
+        mock_get.assert_not_called()
+
+    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.get')
+    def test_changed_server_key_resets_the_qrc_key(self, mock_get, mock_post):
+        from keepercommander import cli
+        mock_get.return_value = make_qrc_server_key_response(self.public_key, make_mlkem_key(), 101)
+        mock_post.return_value = make_success_response()
+        with tempfile.TemporaryDirectory() as d:
+            params = KeeperParams(config_filename=os.path.join(d, 'config.json'), config={})
+            params.server = 'keeper.example.com'
+            ctx = params.rest_context
+            self.assertTrue(self.send(mock_post, ctx).HasField('qrcMessageKey'))
+            # The same host enters again, and the new key has no ML-KEM key.
+            mock_get.return_value = make_server_key_response(self.public_key)
+            cli.server_command(params, 'keeper.example.com')
+            request = self.send(mock_post, ctx)
+            self.assertIsNone(ctx.qrc_key_id)
+            self.assertEqual(request.publicKeyId, 7)
+            self.assertFalse(request.HasField('qrcMessageKey'))
+
+    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.get')
+    def test_cleared_and_set_server_key_reset_the_qrc_key(self, mock_get, mock_post):
+        mock_get.return_value = make_qrc_server_key_response(self.public_key, make_mlkem_key(), 101)
+        mock_post.return_value = make_success_response()
+        ctx = self.new_context()
+        self.assertTrue(self.send(mock_post, ctx).HasField('qrcMessageKey'))
+        rest_api.set_server_public_key('keeper.example.com', 7, self.public_key)
+        self.assertFalse(self.send(mock_post, ctx).HasField('qrcMessageKey'))
+        self.assertIsNone(ctx.qrc_key_id)
+        mock_get.return_value = make_qrc_server_key_response(self.public_key, make_mlkem_key(), 102)
+        rest_api.clear_server_public_key('keeper.example.com')
+        request = self.send(mock_post, ctx)
+        self.assertEqual(ctx.qrc_key_id, 102)
+        self.assertEqual(request.publicKeyId, 102)
+
+    def test_with_mlkem_key_rejects_invalid_keys(self):
+        key = rest_api.SelfManagedServerKey(7, self.public_key, 'test', True)
+        good = utils.base64_url_encode(make_mlkem_key())
+        for reply in ({'mlKemPublicKeyId': 101, 'mlKemPublicKey': utils.base64_url_encode(b'\x00' * 1000)},
+                      {'mlKemPublicKeyId': 99, 'mlKemPublicKey': good},
+                      {'mlKemPublicKeyId': True, 'mlKemPublicKey': good},
+                      {'mlKemPublicKeyId': 101},
+                      {'mlKemPublicKey': good}):
+            with self.assertLogs(level='WARNING') as logs:
+                self.assertEqual(rest_api._with_mlkem_key(key, reply), key, reply)
+            self.assertIn('ML-KEM', '\n'.join(logs.output))
+        accepted = rest_api._with_mlkem_key(key, {'mlKemPublicKeyId': 101, 'mlKemPublicKey': good})
+        self.assertEqual(accepted.mlkem_key_id, 101)
+
     def test_encrypt_qrc_chooses_ml_kem_variant_by_key_length(self):
-        from keepercommander.qrc.qrc_crypto import encrypt_qrc
+        from keepercommander.qrc.qrc_crypto import encrypt_qrc, _mlkem_encapsulation
+        suites = []
         for name, size, encapsulation_size in (('MLKEM_1024_PARAMETERS', 1568, 1568),
                                               ('MLKEM_768_PARAMETERS', 1184, 1088)):
             key = make_mlkem_key(name)
             self.assertEqual(len(key), size)
+            suites.append(_mlkem_encapsulation(key)[2])
             message = encrypt_qrc(os.urandom(32), ec.generate_private_key(ec.SECP256R1()),
                                   self.private_key.public_key(), key)
             self.assertEqual(len(message['ml_kem_encapsulated_key']), encapsulation_size)
-        with self.assertRaises(Exception):
+        self.assertEqual(len(set(suites)), 2)
+        with self.assertRaisesRegex(RuntimeError, 'Invalid ML-KEM key size: 100'):
             encrypt_qrc(os.urandom(32), ec.generate_private_key(ec.SECP256R1()),
                         self.private_key.public_key(), b'\x00' * 100)
 
