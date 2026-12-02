@@ -36,6 +36,8 @@ from .tunnel.port_forward.tunnel_helpers import find_open_port, is_port_open, ge
     print_above_keeper_prompt
 from .pam.router_helper import get_dag_leafs
 from .pam.vault_target import update_pam_record, reload_pam_record_if_nsf_updated, records_in_folder
+from .pam.jit_utils import (ELEVATION_EXPIRY_NOTE, format_elevation_expiry,
+                            parse_elevation_expiry)
 from .pam_import.keeper_ai_settings import get_resource_jit_settings
 from .pam_import.nsf_helpers import sync_down_preserving_nsf_keys
 from .pam_launch.terminal_connection import _extract_user_record_credentials
@@ -3658,6 +3660,11 @@ class PAMConnectionJitCommand(Command):
                         help='Elevation method (group or role)')
     parser.add_argument('--elevation-string', dest='elevation_string', type=str, action='store', default=None,
                         help='Elevation string')
+    parser.add_argument('--elevation-expiry', dest='elevation_expiry', type=str, action='store', default=None,
+                        metavar='DURATION',
+                        help='Expire privilege after, e.g. 30, 30m, 2h, 1d, 1d12h30m (5 minutes to 365 days). '
+                             'Requires elevate to be true. Once set, it cannot be cleared from Commander. '
+                             f'{ELEVATION_EXPIRY_NOTE}')
     parser.add_argument('--base-distinguished-name', dest='base_distinguished_name', type=str, action='store',
                         default=None, help='Base distinguished name')
     parser.add_argument('--ephemeral-account-type', dest='ephemeral_account_type',
@@ -3671,6 +3678,10 @@ class PAMConnectionJitCommand(Command):
     parser.add_argument('--show', dest='show', action='store_true', default=False,
                         help='Show current JIT settings')
 
+    # Options stored in the encrypted jit_settings blob (--elevation-expiry is stored on the resource meta instead).
+    JIT_SETTING_KEYS = ('create_ephemeral', 'elevate', 'elevation_method', 'elevation_string',
+                        'base_distinguished_name', 'ephemeral_account_type', 'pam_directory_record')
+
     def get_parser(self):
         return PAMConnectionJitCommand.parser
 
@@ -3680,8 +3691,7 @@ class PAMConnectionJitCommand(Command):
         remove_flag = kwargs.get('remove', False)
         show_flag = kwargs.get('show', False)
 
-        jit_option_keys = ['create_ephemeral', 'elevate', 'elevation_method', 'elevation_string',
-                           'base_distinguished_name', 'ephemeral_account_type', 'pam_directory_record']
+        jit_option_keys = list(self.JIT_SETTING_KEYS) + ['elevation_expiry']
         jit_options_provided = any(kwargs.get(k) is not None for k in jit_option_keys)
 
         # Mutual exclusion checks
@@ -3693,6 +3703,13 @@ class PAMConnectionJitCommand(Command):
             raise CommandError('', f'{bcolors.FAIL}--show cannot be used with --remove or any JIT option.{bcolors.ENDC}')
         if not remove_flag and not show_flag and not jit_options_provided:
             raise CommandError('', f'{bcolors.FAIL}Provide at least one JIT option, --remove, or --show.{bcolors.ENDC}')
+
+        # Validate --elevation-expiry up front so a bad value fails before any lookup or write.
+        if kwargs.get('elevation_expiry') is not None:
+            try:
+                kwargs['elevation_expiry_ms'] = parse_elevation_expiry(kwargs['elevation_expiry'])
+            except ValueError as e:
+                raise CommandError('', f'{bcolors.FAIL}{e}{bcolors.ENDC}')
 
         # 1. Resolve record: try UID/path first, then title search across PAM resource types
         record = RecordMixin.resolve_single_record(params, record_name)
@@ -3763,13 +3780,20 @@ class PAMConnectionJitCommand(Command):
             self._do_set(params, kwargs, record_uid, config_uid)
 
     def _do_show(self, params, record, record_uid, config_uid):
-        from .pam_import.keeper_ai_settings import get_resource_jit_settings, get_resource_domain_dir_uid
+        from .pam_import.keeper_ai_settings import (get_resource_jit_settings, get_resource_domain_dir_uid,
+                                                     get_resource_elevation_expiry)
 
         settings = get_resource_jit_settings(params, record_uid, config_uid)
+        # The elevation expiry lives on the resource meta, not in the JIT settings, so it can be set
+        # while JIT settings are empty (and --remove leaves it in place).
+        expiry_ms = get_resource_elevation_expiry(params, record_uid, config_uid)
 
         print(f'\nJIT Settings for {bcolors.OKBLUE}{record.title}{bcolors.ENDC} ({record_uid}):')
         if not settings:
-            print(f'  {bcolors.WARNING}No JIT settings configured.{bcolors.ENDC}\n')
+            print(f'  {bcolors.WARNING}No JIT settings configured.{bcolors.ENDC}')
+            if expiry_ms is not None:
+                print(f'  Elevation Expiry: {format_elevation_expiry(expiry_ms)}')
+            print()
             return
 
         field_labels = [
@@ -3783,6 +3807,8 @@ class PAMConnectionJitCommand(Command):
         for key, label in field_labels:
             if key in settings:
                 print(f'  {label}: {settings[key]}')
+            if key == 'elevationString' and expiry_ms is not None:
+                print(f'  Elevation Expiry: {format_elevation_expiry(expiry_ms)}')
 
         if settings.get('ephemeralAccountType') == 'domain':
             domain_dir_uid = get_resource_domain_dir_uid(params, record_uid, config_uid)
@@ -3796,15 +3822,23 @@ class PAMConnectionJitCommand(Command):
     def _do_remove(self, params, record_uid, config_uid):
         from .pam_import.keeper_ai_settings import remove_resource_jit_settings
 
+        from .pam_import.keeper_ai_settings import get_resource_elevation_expiry
+
         ok = remove_resource_jit_settings(params, record_uid, config_uid)
         if ok:
             print(f'{bcolors.OKGREEN}JIT settings removed successfully.{bcolors.ENDC}')
         else:
             print(f'{bcolors.WARNING}No JIT settings found or removal failed.{bcolors.ENDC}')
 
+        # --remove only clears the JIT settings; the elevation expiry (resource meta) is a separate setting.
+        note = 'Only the JIT settings were cleared; no other settings were changed.'
+        expiry_ms = get_resource_elevation_expiry(params, record_uid, config_uid)
+        if expiry_ms is not None:
+            note += f' The elevation expiry ({format_elevation_expiry(expiry_ms)}) is still set.'
+        print(note)
+
     def _do_set(self, params, kwargs, record_uid, config_uid):
-        from .pam_import.keeper_ai_settings import (get_resource_jit_settings, set_resource_jit_settings,
-                                                     set_resource_domain_dir)
+        from .pam_import.keeper_ai_settings import get_resource_jit_settings, get_resource_elevation_expiry
 
         # Merge provided CLI args into existing settings
         existing = get_resource_jit_settings(params, record_uid, config_uid) or {}
@@ -3833,6 +3867,40 @@ class PAMConnectionJitCommand(Command):
         ephemeral_type = kwargs.get('ephemeral_account_type')
         if ephemeral_type is not None:
             jit_dict['ephemeralAccountType'] = ephemeral_type
+
+        # The elevation expiry only applies when elevation is on (existing setting or set in this same command).
+        expiry_ms = kwargs.get('elevation_expiry_ms')
+        if expiry_ms is not None and not jit_dict.get('elevate'):
+            raise CommandError('',
+                f'{bcolors.FAIL}--elevation-expiry requires elevate to be true: pass --elevate true '
+                f'(with this command or an earlier one).{bcolors.ENDC}')
+
+        jit_saved = any(kwargs.get(k) is not None for k in self.JIT_SETTING_KEYS)
+        if jit_saved:
+            self._save_jit_settings(params, kwargs, record_uid, config_uid, jit_dict)
+
+        if expiry_ms is not None:
+            self._save_elevation_expiry(params, record_uid, config_uid, expiry_ms, jit_saved)
+        elif kwargs.get('elevate') is not None and not value_to_boolean(kwargs.get('elevate')):
+            # Elevation switched off: the expiry is a separate setting (resource meta) and is left untouched.
+            stored_ms = get_resource_elevation_expiry(params, record_uid, config_uid)
+            if stored_ms is not None:
+                print(f'Elevation disabled; the stored elevation expiry ({format_elevation_expiry(stored_ms)}) '
+                      f'was not cleared.')
+
+    def _save_elevation_expiry(self, params, record_uid, config_uid, expiry_ms, jit_saved):
+        from .pam_import.keeper_ai_settings import set_resource_elevation_expiry
+
+        if not set_resource_elevation_expiry(params, record_uid, expiry_ms, config_uid):
+            raise CommandError('',
+                f'{bcolors.FAIL}Failed to save the elevation expiry'
+                f'{" (the other JIT settings were saved)" if jit_saved else ""}. The KRouter must support the '
+                f'elevation expiry setting; run with --debug for details.{bcolors.ENDC}')
+        print(f'{bcolors.OKGREEN}Elevation expiry set to {format_elevation_expiry(expiry_ms)}.{bcolors.ENDC}')
+        print(ELEVATION_EXPIRY_NOTE)
+
+    def _save_jit_settings(self, params, kwargs, record_uid, config_uid, jit_dict):
+        from .pam_import.keeper_ai_settings import set_resource_jit_settings, set_resource_domain_dir
 
         # Validate domain requires --pam-directory-record
         pam_dir_record = kwargs.get('pam_directory_record')

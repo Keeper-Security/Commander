@@ -1167,11 +1167,30 @@ class TunnelDAG:
             # Fallback: legacy direct DAG-write (also used when resetting any
             # allowedSettings key to default — krouter mergeJson never deletes
             # keys absent from a Layer-B payload).
-            if meta_version is not None and meta_version != 0:
-                resource_vertex.add_data(content=meta_payload, path='meta', needs_encryption=False)
-            else:
-                resource_vertex.add_data(content=content, path='meta', needs_encryption=False)
+            # The legacy write replaces the WHOLE meta edge (Layer-B is merged
+            # server-side), and the v1 payload above is rebuilt from only
+            # version / allowedSettings / rotateOnTermination: carry over every
+            # other key already on the edge (locked, defaultElevationTime,
+            # no_update_services, idpConfigUid, ...) so they are never erased.
+            legacy_payload = self._preserve_unmanaged_meta_keys(meta_payload, content)
+            resource_vertex.add_data(content=legacy_payload, path='meta', needs_encryption=False)
             self.linking_dag.save()
+
+    @staticmethod
+    def _preserve_unmanaged_meta_keys(payload, existing):
+        """Return ``payload`` plus every key of ``existing`` that ``payload`` lacks.
+
+        Used before a legacy whole-edge ``meta`` write. ``payload`` always wins
+        for the keys it carries (version, allowedSettings, rotateOnTermination).
+        NB: ``locked`` is controlled by the back-end; this only keeps whatever
+        value is already on the edge, it never sets one.
+        """
+        out = dict(payload) if isinstance(payload, dict) else {}
+        if isinstance(existing, dict):
+            for key, value in existing.items():
+                if key not in out:
+                    out[key] = value
+        return out
 
     def is_tunneling_config_set_up(self, resource_uid):
         if not self.linking_dag.has_graph:

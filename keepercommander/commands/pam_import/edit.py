@@ -18,7 +18,7 @@ import os.path
 from itertools import chain
 from typing import Any, Dict, Optional, List, Union
 
-from .keeper_ai_settings import set_resource_jit_settings, set_resource_keeper_ai_settings, refresh_meta_to_latest, refresh_link_to_config_to_latest
+from .keeper_ai_settings import apply_jit_elevation_expiry, set_resource_jit_settings, set_resource_keeper_ai_settings, refresh_meta_to_latest, refresh_link_to_config_to_latest
 from .playground import compute_network_id as _pg_compute_network_id
 from .workflow_apply import apply_workflow, validate_workflow_principals
 from .base import (
@@ -1693,6 +1693,9 @@ class PAMProjectImportCommand(Command):
                     jit_dag_dict = jit.to_dag_dict()
                     if jit_dag_dict:  # Only save if not empty
                         set_resource_jit_settings(params, mach.uid, jit_dag_dict, pam_cfg_uid)
+                    # "Expire privilege after" lives on the resource meta (not in jit_settings); the meta
+                    # was written above by set_resource_allowed(meta_version=1), so add it afterwards.
+                    apply_jit_elevation_expiry(params, mach.uid, jit, pam_cfg_uid, getattr(mach, 'title', None))
 
                 # After setting allowedSettings, save AI settings if present
                 # AI settings don't apply to RBI records (only machine/db/directory)
