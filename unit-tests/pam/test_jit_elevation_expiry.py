@@ -275,6 +275,27 @@ class TestSetResourceElevationExpiry(_MetaWriterBase):
         self.assertEqual(args[1:], (RESOURCE_UID, CONFIG_UID, RECORD_KEY, current, 300000))
 
 
+class TestIsJitElevationActive(unittest.TestCase):
+    """KC-1568: one rule for the command and the import: elevate OR IdP elevation."""
+
+    def test_stored_settings_dict(self):
+        active = ju.is_jit_elevation_active
+        self.assertTrue(active({'elevate': True}))
+        self.assertTrue(active({'useIDPElevation': True}))
+        self.assertTrue(active({'elevate': False, 'useIDPElevation': True}))
+        self.assertFalse(active({'elevate': False, 'useIDPElevation': False}))
+        for empty in ({}, None, [], 'x'):
+            self.assertFalse(active(empty))
+
+    def test_parsed_import_object(self):
+        active = ju.is_jit_elevation_active
+        ns = lambda **kw: type('Jit', (), kw)()  # noqa: E731
+        self.assertTrue(active(ns(elevate=True)))
+        self.assertTrue(active(ns(elevate=False, use_idp_elevation=True)))
+        self.assertFalse(active(ns(elevate=False, use_idp_elevation=False)))
+        self.assertFalse(active(ns()))  # an object that cannot carry IdP elevation yet
+
+
 class TestClearResourceElevationExpiry(_MetaWriterBase):
     """KC-1568: switching elevation off must overwrite defaultElevationTime with 0 (an omitted key is kept by KRouter)."""
 
@@ -298,6 +319,34 @@ class TestClearResourceElevationExpiry(_MetaWriterBase):
                 self.assertTrue(ai_mod.clear_resource_elevation_expiry(mock.MagicMock(), RESOURCE_UID, CONFIG_UID))
                 configure.assert_not_called()
                 legacy.assert_not_called()
+
+    def test_patch_builder_accepts_zero_and_keeps_the_key(self):
+        for current, expected in (
+                ({'version': 1, 'defaultElevationTime': 300000}, {'allowedSettings': {}, 'version': 1}),
+                ({'allowedSettings': {'connections': True}}, {'allowedSettings': {}}),
+                (None, {'version': 1, 'allowedSettings': {}, 'rotateOnTermination': False})):
+            with self.subTest(current=current):
+                patch = ai_mod.build_elevation_expiry_meta_patch(current, 0)
+                self.assertIn('defaultElevationTime', patch)
+                self.assertIs(type(patch['defaultElevationTime']), int)
+                self.assertEqual(patch, {**expected, 'defaultElevationTime': 0})
+
+    def test_fallback_end_to_end_writes_zero_through_the_legacy_dag_path(self):
+        err = RouterResponseError(13, 'RRC_NOT_ALLOWED', 'denied')
+        current = {'version': 1, 'allowedSettings': {'connections': True}, 'rotateOnTermination': True,
+                   'defaultElevationTime': 7200000}
+        vertex = mock.MagicMock()
+        dag = mock.MagicMock()
+        dag.get_vertex_by_uid.return_value = vertex
+        with mock.patch.dict(os.environ, {'KEEPER_DAG_LB_FALLBACK': '1'}), self.inputs(), self.current_meta(current), \
+                mock.patch(CONFIGURE, side_effect=err), \
+                mock.patch.object(ai_mod, 'get_keeper_tokens', return_value=(b'a', b'b', b'c')), \
+                mock.patch.object(ai_mod, 'Connection'), mock.patch.object(ai_mod, 'DAG', return_value=dag):
+            self.assertTrue(ai_mod.clear_resource_elevation_expiry(mock.MagicMock(), RESOURCE_UID, CONFIG_UID))
+        kwargs = vertex.add_data.call_args.kwargs
+        self.assertEqual(kwargs['path'], 'meta')
+        self.assertEqual(kwargs['content'], {**current, 'defaultElevationTime': 0})
+        dag.save.assert_called_once()
 
     def test_unresolvable_record_returns_false(self):
         with mock.patch.object(ai_mod, '_resolve_resource_settings_inputs', return_value=None), \

@@ -150,3 +150,20 @@ def test_apply_does_not_save_the_value_without_elevate(jit):
     with mock.patch.object(ai_mod, 'set_resource_elevation_expiry') as setter:
         assert ai_mod.apply_jit_elevation_expiry('params', 'RES', jit, 'CFG', 'My Machine') is True
     setter.assert_not_called()
+
+
+def test_apply_saves_the_value_with_idp_elevation_even_if_elevate_is_off():
+    # The same elevate-or-IdP rule as pam connection jit (jit_utils.is_jit_elevation_active).
+    jit = SimpleNamespace(default_elevation_time_ms=HOUR, elevate=False, use_idp_elevation=True)
+    with mock.patch.object(ai_mod, 'set_resource_elevation_expiry', return_value=True) as setter:
+        assert ai_mod.apply_jit_elevation_expiry('params', 'RES', jit, 'CFG', 'My Machine') is True
+    setter.assert_called_once_with('params', 'RES', HOUR, 'CFG')
+
+
+def test_load_warning_uses_the_shared_rule(caplog):
+    with mock.patch('keepercommander.commands.pam_import.base.is_jit_elevation_active', return_value=True) as rule, \
+            caplog.at_level(logging.WARNING):
+        jit = DagJitSettingsObject.load({'default_elevation_time': '1h'})
+    rule.assert_called_once()
+    assert jit.default_elevation_time_ms == HOUR
+    assert not caplog.records

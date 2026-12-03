@@ -23,7 +23,7 @@ from ...display import bcolors
 from ...proto import pam_pb2
 from ... import utils
 from ..pam._layer_b import should_fallback_on_layer_b_error, is_layer_b_feature_disabled
-from ..pam.jit_utils import ELEVATION_EXPIRY_META_KEY, get_elevation_expiry_ms
+from ..pam.jit_utils import ELEVATION_EXPIRY_META_KEY, get_elevation_expiry_ms, is_jit_elevation_active
 from ..tunnel.port_forward.tunnel_helpers import get_config_uid, get_keeper_tokens
 from ...keeper_dag.crypto import encrypt_aes
 from keeper_secrets_manager_core.utils import url_safe_str_to_bytes
@@ -967,15 +967,15 @@ def apply_jit_elevation_expiry(
     the jit_settings write. A failure only logs a warning so the import continues. Returns True when
     there was nothing to do or the value was saved.
 
-    The value is not saved when ``elevate`` is not true: KRouter cannot read ``elevate`` and would treat
+    The value is not saved when elevation is off (neither ``elevate`` nor IdP elevation): KRouter cannot read ``elevate`` and would treat
     the stored expiry as a timed launch, ending every session on the resource (KC-1568). The resource is
     new, so there is no previous value to clear.
     """
     expiry_ms = getattr(jit, 'default_elevation_time_ms', None)
     if not expiry_ms:
         return True
-    if not getattr(jit, 'elevate', False):
-        logging.debug(f"Elevation expiry not saved for {title or resource_uid}: elevate is not true")
+    if not is_jit_elevation_active(jit):
+        logging.debug(f"Elevation expiry not saved for {title or resource_uid}: elevation is off")
         return True
     if set_resource_elevation_expiry(params, resource_uid, expiry_ms, config_uid):
         return True

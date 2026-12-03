@@ -31,7 +31,8 @@ def _record():
 class Env:
     """Patches everything outside the command so only its own logic runs."""
 
-    def __init__(self, jit=None, expiry=None, set_jit=True, set_expiry=True, clear_expiry=True, remove=True):
+    def __init__(self, jit=None, expiry=None, set_jit=True, set_expiry=True, clear_expiry=True, remove=True,
+                 real_clear=False):
         self.jit = jit
         self.expiry = expiry
         self.patches = {
@@ -46,6 +47,8 @@ class Env:
             'remove': mock.patch.object(ai_mod, 'remove_resource_jit_settings', return_value=remove),
             'set_dir': mock.patch.object(ai_mod, 'set_resource_domain_dir', return_value=True),
         }
+        if real_clear:  # run the real clear function; its inputs and the router are mocked by the test
+            del self.patches['clear_expiry']
         self.mocks = {}
 
     def __enter__(self):
@@ -337,7 +340,7 @@ def test_help_documents_format_note_and_limits():
     assert 'Requires elevate to be true' in flat
     assert 'workflow access time takes precedence' in flat
     assert 'session' not in flat.lower()  # the expiry is about privilege elevation only
-    assert 'cleared by --elevate false and by --remove' in flat
+    assert 'cleared by --elevate false and by --remove (IdP elevation keeps it)' in flat
 
 
 # --------------------------------------------------------------------------- #
@@ -392,3 +395,58 @@ def test_remove_failure_names_the_retry_command():
         with pytest.raises(CommandError) as exc:
             env.run(RECORD_UID, '--remove')
     assert f'Retry: pam connection jit {RECORD_UID} --remove' in str(exc.value)
+
+
+# --------------------------------------------------------------------------- #
+# Router traffic of the real clear function (KC-1568)                         #
+# --------------------------------------------------------------------------- #
+
+class _RouterEnv:
+    """Real ``clear_resource_elevation_expiry`` with only the DAG read and the router call mocked."""
+
+    def __init__(self, meta):
+        self.patches = [
+            mock.patch.object(ai_mod, '_resolve_resource_settings_inputs', return_value=(b'k' * 32, CONFIG_UID)),
+            mock.patch.object(ai_mod, 'get_resource_meta', return_value=meta),
+            mock.patch('keepercommander.commands.pam.router_helper.get_router_url', return_value='http://test-krouter'),
+        ]
+        self.configure = mock.patch('keepercommander.commands.pam.router_helper.router_configure_resource')
+
+    def __enter__(self):
+        from keepercommander.commands.pam._layer_b import clear_layer_b_feature_cache
+        clear_layer_b_feature_cache()
+        for p in self.patches:
+            p.start()
+        return self.configure.start()
+
+    def __exit__(self, *exc):
+        self.configure.stop()
+        for p in self.patches:
+            p.stop()
+
+
+def test_idp_elevation_with_elevate_false_makes_no_router_call(capsys):
+    meta = {'version': 1, 'allowedSettings': {}, 'defaultElevationTime': HOUR}
+    with _RouterEnv(meta) as configure:
+        with Env(jit={'elevate': True, 'useIDPElevation': True}, expiry=HOUR, real_clear=True) as env:
+            env.run(RECORD_UID, '--elevate', 'false')
+    configure.assert_not_called()
+    assert 'IdP elevation is still on' in capsys.readouterr().out
+
+
+def test_elevate_false_sends_zero_to_the_router_when_an_expiry_is_stored():
+    import json
+    meta = {'version': 1, 'allowedSettings': {}, 'defaultElevationTime': HOUR}
+    with _RouterEnv(meta) as configure:
+        with Env(jit={'elevate': True}, expiry=HOUR, real_clear=True) as env:
+            env.run(RECORD_UID, '--elevate', 'false')
+    configure.assert_called_once()
+    sent = json.loads(configure.call_args[0][1].meta.decode())
+    assert sent == {'allowedSettings': {}, 'version': 1, 'defaultElevationTime': 0}
+
+
+def test_elevate_false_makes_no_router_call_when_no_expiry_is_stored():
+    with _RouterEnv({'version': 1, 'allowedSettings': {}}) as configure:
+        with Env(jit={'elevate': True}, expiry=None, real_clear=True) as env:
+            env.run(RECORD_UID, '--elevate', 'false')
+    configure.assert_not_called()

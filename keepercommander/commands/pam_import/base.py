@@ -21,7 +21,7 @@ from itertools import chain
 from pathlib import Path
 from typing import Any, Dict, Optional, List, Union
 
-from ..pam.jit_utils import parse_elevation_expiry
+from ..pam.jit_utils import is_jit_elevation_active, parse_elevation_expiry
 from ..pam.vault_target import execute_record_add_in_folder
 from ..workflow.helpers import RecordResolver, WorkflowFormatter
 from ... import api, attachment, utils, vault, vault_extensions, \
@@ -865,7 +865,7 @@ class DagJitSettingsObject():
             else:
                 obj.default_elevation_time_ms = elevation_ms
                 has_valid_fields = True
-                if not obj.elevate:
+                if not is_jit_elevation_active(obj):
                     logging.warning('jit_settings.default_elevation_time is set but "elevate" is not true: '
                                     'the value is ignored.')
 

@@ -99,6 +99,20 @@ def format_elevation_expiry(ms) -> str:
     return ' '.join(parts) if parts else f'{ms} ms'
 
 
+def is_jit_elevation_active(settings) -> bool:
+    """True when JIT elevation is on: the Elevate checkbox or IdP elevation ("Use Identity Provider Elevation").
+
+    The elevation expiry (``defaultElevationTime``) only applies then, and it is cleared or ignored when this is False
+    because KRouter cannot read the encrypted flags and would end every session when the time runs out (KC-1568).
+    ``settings`` is either the stored ``jit_settings`` dict (``elevate`` / ``useIDPElevation``) or a parsed import
+    object (``elevate`` / ``use_idp_elevation`` attributes). The Web Vault keeps ``elevate`` true while IdP elevation
+    is on, but a stored ``useIDPElevation`` alone still counts.
+    """
+    if isinstance(settings, dict):
+        return bool(settings.get('elevate') or settings.get('useIDPElevation'))
+    return bool(getattr(settings, 'elevate', False) or getattr(settings, 'use_idp_elevation', False))
+
+
 def get_elevation_expiry_ms(meta) -> Optional[int]:
     """The usable elevation expiry from a meta dict: a positive int, else ``None`` (unset).
 
