@@ -108,6 +108,10 @@ class RestApiContext:
                 'staging.keepersecurity.com': 124,
                 'keepersecurity.com': 136,
             }
+            # EC key the server pairs with each ML-KEM key
+            qrc_ec_key_map = {
+                136: 10,
+            }
             
             qrc_key_id = qrc_key_map.get(hostname)
             if qrc_key_id is None and 'govcloud.keepersecurity.us' in hostname:
@@ -120,6 +124,10 @@ class RestApiContext:
             from .rest_api import SERVER_PUBLIC_KEYS
             if qrc_key_id in SERVER_PUBLIC_KEYS:
                 self.__qrc_key_id = qrc_key_id
+                qrc_ec_key_id = qrc_ec_key_map.get(qrc_key_id)
+                # 7 is the default EC server key; keep any other key the server has already set
+                if qrc_ec_key_id and self.__server_key_id == 7:
+                    self.__server_key_id = qrc_ec_key_id
             else:
                 import logging
                 logging.debug(f"QRC key {qrc_key_id} not available, will use EC key 7")
