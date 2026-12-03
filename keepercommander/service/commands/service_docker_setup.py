@@ -15,6 +15,7 @@ Standalone Docker service mode setup command.
 
 import argparse
 import os
+import tempfile
 from dataclasses import asdict
 
 from ...commands.base import Command, raise_parse_exception, suppress_exit
@@ -22,7 +23,14 @@ from ...display import bcolors
 from ..config.config_validation import ConfigValidator, ValidationError
 from ..docker import (
     DockerLoginMode, DockerSetupBase, DockerSetupConstants, DockerSetupPrinter,
+    OidcTokenSource,
     SetupResult, ServiceConfig, DockerComposeBuilder
+)
+from ..docker.federated_setup import FederatedSetupOptions, keeper_token_audience
+from ..docker.kubernetes_builder import (
+    KUBERNETES_MANIFEST_FILENAME,
+    KubernetesManifestBuilder,
+    parse_service_account_subject,
 )
 
 
@@ -78,12 +86,15 @@ class ServiceDockerSetupCommand(Command, DockerSetupBase):
         login_mode, federated_options = self.collect_login_options(
             login_flow=kwargs.get('login_flow'),
             oidc_token_file=kwargs.get('oidc_token_file'),
+            oidc_token_source=kwargs.get('oidc_token_source'),
             oidc_issuer=kwargs.get('oidc_issuer'),
             oidc_subject=kwargs.get('oidc_subject'),
             oidc_jwks_uri=kwargs.get('oidc_jwks_uri'),
             command_name=command_name,
             default_oidc_token_file=os.path.join(
-                os.path.dirname(config_path), DockerSetupConstants.OIDC_TOKEN_FILENAME
+                os.path.dirname(config_path),
+                DockerSetupConstants.OIDC_MOUNTED_TOKEN_DIRECTORY,
+                DockerSetupConstants.OIDC_MOUNTED_TOKEN_FILENAME,
             ),
             keeper_server=params.server,
         )
@@ -107,9 +118,16 @@ class ServiceDockerSetupCommand(Command, DockerSetupBase):
         service_config = self.get_service_configuration(params)
 
         self.generate_and_save_docker_compose(setup_result, service_config)
+        kubernetes_setup = self._generate_kubernetes_manifest_if_requested(
+            setup_result,
+            service_config,
+            federated_options,
+            params.server,
+            commander_service_name=self.get_commander_service_name(),
+        )
         DockerSetupPrinter.print_completion("Service Mode Configuration Complete!")
         self.print_standalone_success_message(
-            setup_result, service_config, config_path
+            setup_result, service_config, config_path, kubernetes_setup
         )
 
     def get_service_configuration(self, params) -> ServiceConfig:
@@ -168,6 +186,14 @@ class ServiceDockerSetupCommand(Command, DockerSetupBase):
             token_expiration=security_config['token_expiration']
         )
 
+    def get_commander_service_name(self) -> str:
+        """Return the Compose/Kubernetes service name for Commander."""
+        return 'commander'
+
+    def get_commander_container_name(self) -> str:
+        """Return the Compose container name for Commander."""
+        return 'keeper-service'
+
     def generate_docker_compose_yaml(self, setup_result: SetupResult, config: ServiceConfig) -> str:
         """Generate docker-compose.yml content for Commander service"""
         builder = DockerComposeBuilder(setup_result, asdict(config))
@@ -186,21 +212,126 @@ class ServiceDockerSetupCommand(Command, DockerSetupBase):
         
         return compose_file
 
-    def print_standalone_success_message(self, setup_result: SetupResult, config: ServiceConfig, config_path: str) -> None:
+    def _generate_kubernetes_manifest_if_requested(
+        self,
+        setup_result: SetupResult,
+        config: ServiceConfig,
+        federated_options: FederatedSetupOptions,
+        keeper_server: str,
+        compose_services=None,
+        commander_service_name: str = 'commander',
+        integration_service_name=None,
+    ):
+        if (
+            setup_result.login_mode is not DockerLoginMode.OIDC
+            or setup_result.oidc_token_source is not OidcTokenSource.RUNTIME_MOUNT
+            or not federated_options
+            or not federated_options.generate_kubernetes_manifest
+        ):
+            return None
+
+        namespace = federated_options.kubernetes_namespace
+        service_account = federated_options.kubernetes_service_account
+        identity_subject = f'system:serviceaccount:{namespace}:{service_account}'
+        identity = parse_service_account_subject(identity_subject)
+        if not identity:
+            print(
+                f"\n{bcolors.WARNING}Kubernetes manifest skipped: the Kubernetes "
+                f"identity is invalid.{bcolors.ENDC}"
+            )
+            return None
+        if identity_subject != federated_options.subject:
+            print(
+                f"\n{bcolors.WARNING}Kubernetes manifest skipped: the Kubernetes "
+                f"identity does not match the OIDC subject.{bcolors.ENDC}"
+            )
+            return None
+
+        if config.tailscale_enabled:
+            print(
+                f"\n{bcolors.WARNING}Kubernetes manifest generation does not yet "
+                f"support the Tailscale sidecar; docker-compose.yml is available.{bcolors.ENDC}"
+            )
+            return None
+
+        audience = keeper_token_audience(keeper_server)
+        builder = KubernetesManifestBuilder(
+            setup_result,
+            asdict(config),
+            namespace,
+            service_account,
+            audience,
+            compose_services=compose_services,
+            commander_service_name=commander_service_name,
+            integration_service_name=integration_service_name,
+        )
+        manifest = builder.build()
+        manifest_filename = KUBERNETES_MANIFEST_FILENAME
+        manifest_path = os.path.join(os.getcwd(), manifest_filename)
+        temporary_path = None
+        try:
+            descriptor, temporary_path = tempfile.mkstemp(
+                prefix=f'.{manifest_filename}.',
+                dir=os.getcwd(),
+            )
+            with os.fdopen(descriptor, 'w', encoding='utf-8') as manifest_file:
+                os.fchmod(manifest_file.fileno(), 0o600)
+                manifest_file.write(manifest)
+            os.replace(temporary_path, manifest_path)
+            temporary_path = None
+        except OSError:
+            if temporary_path and os.path.exists(temporary_path):
+                os.unlink(temporary_path)
+            raise
+
+        DockerSetupPrinter.print_success(
+            f"Kubernetes manifest created at {manifest_path}", indent=True
+        )
+        return {
+            'manifest_path': manifest_path,
+            'namespace': namespace,
+            'service_account': service_account,
+            'commander_service_name': commander_service_name,
+            'integration_service_name': integration_service_name,
+        }
+
+    def print_standalone_success_message(
+        self,
+        setup_result: SetupResult,
+        config: ServiceConfig,
+        config_path: str,
+        kubernetes_setup=None,
+    ) -> None:
         """Print success message for standalone service-docker-setup command"""
         print(f"\n{bcolors.BOLD}Resources Created:{bcolors.ENDC}")
         DockerSetupPrinter.print_phase1_resources(setup_result)
         
-        self._print_next_steps(config, config_path, setup_result)
+        self._print_next_steps(
+            config,
+            config_path,
+            setup_result,
+            kubernetes_setup,
+            self.get_commander_container_name(),
+        )
 
     def _print_next_steps(self, config: ServiceConfig, config_path: str,
-                          setup_result: SetupResult = None) -> None:
+                          setup_result: SetupResult = None,
+                          kubernetes_setup=None,
+                          container_name: str = 'keeper-service') -> None:
         """Print next steps for deployment"""
         DockerSetupPrinter.print_common_deployment_steps(
             str(config.port),
             config_path,
+            container_name=container_name,
             login_mode=setup_result.login_mode if setup_result else DockerLoginMode.KSM,
+            oidc_token_source=(
+                setup_result.oidc_token_source if setup_result else None
+            ),
+            oidc_token_mount_source=(
+                setup_result.oidc_token_mount_source if setup_result else None
+            ),
             cleanup_paths=setup_result.cleanup_paths if setup_result else None,
+            kubernetes_setup=kubernetes_setup,
         )
         print()  # Add trailing newline
 

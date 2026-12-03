@@ -20,7 +20,7 @@ This module provides reusable components for Docker-based integrations:
 """
 
 from .models import (
-    DockerLoginMode, DockerSetupConstants, SetupResult, ServiceConfig,
+    DockerLoginMode, DockerSetupConstants, OidcTokenSource, SetupResult, ServiceConfig,
     SlackConfig, TeamsConfig, SailPointConfig, GChatConfig, GChatConstants,
     ZoomConfig, ZoomConstants,
     SetupStep, ApproverTeam, ApprovalsConfig,
@@ -28,9 +28,11 @@ from .models import (
 from .printer import DockerSetupPrinter
 from .setup_base import DockerSetupBase
 from .compose_builder import DockerComposeBuilder
+from .kubernetes_builder import KubernetesManifestBuilder, parse_service_account_subject
 
 __all__ = [
     'DockerLoginMode',
+    'OidcTokenSource',
     'DockerSetupConstants',
     'SetupResult',
     'ServiceConfig',
@@ -47,4 +49,6 @@ __all__ = [
     'DockerSetupPrinter',
     'DockerSetupBase',
     'DockerComposeBuilder',
+    'KubernetesManifestBuilder',
+    'parse_service_account_subject',
 ]

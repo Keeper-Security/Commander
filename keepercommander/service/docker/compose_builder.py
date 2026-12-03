@@ -11,9 +11,10 @@
 
 """docker-compose.yml generation."""
 import json
+import os
 from typing import Dict, Any, List
 
-from .models import DockerLoginMode, DockerSetupConstants
+from .models import DockerLoginMode, DockerSetupConstants, OidcTokenSource
 
 # containerboot swaps ${TS_CERT_DOMAIN} for the node's cert domain and re-applies on
 # change. `$$` so Compose emits a literal `$` instead of interpolating it away.
@@ -82,18 +83,37 @@ class DockerComposeBuilder:
         }
 
         commander_environment = dict(self.commander_environment)
+        commander_volumes: List[Any] = list(self._volumes)
         if getattr(self.setup_result, 'login_mode', DockerLoginMode.KSM) == DockerLoginMode.OIDC:
+            token_source = getattr(
+                self.setup_result, 'oidc_token_source', OidcTokenSource.KEEPER_RECORD
+            )
+            token_path = (
+                DockerSetupConstants.OIDC_MOUNTED_TOKEN_CONTAINER_PATH
+                if token_source is OidcTokenSource.RUNTIME_MOUNT
+                else DockerSetupConstants.OIDC_TOKEN_CONTAINER_PATH
+            )
             commander_environment.update({
                 DockerSetupConstants.FEDERATED_CONFIG_ENV:
                     DockerSetupConstants.FEDERATED_CONFIG_CONTAINER_PATH,
                 DockerSetupConstants.OIDC_TOKEN_ENV:
-                    DockerSetupConstants.OIDC_TOKEN_CONTAINER_PATH,
+                    token_path,
             })
+            if token_source is OidcTokenSource.RUNTIME_MOUNT:
+                mount_source = getattr(self.setup_result, 'oidc_token_mount_source', None)
+                if not mount_source:
+                    raise ValueError('Mounted OIDC token source directory is missing')
+                commander_volumes.append({
+                    'type': 'bind',
+                    'source': os.path.abspath(mount_source),
+                    'target': DockerSetupConstants.OIDC_MOUNTED_TOKEN_CONTAINER_DIRECTORY,
+                    'read_only': True,
+                })
         if commander_environment:
             service['environment'] = commander_environment
         
-        if self._volumes:
-            service['volumes'] = self._volumes
+        if commander_volumes:
+            service['volumes'] = commander_volumes
         
         return service
     
