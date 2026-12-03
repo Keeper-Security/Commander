@@ -25,6 +25,19 @@ _CSV_FORMULA_PREFIXES = ('=', '+', '-', '@')
 # Record types SecretMapper can build from a crosswalk row.
 RECORD_TYPES = frozenset(('pamMachine', 'pamDatabase', 'pamDirectory', 'login'))
 
+# Field names from Delinea API responses
+FIELD_CUSTOM_PORT = 'customPort'
+FIELD_PASSWORD_TYPE_ID = 'passwordTypeId'
+FIELD_PASSWORD_TYPE_IDS = 'passwordTypeIds'
+FIELD_SECRET_TEMPLATE_PASSWORD_TYPES = 'secretTemplatePasswordTypes'
+FIELD_PASSWORD_TYPES = 'passwordTypes'
+FIELD_NAME = 'name'
+FIELD_PASSWORD_TYPE_NAME = 'passwordTypeName'
+FIELD_ITEMS = 'items'
+FIELD_SLUG = 'slug'
+FIELD_ITEM_VALUE = 'itemValue'
+FIELD_ID = 'id'
+
 
 def _row(name: str, record_type: str, rotation: Optional[str], protocol: Optional[str], port: str,
          **extra: str) -> ChangerMapping:
@@ -220,7 +233,7 @@ def _custom_port(password_type: Optional[dict]) -> str:
     """Non-zero ``customPort`` from a password type detail, or ''."""
     if not isinstance(password_type, dict):
         return ''
-    raw = password_type.get('customPort')
+    raw = password_type.get(FIELD_CUSTOM_PORT)
     if raw in (None, '', 0, '0'):
         return ''
     text = str(raw).strip()
@@ -242,14 +255,14 @@ def _password_type_ids(template: dict) -> List[int]:
         if isinstance(value, str) and value.strip().isdigit():
             found.append(int(value.strip()))
 
-    add(template.get('passwordTypeId'))
-    for key in ('passwordTypeIds', 'secretTemplatePasswordTypes', 'passwordTypes'):
+    add(template.get(FIELD_PASSWORD_TYPE_ID))
+    for key in (FIELD_PASSWORD_TYPE_IDS, FIELD_SECRET_TEMPLATE_PASSWORD_TYPES, FIELD_PASSWORD_TYPES):
         value = template.get(key)
         if not isinstance(value, list):
             continue
         for item in value:
             if isinstance(item, dict):
-                add(item.get('passwordTypeId', item.get('id')))
+                add(item.get(FIELD_PASSWORD_TYPE_ID, item.get(FIELD_ID)))
             else:
                 add(item)
     unique: List[int] = []
@@ -262,23 +275,23 @@ def _password_type_ids(template: dict) -> List[int]:
 
 
 def _changer_name(password_type: dict) -> str:
-    return str(password_type.get('name') or password_type.get('passwordTypeName') or '').strip()
+    return str(password_type.get(FIELD_NAME) or password_type.get(FIELD_PASSWORD_TYPE_NAME) or '').strip()
 
 
 def _has_slug(secret: dict, slugs: frozenset) -> bool:
-    for item in secret.get('items') or []:
+    for item in secret.get(FIELD_ITEMS) or []:
         if not isinstance(item, dict):
             continue
-        if item.get('slug') in slugs and str(item.get('itemValue') or '').strip():
+        if item.get(FIELD_SLUG) in slugs and str(item.get(FIELD_ITEM_VALUE) or '').strip():
             return True
     return False
 
 
 def _secret_port(secret: dict, mapping: Optional[ChangerMapping]) -> str:
-    for item in secret.get('items') or []:
-        if not isinstance(item, dict) or item.get('slug') not in _PORT_SLUGS:
+    for item in secret.get(FIELD_ITEMS) or []:
+        if not isinstance(item, dict) or item.get(FIELD_SLUG) not in _PORT_SLUGS:
             continue
-        text = str(item.get('itemValue') or '').strip()
+        text = str(item.get(FIELD_ITEM_VALUE) or '').strip()
         if text:
             return text
     if mapping and mapping.port:

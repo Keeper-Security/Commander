@@ -23,7 +23,7 @@ PORT_SLUGS = ('port',)
 DOMAIN_SLUGS = ('domain',)
 PRIVATE_KEY_SLUGS = ('private-key',)
 DATABASE_SLUGS = ('database', 'database-name', 'initial-catalog')
-DN_SLUGS = ('distinguished-name', 'distinguishedname')
+DISTINGUISHED_NAME_SLUGS = ('distinguished-name', 'distinguishedname')
 URL_SLUGS = ('url', 'website')
 
 
@@ -147,8 +147,8 @@ class SecretMapper:
 
         resource = {
             'type': mapping.record_type,
-            'title': resource_host or name,
-            'host': resource_host,
+            'title': host or name,
+            'host': host,
             'port': port,
             'folder_path': resources_path(folder_name),
             'users': [pam_user],
@@ -217,7 +217,7 @@ class SecretMapper:
         private_key = str(user.get('private_pem_key') or '')
         if password or private_key:
             user['managed'] = True
-        dn = self.item_value(secret, DN_SLUGS)
+        dn = self.item_value(secret, DISTINGUISHED_NAME_SLUGS)
         if dn:
             user['distinguished_name'] = dn
         if mapping and mapping.record_type == 'pamDatabase':
