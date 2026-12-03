@@ -463,7 +463,7 @@ docker images | grep keeper/commander
 ### Quick Setup with service-docker-setup (Recommended)
 
 Use `service-docker-setup` for automated Docker deployment. Both login flows
-use a KSM client/config to retrieve the login material from the Keeper record.
+use a KSM client/config to retrieve the Docker record from Keeper.
 
 **Prerequisites:**
 - Active Keeper vault with KSM enabled
@@ -475,31 +475,54 @@ The setup command prompts you to choose one:
 
 - **Commander config.json (default):** The container downloads `config.json`
   from the Keeper record and uses it to log in to Service Mode.
-- **Federated OIDC:** The container downloads a provider-issued JWT and a
-  federated config, then uses OIDC to create its Keeper session. This requires
-  Keeper file storage.
+- **Federated OIDC:** The container downloads its federated config, then uses
+  OIDC to create its Keeper session. Setup reads the JWT's issuer and subject,
+  checks its audience and time claims, and asks whether to store the JWT in
+  Keeper or mount it into Commander. Keeper verifies the token signature during
+  login. OIDC requires Keeper file storage for the federated config.
 
 Select a flow without the prompt using `--login-flow ksm` or
-`--login-flow oidc`. For OIDC, provide the JWT file; setup reads `iss` and `sub`
-from it when present and prompts for missing claims. Setup preflights its
-`aud`, `nbf`, and `exp` claims; Keeper verifies the token signature at login.
-The JWKS URI is optional; an empty value selects issuer discovery:
+`--login-flow oidc`. Provide the local JWT with `--oidc-token-file`. Issuer
+(`iss`) and subject (`sub`) are read from the token; setup prompts only if
+either claim is missing. Setup checks the audience (`aud`), not-before (`nbf`),
+and expiration (`exp`) claims before provisioning. The JWKS URI is optional;
+an empty value selects issuer discovery:
 
 ```bash
 My Vault> service-docker-setup --login-flow oidc \
+  --oidc-token-source record \
   --oidc-token-file /path/to/provider.jwt \
   --oidc-jwks-uri ''
 ```
 
-The provider JWT is not refreshed automatically. Replace its Keeper attachment
-and restart the container before it expires. The Docker entrypoint uses an
-existing `.keeper/config.json` before federated environment settings; on a fresh
-container without that file, it downloads the selected OIDC attachments from
-the Keeper record. The federated config contains the vault data key and grants
-full-vault access, so protect the Docker record and KSM bootstrap credentials as
-full-vault secrets. Keep your local `config.json` for normal Commander login;
-setup prints a cleanup command for the local JWT after upload. Integration
-sidecars continue to use their existing KSM configuration.
+Choose **Keeper record** to upload the JWT with the federated config. The
+container downloads both at startup. The JWT is a static copy; replace the
+Keeper attachment and restart the container before it expires.
+
+Choose **Mounted file** to move the supplied JWT to
+`<Keeper data directory>/oidc-token/token.jwt`. The generated Compose file
+mounts that directory read-only into Commander at
+`/home/commander/.keeper/oidc-token`:
+
+```bash
+My Vault> service-docker-setup --login-flow oidc \
+  --oidc-token-file /path/to/provider.jwt \
+  --oidc-token-source mounted \
+  --oidc-jwks-uri ''
+```
+
+For automatic token rotation, configure your token manager to update the
+mounted JWT file. Commander reads the current JWT at the next OIDC exchange;
+this path accepts a JWT, not a provider refresh token. The mounted option
+stores the federated config in Keeper but does not upload the JWT attachment.
+
+The Docker entrypoint uses an existing `.keeper/config.json` before federated
+environment settings. On a fresh container without that file, it downloads
+the federated config and, when selected, the JWT attachment. The federated
+config contains the vault data key and grants full-vault access, so protect the
+Docker record and KSM bootstrap credentials accordingly. Keep your local
+`config.json` for normal Commander login. Integration sidecars continue to use
+their existing KSM configuration.
 
 Service Mode honors `KEEPER_CONFIG_FILE` as a config-path override when loading
 its parameters. The Docker OIDC startup sets it to an absent temporary path so
@@ -557,6 +580,25 @@ Resources Created:
 ```
 
 The generated `docker-compose.yml` includes all your configuration and can be customized before deployment.
+
+For federated OIDC setup, the command can also optionally generate
+`commander-k8s.yaml`. All setup commands use this filename, overwriting it on
+each run. Copy or rename it before running another setup if you need to keep
+multiple manifests. It infers the namespace and ServiceAccount from a
+Kubernetes JWT subject (`system:serviceaccount:<namespace>:<name>`) and
+projects a short-lived token for Keeper's audience into the pod. The namespace
+and ServiceAccount must already exist. The generated multi-resource manifest
+includes the Kubernetes Secret for KSM bootstrap credentials, along with the
+workloads that use it. Apply it with the single `kubectl apply -f` command
+printed by setup. The local manifest is created with owner-only permissions and
+contains sensitive Secret data (base64-encoded, not encrypted); protect it and
+do not commit it. The provider JWT is not included: Kubernetes projects it into
+the pod. Remove the local manifest after applying if you do not need it for
+future updates. The generated manifest uses
+`keeper/commander:latest`; update the image if deploying a custom build.
+The generated Service is cluster-internal (`ClusterIP`); configure an Ingress,
+load balancer, or tunnel if external access is needed. Tailscale sidecar
+configuration is not included in the Kubernetes manifest.
 
 ### ServiceNow MID Server Setup
 

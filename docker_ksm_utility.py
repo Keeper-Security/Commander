@@ -38,12 +38,18 @@ def validate_file_path(file_path, base_dir=None):
         tuple: (is_valid, resolved_path)
     """
     try:
-        # Convert to Path object and resolve
-        path = Path(file_path).resolve()
-        
-        # Check for directory traversal attempts
-        if '..' in str(path) or str(path).startswith('/..'):
+        # Reject traversal in the supplied path before resolving it. Do not
+        # search for ".." in the resolved string: Kubernetes projected
+        # Secret/ConfigMap volumes use timestamped directory names such as
+        # "..2026_12_03_16_00_00.000000000", which are legitimate path
+        # components and appear after resolving the volume's symlinks.
+        supplied_path = Path(file_path).expanduser()
+        if '..' in supplied_path.parts:
             return False, None
+
+        # Resolve symlinks before applying the base-directory and protected
+        # system-directory checks.
+        path = supplied_path.resolve()
             
         # If base_dir is specified, ensure path is within it
         if base_dir:
@@ -53,12 +59,13 @@ def validate_file_path(file_path, base_dir=None):
             except ValueError:
                 return False, None
         
-        # Additional security checks
-        str_path = str(path)
-        dangerous_patterns = [
-            '../', '..\\', '~/', '/etc/', '/proc/', '/sys/'
-        ]
-        if any(pattern in str_path for pattern in dangerous_patterns):
+        # Reject protected system directories by path ancestry, not substring.
+        # This still blocks symlinks resolving into these locations while
+        # allowing legitimate names that happen to contain "..".
+        protected_roots = tuple(
+            root.resolve() for root in (Path('/etc'), Path('/proc'), Path('/sys'))
+        )
+        if any(path == root or root in path.parents for root in protected_roots):
             return False, None
             
         return True, str(path)

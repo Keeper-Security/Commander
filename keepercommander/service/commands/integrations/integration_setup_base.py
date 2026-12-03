@@ -26,7 +26,7 @@ from .... import api, vault, utils, record_management
 from ..service_docker_setup import ServiceDockerSetupCommand
 from ...config.config_validation import ConfigValidator, ValidationError
 from ...docker import (
-    SetupResult, DockerSetupPrinter, DockerSetupConstants,
+    SetupResult, DockerSetupPrinter, DockerSetupConstants, DockerLoginMode, OidcTokenSource,
     ServiceConfig, DockerComposeBuilder, DockerSetupBase, ApprovalsConfig,
 )
 from .approvals_setup import ApprovalsChannelProfile, collect_approvals_config, is_valid_keeper_uid
@@ -86,6 +86,9 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
 
     def get_default_folder_name(self) -> str:
         return f'Commander Service Mode - {self.get_integration_name()} App'
+
+    def get_default_app_name(self) -> str:
+        return f'Commander Service Mode - {self.get_integration_display_name()} KSM App'
 
     def get_default_record_name(self) -> str:
         return f'Commander Service Mode {self.get_integration_name()} App Config'
@@ -157,8 +160,8 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
             help=f'Name for the shared folder (default: "{default_folder}")'
         )
         parser.add_argument(
-            '--app-name', dest='app_name', type=str, default=DockerSetupConstants.DEFAULT_APP_NAME,
-            help=f'Name for the secrets manager app (default: "{DockerSetupConstants.DEFAULT_APP_NAME}")'
+            '--app-name', dest='app_name', type=str, default=self.get_default_app_name(),
+            help=f'Name for the secrets manager app (default: "{self.get_default_app_name()}")'
         )
         parser.add_argument(
             '--config-record-name', dest='config_record_name', type=str,
@@ -243,12 +246,15 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
         login_mode, federated_options = self.collect_login_options(
             login_flow=kwargs.get('login_flow'),
             oidc_token_file=kwargs.get('oidc_token_file'),
+            oidc_token_source=kwargs.get('oidc_token_source'),
             oidc_issuer=kwargs.get('oidc_issuer'),
             oidc_subject=kwargs.get('oidc_subject'),
             oidc_jwks_uri=kwargs.get('oidc_jwks_uri'),
             command_name=command_name,
             default_oidc_token_file=os.path.join(
-                os.path.dirname(config_path), DockerSetupConstants.OIDC_TOKEN_FILENAME
+                os.path.dirname(config_path),
+                DockerSetupConstants.OIDC_MOUNTED_TOKEN_DIRECTORY,
+                DockerSetupConstants.OIDC_MOUNTED_TOKEN_FILENAME,
             ),
             keeper_server=params.server,
         )
@@ -266,9 +272,26 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
         record_uid, config = self._run_integration_setup(
             params, setup_result, service_config, record_name
         )
+        kubernetes_setup = None
+        if setup_result.oidc_token_source is OidcTokenSource.RUNTIME_MOUNT:
+            compose_services = self._build_docker_compose_builder(
+                setup_result, service_config, record_uid, config
+            ).build_dict()['services']
+            kubernetes_setup = ServiceDockerSetupCommand()._generate_kubernetes_manifest_if_requested(
+                setup_result,
+                service_config,
+                federated_options,
+                params.server,
+                compose_services=compose_services,
+                commander_service_name=self.get_commander_service_name(),
+                integration_service_name=self.get_docker_service_name(),
+            )
 
         # Consolidated success output
-        self._print_success_message(setup_result, service_config, record_uid, config, config_path)
+        self._print_success_message(
+            setup_result, service_config, record_uid, config, config_path,
+            kubernetes_setup,
+        )
 
     # -- Phase 1 (docker service mode) --------------------------------
 
@@ -282,7 +305,7 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
         setup_result = docker_cmd.run_setup_steps(
             params=params,
             folder_name=kwargs.get('folder_name', self.get_default_folder_name()),
-            app_name=kwargs.get('app_name', DockerSetupConstants.DEFAULT_APP_NAME),
+            app_name=kwargs.get('app_name', self.get_default_app_name()),
             record_name=kwargs.get('config_record_name', DockerSetupConstants.DEFAULT_RECORD_NAME),
             config_path=config_path,
             timeout=kwargs.get('timeout', DockerSetupConstants.DEFAULT_TIMEOUT),
@@ -496,22 +519,10 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
                 )
 
         try:
-            cfg = asdict(service_config)
-            cfg['commands'] = self.sanitize_service_commands(cfg.get('commands') or '')
-            builder = DockerComposeBuilder(
-                setup_result, cfg,
-                commander_service_name=self.get_commander_service_name(),
-                commander_container_name=self.get_commander_container_name(),
-                commander_environment={self.get_record_env_key(): record_uid},
+            builder = self._build_docker_compose_builder(
+                setup_result, service_config, record_uid, config
             )
-            yaml_content = builder.add_integration_service(
-                service_name=service_name,
-                container_name=self.get_docker_container_name(),
-                image=self.get_docker_image(),
-                record_uid=record_uid,
-                record_env_key=self.get_record_env_key(),
-                ports=self.get_integration_service_ports(config)
-            ).build()
+            yaml_content = builder.build()
 
             with open(compose_file, 'w') as f:
                 f.write(yaml_content)
@@ -522,11 +533,31 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
         except Exception as e:
             raise CommandError(self.get_command_name(), f'Failed to update docker-compose.yml: {str(e)}')
 
+    def _build_docker_compose_builder(self, setup_result: SetupResult,
+                                      service_config: ServiceConfig,
+                                      record_uid: str, config=None) -> DockerComposeBuilder:
+        cfg = asdict(service_config)
+        cfg['commands'] = self.sanitize_service_commands(cfg.get('commands') or '')
+        return DockerComposeBuilder(
+            setup_result, cfg,
+            commander_service_name=self.get_commander_service_name(),
+            commander_container_name=self.get_commander_container_name(),
+            commander_environment={self.get_record_env_key(): record_uid},
+        ).add_integration_service(
+            service_name=self.get_docker_service_name(),
+            container_name=self.get_docker_container_name(),
+            image=self.get_docker_image(),
+            record_uid=record_uid,
+            record_env_key=self.get_record_env_key(),
+            ports=self.get_integration_service_ports(config),
+        )
+
     # -- Success output ------------------------------------------------
 
     def _print_success_message(self, setup_result: SetupResult,
                                service_config: ServiceConfig,
-                               record_uid: str, config, config_path: str) -> None:
+                               record_uid: str, config, config_path: str,
+                               kubernetes_setup=None) -> None:
         display_name = self.get_integration_display_name()
 
         print(f"\n{bcolors.OKGREEN}{bcolors.BOLD}✓ {display_name} App Integration Setup Complete!{bcolors.ENDC}\n")
@@ -540,14 +571,22 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
         DockerSetupPrinter.print_common_deployment_steps(
             str(service_config.port),
             config_path,
+            container_name=self.get_commander_container_name(),
             login_mode=setup_result.login_mode,
+            oidc_token_source=setup_result.oidc_token_source,
+            oidc_token_mount_source=setup_result.oidc_token_mount_source,
             cleanup_paths=setup_result.cleanup_paths,
+            kubernetes_setup=kubernetes_setup,
+            integration_container_name=self.get_docker_container_name(),
         )
 
-        container = self.get_docker_container_name()
-        print(f"  {bcolors.OKGREEN}docker logs {container}{bcolors.ENDC} - View {display_name} App logs")
-
-        self.print_integration_commands()
+        if setup_result.login_mode is not DockerLoginMode.OIDC:
+            container = self.get_docker_container_name()
+            print(
+                f"  {bcolors.OKGREEN}docker logs {container}{bcolors.ENDC} "
+                f"- View {display_name} App logs"
+            )
+            self.print_integration_commands()
 
     def _print_integration_resources(self, record_uid: str, config) -> None:
         display_name = self.get_integration_display_name()
@@ -588,20 +627,6 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
         return enabled, interval
 
     # -- Input / validation --------------------------------------------
-
-    def _prompt_yes_no(self, question: str, default: bool = False) -> bool:
-        suffix = '[Press Enter for Yes] (y/n):' if default else '[Press Enter for No] (y/n):'
-        while True:
-            response = input(
-                f"{bcolors.OKBLUE}{question} {suffix}{bcolors.ENDC} "
-            ).strip().lower()
-            if not response:
-                return default
-            if response == 'y':
-                return True
-            if response == 'n':
-                return False
-            print(f"{bcolors.FAIL}Error: Enter y, n, or press Enter for default{bcolors.ENDC}")
 
     def _collect_approvals_config(self, params, profile: ApprovalsChannelProfile) -> ApprovalsConfig:
         return collect_approvals_config(

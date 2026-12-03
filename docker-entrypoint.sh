@@ -75,7 +75,8 @@ parse_credentials() {
     USER=""
     PASSWORD=""
     SERVER=""
-    KSM_CONFIG=""
+    # Kubernetes manifests may provide a mounted bootstrap config path.
+    KSM_CONFIG="${KSM_CONFIG:-}"
     KSM_TOKEN=""
     RECORD=""
     
@@ -258,8 +259,8 @@ download_oidc_attachment_from_ksm() {
 
     if ! python3 docker_ksm_utility.py "${helper_args[@]}"; then
         log "ERROR: Failed to download ${file_name} from KSM"
-        rm -f "${OIDC_CONFIG_PATH:-}" "${OIDC_TOKEN_PATH:-}"
-        exit 1
+        rm -f -- "${output_path}"
+        return 1
     fi
 }
 
@@ -516,20 +517,35 @@ elif [[ "${OIDC_REQUESTED}" == true ]]; then
     fi
     log "Federated OIDC authentication requested"
 
-    # Setup-generated Compose files use these managed paths and KSM bootstrap
-    # arguments to fetch the two attachments. Directly supplied or mounted
-    # federated files are passed through to Commander without KSM requirements.
+    # Setup-generated Compose files use KSM to fetch the federated config.
+    # The JWT may either be another Keeper attachment or supplied by a runtime
+    # mount, indicated by a token path other than the managed attachment path.
     if [[ "${OIDC_CONFIG_PATH}" == "${OIDC_CONFIG_FILE}" &&
-          "${OIDC_TOKEN_PATH}" == "${OIDC_TOKEN_FILE}" &&
           ( -n "${KSM_CONFIG}" || -n "${KSM_TOKEN}" ) && -n "${RECORD}" ]]; then
         prepare_ksm_bootstrap
-        download_oidc_attachment_from_ksm \
+        if [[ "${OIDC_TOKEN_PATH}" == "${OIDC_CONFIG_PATH}" ]]; then
+            log "ERROR: Federated config and OIDC token paths must be different"
+            exit 1
+        fi
+        if ! download_oidc_attachment_from_ksm \
             "${KSM_CONFIG}" "${KSM_TOKEN}" "${RECORD}" \
-            "federated-config.json" "${OIDC_CONFIG_PATH}"
-        download_oidc_attachment_from_ksm \
-            "${KSM_CONFIG}" "${KSM_TOKEN}" "${RECORD}" \
-            "oidc-token.jwt" "${OIDC_TOKEN_PATH}"
-        log "Federated OIDC artifacts are ready."
+            "federated-config.json" "${OIDC_CONFIG_PATH}"; then
+            if [[ "${OIDC_TOKEN_PATH}" == "${OIDC_TOKEN_FILE}" ]]; then
+                rm -f -- "${OIDC_TOKEN_PATH}"
+            fi
+            exit 1
+        fi
+        if [[ "${OIDC_TOKEN_PATH}" == "${OIDC_TOKEN_FILE}" ]]; then
+            if ! download_oidc_attachment_from_ksm \
+                "${KSM_CONFIG}" "${KSM_TOKEN}" "${RECORD}" \
+                "oidc-token.jwt" "${OIDC_TOKEN_PATH}"; then
+                rm -f -- "${OIDC_CONFIG_PATH}"
+                exit 1
+            fi
+            log "Federated config and OIDC token are ready."
+        else
+            log "Federated config is ready; using the runtime-mounted OIDC token file: ${OIDC_TOKEN_PATH}"
+        fi
     fi
 
     prepare_oidc_runtime_config
