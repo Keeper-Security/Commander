@@ -156,6 +156,14 @@ class TestStep2:
         assert kwargs['v_type'] == RefType.PAM_BROWSER and kwargs['meta_version'] == 1
         assert 'rotate_on_termination' not in kwargs and 'update_services' not in kwargs
 
+    def test_expiry_is_not_sent_without_elevation(self):
+        # KC-1568: KRouter cannot see `elevate`; a stored expiry without elevation would end every session
+        obj = _cloud(pam_settings={
+            'options': {'jit_settings': {'elevate': False, 'default_elevation_time': '2h'}},
+            'connection': {'protocol': 'http', 'autofill_credentials': 'svc'}})
+        tdag, _, _ = self._run(obj)
+        assert 'default_elevation_time' not in tdag.set_resource_allowed.call_args.kwargs
+
     def test_jit_blob_is_written_on_the_deferred_graph(self):
         obj = _cloud(pam_settings={
             'options': {'jit_settings': {'create_ephemeral': True, 'elevate': True, 'elevation_string': 'G'}},

@@ -23,6 +23,7 @@ from .base import (
     is_admin_external,
     parse_command_options,
 )
+from ..pam.jit_utils import is_jit_elevation_active
 from .keeper_ai_settings import set_resource_jit_settings, set_resource_keeper_ai_settings
 from .rotation_throttle import RotationThrottle
 from .throttle_retry import IMPORT_ON_EXHAUSTED, call_with_throttle_retry, rest_fail_on_throttle
@@ -229,8 +230,8 @@ def _run_step2_rbi(params, tdag, mach, pam_cfg_uid, errors_out=None):
         if args.pop('remote_browser_isolation', None) is True:
             args['connections'] = True
         cloud_jit = mach.jit_settings
-        if cloud_jit and cloud_jit.default_elevation_time_ms is not None:
-            args['default_elevation_time'] = cloud_jit.default_elevation_time_ms
+        if cloud_jit and cloud_jit.default_elevation_time_ms is not None and is_jit_elevation_active(cloud_jit):
+            args['default_elevation_time'] = cloud_jit.default_elevation_time_ms   # KC-1568: only with elevation on
     elif args.get('remote_browser_isolation') is True:
         args['connections'] = True
     args['meta_version'] = 1

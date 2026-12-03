@@ -98,11 +98,11 @@ class TestElevationTime:
             jit = DagJitSettingsObject.load({'elevate': True, 'default_elevation_time': '  '})
         assert jit.default_elevation_time_ms is None and not caplog.records
 
-    # keep this string identical to KC-1559 (DagJitSettingsObject.load and its tests)
+    # keep this string identical to KC-1568 (DagJitSettingsObject.load and its tests)
     NOT_ELEVATE_WARNING = ('jit_settings.default_elevation_time is set but "elevate" is not true: '
-                           'the Web Vault does not show this setting.')
+                           'the value is ignored.')
 
-    def test_time_without_elevate_is_kept_with_a_warning(self, caplog):
+    def test_time_without_elevate_is_parsed_with_a_warning(self, caplog):
         with caplog.at_level(logging.WARNING):
             jit = DagJitSettingsObject.load({'default_elevation_time': '2h'})
         assert jit is not None and jit.default_elevation_time_ms == 7_200_000
@@ -124,6 +124,19 @@ class TestElevationTime:
         with caplog.at_level(logging.WARNING):
             DagJitSettingsObject.load({'use_idp_elevation': False, 'default_elevation_time': '2h'})
         assert [r.message for r in caplog.records] == [self.NOT_ELEVATE_WARNING]
+
+    def test_time_is_only_sent_to_the_resource_meta_with_elevation_on(self):
+        # KC-1568: KRouter cannot see `elevate`, so a stored expiry without elevation would end every session
+        def args(settings):
+            obj = PamMachineObject.load({'type': 'pamMachine', 'title': 'm', 'host': 'h', 'operating_system': 'linux',
+                                         'pam_settings': {'options': {'jit_settings': settings}}})
+            return parse_command_options(obj, False)
+        assert args({'elevate': True, 'default_elevation_time': '2h'})['default_elevation_time'] == 7_200_000
+        assert args({'use_idp_elevation': True, 'default_elevation_time': '2h'})['default_elevation_time'] == 7_200_000
+        assert 'default_elevation_time' not in args({'default_elevation_time': '2h'})
+        assert 'default_elevation_time' not in args({'elevate': False, 'default_elevation_time': '2h'})
+        assert 'default_elevation_time' not in args({'elevate': False, 'use_idp_elevation': False,
+                                                     'default_elevation_time': '2h'})
 
     def test_use_idp_elevation_only_written_when_given(self):
         assert 'useIDPElevation' not in DagJitSettingsObject.load({'elevate': True}).to_dag_dict()

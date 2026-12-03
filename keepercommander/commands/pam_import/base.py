@@ -5265,8 +5265,8 @@ def parse_command_options(obj, enable:bool) -> dict:
             if rot is not None:
                 args["rotate_on_termination"] = rot
             jit = ps.jit_settings
-            if jit and jit.default_elevation_time_ms is not None:
-                args["default_elevation_time"] = jit.default_elevation_time_ms  # ms, plaintext meta edge
+            if jit and jit.default_elevation_time_ms is not None and is_jit_elevation_active(jit):
+                args["default_elevation_time"] = jit.default_elevation_time_ms  # ms, plaintext meta edge (KC-1568: only with elevation on)
             upd = ps.options.update_services if ps.options else None
             if upd and upd.value in ("on", "off"):
                 args["update_services"] = choices[upd.value]

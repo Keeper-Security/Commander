@@ -383,10 +383,48 @@ class TestMeta(unittest.TestCase):
             self.assertEqual(len(warnings), 1)
             self.assertTrue(warnings[0].startswith('jit_settings.default_elevation_time skipped: '), warnings[0])
 
-    def test_default_elevation_time_without_elevate_is_written_with_a_warning(self):
-        (change,), warnings = ud.diff_meta({'jit_settings': {'default_elevation_time': '2h'}}, None, self.CURRENT)
-        self.assertEqual(change.new, 7_200_000)
+    def test_default_elevation_time_without_elevate_is_not_written_with_a_warning(self):
+        changes, warnings = ud.diff_meta({'jit_settings': {'default_elevation_time': '2h'}}, None, self.CURRENT)
+        self.assertEqual(changes, [])
         self.assertEqual(warnings, [ud.NOT_ELEVATE_WARNING])
+
+    def test_elevation_off_clears_a_stored_expiry_with_zero(self):
+        # KC-1568: KRouter reads a positive defaultElevationTime as a timed launch whatever `elevate` says; 0 = not set
+        current = dict(self.CURRENT, defaultElevationTime=1_800_000)
+        for raw, stored in (({'jit_settings': {'elevate': False}}, None),
+                            ({'jit_settings': {'elevate': 'false', 'use_idp_elevation': False}}, None),
+                            ({'jit_settings': {'create_ephemeral': True}}, {'elevate': False}),
+                            ({'jit_settings': {'elevate': False, 'default_elevation_time': '2h'}}, None)):
+            (change,), _ = ud.diff_meta(raw, None, current, current_jit=stored)
+            self.assertEqual((change.op, change.path, change.old, change.new),
+                             (ud.OP_CHANGE, 'meta.defaultElevationTime', 1_800_000, 0), raw)
+            self.assertEqual(change.note, 'cleared (elevation is off)')
+
+    def test_elevation_off_clear_is_idempotent_and_needs_a_stored_expiry(self):
+        raw = {'jit_settings': {'elevate': False}}
+        self.assertEqual(ud.diff_meta(raw, None, self.CURRENT), ([], []))                                 # never had one
+        self.assertEqual(ud.diff_meta(raw, None, dict(self.CURRENT, defaultElevationTime=0)), ([], []))   # already cleared
+
+    def test_elevation_stays_on_with_idp_or_a_stored_flag_so_the_expiry_is_kept(self):
+        current = dict(self.CURRENT, defaultElevationTime=1_800_000)
+        self.assertEqual(ud.diff_meta({'jit_settings': {'use_idp_elevation': True, 'elevate': False}}, None, current), ([], []))
+        self.assertEqual(ud.diff_meta({'jit_settings': {'create_ephemeral': True}}, None, current,
+                                      current_jit={'elevate': True}), ([], []))
+        self.assertEqual(ud.diff_meta({'jit_settings': {'create_ephemeral': True}}, None, current,
+                                      current_jit={'useIDPElevation': True}), ([], []))
+
+    def test_a_file_without_jit_settings_never_clears_the_expiry(self):
+        current = dict(self.CURRENT, defaultElevationTime=1_800_000)
+        self.assertEqual(ud.diff_meta({'connections': 'on'}, None, current, current_jit={'elevate': False})[0], [])
+
+    def test_graph_overwrite_replaces_the_stored_flags(self):
+        # overwrite drops stored jit keys the file does not name, so a stored elevate=true no longer counts
+        current = dict(self.CURRENT, defaultElevationTime=1_800_000)
+        raw = {'jit_settings': {'create_ephemeral': True}}
+        (change,), _ = ud.diff_meta(raw, None, current, mode=ud.MODE_OVERWRITE, graph_overwrite=True,
+                                    current_jit={'elevate': True})
+        self.assertEqual(change.new, 0)
+        self.assertEqual(ud.diff_meta(raw, None, current, mode=ud.MODE_OVERWRITE, current_jit={'elevate': True}), ([], []))
 
     def test_the_elevate_rule_looks_at_the_stored_jit_settings_and_idp_elevation(self):
         raw = {'jit_settings': {'default_elevation_time': '2h'}}
@@ -395,6 +433,7 @@ class TestMeta(unittest.TestCase):
         self.assertEqual(ud.diff_meta(dict(raw, jit_settings={'default_elevation_time': '2h', 'use_idp_elevation': True}),
                                       None, self.CURRENT)[1], [])
         self.assertEqual(ud.diff_meta(raw, None, self.CURRENT, current_jit={'elevate': False})[1], [ud.NOT_ELEVATE_WARNING])
+        self.assertEqual(ud.diff_meta(raw, None, self.CURRENT, current_jit={'elevate': False})[0], [])
 
     def test_default_elevation_time_is_never_removed(self):
         current = dict(self.CURRENT, defaultElevationTime=1_800_000)

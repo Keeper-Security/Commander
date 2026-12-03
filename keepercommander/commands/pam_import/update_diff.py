@@ -54,7 +54,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import update_schema as us
 from .base import DagOptionValue
-from ..pam.jit_utils import format_elevation_expiry, parse_elevation_expiry
+from ..pam.jit_utils import format_elevation_expiry, get_elevation_expiry_ms, is_jit_elevation_active, parse_elevation_expiry
 
 MODE_MERGE = 'merge'
 # EXPERIMENTAL (use at your own risk): `--mode overwrite` is not offered by the command any more (update only merges);
@@ -534,9 +534,9 @@ def _nest(target: Dict[str, Any], dotted: str, value: Any) -> None:
 CANNOT_RESET_THROUGH_ROUTER = 'cannot be reset to its default through the router (left as it is)'
 
 
-# same text as DagJitSettingsObject.load() (import / extend) and KC-1559
+# same text as DagJitSettingsObject.load() (import / extend) and KC-1568
 NOT_ELEVATE_WARNING = ('jit_settings.default_elevation_time is set but "elevate" is not true: '
-                       'the Web Vault does not show this setting.')
+                       'the value is ignored.')
 
 
 def _truthy(value: Any) -> bool:
@@ -545,12 +545,25 @@ def _truthy(value: Any) -> bool:
     return bool(value)
 
 
-def desired_elevation_time(raw_options: Any, current_jit: Optional[Dict[str, Any]] = None) -> Tuple[Optional[int], List[str]]:
+def elevation_is_on(raw_jit: Dict[str, Any], current_jit: Optional[Dict[str, Any]] = None,
+                    ignore_stored: bool = False) -> bool:
+    """Elevation (the Elevate checkbox or IdP elevation) after this update: the JSON's flags, else the stored ones
+    (*ignore_stored*: the stored blob is replaced by the JSON, graph overwrite). Same rule as the import and
+    ``pam connection jit`` (``jit_utils.is_jit_elevation_active``)."""
+    stored = current_jit if isinstance(current_jit, dict) and not ignore_stored else {}
+    elevate = raw_jit['elevate'] if 'elevate' in raw_jit else stored.get('elevate')
+    use_idp = raw_jit['use_idp_elevation'] if 'use_idp_elevation' in raw_jit else stored.get('useIDPElevation')
+    return is_jit_elevation_active({'elevate': _truthy(elevate), 'useIDPElevation': _truthy(use_idp)})
+
+
+def desired_elevation_time(raw_options: Any, current_jit: Optional[Dict[str, Any]] = None,
+                           ignore_stored: bool = False) -> Tuple[Optional[int], List[str]]:
     """(milliseconds, warnings) of ``jit_settings.default_elevation_time`` ("Expire privilege after"), or (None, [])
     when the JSON does not set it. It lives on the plaintext `meta` edge as ``defaultElevationTime`` (not in the
     encrypted jit_settings blob). Parsed with the shared ``jit_utils.parse_elevation_expiry`` (compound units or a
     whole number of minutes, 5m..365d). An invalid value is skipped with a warning, like in the import. A valid value
-    without `elevate` (the JSON's, else the stored one) or IdP elevation is still written, with a warning.
+    without elevation (`elevate` or IdP elevation, the JSON's else the stored one) is NOT written - KRouter cannot see
+    that elevation is off and would end the sessions when it runs out (KC-1568) - and gets a warning.
     """
     jit = raw_options.get('jit_settings') if isinstance(raw_options, dict) else None
     if not isinstance(jit, dict):
@@ -562,10 +575,9 @@ def desired_elevation_time(raw_options: Any, current_jit: Optional[Dict[str, Any
         ms = parse_elevation_expiry(value)
     except ValueError as err:
         return None, [f'jit_settings.default_elevation_time skipped: {err}']
-    stored = current_jit if isinstance(current_jit, dict) else {}
-    elevate = jit['elevate'] if 'elevate' in jit else stored.get('elevate')
-    use_idp = jit['use_idp_elevation'] if 'use_idp_elevation' in jit else stored.get('useIDPElevation')
-    return ms, ([] if (_truthy(elevate) or _truthy(use_idp)) else [NOT_ELEVATE_WARNING])
+    if not elevation_is_on(jit, current_jit, ignore_stored):
+        return None, [NOT_ELEVATE_WARNING]
+    return ms, []
 
 
 def diff_meta(raw_options: Any, raw_connection: Any, current_meta: Optional[Dict[str, Any]], *,
@@ -582,13 +594,19 @@ def diff_meta(raw_options: Any, raw_connection: Any, current_meta: Optional[Dict
     warning and the key stays. Keeping it out of the changes also keeps a re-run idempotent.
     """
     wanted = desired_meta(raw_options, raw_connection)
-    elevation_ms, elevation_warnings = desired_elevation_time(raw_options, current_jit)
+    ignore_stored = mode == MODE_OVERWRITE and graph_overwrite
+    elevation_ms, elevation_warnings = desired_elevation_time(raw_options, current_jit, ignore_stored)
+    raw_jit = raw_options.get('jit_settings') if isinstance(raw_options, dict) else None
     if elevation_ms is not None:
         wanted['defaultElevationTime'] = elevation_ms
+    elif (isinstance(raw_jit, dict) and not elevation_is_on(raw_jit, current_jit, ignore_stored)
+          and get_elevation_expiry_ms(current_meta) is not None):
+        wanted['defaultElevationTime'] = 0     # elevation is off: clear the stored expiry (0 = not set for KRouter, KC-1568)
     found = diff_flat('meta', wanted, current_meta,
                       remove_extra=(mode == MODE_OVERWRITE and graph_overwrite),
                       protected=('version', 'locked', 'idpConfigUid', 'defaultElevationTime'))   # never removed
-    changes = [replace(c, note=format_elevation_expiry(c.new)) if c.path == 'meta.defaultElevationTime' and c.new is not None else c
+    changes = [replace(c, note='cleared (elevation is off)' if c.new == 0 else format_elevation_expiry(c.new))
+               if c.path == 'meta.defaultElevationTime' and c.new is not None else c
                for c in found if c.op != OP_REMOVE]
     warnings = [f'{c.path} {CANNOT_RESET_THROUGH_ROUTER}' for c in found if c.op == OP_REMOVE] + elevation_warnings
     return changes, warnings
