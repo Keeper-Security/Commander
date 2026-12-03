@@ -16,33 +16,6 @@ from .role_mapper import (
 )
 
 
-def permission_boundaries(folders: Dict[int, dict]) -> Dict[int, int]:
-    """Map each folder id to the nearest ancestor-or-self that owns its permissions.
-
-    A boundary is a top-level folder or one with ``inheritPermissions`` false.
-    Each boundary becomes one shared folder; descendants are routed into it.
-    """
-    cache: Dict[int, int] = {}
-
-    def boundary_of(folder_id: int, trail: Tuple[int, ...]) -> int:
-        if folder_id in cache:
-            return cache[folder_id]
-        folder = folders.get(folder_id) or {}
-        parent = folder.get('parentFolderId')
-        parent_id = parent if isinstance(parent, int) and parent > 0 and parent in folders and parent != folder_id else None
-        is_boundary = parent_id is None or folder.get('inheritPermissions') is False or folder_id in trail
-        if is_boundary or parent_id is None:
-            cache[folder_id] = folder_id
-            return folder_id
-        result = boundary_of(parent_id, trail + (folder_id,))
-        cache[folder_id] = result
-        return result
-
-    for folder_id in folders:
-        boundary_of(folder_id, ())
-    return cache
-
-
 class PermissionMapper:
     """Converts Delinea folder / secret permission rows to ``AccessGrant`` lists."""
 

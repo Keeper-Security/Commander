@@ -11,6 +11,7 @@ from keepercommander.commands.pam_import import delinea_access
 from keepercommander.importer.thycotic.pam import (
     Crosswalk, CrosswalkRow, DelineaPamClient, FindingLog, RotationMapper, SecretPolicyResolver,
 )
+from keepercommander.importer.thycotic.pam.crosswalk import DEFAULT_CROSSWALK
 
 sys.path.insert(0, os.path.dirname(__file__))
 from _delinea_fixtures import items, secret  # noqa: E402
@@ -99,6 +100,29 @@ class TestCrosswalk(unittest.TestCase):
         self.assertEqual(crosswalk.check(client, rows, 0), [])
         self.assertEqual(crosswalk.check(client, [CrosswalkRow(1, 'unused')], 3), [])
 
+    def test_windows_port_is_management_and_connection(self):
+        windows = DEFAULT_CROSSWALK['windows account']
+        self.assertEqual((windows.port, windows.connection_port, windows.protocol), ('5986', '3389', 'rdp'))
+        overridden = Crosswalk().resolve('Windows Account', {'customPort': 5985})
+        self.assertEqual((overridden.port, overridden.connection_port), ('5985', '3389'))
+
+    def test_connection_port_round_trip(self):
+        row = CrosswalkRow(3, 'Windows Account', templates=['Windows Account'], secret_count=1,
+                           mapping=DEFAULT_CROSSWALK['windows account'])
+        Crosswalk.write_template([row], self.path)
+        with open(self.path, encoding='utf-8') as fh:
+            header = fh.readline()
+        self.assertIn('connection_port', header)
+        loaded = Crosswalk.load(self.path).resolve('Windows Account')
+        self.assertEqual((loaded.port, loaded.connection_port), ('5986', '3389'))
+
+    def test_directory_domain_counts_as_host(self):
+        mapping = DEFAULT_CROSSWALK['active directory account']
+        present = secret(1, 'ad', items=items(domain='corp.local', username='u', password='p'))
+        missing = secret(2, 'ad', items=items(username='u', password='p'))
+        self.assertNotIn('no host', Crosswalk._problems(mapping, present))
+        self.assertIn('no host', Crosswalk._problems(mapping, missing))
+
 
 class TestSecretsForTemplate(unittest.TestCase):
     def test_reads_one_page(self):
@@ -167,6 +191,23 @@ class TestPrivilegedAccount(unittest.TestCase):
         policy = {'rpcItems': {'privilegedSecretId': {'policyApplyType': 'Enforced', 'value': 30}}}
         found, _client = self.resolve(rpc, {'privilegedAccountSecretId': 20}, policy)
         self.assertEqual(found.admin_secret_id, 30)
+
+    def test_default_policy_schedule_is_unwrapped(self):
+        weekly = {'scheduleType': 'Weekly', 'friday': True}
+        rpc = {'passwordTypeId': 9, 'passwordTypeName': 'Unix Account (SSH)', 'autoChangeEnabled': True}
+        policy = {'rpcItems': {'autoChangeSchedule': {'policyApplyType': 'Default', 'value': weekly}}}
+        found, _client = self.resolve(rpc, policy=policy)
+        self.assertEqual(found.schedule['cron'], RotationMapper.schedule_to_cron(weekly))
+
+    def test_enforced_policy_schedule_overrides_the_secret(self):
+        weekly = {'scheduleType': 'Weekly', 'friday': True}
+        daily = {'scheduleType': 'Days', 'days': 1}
+        rpc = {'passwordTypeId': 9, 'passwordTypeName': 'Unix Account (SSH)', 'autoChangeEnabled': True,
+               'autoChangeSchedule': daily}
+        policy = {'rpcItems': {'autoChangeSchedule': {'policyApplyType': 'Enforced', 'value': weekly}}}
+        found, _client = self.resolve(rpc, policy=policy)
+        self.assertEqual(found.schedule['cron'], RotationMapper.schedule_to_cron(weekly))
+        self.assertNotEqual(found.schedule['cron'], RotationMapper.schedule_to_cron(daily))
 
 
 class TestUnmappedSchedule(unittest.TestCase):

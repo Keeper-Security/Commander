@@ -1,7 +1,5 @@
 """Shared builders for the Delinea PAM import tests."""
 
-from keepercommander.importer.thycotic.pam import build_pam_import
-
 
 def items(**values):
     """Secret Server ``items`` list. ``private_key`` becomes slug ``private-key``."""
@@ -14,11 +12,6 @@ def secret(secret_id, name, template_id=None, **extra):
         row['secretTemplateId'] = template_id
     row.update(extra)
     return row
-
-
-def build(*secrets, folder='F', project='Delinea Migration'):
-    """``build_pam_import`` over one folder holding ``secrets``."""
-    return build_pam_import([{'folderName': folder, 'secrets': list(secrets)}], project)
 
 
 def resources(document):

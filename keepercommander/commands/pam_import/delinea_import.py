@@ -56,14 +56,6 @@ def _folder_matches(folder: dict, wanted: List[str]) -> bool:
     return any(path == prefix or path.startswith(prefix + '\\') or name == prefix for prefix in wanted)
 
 
-def select_folders(folders: List[dict], prefixes: List[str]) -> List[dict]:
-    """Keep folders whose path starts with one of ``prefixes``. Empty means all."""
-    wanted = [_normalize_folder_path(prefix) for prefix in prefixes if prefix.strip()]
-    if not wanted:
-        return list(folders)
-    return [folder for folder in folders if _folder_matches(folder, wanted)]
-
-
 @dataclass
 class DelineaImportOptions:
     server: str
@@ -348,7 +340,7 @@ class DelineaImportOrchestrator:
         )
 
     def _selected_folders(self, folders: Dict[int, dict]) -> Set[int]:
-        """Ids of the folders chosen by ``--folders`` (all when empty); see ``select_folders``."""
+        """Ids of the folders chosen by ``--folders`` (all when the filter is empty)."""
         wanted = [_normalize_folder_path(prefix) for prefix in self.options.folders if prefix.strip()]
         selected = {folder_id for folder_id, folder in folders.items()
                     if not wanted or _folder_matches(folder, wanted)}

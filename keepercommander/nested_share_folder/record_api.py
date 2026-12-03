@@ -917,12 +917,16 @@ def _build_sharing_status_lookup(statuses):
     return lookup
 
 
-def _sharing_status_for_email(lookup, params, record_uid, email):
-    # type: (Dict[tuple, Dict[str, Any]], KeeperParams, str, str) -> Dict[str, Any]
-    _, _, uid_bytes, _ = get_user_public_key(params, email)
-    if not uid_bytes:
+def _sharing_status_for_recipient(lookup, record_uid, recipient_uid):
+    # type: (Dict[tuple, Dict[str, Any]], str, str) -> Dict[str, Any]
+    """Status for the recipient uid that was placed on the share request.
+
+    Re-resolving the email here can miss (the key is already cached, the uid is
+    not) and then a successful share is reported as failed. It can also assign
+    one user's status to everyone on the same record.
+    """
+    if not recipient_uid:
         return {'success': False, 'message': 'No status returned'}
-    recipient_uid = utils.base64_url_encode(uid_bytes)
     return lookup.get((record_uid, recipient_uid),
                       {'success': False, 'message': 'No status returned'})
 
@@ -992,7 +996,7 @@ def batch_update_record_shares_v3(params, updates, expiration_timestamp=None, ch
                     include_role=True, skip_sync=True,
                 )
                 rq.updateSharingPermissions.append(perm)
-                built.append(u)
+                built.append((u, utils.base64_url_encode(perm.recipientUid)))
             except Exception as exc:
                 outcomes.append((u, {'success': False, 'skipped': True,
                                       'message': str(exc)}))
@@ -1005,11 +1009,11 @@ def batch_update_record_shares_v3(params, updates, expiration_timestamp=None, ch
                                       rs_type=record_sharing_pb2.Response)
             statuses = [parse_sharing_status(s) for s in rs.updatedSharingStatus]
             status_lookup = _build_sharing_status_lookup(statuses)
-            for u in built:
-                outcomes.append((u, _sharing_status_for_email(
-                    status_lookup, params, u['record_uid'], u['email'])))
+            for u, recipient_uid in built:
+                outcomes.append((u, _sharing_status_for_recipient(
+                    status_lookup, u['record_uid'], recipient_uid)))
         except Exception as exc:
-            for u in built:
+            for u, _recipient_uid in built:
                 outcomes.append((u, {'success': False, 'message': str(exc)}))
 
     return outcomes
@@ -1047,7 +1051,7 @@ def batch_create_record_shares_v3(params, creates, expiration_timestamp=None, ch
                     include_role=True, skip_sync=True,
                 )
                 rq.createSharingPermissions.append(perm)
-                built.append(c)
+                built.append((c, utils.base64_url_encode(perm.recipientUid)))
             except Exception as exc:
                 outcomes.append((c, {'success': False, 'skipped': True,
                                       'message': str(exc)}))
@@ -1060,11 +1064,11 @@ def batch_create_record_shares_v3(params, creates, expiration_timestamp=None, ch
                                       rs_type=record_sharing_pb2.Response)
             statuses = [parse_sharing_status(s) for s in rs.createdSharingStatus]
             status_lookup = _build_sharing_status_lookup(statuses)
-            for c in built:
-                outcomes.append((c, _sharing_status_for_email(
-                    status_lookup, params, c['record_uid'], c['email'])))
+            for c, recipient_uid in built:
+                outcomes.append((c, _sharing_status_for_recipient(
+                    status_lookup, c['record_uid'], recipient_uid)))
         except Exception as exc:
-            for c in built:
+            for c, _recipient_uid in built:
                 outcomes.append((c, {'success': False, 'message': str(exc)}))
 
     return outcomes
@@ -1231,7 +1235,7 @@ def batch_unshare_records_v3(params, revokes, chunk_size=_SHARE_BATCH_SIZE):
                 perm.rules.recordUid = uid_b
 
                 rq.revokeSharingPermissions.append(perm)
-                built.append(r)
+                built.append((r, utils.base64_url_encode(uid_bytes)))
             except Exception as exc:
                 outcomes.append((r, {'success': False, 'skipped': True,
                                       'message': str(exc)}))
@@ -1244,11 +1248,11 @@ def batch_unshare_records_v3(params, revokes, chunk_size=_SHARE_BATCH_SIZE):
                                       rs_type=record_sharing_pb2.Response)
             statuses = [parse_sharing_status(s) for s in rs.revokedSharingStatus]
             status_lookup = _build_sharing_status_lookup(statuses)
-            for r in built:
-                outcomes.append((r, _sharing_status_for_email(
-                    status_lookup, params, r['record_uid'], r['email'])))
+            for r, recipient_uid in built:
+                outcomes.append((r, _sharing_status_for_recipient(
+                    status_lookup, r['record_uid'], recipient_uid)))
         except Exception as exc:
-            for r in built:
+            for r, _recipient_uid in built:
                 outcomes.append((r, {'success': False, 'message': str(exc)}))
 
     return outcomes

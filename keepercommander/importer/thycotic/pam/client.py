@@ -7,21 +7,17 @@
 # Keeper Commander — Delinea PAM import
 
 import logging
-import os
 from typing import Dict, Iterable, List, Optional
 
 from ..thycotic import ThycoticAuth, ThycoticMixin, normalize_checkout_comment
 
-
-# Secret Server uses -1 when a secret has no secret policy attached.
-UNASSIGNED_POLICY_ID = -1
 
 ENDPOINTS = {
     'folder': '/v1/folders/{id}',
     'folder_permissions': '/v1/folder-permissions?filter.folderId={id}',
     # includeRestricted so checkout/comment/approval-restricted secrets appear
     # (same as vault import --format=thycotic). No includeSubFolders: callers
-    # walk each folder themselves.
+    # walk each folder themselves. The API user still needs View Restricted Secret.
     'secrets_lookup': '/v1/secrets/lookup?filter.folderId={id}&filter.includeRestricted=true',
     'secret': '/v1/secrets/{id}',
     'secret_settings': '/v1/secrets/{id}/settings',
@@ -55,16 +51,14 @@ class DelineaPamClient:
         self._groups: Optional[Dict[int, dict]] = None
         self._password_types: Optional[Dict[int, dict]] = None
         self._sites: Optional[Dict[int, dict]] = None
-        self._secret_details: Dict[int, Optional[dict]] = {}
         self._secrets: Dict[int, Optional[dict]] = {}
 
     @classmethod
     def connect(cls, server: str, proxy: Optional[dict] = None,
                 checkout_comment: Optional[str] = None) -> Optional['DelineaPamClient']:
-        auth = ThycoticMixin.connect_to_server(server)
+        auth = ThycoticMixin.connect_to_server(server, proxy=proxy)
         if not auth:
             return None
-        auth.proxy = proxy
         if checkout_comment is not None:
             auth.checkout_comment = normalize_checkout_comment(checkout_comment)
         return cls(auth)
@@ -133,24 +127,6 @@ class DelineaPamClient:
             found.append({'id': row['id'], 'name': self._secret_name(row)})
         return found
 
-    def folder_secrets(self) -> List[dict]:
-        """Every folder (``id``, ``folderName``, ``folderPath``) with its ``secrets`` as ``{'id', 'name'}``."""
-        folders = self._folder_index()
-        logging.info('Loaded %d folders from Secret Server', len(folders))
-        results: List[dict] = []
-        for folder_id in sorted(folders):
-            folder = folders[folder_id]
-            secrets = self.secrets_lookup(folder_id)
-            logging.info('Folder %s (%s): %d secrets', folder_id,
-                         folder.get('folderPath') or folder.get('folderName') or '', len(secrets))
-            results.append({
-                'id': folder_id,
-                'folderName': folder.get('folderName') or '',
-                'folderPath': folder.get('folderPath') or '',
-                'secrets': secrets,
-            })
-        return results
-
     def secret_ids(self, folder_ids: Iterable[int]) -> List[int]:
         ids: List[int] = []
         for folder_id in folder_ids:
@@ -208,108 +184,10 @@ class DelineaPamClient:
             except Exception as exc:
                 logging.warning('Secret %s field %s: %s', secret_id, slug, exc)
 
-    @staticmethod
-    def _positive_secret_id(value) -> Optional[int]:
-        """A Secret Server id. ``-1``, ``0``, and empty mean no secret is assigned."""
-        if isinstance(value, bool) or isinstance(value, float):
-            return None
-        if isinstance(value, int) and value > 0:
-            return value
-        if isinstance(value, str) and value.strip().isdigit() and int(value.strip()) > 0:
-            return int(value.strip())
-        return None
-
-    @staticmethod
-    def _as_bool(value) -> bool:
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, str):
-            return value.strip().lower() == 'true'
-        if isinstance(value, (int, float)):
-            return value != 0
-        return False
-
-    @classmethod
-    def extract_secret_detail(cls, secret: dict, secret_id: int, name: str = '') -> dict:
-        """PAM fields from ``GET /v1/secrets/{id}``; no policy is ``UNASSIGNED_POLICY_ID``."""
-        policy_id = secret.get('secretPolicyId', UNASSIGNED_POLICY_ID)
-        if policy_id is None:
-            policy_id = UNASSIGNED_POLICY_ID
-        items = secret.get('items')
-        return {
-            'id': secret.get('id', secret_id),
-            'name': name or secret.get('name') or '',
-            'secretTemplateId': secret.get('secretTemplateId'),
-            'siteId': secret.get('siteId'),
-            'autoChangeEnabled': cls._as_bool(secret.get('autoChangeEnabled')),
-            'secretPolicyId': policy_id,
-            'items': items if isinstance(items, list) else [],
-            'autoChangeSchedule': None,
-            'privilegedAccountSecretId': None,
-            'administrativeCredentials': None,
-        }
-
-    def secret_detail(self, secret_id: int, name: str = '') -> Optional[dict]:
-        """``GET /v1/secrets/{id}`` and return the PAM fields. Cached per secret id."""
-        if secret_id not in self._secret_details:
-            raw = self.secret(secret_id)
-            if not isinstance(raw, dict):
-                logging.warning('Secret %s could not be read', secret_id)
-                self._secret_details[secret_id] = None
-            else:
-                detail = self.extract_secret_detail(raw, secret_id, name)
-                logging.info('Secret %s: details loaded', secret_id)
-                self._secret_details[secret_id] = detail
-                if detail['autoChangeEnabled']:
-                    self._apply_rpc(detail)
-        return self._secret_details[secret_id]
-
     def rpc_script_secrets(self, secret_id: int) -> Optional[dict]:
         """``GET /v3/secrets/{id}/rpc-script-secrets``."""
         payload = self.auth.thycotic_entity(ENDPOINTS['rpc_script_secrets'].format(id=secret_id))
         return payload if isinstance(payload, dict) else None
-
-    def _apply_rpc(self, detail: dict) -> None:
-        """When rotation is on, read the schedule and the privileged account's items."""
-        secret_id = detail['id']
-        rpc = self.rpc_script_secrets(secret_id)
-        if rpc is None:
-            logging.warning('Secret %s (%s): RPC script secrets could not be read',
-                            secret_id, detail.get('name') or '')
-            return
-        schedule = rpc.get('autoChangeSchedule')
-        privileged_id = self._positive_secret_id(rpc.get('privilegedAccountSecretId'))
-        detail['autoChangeSchedule'] = schedule
-        detail['privilegedAccountSecretId'] = privileged_id
-        logging.info('Secret %s (%s): schedule %s, privileged secret %s',
-                     secret_id, detail.get('name') or '',
-                     'set' if schedule is not None else 'none', privileged_id)
-        if privileged_id is None:
-            return
-        admin = self.secret(privileged_id)
-        if not isinstance(admin, dict):
-            logging.warning('Secret %s (%s): administrative secret %s could not be read',
-                            secret_id, detail.get('name') or '', privileged_id)
-            return
-        items = admin.get('items')
-        detail['administrativeCredentials'] = items if isinstance(items, list) else []
-
-    def folder_secret_details(self) -> List[dict]:
-        """``folder_secrets`` with each secret replaced by ``secret_detail``; unreadable secrets are dropped."""
-        folders = self.folder_secrets()
-        for folder in folders:
-            details = []
-            for summary in folder['secrets']:
-                detail = self.secret_detail(summary['id'], summary.get('name') or '')
-                if detail:
-                    details.append(detail)
-            folder['secrets'] = details
-        return folders
-
-    def to_pam_import(self, project: str = 'Delinea Migration') -> dict:
-        """Fetch folders, secrets, and RPC data, then build the Keeper PAM import document."""
-        from .import_mapper import build_pam_import
-        return build_pam_import(self.folder_secret_details(), project)
 
     def secret_settings(self, secret_id: int) -> Optional[dict]:
         """``expirationDayInterval``, ``rdpLauncherSettings``, ``sshLauncherSettings``."""

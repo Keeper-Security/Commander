@@ -12,13 +12,16 @@ from unittest import mock
 
 from keepercommander.error import CommandError
 from keepercommander.importer.thycotic.pam import Crosswalk
+from keepercommander.importer.thycotic.pam.models import FindingLog, PrincipalKind
+from keepercommander.importer.thycotic.pam.permission_mapper import PermissionMapper
 from keepercommander.commands.pam_import.delinea_import import (
     DEFAULT_IMPORT_JSON,
     DelineaImportOptions,
     DelineaImportOrchestrator,
     DelineaMappedImport,
     DelineaPAMImportCommand,
-    select_folders,
+    _folder_matches,
+    _normalize_folder_path,
 )
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -76,7 +79,7 @@ class FakeClient:
         return lambda *_args: None
 
 
-class TestSelectFolders(unittest.TestCase):
+class TestFolderMatches(unittest.TestCase):
     FOLDERS = [
         {'folderName': 'Servers', 'folderPath': '\\Servers'},
         {'folderName': 'Linux', 'folderPath': '\\Servers\\Linux'},
@@ -85,12 +88,9 @@ class TestSelectFolders(unittest.TestCase):
         {'folderName': '', 'folderPath': ''},
     ]
 
-    def test_no_prefixes_returns_copy_of_all(self):
-        for prefixes in ([], ['', '  ']):
-            with self.subTest(prefixes=prefixes):
-                result = select_folders(self.FOLDERS, prefixes)
-                self.assertEqual(result, self.FOLDERS)
-                self.assertIsNot(result, self.FOLDERS)
+    def _names(self, prefixes):
+        wanted = [_normalize_folder_path(prefix) for prefix in prefixes if prefix.strip()]
+        return [folder['folderName'] for folder in self.FOLDERS if _folder_matches(folder, wanted)]
 
     def test_prefixes(self):
         cases = [
@@ -105,11 +105,13 @@ class TestSelectFolders(unittest.TestCase):
         ]
         for prefixes, expected in cases:
             with self.subTest(prefixes=prefixes):
-                self.assertEqual([f['folderName'] for f in select_folders(self.FOLDERS, prefixes)], expected)
+                self.assertEqual(self._names(prefixes), expected)
 
     def test_malformed_folder_entries_are_skipped(self):
-        folders = [None, 'Servers', self.FOLDERS[0]]
-        self.assertEqual(select_folders(folders, ['Servers']), [self.FOLDERS[0]])
+        wanted = [_normalize_folder_path('Servers')]
+        self.assertFalse(_folder_matches(None, wanted))
+        self.assertFalse(_folder_matches('Servers', wanted))
+        self.assertTrue(_folder_matches(self.FOLDERS[0], wanted))
 
 
 class TestDelineaImportOrchestrator(unittest.TestCase):
@@ -186,6 +188,97 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         document = orchestrator.build_import_json(orchestrator.map(Crosswalk()), False)
         self.assertNotIn('gateway_name', document['pam_configuration'])
         self.assertEqual(len(resources(document)), 2)
+
+    def _map_changer(self, changer_name, secrets):
+        self.client.secrets = secrets
+        self.client.secret_rpc = lambda _secret_id: {
+            'passwordTypeId': 1, 'passwordTypeName': changer_name}
+        orchestrator = self.orchestrator(folders=['Servers'])
+        return orchestrator, orchestrator.map(Crosswalk())
+
+    def test_windows_machine_keeps_winrm_port_and_rdp_connection(self):
+        cases = [
+            (items(machine='ws01', username='jane', password='pw', port='13389'), '13389'),
+            (items(machine='ws01', username='jane', password='pw'), '3389'),
+        ]
+        for values, connection_port in cases:
+            with self.subTest(connection_port=connection_port):
+                _orchestrator, mapped = self._map_changer('Windows Account', {
+                    1: secret(1, 'jane', folderId=5, autoChangeEnabled=False, items=values),
+                })
+                resource = mapped.resources[0]
+                self.assertEqual((resource['type'], resource['host'], resource['port'],
+                                  resource['operating_system']),
+                                 ('pamMachine', 'ws01', '5986', 'Windows'))
+                self.assertTrue(resource['ssl_verification'])
+                connection = resource['pam_settings']['connection']
+                self.assertEqual((connection['protocol'], connection['port']), ('rdp', connection_port))
+
+    def test_directory_uses_domain_when_there_is_no_host(self):
+        orchestrator, mapped = self._map_changer('Active Directory Account', {
+            1: secret(1, 'corp admin', folderId=5, autoChangeEnabled=False,
+                      items=items(domain='corp.local', username='jdoe', password='pw')),
+            2: secret(2, 'ldap', folderId=5, autoChangeEnabled=False,
+                      items=items(domain='corp.local', username='svc', password='pw', port='389')),
+        })
+        by_login = {resource['users'][0]['login']: resource for resource in mapped.resources}
+        directory = by_login['jdoe']
+        self.assertEqual((directory['type'], directory['title'], directory['host'],
+                          directory['domain_name'], directory['directory_type'], directory['port']),
+                         ('pamDirectory', 'corp.local', 'corp.local', 'corp.local',
+                          'active_directory', '636'))
+        self.assertTrue(directory['use_ssl'])
+        self.assertFalse(by_login['svc']['use_ssl'])
+        self.assertEqual(by_login['svc']['port'], '389')
+        self.assertFalse(any(finding.category == 'Host' for finding in orchestrator.findings))
+
+    def test_same_host_merges_users(self):
+        _orchestrator, mapped = self._map_changer('Unix Account (SSH)', {
+            1: secret(1, 'root', folderId=5, autoChangeEnabled=False,
+                      items=items(machine='web01', username='root', password='a')),
+            2: secret(2, 'svc', folderId=5, autoChangeEnabled=False,
+                      items=items(machine='WEB01', username='svc', password='b')),
+        })
+        self.assertEqual(len(mapped.resources), 1)
+        self.assertEqual([user['title'] for user in mapped.resources[0]['users']], ['root', 'svc'])
+
+    def test_different_port_stays_separate(self):
+        _orchestrator, mapped = self._map_changer('Unix Account (SSH)', {
+            1: secret(1, 'root', folderId=5, autoChangeEnabled=False,
+                      items=items(machine='web01', username='root', password='a')),
+            2: secret(2, 'svc', folderId=5, autoChangeEnabled=False,
+                      items=items(machine='web01', username='svc', password='b', port='2222')),
+        })
+        self.assertEqual(sorted(resource['port'] for resource in mapped.resources), ['22', '2222'])
+
+    def test_enabled_rotation_schedule_is_cron(self):
+        weekly = {'scheduleType': 'Weekly', 'monday': True, 'startingOn': '2024-01-01T03:15:00'}
+        self.client.secrets = {
+            1: secret(1, 'root', folderId=5, autoChangeEnabled=True,
+                      items=items(machine='web01', username='root', password='pw')),
+        }
+        self.client.secret_rpc = lambda _secret_id: {
+            'passwordTypeId': 9,
+            'passwordTypeName': 'Unix Account (SSH)',
+            'autoChangeEnabled': True,
+            'autoChangeSchedule': weekly,
+        }
+        mapped = self.orchestrator(folders=['Servers']).map(Crosswalk())
+        settings = mapped.resources[0]['users'][0]['rotation_settings']
+        self.assertEqual(settings['enabled'], 'on')
+        self.assertEqual(settings['schedule'], {'type': 'cron', 'cron': '0 15 3 ? * MON'})
+        self.assertEqual(mapped.resources[0]['pam_settings']['options']['rotation'], 'on')
+
+        self.client.secret_rpc = lambda _secret_id: {
+            'passwordTypeId': 9,
+            'passwordTypeName': 'Unix Account (SSH)',
+            'autoChangeEnabled': False,
+            'autoChangeSchedule': weekly,
+        }
+        mapped = self.orchestrator(folders=['Servers']).map(Crosswalk())
+        settings = mapped.resources[0]['users'][0]['rotation_settings']
+        self.assertEqual(settings['enabled'], 'off')
+        self.assertEqual(settings['schedule'], {'type': 'on-demand'})
 
     def test_map_warns_when_no_folder_matches(self):
         orchestrator = self.orchestrator(folders=['Nope', 'Nada'])
@@ -420,6 +513,15 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
             self.orchestrator().report(mapped, used_nsf=False)
         self.assertIn('(classic shared folders): 1 resources, 4 users', out.getvalue())
         self.assertIn('Rotation: enabled 1, disabled 3', out.getvalue())
+
+
+class TestPermissionMapperPrincipals(unittest.TestCase):
+    def test_none_user_and_group_maps_fall_back_to_ids(self):
+        mapper = PermissionMapper(None, None, FindingLog())
+        user = mapper.principal({'userId': 7})
+        team = mapper.principal({'groupId': 9})
+        self.assertEqual((user.kind, user.name), (PrincipalKind.USER, '7'))
+        self.assertEqual((team.kind, team.name), (PrincipalKind.TEAM, '9'))
 
 
 if __name__ == '__main__':

@@ -53,6 +53,7 @@ from .nsf_acl import (
     record_roles_by_email,
     revoked_folder_emails,
     secret_acl_differs_from_folder_rows,
+    ROLE_WEIGHT,
     thycotic_folder_role_to_nsf_role,
 )
 
@@ -281,7 +282,7 @@ class ThycoticMixin:
         return 'https://{0}/'.format(tenant)
 
     @staticmethod
-    def connect_to_server(url=None, username=None, password=None):  # type: (Optional[str], Optional[str], Optional[str]) -> ThycoticAuth
+    def connect_to_server(url=None, username=None, password=None, proxy=None):  # type: (Optional[str], Optional[str], Optional[str], Optional[dict]) -> ThycoticAuth
         url = url or os.getenv('KEEPER_THYCOTIC_URL')
         username = username or os.getenv('KEEPER_THYCOTIC_USER')
         password = password or os.getenv('KEEPER_THYCOTIC_PASSWORD')
@@ -313,6 +314,9 @@ class ThycoticMixin:
             return input('...' + 'Enter TOTP Code'.rjust(30) + ': ')
 
         auth = ThycoticAuth(url)
+        # The token request reads auth.proxy. Set it before authenticate so
+        # OAuth does not bypass a caller-supplied proxy.
+        auth.proxy = proxy
         auth.authenticate(username, password, on_totp=request_totp)
         return auth
 
@@ -817,17 +821,18 @@ class ThycoticMixin:
         """Rows that name who can open this secret.
 
         Secret Server reports inherit via ``enableInheritPermissions`` on the
-        secret record (older fields also accepted). Some secrets then return
-        their users from secret-permissions, and others only from the folder.
-        Keep whichever list is non-empty. A secret that inherits prefers the
-        folder's secret roles.
+        secret record (older fields also accepted). A missing flag means the
+        secret does not inherit: its own permission rows are preferred, and
+        the folder's rows are used only when the secret has none. A secret
+        that inherits prefers the folder's secret roles.
 
         secret_permissions is the result of all_secret_permission_rows. When
         given, it replaces the per-secret secret-permissions request.
         """
         folder_id = secret.get('folderId') if isinstance(secret, dict) else None
         secret_id = secret.get('id') if isinstance(secret, dict) else None
-        inherits = isinstance(secret, dict) and parse_secret_inherit_permissions(secret)
+        # Classic import: a missing flag must not widen access to the folder ACL.
+        inherits = isinstance(secret, dict) and parse_secret_inherit_permissions(secret, default=False)
 
         if inherits:
             rows = ThycoticMixin.folder_permission_rows(auth, folders, folder_id, folder_cache)
@@ -957,11 +962,11 @@ class ThycoticMixin:
         # type: (ThycoticAuth, Optional[Dict], Optional[int]) -> Iterable[Record]
         """Yield one record per secret with the users who can open it.
 
-        A secret that inherits uses its folder's secret roles. Any other
-        secret uses GET /v1/secret-permissions, and falls back to the folder
-        secret roles when that list is empty. apply-membership grants the
-        resulting shares onto the Keeper record. Folder membership is not
-        changed.
+        A secret that inherits uses its folder's secret roles. A missing
+        inherit flag does not inherit. Any other secret uses
+        GET /v1/secret-permissions, and falls back to the folder secret roles
+        when that list is empty. apply-membership grants the resulting shares
+        onto the Keeper record. Folder membership is not changed.
 
         Secret permissions come from one bulk search when the server allows
         it, otherwise one request per secret. Secret reads run on a small
@@ -1908,6 +1913,10 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             if users_only:
                 return
 
+            # One bulk permission load and one folder-role cache for every secret.
+            secret_permissions = ThycoticMixin.all_secret_permission_rows(auth)
+            folder_baselines = {}  # folder_id -> {email: nsf_role}
+
         print(f'Loading {len(secrets_ids)} Records ', flush=True, end='')
         secrets = []
         skipped_secrets = []
@@ -2269,7 +2278,9 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
 
             if use_nsf and secret_id:
                 self._apply_nsf_secret_acl(
-                    record, secret, secret_id, folder_id, folders, users_by_id, auth, **kwargs)
+                    record, secret, secret_id, folder_id, folders,
+                    users_by_id, groups_by_id, secret_permissions,
+                    folder_baselines, auth, **kwargs)
 
             yield record
         print(' Done', flush=True)
@@ -2322,13 +2333,16 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             shared_folder.uid = None
             shared_folder.path = folder['folderPath']
             shared_folder.break_inheritance = folder.get('inheritPermissions') is False
-            shared_folder.permissions = []
-
+            # The same user or team can appear on more than one row. Keep the
+            # higher NSF role so a later View row cannot replace Owner.
+            chosen = {}  # type: Dict[Tuple[str, str], Permission]
             for p in permissions:
                 nsf_role = thycotic_folder_role_to_nsf_role(p.get('folderAccessRoleName'))
                 if not nsf_role:
                     continue
 
+                perm = None
+                key = None
                 user_id = p.get('userId') or 0
                 if user_id > 0 and user_id in users_by_id:
                     user = users_by_id[user_id]
@@ -2338,8 +2352,10 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                         perm = Permission()
                         perm.name = email
                         perm.role = nsf_role
-                        shared_folder.permissions.append(perm)
+                        key = ('user', email.strip().casefold())
                 else:
+                    # userId <= 0 is a group grant. Map the group to a Keeper team,
+                    # the same way the PAM permission mapper does.
                     group_id = p.get('groupId') or 0
                     if group_id > 0 and group_id in groups_by_id:
                         group = groups_by_id[group_id]
@@ -2359,11 +2375,18 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                                         'NSF folder "%s": Keeper team not found for Delinea group "%s" — skipped',
                                         shared_folder.path, team_name)
                                     continue
-                            shared_folder.permissions.append(perm)
+                            key = ('team', team_name.casefold())
                     elif group_id > 0:
                         logging.warning(
                             'Group %d not found for folder %s permissions', group_id, shared_folder.path)
 
+                if perm is None or key is None:
+                    continue
+                current = chosen.get(key)
+                if current is None or ROLE_WEIGHT.get(nsf_role, 0) > ROLE_WEIGHT.get(current.role, 0):
+                    chosen[key] = perm
+
+            shared_folder.permissions = list(chosen.values())
             if shared_folder.permissions:
                 yield shared_folder
 
@@ -2422,20 +2445,26 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             logging.warning('Failed to fetch folder permissions for folder %d: %s', folder_id, exc)
             return []
 
-    def _apply_nsf_secret_acl(self, record, secret, secret_id, folder_id, folders, users_by_id, auth, **kwargs):
-        # type: (Record, Dict, int, Optional[int], Dict[int, Dict], Dict[int, Dict], ThycoticAuth, ...) -> None
+    def _apply_nsf_secret_acl(self, record, secret, secret_id, folder_id, folders,
+                              users_by_id, groups_by_id, secret_permissions,
+                              folder_baselines, auth, **kwargs):
+        # type: (Record, Dict, int, Optional[int], Dict[int, Dict], Dict[int, Dict], Dict[int, Dict], Optional[Dict], Dict, ThycoticAuth, ...) -> None
         """Queue NSF record shares where the Delinea secret role differs from the Keeper folder role.
 
         Folder role comes from folderAccessRoleName of the effective folder ACL.
         Record role comes from secretAccessRoleName: the folder ACL when the
         secret inherits, otherwise the secret-permissions rows. A secret with
         no folder has no folder role, so every principal gets a record share.
+
+        users_by_id, groups_by_id, and secret_permissions are loaded once by
+        do_import. folder_baselines caches {email: nsf_role} per folder_id.
+        A None secret_permissions map falls back to one request per secret.
         """
         old_domain = kwargs.get('old_domain')
         new_domain = kwargs.get('new_domain')
         params = kwargs.get('params')
-        users_lookup = ThycoticImporter.get_user_lookup(auth) or users_by_id or {}
-        groups_lookup = ThycoticImporter.get_group_lookup(auth) or {}
+        users_lookup = users_by_id or {}
+        groups_lookup = groups_by_id or {}
 
         title = record.title or ''
         inherit_raw = (
@@ -2445,7 +2474,7 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         )
         secret_inherits = parse_secret_inherit_permissions(secret)
 
-        secret_rows = self._permission_rows_for_secret(auth, secret_id)
+        secret_rows = ThycoticMixin._secret_permission_rows(auth, secret_id, secret_permissions)
         nsf_acl_log(
             'secret id=%s title=%r enableInheritPermissions/raw=%r parsed_inherit=%s secret_rows=%d',
             secret_id, title, inherit_raw, secret_inherits, len(secret_rows))
@@ -2479,10 +2508,12 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             source = 'secret-permissions (inherit OFF)' if in_folder else 'secret-permissions (no folder)'
         nsf_acl_log('secret id=%s: record roles from %s', secret_id, source)
 
-        folder_baseline = folder_roles_by_email(
-            baseline_rows, users_lookup, groups_lookup,
-            group_filter=team_filter,
-            old_domain=old_domain, new_domain=new_domain)
+        folder_baseline = folder_baselines.get(folder_id)
+        if folder_baseline is None:
+            folder_baseline = folder_baselines[folder_id] = folder_roles_by_email(
+                baseline_rows, users_lookup, groups_lookup,
+                group_filter=team_filter,
+                old_domain=old_domain, new_domain=new_domain)
 
         self._attach_secret_nsf_permissions(
             record, secret_id, record_rows, folder_baseline, users_lookup, groups_lookup,

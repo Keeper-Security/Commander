@@ -668,46 +668,45 @@ def apply_nsf_record_permissions(params, records, dry_run=False):
     granted = 0
     skipped = 0
     failed = 0
-    for start in range(0, len(all_record_shares), NSF_RECORD_BATCH):
-        batch = all_record_shares[start:start + NSF_RECORD_BATCH]
-
-        if dry_run:
-            granted += len(batch)
-            for share in batch:
-                logging.info(
-                    'Would grant NSF record "%s" role "%s" to "%s"',
-                    share.get('record_uid'), share.get('access_role_type'), share.get('email'))
-        else:
-            try:
-                results = _call_with_throttle_retry(
-                    f'NSF record permission batch ({len(batch)} items)',
-                    batch_create_record_shares_v3,
-                    params,
-                    batch,
-                )
-                for item, result in results or []:
-                    if result.get('success'):
-                        granted += 1
-                        logging.debug(
-                            'Granted NSF record share: %s → %s on "%s" (%s) result=%s',
-                            item.get('email'), item.get('access_role_type'),
-                            item.get('record_title') or item.get('record_uid'),
-                            item.get('record_uid'), result)
-                    elif result.get('skipped'):
-                        skipped += 1
-                        logging.warning(
-                            'NSF record share SKIPPED for "%s" on "%s" (%s): %s',
-                            item.get('email'), item.get('record_title') or item.get('record_uid'),
-                            item.get('record_uid'), result.get('message') or result)
-                    else:
-                        failed += 1
-                        logging.warning(
-                            'NSF record share failed for "%s" on "%s" (%s): %s',
-                            item.get('email'), item.get('record_title') or item.get('record_uid'),
-                            item.get('record_uid'), result.get('message') or result)
-            except Exception as exc:
-                failed += len(batch)
-                logging.warning('NSF record permission batch failed: %s', exc)
+    # batch_create_record_shares_v3 already splits the request at its own
+    # chunk size and returns one result per share.
+    if dry_run:
+        granted = len(all_record_shares)
+        for share in all_record_shares:
+            logging.info(
+                'Would grant NSF record "%s" role "%s" to "%s"',
+                share.get('record_uid'), share.get('access_role_type'), share.get('email'))
+    else:
+        try:
+            results = _call_with_throttle_retry(
+                f'NSF record permission batch ({len(all_record_shares)} items)',
+                batch_create_record_shares_v3,
+                params,
+                all_record_shares,
+            )
+            for item, result in results or []:
+                if result.get('success'):
+                    granted += 1
+                    logging.debug(
+                        'Granted NSF record share: %s → %s on "%s" (%s) result=%s',
+                        item.get('email'), item.get('access_role_type'),
+                        item.get('record_title') or item.get('record_uid'),
+                        item.get('record_uid'), result)
+                elif result.get('skipped'):
+                    skipped += 1
+                    logging.warning(
+                        'NSF record share SKIPPED for "%s" on "%s" (%s): %s',
+                        item.get('email'), item.get('record_title') or item.get('record_uid'),
+                        item.get('record_uid'), result.get('message') or result)
+                else:
+                    failed += 1
+                    logging.warning(
+                        'NSF record share failed for "%s" on "%s" (%s): %s',
+                        item.get('email'), item.get('record_title') or item.get('record_uid'),
+                        item.get('record_uid'), result.get('message') or result)
+        except Exception as exc:
+            failed += len(all_record_shares)
+            logging.warning('NSF record permission batch failed: %s', exc)
 
     logging.info(
         'NSF record permissions: granted=%d skipped=%d failed=%d (of %d prepared)',

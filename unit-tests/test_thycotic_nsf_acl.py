@@ -150,6 +150,10 @@ class TestSecretInheritParsing(unittest.TestCase):
     def test_parse_inherit_true_default(self):
         self.assertTrue(parse_secret_inherit_permissions({}))
 
+    def test_parse_missing_flag_honors_caller_default(self):
+        self.assertFalse(parse_secret_inherit_permissions({}, default=False))
+        self.assertTrue(parse_secret_inherit_permissions({}, default=True))
+
     def test_secret_acl_differs_when_priya_on_secret_only(self):
         folder_rows = [
             {'userId': 1, 'secretAccessRoleName': 'Owner'},
@@ -485,17 +489,21 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         self.importer = ThycoticImporter()
         self.auth = MagicMock()
 
-    def _apply(self, secret, folder_id, folders, secret_rows, users=None, groups=None, params=None):
+    def _apply(self, secret, folder_id, folders, secret_rows, users=None, groups=None, params=None,
+               secret_permissions=None, folder_baselines=None):
         record = Record()
         record.title = secret.get('name') or 'secret'
         users = users or USERS
         groups = groups or GROUPS
-        with patch.object(ThycoticImporter, 'get_user_lookup', return_value=users), \
-                patch.object(ThycoticImporter, 'get_group_lookup', return_value=groups), \
-                patch.object(self.importer, '_permission_rows_for_secret', return_value=secret_rows):
-            self.importer._apply_nsf_secret_acl(
-                record, secret, secret.get('id') or 1, folder_id, folders, users, self.auth,
-                params=params)
+        secret_id = secret.get('id') or 1
+        if secret_permissions is None:
+            secret_permissions = {secret_id: secret_rows}
+        if folder_baselines is None:
+            folder_baselines = {}
+        self.importer._apply_nsf_secret_acl(
+            record, secret, secret_id, folder_id, folders,
+            users, groups, secret_permissions, folder_baselines, self.auth,
+            params=params)
         return record
 
     def test_revocation_warns_when_folder_owner_omitted_from_secret(self):
@@ -619,6 +627,82 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         # No folder baseline (matches yield) → every secret principal gets a direct share.
         self.assertEqual(shares, {('priya@example.com', 'full-manager')})
         self.assertEqual(self.importer._nsf_revoked_access, [])
+
+    def test_reuses_lookups_permissions_and_folder_baseline(self):
+        """Users, groups, and secret permissions are not fetched again per secret."""
+        folder_rows = [
+            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+        ]
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': folder_rows,
+            },
+        }
+        secret_permissions = {
+            1: [{'userId': 2, 'secretAccessRoleName': 'View'}],
+            2: [{'userId': 3, 'secretAccessRoleName': 'Edit'}],
+        }
+        baselines = {}
+        with patch.object(ThycoticImporter, 'get_user_lookup') as users, \
+                patch.object(ThycoticImporter, 'get_group_lookup') as groups, \
+                patch.object(ThycoticImporter, '_permission_rows_for_secret') as per_secret, \
+                patch('keepercommander.importer.thycotic.thycotic.folder_roles_by_email',
+                      wraps=folder_roles_by_email) as roles:
+            for secret_id, name in ((1, 'One'), (2, 'Two')):
+                secret = {'id': secret_id, 'name': name, 'enableInheritPermissions': False}
+                self._apply(
+                    secret, 10, folders, secret_rows=[],
+                    secret_permissions=secret_permissions, folder_baselines=baselines)
+
+        users.assert_not_called()
+        groups.assert_not_called()
+        per_secret.assert_not_called()
+        self.auth.thycotic_search.assert_not_called()
+        self.assertEqual(roles.call_count, 1)
+        self.assertIn(10, baselines)
+
+    def test_missing_bulk_permissions_falls_back_to_one_request(self):
+        secret = {'id': 5, 'name': 'Loose', 'enableInheritPermissions': False}
+        self.auth.thycotic_search.return_value = [
+            {'userId': 2, 'secretAccessRoleName': 'View'},
+        ]
+        record = Record()
+        record.title = 'Loose'
+        with patch.object(ThycoticImporter, 'get_user_lookup') as users, \
+                patch.object(ThycoticImporter, 'get_group_lookup') as groups:
+            self.importer._apply_nsf_secret_acl(
+                record, secret, 5, None, {}, USERS, GROUPS, None, {}, self.auth)
+
+        users.assert_not_called()
+        groups.assert_not_called()
+        self.auth.thycotic_search.assert_called_once()
+        self.assertIn('secretId=5', self.auth.thycotic_search.call_args[0][0])
+        shares = {(s.uid, s.role) for s in (record.nsf_record_shares or [])}
+        self.assertEqual(shares, {('priya@example.com', 'viewer')})
+
+    def test_folder_yield_keeps_group_grant_and_highest_role(self):
+        """userId <= 0 is a team grant, and a later lower role must not win."""
+        rows = [
+            {'userId': 0, 'groupId': 10, 'folderAccessRoleName': 'Owner'},
+            {'userId': 0, 'groupId': 10, 'folderAccessRoleName': 'View'},
+            {'userId': 2, 'groupId': 0, 'folderAccessRoleName': 'Owner'},
+            {'userId': 2, 'groupId': 0, 'folderAccessRoleName': 'View'},
+        ]
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'permissions': rows,
+            },
+        }
+        yielded = list(self.importer._yield_nsf_shared_folders(
+            self.auth, folders, USERS, GROUPS))
+        self.assertEqual(len(yielded), 1)
+        grants = {(perm.name, perm.role) for perm in yielded[0].permissions}
+        self.assertEqual(grants, {
+            ('test_group', 'full-manager'),
+            ('priya@example.com', 'full-manager'),
+        })
 
 
 class TestPamRevokedOverride(unittest.TestCase):

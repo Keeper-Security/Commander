@@ -46,8 +46,9 @@ class RotationMapper:
                           template's ``passwordTypeId``
           * auto change   ``secret_rpc.autoChangeEnabled`` (fallback ``secret.autoChangeEnabled``)
                           vs ``rpcItems.autoChangeOnExpiration``
-          * schedule      ``secret_rpc.autoChangeSchedule`` vs ``rpcItems.autoChangeSchedule``
-                          via ``schedule_to_cron``; else ``settings.expirationDayInterval`` via
+          * schedule      ``secret_rpc.autoChangeSchedule`` (else rpc-script-secrets) vs
+                          ``rpcItems.autoChangeSchedule`` through ``SecretPolicyResolver.effective``
+                          and ``schedule_to_cron``; else ``settings.expirationDayInterval`` via
                           ``MasterPolicyMapper.days_to_cron``; else on-demand
           * complexity    template password field ``passwordRequirementId`` via
                           ``complexity_from_requirement``
@@ -81,7 +82,13 @@ class RotationMapper:
         else:
             state = RotationState.DISABLED
 
-        schedule_value=rpc.get('autoChangeSchedule') or rpc_items.get('autoChangeSchedule') or rpc_script_secrets.get('autoChangeSchedule')
+        # Policy items are {policyApplyType, value}. ``or`` would treat that
+        # wrapper as the schedule and drop both Default and Enforced values.
+        secret_schedule = rpc.get('autoChangeSchedule')
+        if secret_schedule is None:
+            secret_schedule = rpc_script_secrets.get('autoChangeSchedule')
+        schedule_value, _schedule_source = SecretPolicyResolver.effective(
+            secret_schedule, rpc_items.get('autoChangeSchedule'))
         schedule = {'type': 'on-demand'}
         cron = self.schedule_to_cron(schedule_value if isinstance(schedule_value, dict) else None)
         if isinstance(schedule_value, dict) and not cron and (
