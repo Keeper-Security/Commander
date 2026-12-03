@@ -37,7 +37,8 @@ from ..subfolder import BaseFolderNode, SharedFolderNode, UserFolderNode, Shared
     FolderPathAmbiguousError, contained_folders, lookup_path, path_split, try_resolve_path, \
     find_folders, get_contained_record_uids, get_contained_folder_uids, \
     ambiguous_identifier_message
-from .nested_share_folder.helpers import is_nested_share_folder_decrypted
+from .nested_share_folder.helpers import is_nested_share_folder_decrypted, \
+    is_nested_share_folder_tree_root
 
 
 def register_commands(commands):
@@ -2513,13 +2514,9 @@ def _collect_tree_share_targets(params, folder, show_records):
 
         if is_root and nsf_folders:
             for nsf_uid, nsf_folder in nsf_folders.items():
-                parent_uid = nsf_folder.get('parent_uid')
-                is_root_folder = (
-                    parent_uid is None or parent_uid == '' or parent_uid == 'root'
-                    or parent_uid == 'AAAAAAAAAAAAAAAAAPmtNA'
-                    or (parent_uid and parent_uid not in nsf_folders)
-                )
-                if not is_root_folder:
+                if not is_nested_share_folder_decrypted(params, nsf_uid):
+                    continue
+                if not is_nested_share_folder_tree_root(params, nsf_folder):
                     continue
                 nsf_folder_uids.add(nsf_uid)
                 if nsf_uid in params.folder_cache:
@@ -2531,6 +2528,8 @@ def _collect_tree_share_targets(params, folder, show_records):
                     })())
         elif node_uid and nsf_folders:
             for child_uid, child_folder in nsf_folders.items():
+                if not is_nested_share_folder_decrypted(params, child_uid):
+                    continue
                 if child_folder.get('parent_uid', '') == node_uid:
                     nsf_folder_uids.add(child_uid)
                     if child_uid in params.folder_cache:
@@ -2693,17 +2692,7 @@ def formatted_tree(params, folder, verbose=False, show_records=False, shares=Fal
                 # listing them with a placeholder 'Unnamed' name.
                 if not is_nested_share_folder_decrypted(params, nsf_uid):
                     continue
-                parent_uid = nsf_folder.get('parent_uid')
-                is_root_folder = (
-                    parent_uid is None or
-                    parent_uid == '' or
-                    parent_uid == 'root' or
-                    parent_uid.startswith('AAAAAAAAAAA') or
-                    # Also promote to root display when the stated parent exists
-                    # but never decrypted — otherwise this folder would be
-                    # orphaned (its parent node is never added to the tree).
-                    (parent_uid and not is_nested_share_folder_decrypted(params, parent_uid))
-                )
+                is_root_folder = is_nested_share_folder_tree_root(params, nsf_folder)
                 if is_root_folder:
                     already_added = any(hasattr(n, 'uid') and n.uid == nsf_uid for n in dir_nodes if n)
                     if not already_added:

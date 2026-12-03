@@ -315,6 +315,20 @@ def is_nested_share_folder_decrypted(params, folder_uid):
     return bool(fobj) and 'folder_key_unencrypted' in fobj
 
 
+def is_nested_share_folder_tree_root(params, folder_obj):
+    """Return True when a decrypted NSF folder should be listed at the tree root.
+
+    That is the case when it has no parent, the parent is the root sentinel
+    (any ``AAAAAAAAAAA...`` UID), or the stated parent never decrypted/doesn't
+    exist (otherwise the folder would be orphaned in the tree). Shared by
+    ``tree`` and ``tree --shares`` so both agree on what is displayed.
+    """
+    parent_uid = folder_obj.get('parent_uid')
+    if not parent_uid or parent_uid == 'root' or parent_uid.startswith('AAAAAAAAAAA'):
+        return True
+    return not is_nested_share_folder_decrypted(params, parent_uid)
+
+
 def ensure_nested_share_record(params, record_uid, cmd_name, identifier=None):
     """Raise ``CommandError`` if *record_uid* is not a Nested Share Record."""
     if not is_nested_share_record(params, record_uid):

@@ -785,6 +785,11 @@ def _validate_folder_key_against_data(folder_obj, folder_key):
     proves the key is wrong. Returns True (and caches name/color) if the key is
     confirmed, or unverifiable because there's no data to check; False if the
     key is proven wrong and must be discarded rather than cached.
+
+    Only AES-GCM is accepted: NSF folder ``data`` is always written as GCM
+    (``decrypt_aes_v2``, as before this validation existed), unlike legacy
+    record data which has a CBC fallback. Do NOT add a CBC fallback here: CBC is
+    unauthenticated, so it would defeat the wrong-key detection this performs.
     """
     data = folder_obj.get('data')
     if not data:
@@ -912,20 +917,26 @@ def _decrypt_nested_share_folder_keys(params):
                                 break
                             force_accesses = True
                         elif key_type == folder_pb2.ENCRYPTED_BY_PARENT_KEY:
-                            # The folder's own hierarchy parent_uid is the authoritative
-                            # placement and must win over the key entry's parent_uid, which
-                            # can go stale (e.g. after a folder move). Mirrors Web Vault's
-                            # hierarchyParentUid ?? keyParentUid precedence.
-                            parent_uid = folder_obj.get('parent_uid') or fk.get('parent_uid')
-                            if parent_uid and parent_uid in params.nested_share_folders:
-                                parent_folder = params.nested_share_folders[parent_uid]
-                                if 'folder_key_unencrypted' in parent_folder:
-                                    candidate = _try_decrypt_symmetric(
-                                        enc_key, parent_folder['folder_key_unencrypted']
-                                    )
-                                    if candidate and _validate_folder_key_against_data(folder_obj, candidate):
-                                        folder_key = candidate
-                                        break
+                            # Which parent wrapped the key depends on whether the server
+                            # re-wraps on move, so try the hierarchy parent first, then the
+                            # key entry's parent, keeping whichever validates against the
+                            # folder data.
+                            parent_candidates = []
+                            for puid in (folder_obj.get('parent_uid'), fk.get('parent_uid')):
+                                if puid and puid not in parent_candidates:
+                                    parent_candidates.append(puid)
+                            for parent_uid in parent_candidates:
+                                parent_folder = params.nested_share_folders.get(parent_uid)
+                                if not parent_folder or 'folder_key_unencrypted' not in parent_folder:
+                                    continue
+                                candidate = _try_decrypt_symmetric(
+                                    enc_key, parent_folder['folder_key_unencrypted']
+                                )
+                                if candidate and _validate_folder_key_against_data(folder_obj, candidate):
+                                    folder_key = candidate
+                                    break
+                            if folder_key:
+                                break
                             # Sharees often get PARENT_KEY metadata without the owner parent.
                             force_accesses = True
                     except Exception as e:
