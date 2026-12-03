@@ -21,7 +21,7 @@ from itertools import chain
 from pathlib import Path
 from typing import Any, Dict, Optional, List, Union
 
-from ..pam.jit_utils import parse_elevation_expiry
+from ..pam.jit_utils import is_jit_elevation_active, parse_elevation_expiry
 from ..pam.vault_target import execute_record_add_in_folder
 from ..workflow.helpers import RecordResolver, WorkflowFormatter
 from ... import api, attachment, utils, vault, vault_extensions, \
@@ -854,7 +854,8 @@ class DagJitSettingsObject():
 
         # Parse default_elevation_time ("Expire privilege after": "30m", "2h", "1d12h30m" or a whole number of minutes).
         # An invalid or out-of-range value is skipped with a warning so the import itself still succeeds. A valid value
-        # is kept even without elevate=true (with a warning): the Web Vault does not show the setting then.
+        # is parsed even without elevate=true but warned about and not saved on the resource (apply_jit_elevation_expiry):
+        # KRouter cannot see that elevation is off and would end the sessions when the time runs out (KC-1568).
         default_elevation_time = data.get("default_elevation_time", None)
         if default_elevation_time is not None and str(default_elevation_time).strip() != "":
             try:
@@ -864,9 +865,9 @@ class DagJitSettingsObject():
             else:
                 obj.default_elevation_time_ms = elevation_ms
                 has_valid_fields = True
-                if not obj.elevate:
+                if not is_jit_elevation_active(obj):
                     logging.warning('jit_settings.default_elevation_time is set but "elevate" is not true: '
-                                    'the Web Vault does not show this setting.')
+                                    'the value is ignored.')
 
         # Silently ignore any other unknown fields (permissive parsing)
 
