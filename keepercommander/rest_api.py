@@ -127,12 +127,16 @@ SERVER_PUBLIC_KEYS = {
 }   # type: Dict[int, Union[rsa.RSAPublicKey, ec.EllipticCurvePublicKey, Dict[str, Union[ec.EllipticCurvePublicKey, bytes]]]]
 
 
+# A discovered EC key ID is 7 to 99. IDs 1 to 6 are RSA. IDs of 100 or more are ML-KEM.
+MAX_EC_KEY_ID = 99
+
+
 def encrypt_with_keeper_key(context, data: bytes) -> bytes:
     server_public_key = get_server_public_key(context)
     key_id = context.server_key_id
     if 1 <= key_id <= 6:
         return crypto.encrypt_rsa(data, server_public_key)
-    elif 7 <= key_id <= 18:
+    elif 7 <= key_id <= MAX_EC_KEY_ID:
         return crypto.encrypt_ec(data, server_public_key)
     else:
         raise KeeperApiError('invalid_key_id', f'Key ID \"{key_id}\" is not valid.')
@@ -218,8 +222,8 @@ def _fingerprint_matches(published, public_key):   # type: (str, str) -> Optiona
 
 def _make_server_key(key_id, public_key, source, fetched=False):
     key_id = int(key_id)
-    if not 7 <= key_id <= 18:
-        raise ValueError(f'Server key ID {key_id} is not valid. A self-managed server uses an EC key, ID 7 to 18.')
+    if not 7 <= key_id <= MAX_EC_KEY_ID:
+        raise ValueError(f'Server key ID {key_id} is not valid. A self-managed server uses an EC key, ID 7 to {MAX_EC_KEY_ID}.')
     try:
         crypto.load_ec_public_key(utils.base64_url_decode(public_key))
     except Exception:

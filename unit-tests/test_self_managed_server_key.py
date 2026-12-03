@@ -257,6 +257,27 @@ class TestResolve(SelfManagedKeyTestCase):
         with self.assertRaises(ValueError):
             rest_api.set_server_public_key('keeper.example.com', 7, 'not-a-key')
 
+    def test_discovered_ec_key_id_range(self):
+        for key_id in (7, 21, 99):
+            key = rest_api.set_server_public_key('keeper.example.com', key_id, self.public_key)
+            self.assertEqual(key.key_id, key_id)
+        for key_id in (6, 100):
+            with self.assertRaises(ValueError):
+                rest_api.set_server_public_key('keeper.example.com', key_id, self.public_key)
+
+    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.get')
+    def test_discovered_ec_id_21_is_used_for_ec(self, mock_get, mock_post):
+        mock_get.return_value = make_server_key_response(self.public_key, 21)
+        mock_post.return_value = make_success_response()
+        ctx = make_context('keeper.example.com')
+        rest_api.execute_rest(ctx, 'authentication/register_device', proto.ApiRequestPayload())
+        request = proto.ApiRequest()
+        request.ParseFromString(mock_post.call_args[1]['data'])
+        self.assertEqual(request.publicKeyId, 21)
+        self.assertEqual(crypto.decrypt_ec(request.encryptedTransmissionKey, self.private_key),
+                         ctx.transmission_key)
+
     def test_load_server_keys(self):
         rest_api.load_server_keys({'server_keys': {
             'keeper.example.com': {'key_id': 7, 'public_key': self.public_key},
@@ -468,6 +489,20 @@ class TestQrcDiscovery(SelfManagedKeyTestCase):
         self.assertTrue(request.HasField('qrcMessageKey'))
         self.assertEqual(request.qrcMessageKey.ecKeyId, 7)
         self.assertFalse(request.encryptedTransmissionKey)
+
+    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.get')
+    def test_discovered_ids_ec_21_and_ml_kem_8256(self, mock_get, mock_post):
+        key = make_qrc_server_key_response(self.public_key, make_mlkem_key(), 8256)
+        key.json.return_value['serverPublicKeyId'] = 21
+        mock_get.return_value = key
+        mock_post.return_value = make_success_response()
+        ctx = self.new_context()
+        request = self.send(mock_post, ctx)
+        self.assertEqual(ctx.qrc_key_id, 8256)
+        self.assertEqual(request.publicKeyId, 8256)
+        self.assertEqual(request.qrcMessageKey.ecKeyId, 21)
+        self.assertEqual(len(request.qrcMessageKey.mlKemEncapsulatedKey), 1568)
 
     @patch('keepercommander.rest_api.requests.post')
     @patch('keepercommander.rest_api.requests.get')
