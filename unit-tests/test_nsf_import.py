@@ -8,7 +8,7 @@ from keepercommander.error import KeeperApiError
 from keepercommander.importer import imp_exp, nsf_import
 from keepercommander.importer.commands import RecordImportCommand, import_parser
 from keepercommander.importer.csv.csv import KeeperCsvImporter
-from keepercommander.importer.importer import Folder, Record, SharedFolder, Permission
+from keepercommander.importer.importer import Folder, NsfRecordShare, Record, SharedFolder, Permission
 from keepercommander.importer.json.json import KeeperJsonImporter
 from keepercommander.subfolder import NestedShareFolderNode
 
@@ -602,3 +602,51 @@ class TestNsfImport(TestCase):
             False, False, params, [_login_record()], 'cyberark')
         self.assertEqual(len(records_to_import), 1)
         self.assertEqual(record_exists, [])
+
+
+class TestApplyNsfRecordPermissions(TestCase):
+    def test_dry_run_grants_without_undefined_batch_name(self):
+        rec = Record()
+        rec.uid = 'rec-uid'
+        rec.title = 'Secret'
+        share = NsfRecordShare()
+        share.uid = 'alice@example.com'
+        share.role = 'viewer'
+        rec.nsf_record_shares = [share]
+        params = _params()
+        params.user = 'importer@example.com'
+
+        with mock.patch('keepercommander.importer.nsf_import.logging') as log:
+            nsf_import.apply_nsf_record_permissions(params, [rec], dry_run=True)
+
+        log.info.assert_any_call(
+            'NSF record permissions: granted=%d skipped=%d failed=%d (of %d prepared)',
+            1, 0, 0, 1)
+
+    def test_apply_sends_one_batch_for_a_real_share(self):
+        rec = Record()
+        rec.uid = 'rec-uid'
+        rec.title = 'Secret'
+        share = NsfRecordShare()
+        share.uid = 'alice@example.com'
+        share.role = 'viewer'
+        rec.nsf_record_shares = [share]
+        params = _params()
+        params.user = 'importer@example.com'
+        created = [{
+            'record_uid': 'rec-uid',
+            'email': 'alice@example.com',
+            'record_title': 'Secret',
+        }, {'success': True}]
+
+        with mock.patch(
+            'keepercommander.nested_share_folder.record_api.batch_create_record_shares_v3',
+            return_value=[(created[0], created[1])],
+        ) as batch:
+            nsf_import.apply_nsf_record_permissions(params, [rec], dry_run=False)
+
+        batch.assert_called_once()
+        shares = batch.call_args.args[1]
+        self.assertEqual(len(shares), 1)
+        self.assertEqual(shares[0]['record_uid'], 'rec-uid')
+        self.assertEqual(shares[0]['email'], 'alice@example.com')

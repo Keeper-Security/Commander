@@ -333,6 +333,48 @@ class TestThycoticSecretRecordPermissions(TestCase):
         self.assertIn('/v1/secret-permissions', calls)
         self.assertNotIn('/v1/secret-permissions?filter.secretId=100', calls)
 
+    def test_absent_inherit_flag_prefers_narrower_secret_acl(self):
+        """A missing flag is not inherit. The secret's own rows win over a wider folder ACL."""
+        calls = []
+        secret = self._secret(True)
+        del secret['inheritsPermissions']
+        folder_rows = [
+            {'userId': 5, 'groupId': 0, 'folderAccessRoleId': 3, 'secretAccessRoleId': 3,
+             'secretAccessRoleName': 'Owner'},
+            {'userId': 6, 'groupId': 0, 'folderAccessRoleId': 4, 'secretAccessRoleId': 4,
+             'secretAccessRoleName': 'View'},
+        ]
+        secret_rows = [
+            {'userId': 5, 'groupId': 0, 'secretId': 100, 'secretAccessRoleName': 'View'},
+        ]
+
+        def search(self, endpoint):
+            calls.append(endpoint)
+            if endpoint.startswith('/v1/folders'):
+                return _folders()
+            if endpoint.startswith('/v1/folder-permissions?filter.folderId=10'):
+                return folder_rows
+            if endpoint.startswith('/v1/folder-permissions'):
+                return []
+            if endpoint.startswith('/v1/users'):
+                return _users()
+            if endpoint.startswith('/v2/secrets'):
+                return [secret]
+            if endpoint.startswith('/v1/secret-permissions'):
+                return secret_rows
+            if endpoint.startswith('/v1/groups'):
+                return []
+            raise AssertionError(endpoint)
+
+        auth = mock.Mock()
+        auth.thycotic_search.side_effect = search.__get__(auth, type(auth))
+        with mock.patch.object(thycotic.ThycoticMixin, 'connect_to_server', return_value=auth):
+            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(None))
+        records = [item for item in downloaded if getattr(item, 'shares', None)]
+        self.assertEqual(self._shares(records[0]), {
+            'owner@example.com': (False, False),
+        })
+
 
 class TestSecretSharesRequireExistingUsers(TestCase):
     def _record(self):

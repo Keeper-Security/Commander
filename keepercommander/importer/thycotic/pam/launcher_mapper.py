@@ -36,7 +36,9 @@ class LauncherMapper:
         connection = {}
         if mapping.protocol:
             connection['protocol'] = mapping.protocol
-            connection['port'] = mapping.port
+            # connection_port is the session port (RDP 3389). port is the
+            # management port (WinRM 5986) when the two differ.
+            connection['port'] = mapping.connection_port or mapping.port
             if mapping.protocol == 'rdp':
                 connection.update(self.rdp_options(settings, policy))
         if launch_title:

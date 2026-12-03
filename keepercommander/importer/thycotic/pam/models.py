@@ -79,6 +79,7 @@ class ChangerMapping:
     rotation: Optional[str]
     protocol: Optional[str]
     port: str = ''
+    connection_port: str = ''
     database_type: str = ''
     directory_type: str = ''
     operating_system: str = ''

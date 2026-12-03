@@ -15,6 +15,7 @@ from .models import ChangerMapping, CrosswalkCheck, CrosswalkRow
 
 # Field slugs shared with SecretMapper. Kept here so this module does not import it.
 _HOST_SLUGS = frozenset(('machine', 'server', 'host', 'ip-address---host-name'))
+_DOMAIN_SLUGS = frozenset(('domain',))
 _LOGIN_SLUGS = frozenset(('username',))
 _PASSWORD_SLUGS = frozenset(('password',))
 _PORT_SLUGS = frozenset(('port',))
@@ -68,10 +69,12 @@ def _index(mappings: Iterable[ChangerMapping]) -> Dict[str, ChangerMapping]:
 # record_type is login, or as a resource without a connection block.
 # rotation None means Keeper has no built-in rotation (UNSUPPORTED).
 # SSH defaults to 22 and Telnet to 23; both are the changer setting and can
-# be overridden by customPort. Windows is RDP 3389 — Delinea changes the
+# be overridden by customPort. Windows management is WinRM over TLS (5986).
+# The RDP connection stays on connection_port 3389: Delinea changes the
 # password over Windows RPC, which is not the connection port.
 _BUILTIN_CHANGERS: Tuple[ChangerMapping, ...] = (
-    _row('Windows Account', 'pamMachine', 'general', 'rdp', '3389', operating_system='windows'),
+    _row('Windows Account', 'pamMachine', 'general', 'rdp', '5986',
+         operating_system='windows', connection_port='3389'),
     _directory('Microsoft AD Secret Template for RPC', 'active_directory'),
     _directory('Active Directory Account', 'active_directory'),
     _directory('Active Directory LDS', 'active_directory'),
@@ -175,7 +178,7 @@ FALLBACK_MAPPING = ChangerMapping(
 
 TEMPLATE_COLUMNS = (
     'changer_id', 'changer_name', 'templates', 'secret_count',
-    'record_type', 'rotation', 'protocol', 'port',
+    'record_type', 'rotation', 'protocol', 'port', 'connection_port',
     'database_type', 'directory_type', 'operating_system',
 )
 
@@ -307,6 +310,7 @@ class Crosswalk:
                     rotation=rotation,
                     protocol=protocol,
                     port=_uncsv_cell(rec.get('port') or ''),
+                    connection_port=_uncsv_cell(rec.get('connection_port') or ''),
                     database_type=_uncsv_cell(rec.get('database_type') or ''),
                     directory_type=_uncsv_cell(rec.get('directory_type') or ''),
                     operating_system=_uncsv_cell(rec.get('operating_system') or ''),
@@ -388,6 +392,7 @@ class Crosswalk:
                     'rotation': _csv_cell(mapping.rotation if mapping and mapping.rotation else ''),
                     'protocol': _csv_cell(mapping.protocol if mapping and mapping.protocol else ''),
                     'port': _csv_cell(mapping.port if mapping else ''),
+                    'connection_port': _csv_cell(mapping.connection_port if mapping else ''),
                     'database_type': _csv_cell(mapping.database_type if mapping else ''),
                     'directory_type': _csv_cell(mapping.directory_type if mapping else ''),
                     'operating_system': _csv_cell(mapping.operating_system if mapping else ''),
@@ -398,7 +403,8 @@ class Crosswalk:
         """Validate the map against up to *sample_size* real secrets per changer.
 
         Problems reported per sample: changer unmapped; no host field for a
-        non-``login`` type; no username / password; non-numeric port;
+        non-``login`` type (a directory may use a domain field instead); no
+        username / password; non-numeric port;
         ``database_type`` / ``directory_type`` missing for pamDatabase / pamDirectory.
         Secret values are read only to test presence and never logged.
         """
@@ -454,7 +460,9 @@ class Crosswalk:
         if mapping is None:
             problems.append('changer is not mapped')
         else:
-            if mapping.record_type != 'login' and not _has_slug(secret, _HOST_SLUGS):
+            host_ok = _has_slug(secret, _HOST_SLUGS) or (
+                mapping.record_type == 'pamDirectory' and _has_slug(secret, _DOMAIN_SLUGS))
+            if mapping.record_type != 'login' and not host_ok:
                 problems.append('no host')
             if mapping.record_type != 'login':
                 port = _secret_port(secret, mapping)

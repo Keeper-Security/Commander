@@ -152,14 +152,18 @@ def secret_acl_differs_from_folder_rows(secret_perm_rows, folder_perm_rows):
     return secret_sig != folder_sig
 
 
-def parse_secret_inherit_permissions(secret):
-    # type: (Dict[str, Any]) -> bool
+def parse_secret_inherit_permissions(secret, default=True):
+    # type: (Dict[str, Any], bool) -> bool
     """
-    Return True if the secret inherits folder permissions (Delinea default).
+    Return whether the secret inherits folder permissions.
 
     Secret Server exposes this as ``enableInheritPermissions`` on
     ``/v1/secrets/{id}`` and ``/v2/secrets/{id}``. Older field names are
-    still checked. Missing field means inherit.
+    still checked. When none of those keys are present, return *default*.
+
+    NSF keeps the Delinea default (inherit) and then compares the ACLs.
+    The classic importer passes ``default=False`` so a missing flag does
+    not replace a narrower secret ACL with the folder ACL.
     """
     for key in (
         'enableInheritPermissions',
@@ -177,7 +181,7 @@ def parse_secret_inherit_permissions(secret):
         if isinstance(raw, str):
             return raw.strip().lower() in ('true', '1', 'yes')
         return bool(raw)
-    return True
+    return default
 
 
 def diff_secret_acl(folder_roles_by_email, secret_roles_by_email):
@@ -204,7 +208,7 @@ def revoked_folder_emails(folder_roles_by_email, secret_roles_by_email):
 
 REVOKED_ACCESS_ACTION = (
     'Removed from this secret in Delinea, but Keeper NSF cannot deny access while the '
-    'user still has the folder role — remédiate manually (separate folder / remove folder grant)'
+    'user still has the folder role — remediate manually (separate folder / remove folder grant)'
 )
 
 

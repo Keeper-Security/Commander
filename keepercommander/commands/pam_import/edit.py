@@ -1792,10 +1792,23 @@ class PAMProjectImportCommand(Command):
                             schedules = keeper_schedule if isinstance(keeper_schedule, list) else [keeper_schedule]
                             args["schedule_json_data"] = [json.dumps(item) for item in schedules]
                         elif cron_expr:
-                            logging.warning(
-                                'Rotation schedule for %s could not be converted to a Keeper schedule (%s); sending the cron as-is',
-                                getattr(user, 'title', None) or user.uid, cron_expr)
-                            args["schedule_cron_data"] = [cron_expr]
+                            # A Quartz expression Keeper cannot store as DAILY/WEEKLY/MONTHLY
+                            # is sent only when the rotation API accepts it. Anything else is
+                            # dropped inside parse_schedule_data and the vault schedule stays
+                            # empty, so warn for that user and do not send it.
+                            from ..discoveryrotation import validate_cron_expression
+                            valid, err = validate_cron_expression(cron_expr, for_rotation=True)
+                            who = getattr(user, 'title', None) or user.uid
+                            if valid:
+                                logging.warning(
+                                    'Rotation schedule for %s could not be converted to a Keeper '
+                                    'schedule (%s); sending the cron as-is',
+                                    who, cron_expr)
+                                args["schedule_cron_data"] = [cron_expr]
+                            else:
+                                logging.warning(
+                                    'Rotation schedule for %s was not applied (%s): %s',
+                                    who, cron_expr, err)
                         else:
                             logging.warning(f"{bcolors.WARNING}schedule.type=cron but schedule.cron is empty (skipped){bcolors.ENDC} ")
                     if user.rotation_settings.password_complexity:

@@ -69,9 +69,11 @@ class SecretMapper:
 
         Steps: ``client.secret_settings``; ``resolver.policy_for``;
         ``rotation.resolve``; ``crosswalk.resolve`` (unmapped yields a Finding
-        and a ``login`` in ``users_path``). Otherwise the resource is titled by
-        its host and carries ``host`` / ``port`` from the ``*_SLUGS`` items (falling back to the
-        mapping port), ``database_type`` / ``directory_type`` /
+        and a ``login`` in ``users_path``).         Otherwise the resource is titled by its host. A directory uses the
+        domain, then the host. ``port`` is the management port (the mapping
+        port, unless the secret has a port item). Windows keeps WinRM 5986
+        as ``port`` and puts the secret port, or 3389, on the RDP connection.
+        ``database_type`` / ``directory_type`` /
         ``operating_system`` from the mapping, ``folder_path`` =
         ``resources_path``, ``pam_settings`` from ``launcher.pam_settings``
         and ``users`` = [the ``pamUser`` with ``login`` / ``password`` /
@@ -110,10 +112,26 @@ class SecretMapper:
                                 mapping=mapping, login=record)
 
         host = self.item_value(secret, HOST_SLUGS)
-        port = self.item_value(secret, PORT_SLUGS) or mapping.port or ''
-        if port != mapping.port:
-            mapping = replace(mapping, port=port)
-        if not host:
+        domain = self.item_value(secret, DOMAIN_SLUGS)
+        secret_port = self.item_value(secret, PORT_SLUGS)
+        is_directory = mapping.record_type == 'pamDirectory'
+        is_windows = (
+            mapping.record_type == 'pamMachine'
+            and (mapping.operating_system or '').casefold() == 'windows'
+        )
+        if is_windows:
+            # The secret's port item is the RDP connection. Rotation uses WinRM.
+            port = mapping.port or '5986'
+            connection_port = secret_port or mapping.connection_port or '3389'
+            if port != mapping.port or connection_port != mapping.connection_port:
+                mapping = replace(mapping, port=port, connection_port=connection_port)
+        elif secret_port and secret_port != mapping.port:
+            mapping = replace(mapping, port=secret_port)
+            port = secret_port
+        else:
+            port = secret_port or mapping.port or ''
+        resource_host = (domain or host) if is_directory else host
+        if not resource_host:
             self.findings.add('Host', name, 'No host field; the resource cannot be connected')
 
         launch_title = user_title
@@ -142,8 +160,8 @@ class SecretMapper:
 
         resource = {
             'type': mapping.record_type,
-            'title': host or name,
-            'host': host,
+            'title': resource_host or name,
+            'host': resource_host,
             'port': port,
             'folder_path': resources_path(folder_name),
             'users': [pam_user],
@@ -153,9 +171,13 @@ class SecretMapper:
         if mapping.directory_type:
             resource['directory_type'] = mapping.directory_type
         if mapping.operating_system:
-            resource['operating_system'] = mapping.operating_system
-        domain = self.item_value(secret, DOMAIN_SLUGS)
-        if domain:
+            resource['operating_system'] = 'Windows' if is_windows else mapping.operating_system
+        if is_windows:
+            resource['ssl_verification'] = True
+        if is_directory:
+            resource['domain_name'] = resource_host
+            resource['use_ssl'] = str(port) == '636'
+        elif domain:
             resource['domain_name'] = domain
         if admin_user is not None and all(user.get('title') != admin_user['title'] for user in resource['users']):
             resource['users'].append(admin_user)
