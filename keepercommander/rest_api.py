@@ -21,7 +21,7 @@ import ssl
 import time
 import sys
 
-from typing import Union, Dict, NamedTuple, Optional
+from typing import Union, Dict, NamedTuple, Optional, Tuple
 from urllib.parse import urlparse
 
 from urllib3.exceptions import InsecureRequestWarning
@@ -127,12 +127,16 @@ SERVER_PUBLIC_KEYS = {
 }   # type: Dict[int, Union[rsa.RSAPublicKey, ec.EllipticCurvePublicKey, Dict[str, Union[ec.EllipticCurvePublicKey, bytes]]]]
 
 
+# A discovered EC key ID is 7 to 99. IDs 1 to 6 are RSA. IDs of 100 or more are ML-KEM.
+MAX_EC_KEY_ID = 99
+
+
 def encrypt_with_keeper_key(context, data: bytes) -> bytes:
     server_public_key = get_server_public_key(context)
     key_id = context.server_key_id
     if 1 <= key_id <= 6:
         return crypto.encrypt_rsa(data, server_public_key)
-    elif 7 <= key_id <= 18:
+    elif 7 <= key_id <= MAX_EC_KEY_ID:
         return crypto.encrypt_ec(data, server_public_key)
     else:
         raise KeeperApiError('invalid_key_id', f'Key ID \"{key_id}\" is not valid.')
@@ -147,6 +151,8 @@ def encrypt_with_keeper_key(context, data: bytes) -> bytes:
 #   3. the deployment itself: GET <host>/api/rest/server_public_key, or on older
 #      deployments GET <host>/status/api/connect, and only over a verified HTTPS connection
 # and falls back to SERVER_PUBLIC_KEYS only when none of these is available.
+# When the deployment also publishes an ML-KEM key (mlKemPublicKeyId, mlKemPublicKey), Commander
+# sends the transmission key with hybrid QRC encryption to that host.
 KEEPER_CLOUD_DOMAINS = ('keepersecurity.com', 'keepersecurity.eu', 'keepersecurity.com.au',
                         'keepersecurity.ca', 'keepersecurity.jp', 'keepersecurity.us')
 SERVER_KEY_ENDPOINT = 'server_public_key'           # under <host>/api/rest/
@@ -159,6 +165,9 @@ class SelfManagedServerKey(NamedTuple):
     public_key: str        # base64url, 65-byte uncompressed P-256 point
     source: str            # where the key came from, for messages
     fetched: bool = False  # True: published by the server; False: set by the user
+    router_url: Optional[str] = None   # "routerUrl" of the server reply, already validated
+    mlkem_key_id: Optional[int] = None       # "mlKemPublicKeyId" of the server reply, 100 or more
+    mlkem_public_key: Optional[bytes] = None  # raw ML-KEM public key of the server reply
 
 
 _configured_server_keys = {}   # type: Dict[str, SelfManagedServerKey]
@@ -176,7 +185,11 @@ def server_host(server):   # type: (str) -> str
 
 
 def is_keeper_cloud_host(server):   # type: (str) -> bool
-    hostname = server_host(server).split(':')[0]
+    try:
+        hostname = urlparse(server if '://' in server else 'https://' + server).hostname or ''
+        hostname = hostname.encode('idna').decode('ascii').lower()
+    except (ValueError, UnicodeError):
+        return False
     return any(hostname == d or hostname.endswith('.' + d) for d in KEEPER_CLOUD_DOMAINS)
 
 
@@ -209,8 +222,8 @@ def _fingerprint_matches(published, public_key):   # type: (str, str) -> Optiona
 
 def _make_server_key(key_id, public_key, source, fetched=False):
     key_id = int(key_id)
-    if not 7 <= key_id <= 18:
-        raise ValueError(f'Server key ID {key_id} is not valid. A self-managed server uses an EC key, ID 7 to 18.')
+    if not 7 <= key_id <= MAX_EC_KEY_ID:
+        raise ValueError(f'Server key ID {key_id} is not valid. A self-managed server uses an EC key, ID 7 to {MAX_EC_KEY_ID}.')
     try:
         crypto.load_ec_public_key(utils.base64_url_decode(public_key))
     except Exception:
@@ -226,6 +239,14 @@ def set_server_public_key(server, key_id, public_key):   # type: (str, int, str)
     _resolved_server_keys.pop(host, None)
     _server_key_errors.pop(host, None)
     return key
+
+
+def forget_fetched_server_key(server):   # type: (str) -> None
+    """Drop the key that was fetched for this host. The next request fetches it as on first use."""
+    host = server_host(server)
+    key = _resolved_server_keys.get(host)
+    if key is not None and key.fetched:
+        del _resolved_server_keys[host]
 
 
 def get_configured_server_key(server):   # type: (str) -> Optional[SelfManagedServerKey]
@@ -291,6 +312,58 @@ def _unverified_reason(context):   # type: (RestApiContext) -> Optional[str]
     return None
 
 
+def parse_router_url(value):   # type: (object) -> Optional[str]
+    """The validated "routerUrl" of a server key reply, or None. The value is https://<host>[:port] with no
+    credentials, path, query, or fragment. An invalid value is logged and ignored."""
+    if value is None:
+        return None
+    try:
+        # Imported here: constants does not import this module at load time.
+        from .constants import parse_router_override
+        if not isinstance(value, str) or not value.lower().startswith('https://') or value.endswith('/'):
+            raise ValueError('it must be https://<host>[:port] with no path')
+        parse_router_override(value, 'routerUrl')
+        return value
+    except ValueError as e:
+        logging.warning('The routerUrl of the server is ignored: %s', e)
+        return None
+
+
+def get_discovered_router_url(server):   # type: (str) -> Optional[str]
+    """The "routerUrl" that this self-managed host published, or None."""
+    key = _resolved_server_keys.get(server_host(server))
+    return parse_router_url(key.router_url) if key else None
+
+
+def _with_mlkem_key(key, server_key):   # type: (SelfManagedServerKey, dict) -> SelfManagedServerKey
+    """Add the ML-KEM key of a server reply. A missing or invalid ML-KEM key leaves the EC key alone."""
+    from .qrc.qrc_crypto import MLKEM_1024_KEY_SIZE, MLKEM_768_KEY_SIZE
+    key_id = server_key.get('mlKemPublicKeyId')
+    public_key = server_key.get('mlKemPublicKey')
+    if key_id is None and public_key is None:
+        return key
+    try:
+        if key_id is None or public_key is None:
+            raise ValueError('the reply has only one of mlKemPublicKeyId and mlKemPublicKey')
+        if isinstance(key_id, bool) or not isinstance(key_id, int) or key_id < 100:
+            raise ValueError('the key ID is not an integer of 100 or more')
+        mlkem_key = utils.base64_url_decode(public_key)
+        if len(mlkem_key) not in (MLKEM_1024_KEY_SIZE, MLKEM_768_KEY_SIZE):
+            raise ValueError(f'the key has {len(mlkem_key)} bytes, not {MLKEM_1024_KEY_SIZE} or {MLKEM_768_KEY_SIZE}')
+    except Exception as e:
+        logging.warning('The ML-KEM key of the server is ignored: %s', e)
+        return key
+    return key._replace(mlkem_key_id=key_id, mlkem_public_key=mlkem_key)
+
+
+def get_self_managed_mlkem_key(context):   # type: (RestApiContext) -> Optional[Tuple[int, bytes]]
+    """(key ID, raw public key) of the ML-KEM key that this self-managed host published, or None."""
+    key = get_self_managed_server_key(context)
+    if key is None or key.mlkem_key_id is None or key.mlkem_public_key is None:
+        return None
+    return key.mlkem_key_id, key.mlkem_public_key
+
+
 def _fetch_server_key_from(context, url):   # type: (RestApiContext, str) -> SelfManagedServerKey
     rs = requests.get(url, proxies=context.proxies, verify=context.certificate_check,
                       timeout=SERVER_KEY_FETCH_TIMEOUT)
@@ -306,6 +379,8 @@ def _fetch_server_key_from(context, url):   # type: (RestApiContext, str) -> Sel
     if not public_key or not key_id:
         raise ValueError(f'has no server key: {server_key.get("error") or "serverPublicKey is missing"}')
     key = _make_server_key(key_id, public_key, f'fetched from {url}', fetched=True)
+    key = key._replace(router_url=parse_router_url(server_key.get('routerUrl')))
+    key = _with_mlkem_key(key, server_key)
     published = server_key.get('fingerprint')
     if isinstance(published, str) and published:
         if _fingerprint_matches(published, public_key) is False:
@@ -387,10 +462,23 @@ def refetch_server_key(context):   # type: (RestApiContext) -> Optional[SelfMana
     _server_key_errors.pop(host, None)
     new_key = get_self_managed_server_key(context)
     if new_key is None:
+        if old_key is not None:
+            _resolved_server_keys[host] = old_key
         return None
-    if old_key is not None and (new_key.key_id, new_key.public_key) == (old_key.key_id, old_key.public_key):
+    if old_key is None:
+        return new_key
+    if (new_key.key_id, new_key.public_key) == (old_key.key_id, old_key.public_key):
         return None
-    return new_key
+    if new_key.key_id != old_key.key_id:
+        # A new key ID is a key rotation. Commander keeps one key per host, so the new key replaces the old key.
+        return new_key
+    # The same key ID with another public key is a change. Keep the old key and fail.
+    # The user accepts the new key when the user enters the server again (forget_fetched_server_key).
+    _resolved_server_keys[host] = old_key
+    raise KeeperApiError('server_key_changed',
+                         f'The server key changed. Contact your administrator. {host} now has the server key '
+                         f'with key ID {new_key.key_id}, {server_key_fingerprint(new_key.public_key)}. '
+                         f'To trust it, enter the server again: server {host}')
 
 
 def get_server_public_key(context):   # type: (RestApiContext) -> Union[rsa.RSAPublicKey, ec.EllipticCurvePublicKey]
@@ -440,7 +528,12 @@ def execute_rest(context, endpoint, payload, timeout=None):
         
         # Try QRC encryption if qrc_key_id is available
         if context.qrc_key_id and context.qrc_key_id >= 100:
-            qrc_mlkem_key = SERVER_PUBLIC_KEYS.get(context.qrc_key_id)
+            if is_keeper_cloud_host(context.server_base):
+                qrc_mlkem_key = SERVER_PUBLIC_KEYS.get(context.qrc_key_id)
+            else:
+                # A self-managed host never uses a built-in key: only the key that it published.
+                self_managed_mlkem = get_self_managed_mlkem_key(context)
+                qrc_mlkem_key = self_managed_mlkem[1] if self_managed_mlkem and self_managed_mlkem[0] == context.qrc_key_id else None
             if qrc_mlkem_key and isinstance(qrc_mlkem_key, bytes):
                 try:
                     logging.debug(f"Using QRC hybrid encryption (ML-KEM key ID: {context.qrc_key_id}, EC key ID: {context.server_key_id})")
@@ -519,6 +612,18 @@ def execute_rest(context, endpoint, payload, timeout=None):
                 logging.debug('<<< Response Error: [%s]', failure)
                 if rs.status_code == 401:
                     if failure.get('error') == 'key':
+                        if qrc_success and not is_keeper_cloud_host(context.server_base):
+                            # The server key may have changed. Look for it once, and send QRC again with it.
+                            # Without a new key, the server may not accept QRC. Send EC only.
+                            if not server_key_refetched:
+                                server_key_refetched = True
+                                if refetch_server_key(context) is not None:
+                                    context.reset_qrc_key()
+                                    run_request = True
+                                    continue
+                            context.disable_qrc()
+                            run_request = True
+                            continue
                         if not is_keeper_cloud_host(context.server_base) and (
                                 get_self_managed_server_key(context) is not None
                                 or failure.get('key_id') not in SERVER_PUBLIC_KEYS):

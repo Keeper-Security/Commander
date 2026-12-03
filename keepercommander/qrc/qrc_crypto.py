@@ -18,7 +18,9 @@ from .. import crypto
 
 QRC_MESSAGE_VERSION = 1
 MLKEM_1024_KEY_SIZE = 1568
-QRC_CIPHER_SUITE = "HPKE_ML-KEM-1024_ECDH-P256_HKDF-SHA256_AES-GCM-256"
+MLKEM_768_KEY_SIZE = 1184
+# The ML-KEM variant follows from the length of the server public key.
+QRC_CIPHER_SUITE_TEMPLATE = "HPKE_ML-KEM-{}_ECDH-P256_HKDF-SHA256_AES-GCM-256"
 
 logger = logging.getLogger(__name__)
 
@@ -27,12 +29,12 @@ def encrypt_qrc(transmission_key: bytes, client_ec_private_key: ec.EllipticCurve
         ec_shared_secret = client_ec_private_key.exchange(ec.ECDH(), server_ec_public_key)
         logger.debug(f"ECDH completed: {len(ec_shared_secret)} byte shared secret")
 
-        mlkem_shared_secret, mlkem_encapsulation = _mlkem_encapsulation(server_mlkem_public_key)
-        logger.debug(f"ML-KEM-1024 completed: {len(mlkem_shared_secret)} byte secret, {len(mlkem_encapsulation)} byte encapsulation")
+        mlkem_shared_secret, mlkem_encapsulation, cipher_suite = _mlkem_encapsulation(server_mlkem_public_key)
+        logger.debug(f"ML-KEM completed: {len(mlkem_shared_secret)} byte secret, {len(mlkem_encapsulation)} byte encapsulation")
         
         client_ec_public_key_bytes = crypto.unload_ec_public_key(client_ec_private_key.public_key())
         server_ec_public_key_bytes = crypto.unload_ec_public_key(server_ec_public_key)
-        aes_key = _combine_secrets_hkdf(ec_shared_secret, mlkem_shared_secret, server_ec_public_key_bytes, client_ec_public_key_bytes, mlkem_encapsulation)
+        aes_key = _combine_secrets_hkdf(ec_shared_secret, mlkem_shared_secret, server_ec_public_key_bytes, client_ec_public_key_bytes, mlkem_encapsulation, cipher_suite)
         logger.debug(f"HKDF completed: derived {len(aes_key)} byte AES key")
         
         encrypted_data = crypto.encrypt_aes_v2(transmission_key, aes_key)
@@ -48,26 +50,29 @@ def encrypt_qrc(transmission_key: bytes, client_ec_private_key: ec.EllipticCurve
         logger.error(f"QRC encryption failed: {e}")
         raise
 
-def _mlkem_encapsulation(server_mlkem_public_key: bytes) -> Tuple[bytes, bytes]:
-    """Encapsulate using ML-KEM-1024. Returns: (shared_secret, ciphertext)"""
+def _mlkem_encapsulation(server_mlkem_public_key: bytes) -> Tuple[bytes, bytes, str]:
+    """Encapsulate using ML-KEM-1024 (1568-byte key) or ML-KEM-768 (1184-byte key). Returns: (shared_secret, ciphertext, cipher_suite)"""
     try:
-        from mlkem import MLKEM_1024_PARAMETERS, ML_KEM
-        if len(server_mlkem_public_key) != MLKEM_1024_KEY_SIZE:
-            raise ValueError(f"Invalid ML-KEM-1024 key size: {len(server_mlkem_public_key)} bytes")
-        ml_kem = ML_KEM(MLKEM_1024_PARAMETERS)
-        return ml_kem.encaps(server_mlkem_public_key)
+        from mlkem import MLKEM_1024_PARAMETERS, MLKEM_768_PARAMETERS, ML_KEM
+        variant = {MLKEM_1024_KEY_SIZE: (MLKEM_1024_PARAMETERS, 1024),
+                   MLKEM_768_KEY_SIZE: (MLKEM_768_PARAMETERS, 768)}.get(len(server_mlkem_public_key))
+        if variant is None:
+            raise ValueError(f"Invalid ML-KEM key size: {len(server_mlkem_public_key)} bytes")
+        parameters, bits = variant
+        shared_secret, ciphertext = ML_KEM(parameters).encaps(server_mlkem_public_key)
+        return shared_secret, ciphertext, QRC_CIPHER_SUITE_TEMPLATE.format(bits)
     except ImportError as e:
         raise RuntimeError(f"ML-KEM implementation not available: {e}")
     except Exception as e:
         raise RuntimeError(f"ML-KEM encapsulation error: {e}")
 
-def _combine_secrets_hkdf(ec_secret: bytes, mlkem_secret: bytes, server_ec_pub: bytes, client_ec_pub: bytes, mlkem_encapsulation: bytes) -> bytes:
+def _combine_secrets_hkdf(ec_secret: bytes, mlkem_secret: bytes, server_ec_pub: bytes, client_ec_pub: bytes, mlkem_encapsulation: bytes, cipher_suite: str) -> bytes:
     digest = Hash(SHA256(), backend=crypto._CRYPTO_BACKEND)
     digest.update(mlkem_encapsulation)
     mlkem_ciphertext_hash = digest.finalize()
 
     context_info = (
-        QRC_CIPHER_SUITE.encode('utf-8') +
+        cipher_suite.encode('utf-8') +
         server_ec_pub +
         client_ec_pub +
         mlkem_ciphertext_hash +
