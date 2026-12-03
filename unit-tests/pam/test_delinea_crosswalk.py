@@ -235,6 +235,24 @@ class TestPrivilegedAccount(unittest.TestCase):
         self.assertNotEqual(found.schedule['cron'], RotationMapper.schedule_to_cron(daily))
 
 
+class TestReadFailures(unittest.TestCase):
+    def test_unreadable_template_and_sites_are_findings(self):
+        client = mock.Mock()
+        client.secret_rpc.return_value = {}
+        client.rpc_script_secrets.return_value = None
+        client.secret_template.side_effect = OSError('reset')
+        client.password_type.return_value = None
+        client.sites.side_effect = OSError('reset')
+        findings = FindingLog()
+        resolver = mock.Mock(spec=SecretPolicyResolver)
+        resolver.policy_for.return_value = None
+        RotationMapper(client, resolver, Crosswalk(), findings).resolve(
+            secret(4, 'acct', 6007, folderId=5, siteId=2), None)
+        self.assertEqual(
+            [finding.item for finding in findings],
+            ['secret_template 6007', 'sites'])
+
+
 class TestUnmappedSchedule(unittest.TestCase):
     def test_schedule_type_without_cron_is_a_finding(self):
         client = mock.Mock()

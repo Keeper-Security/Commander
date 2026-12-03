@@ -48,6 +48,7 @@ class FakeClient:
         }
         self.folder_permission_rows = {}
         self.secret_permission_rows = {}
+        self.unreadable = []
         self.folder_permissions = mock.Mock(side_effect=lambda fid: self.folder_permission_rows.get(fid, []))
 
     def folders(self):
@@ -358,6 +359,15 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         mapped = self.orchestrator(skip_permissions=True).map(Crosswalk())
         self.client.folder_permissions.assert_not_called()
         self.assertEqual(mapped.folder_grants, {'Servers': [], 'Other': []})
+
+    def test_unreadable_entities_are_reported(self):
+        self.client.unreadable.append(('secret_policy', 12))
+        orchestrator = self.orchestrator(folders=['Servers'])
+        orchestrator.map(Crosswalk())
+        found = [f for f in orchestrator.findings
+                 if f.category == 'Secret Server read']
+        self.assertEqual(found[0].item, 'secret_policy 12')
+        self.assertIn('imported with defaults', found[0].action)
 
     def test_dry_run_writes_redacted_file_prints_and_never_imports(self):
         with mock.patch(f'{DELINEA_IMPORT}.run_with_classic_fallback') as fallback:

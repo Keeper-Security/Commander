@@ -65,8 +65,8 @@ class RotationMapper:
         rpc_script_secrets = {}
         if policy == {}:
             rpc_script_secrets = self.client.rpc_script_secrets(secret_id) or {}
-        rpc = self._rpc(secret_id)
-        changer_id, changer_name = self._changer(secret, rpc)
+        rpc = self._get_secret_rpc(secret_id)
+        changer_id, changer_name = self._get_password_changer(secret, rpc)
         rpc_items = (policy or {}).get('rpcItems') or {}
 
         auto_raw = rpc.get('autoChangeEnabled')
@@ -74,7 +74,8 @@ class RotationMapper:
             auto_raw = secret.get('autoChangeEnabled')
         auto_value, auto_source = SecretPolicyResolver.effective(
             auto_raw, rpc_items.get('autoChangeOnExpiration'))
-        mapping = self.crosswalk.resolve(changer_name, self._password_type(changer_id))
+        mapping = self.crosswalk.resolve(
+            changer_name, self._get_password_type_detail(changer_id))
         if mapping is None or not mapping.rotation:
             state = RotationState.UNSUPPORTED
         elif auto_value:
@@ -106,7 +107,8 @@ class RotationMapper:
         site_id = site_value if isinstance(site_value, int) and site_value > 0 else None
         try:
             sites = self.client.sites() or {}
-        except Exception:
+        except Exception as exc:
+            self._record_read_failure('sites', exc)
             sites = {}
         site = sites.get(site_id) if site_id else None
         site_name = ''
@@ -127,7 +129,7 @@ class RotationMapper:
             changer_id=changer_id,
             changer_name=changer_name,
             schedule=schedule,
-            complexity=self._complexity(secret, changer_name),
+            complexity=self._get_password_complexity(secret, changer_name),
             site_id=site_id,
             site_name=site_name,
             admin_secret_id=admin_secret_id,
@@ -332,60 +334,80 @@ class RotationMapper:
             counts[bucket] += amount
         return PasswordComplexity(length=length, **counts)
 
-    def _rpc(self, secret_id: int) -> dict:
+    def _record_read_failure(self, label: str, exc: Exception) -> None:
+        self.findings.add(
+            'Secret Server read', label, f'Could not be read: {exc}')
+
+    def _get_secret_rpc(self, secret_id: int) -> dict:
         if secret_id <= 0:
             return {}
         try:
             rpc = self.client.secret_rpc(secret_id)
-        except Exception:
+        except Exception as exc:
+            self._record_read_failure(f'secret_rpc {secret_id}', exc)
             return {}
         return rpc if isinstance(rpc, dict) else {}
 
-    def _changer(self, secret: dict, rpc: dict) -> Tuple[Optional[int], str]:
+    def _get_password_changer(
+            self, secret: dict, rpc: dict) -> Tuple[Optional[int], str]:
         changer_id = _positive(rpc.get('passwordTypeId'))
         changer_name = str(rpc.get('passwordTypeName') or '').strip()
         if changer_id is None:
-            template_id = secret.get('secretTemplateId')
-            template = None
-            if isinstance(template_id, int):
-                try:
-                    template = self.client.secret_template(template_id)
-                except Exception:
-                    template = None
-            if isinstance(template, dict):
-                changer_id = _positive(template.get('passwordTypeId'))
-                if not changer_name:
-                    changer_name = str(template.get('passwordTypeName') or '').strip()
-        detail = self._password_type(changer_id)
+            changer_id, changer_name = (
+                self._get_password_changer_from_secret_template(
+                    secret, changer_name))
+        detail = self._get_password_type_detail(changer_id)
         if isinstance(detail, dict) and not changer_name:
-            changer_name = str(detail.get('name') or detail.get('passwordTypeName') or '').strip()
+            changer_name = str(
+                detail.get('name') or detail.get('passwordTypeName') or '')
+            changer_name = changer_name.strip()
         return changer_id, changer_name
 
-    def _password_type(self, changer_id: Optional[int]) -> Optional[dict]:
+    def _get_password_changer_from_secret_template(
+            self, secret: dict,
+            changer_name: str) -> Tuple[Optional[int], str]:
+        template = self._get_secret_template(secret.get('secretTemplateId'))
+        if not isinstance(template, dict):
+            return None, changer_name
+        changer_id = _positive(template.get('passwordTypeId'))
+        if changer_name:
+            return changer_id, changer_name
+        return changer_id, str(template.get('passwordTypeName') or '').strip()
+
+    def _get_password_type_detail(
+            self, changer_id: Optional[int]) -> Optional[dict]:
         if not changer_id:
             return None
         try:
             detail = self.client.password_type(changer_id)
-        except Exception:
+        except Exception as exc:
+            self._record_read_failure(f'password_type {changer_id}', exc)
             return None
         return detail if isinstance(detail, dict) else None
 
-    def _complexity(self, secret: dict, changer_name: str) -> Optional[PasswordComplexity]:
-        template_id = secret.get('secretTemplateId')
-        template = None
-        if isinstance(template_id, int):
-            try:
-                template = self.client.secret_template(template_id)
-            except Exception:
-                template = None
+    def _get_secret_template(self, template_id) -> Optional[dict]:
+        if not isinstance(template_id, int):
+            return None
+        try:
+            template = self.client.secret_template(template_id)
+        except Exception as exc:
+            self._record_read_failure(f'secret_template {template_id}', exc)
+            return None
+        return template if isinstance(template, dict) else None
+
+    def _get_password_complexity(
+            self, secret: dict,
+            changer_name: str) -> Optional[PasswordComplexity]:
+        template = self._get_secret_template(secret.get('secretTemplateId'))
         requirement_id = _requirement_id(template)
         if not requirement_id:
             return None
         try:
             requirement = self.client.password_requirement(requirement_id)
         except Exception as exc:
-            self.findings.add('Password complexity', changer_name or str(requirement_id),
-                              f'Password requirement could not be read: {exc}')
+            self.findings.add(
+                'Password complexity', changer_name or str(requirement_id),
+                f'Password requirement could not be read: {exc}')
             return None
         return self.complexity_from_requirement(requirement, self.findings)
 

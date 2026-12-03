@@ -138,6 +138,42 @@ class TestFolders(_ClientCase):
         ])
 
 
+class _EntityResponse:
+    def __init__(self, data=None, status=None):
+        self.data = data
+        self.status = status
+
+
+class TestCachedEntityReads(_ClientCase):
+    def test_missing_is_cached_and_throttle_is_retried(self):
+        client = self.client()
+        self.auth._read_entity = mock.Mock(side_effect=[
+            _EntityResponse(status=404),
+            _EntityResponse(status=429),
+            _EntityResponse(data={'name': 'Unix'}),
+        ])
+        self.assertIsNone(client.secret_policy(12))
+        self.assertIsNone(client.secret_policy(12))
+        self.assertIsNone(client.password_type(9))
+        self.assertEqual(client.password_type(9)['name'], 'Unix')
+        self.assertEqual(self.auth._read_entity.call_count, 3)
+        self.assertEqual(
+            client.unreadable, [('secret_policy', 12), ('password_type', 9)])
+
+    def test_old_rpc_endpoint_is_quiet_and_other_misses_are_recorded(self):
+        client = self.client()
+        self.auth._read_entity = mock.Mock(side_effect=[
+            _EntityResponse(status=404),
+            _EntityResponse(status=429),
+            _EntityResponse(status=500),
+        ])
+        self.assertIsNone(client.secret_rpc(4))
+        self.assertIsNone(client.secret_rpc(4))
+        self.assertIsNone(client.rpc_script_secrets(4))
+        self.assertEqual(client.unreadable, [
+            ('secret_rpc', 4), ('rpc_script_secrets', 4)])
+
+
 class TestSecretRead(_ClientCase):
     def test_secret_uses_checkout_aware_read_secret(self):
         client = self.client(entities={'/v1/secrets/7': {'id': 7, 'items': []}})
