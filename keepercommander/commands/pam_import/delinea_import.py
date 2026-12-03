@@ -82,6 +82,7 @@ class DelineaImportOptions:
     user_map_file: str = ''
     add_users: bool = False
     add_teams: bool = False
+    checkout_comment: str = ''
 
     @classmethod
     def from_kwargs(cls, kwargs: dict) -> 'DelineaImportOptions':
@@ -110,6 +111,7 @@ class DelineaImportOptions:
             user_map_file=kwargs.get('user_map') or '',
             add_users=kwargs.get('add_users') is True,
             add_teams=kwargs.get('add_teams') is True,
+            checkout_comment=(kwargs.get('checkout_comment') or '').strip(),
         )
 
 
@@ -551,6 +553,9 @@ Examples:
     parser.add_argument('--add-teams', dest='add_teams', action='store_true',
                            help='create Keeper teams from source groups and add members '
                                 'who already exist as Keeper users')
+    parser.add_argument('--checkout-comment', dest='checkout_comment', action='store', default='',
+                        help='Comment sent with Secret Server checkout when a restricted '
+                             'secret requires checkout (same as import --format=thycotic)')
 
     def get_parser(self):
         return DelineaPAMImportCommand.parser
@@ -558,7 +563,8 @@ Examples:
     def execute(self, params, **kwargs):
         options = DelineaImportOptions.from_kwargs(kwargs)
         client = DelineaPamClient.connect(
-            options.server, proxy=params.rest_context.proxies)
+            options.server, proxy=params.rest_context.proxies,
+            checkout_comment=options.checkout_comment or None)
         if not client:
             raise CommandError(COMMAND, 'Could not connect to Secret Server')
         DelineaImportOrchestrator(params, client, options).run()

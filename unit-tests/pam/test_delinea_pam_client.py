@@ -21,6 +21,18 @@ ROTATING = {'id': 7, 'autoChangeEnabled': True}
 RPC = '/v3/secrets/7/rpc-script-secrets'
 
 
+class _ReadSecretError:
+    def __init__(self, status='N/A', message='unreadable'):
+        self.status = status
+        self.message = message
+
+
+class _ReadSecretResult:
+    def __init__(self, secret=None, error=None):
+        self.secret = secret
+        self.error = error
+
+
 class _Auth:
     """Fake ``ThycoticAuth``: entity payloads by path, lookup rows by folder id."""
 
@@ -28,14 +40,24 @@ class _Auth:
         self.entities = entities or {}
         self.lookups = lookups or {}
         self.entity_calls = []
+        self.checkout_comment = ''
 
     def thycotic_entity(self, path):
         self.entity_calls.append(path)
         return self.entities.get(path)
 
+    def read_secret(self, secret_id):
+        """Mirrors checkout-aware secret read used by DelineaPamClient.secret()."""
+        path = f'/v1/secrets/{secret_id}'
+        self.entity_calls.append(path)
+        payload = self.entities.get(path)
+        if isinstance(payload, dict):
+            return _ReadSecretResult(secret=payload)
+        return _ReadSecretResult(error=_ReadSecretError())
+
     def thycotic_search(self, path):
         for folder_id, rows in self.lookups.items():
-            if path.endswith(f'filter.folderId={folder_id}'):
+            if f'filter.folderId={folder_id}' in path:
                 return rows
         return []
 
@@ -110,12 +132,35 @@ class TestFolders(_ClientCase):
         self.assertEqual(client.secrets_lookup(5), [{'id': 1, 'name': 'a'}, {'id': 2, 'name': 'b'}])
         self.assertEqual(client.secret_ids([5, 5]), [1, 2, 1, 2])
 
+    def test_secrets_lookup_includes_restricted(self):
+        from keepercommander.importer.thycotic.pam.client import ENDPOINTS
+        self.assertIn('includeRestricted=true', ENDPOINTS['secrets_lookup'])
+
     def test_folder_secrets_sorted_by_id(self):
         client = self.client(lookups={5: [{'id': 10, 'value': 's'}]})
         result = client.folder_secrets()
         self.assertEqual([f['id'] for f in result], [1, 3, 5])
         self.assertEqual(result[1], {'id': 3, 'folderName': 'Databases', 'folderPath': '', 'secrets': []})
         self.assertEqual(result[2]['secrets'], [{'id': 10, 'name': 's'}])
+
+
+class TestSecretRead(_ClientCase):
+    def test_secret_uses_checkout_aware_read_secret(self):
+        client = self.client(entities={'/v1/secrets/7': {'id': 7, 'items': []}})
+        with mock.patch.object(self.auth, 'read_secret', wraps=self.auth.read_secret) as read_secret, \
+                mock.patch.object(self.auth, 'thycotic_entity', wraps=self.auth.thycotic_entity) as entity:
+            secret = client.secret(7)
+        self.assertEqual(secret['id'], 7)
+        read_secret.assert_called_once_with(7)
+        entity.assert_not_called()
+
+    def test_connect_sets_checkout_comment(self):
+        auth = _Auth()
+        with mock.patch.object(ThycoticMixin, 'connect_to_server', return_value=auth):
+            client = DelineaPamClient.connect('https://ss.example.com',
+                                             checkout_comment='Keeper PAM import')
+        self.assertIsNotNone(client)
+        self.assertEqual(auth.checkout_comment, 'Keeper PAM import')
 
 
 class TestSecretDetail(_ClientCase):

@@ -10,7 +10,7 @@ import logging
 import os
 from typing import Dict, Iterable, List, Optional
 
-from ..thycotic import ThycoticAuth, ThycoticMixin
+from ..thycotic import ThycoticAuth, ThycoticMixin, normalize_checkout_comment
 
 
 # Secret Server uses -1 when a secret has no secret policy attached.
@@ -19,7 +19,10 @@ UNASSIGNED_POLICY_ID = -1
 ENDPOINTS = {
     'folder': '/v1/folders/{id}',
     'folder_permissions': '/v1/folder-permissions?filter.folderId={id}',
-    'secrets_lookup': '/v1/secrets/lookup?filter.folderId={id}',
+    # includeRestricted so checkout/comment/approval-restricted secrets appear
+    # (same as vault import --format=thycotic). No includeSubFolders: callers
+    # walk each folder themselves.
+    'secrets_lookup': '/v1/secrets/lookup?filter.folderId={id}&filter.includeRestricted=true',
     'secret': '/v1/secrets/{id}',
     'secret_settings': '/v1/secrets/{id}/settings',
     'secret_rpc': '/v1/secrets/secret-detail/{id}/general',
@@ -56,11 +59,14 @@ class DelineaPamClient:
         self._secrets: Dict[int, Optional[dict]] = {}
 
     @classmethod
-    def connect(cls, server: str, proxy: Optional[dict] = None) -> Optional['DelineaPamClient']:
+    def connect(cls, server: str, proxy: Optional[dict] = None,
+                checkout_comment: Optional[str] = None) -> Optional['DelineaPamClient']:
         auth = ThycoticMixin.connect_to_server(server)
         if not auth:
             return None
-        auth.proxy = proxy   
+        auth.proxy = proxy
+        if checkout_comment is not None:
+            auth.checkout_comment = normalize_checkout_comment(checkout_comment)
         return cls(auth)
 
     def _get(self, key: str, entity_id: int) -> Optional[dict]:
@@ -152,11 +158,55 @@ class DelineaPamClient:
         return ids
 
     def secret(self, secret_id: int) -> Optional[dict]:
-        """SecretModel including ``items`` (field values) and RPC / launcher flags."""
+        """SecretModel including ``items`` (field values) and RPC / launcher flags.
+
+        Uses checkout-aware ``ThycoticAuth.read_secret`` (same as vault
+        ``import --format=thycotic``): plain read first, then
+        ``autoCheckout=true&autoCheckIn=true`` when Secret Server requires checkout.
+        """
         if secret_id not in self._secrets:
-            self._secrets[secret_id] = self.auth.thycotic_entity(
-                ENDPOINTS['secret'].format(id=secret_id))
+            result = self.auth.read_secret(secret_id)
+            if result.error is not None:
+                logging.warning('Secret %s: %s %s', secret_id,
+                                result.error.status, result.error.message)
+                self._secrets[secret_id] = None
+            else:
+                secret = result.secret
+                if isinstance(secret, dict):
+                    self._hydrate_file_fields(secret_id, secret)
+                self._secrets[secret_id] = secret
         return self._secrets[secret_id]
+
+    def _hydrate_file_fields(self, secret_id: int, secret: dict) -> None:
+        """Fill file-backed itemValue (e.g. SSH private-key) via field download."""
+        placeholder = '*** not valid for display ***'
+        for item in secret.get('items') or []:
+            if not isinstance(item, dict):
+                continue
+            slug = item.get('slug')
+            if slug not in ('private-key', 'public-key'):
+                continue
+            raw = item.get('itemValue')
+            needs_download = (
+                item.get('isFile') is True
+                or item.get('fileAttachmentId')
+                or not raw
+                or (isinstance(raw, str) and raw.strip().lower() == placeholder)
+            )
+            if not needs_download:
+                continue
+            try:
+                with self.auth.read_secret_field(secret_id, slug) as rs:
+                    if rs.status_code == 200:
+                        try:
+                            item['itemValue'] = rs.content.decode()
+                        except Exception:
+                            item['itemValue'] = rs.content.decode('utf-8', errors='replace')
+                    else:
+                        logging.warning('Secret %s field %s: HTTP %s',
+                                        secret_id, slug, rs.status_code)
+            except Exception as exc:
+                logging.warning('Secret %s field %s: %s', secret_id, slug, exc)
 
     @staticmethod
     def _positive_secret_id(value) -> Optional[int]:
