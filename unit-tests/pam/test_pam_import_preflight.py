@@ -112,17 +112,25 @@ class TestRecordTypes:
 
 
 class TestIamRotation:
-    def _cfg(self, rtype):
+    def _cfg(self, rtype, title='My Config'):
         rec = MagicMock()
         rec.record_type = rtype
+        rec.title = title
         return rec
 
     def test_global_iam_user_needs_a_cloud_or_idp_configuration(self):
         iam = _user('i1', 'iam_user')
         with patch.object(preflight.vault.KeeperRecord, 'load', return_value=self._cfg('pamNetworkConfiguration')):
             msgs = _run(users=[iam])
-        assert any('iam_user' in m and '"i1"' in m and 'cloud / IdP' in m and 'pamNetworkConfiguration' in m
-                   for m in msgs)
+        assert msgs == ['rotation "iam_user" does not fit PAM configuration "My Config" (type pamNetworkConfiguration): '
+                        'iam_user users belong to an AWS, Azure, GCP, Domain or Okta configuration. '
+                        'Affected pamUser records (1): "i1"']
+
+    def test_many_iam_users_are_counted_and_the_list_is_cut(self):
+        users = [_user(f'i{n}', 'iam_user') for n in range(1, 8)]
+        with patch.object(preflight.vault.KeeperRecord, 'load', return_value=self._cfg('pamNetworkConfiguration')):
+            msgs = _run(users=users)
+        assert len(msgs) == 1 and 'Affected pamUser records (7): "i1", "i2", "i3", "i4", "i5" and 2 more' in msgs[0]
 
     def test_supported_configuration_types_are_quiet(self):
         iam = _user('i1', 'iam_user')

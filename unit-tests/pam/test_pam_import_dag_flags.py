@@ -113,6 +113,18 @@ class TestElevationTime:
             DagJitSettingsObject.load({'elevate': True, 'default_elevation_time': '2h'})
         assert not caplog.records
 
+    def test_time_with_idp_elevation_has_no_warning(self, caplog):
+        # the Web Vault keeps `elevate` on with IdP elevation, so the setting is visible there
+        with caplog.at_level(logging.WARNING):
+            jit = DagJitSettingsObject.load({'use_idp_elevation': True, 'default_elevation_time': '2h'})
+        assert jit.default_elevation_time_ms == 7_200_000
+        assert not caplog.records
+
+    def test_time_with_idp_elevation_off_still_warns(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            DagJitSettingsObject.load({'use_idp_elevation': False, 'default_elevation_time': '2h'})
+        assert [r.message for r in caplog.records] == [self.NOT_ELEVATE_WARNING]
+
     def test_use_idp_elevation_only_written_when_given(self):
         assert 'useIDPElevation' not in DagJitSettingsObject.load({'elevate': True}).to_dag_dict()
         on = DagJitSettingsObject.load({'elevate': True, 'use_idp_elevation': True}).to_dag_dict()

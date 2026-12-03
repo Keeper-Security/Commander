@@ -104,9 +104,12 @@ def _collect(params, users, resources, pam_cfg_uid, extend_mode, tdag, msgs: Lis
         cfg = vault.KeeperRecord.load(params, pam_cfg_uid)
         cfg_type = getattr(cfg, 'record_type', '') if cfg is not None else ''
         if cfg is not None and cfg_type not in IAM_USER_CONFIG_TYPES:
-            names = ', '.join(f'"{_title(u)}"' for u in iam_users)
-            msgs.append(f'iam_user rotation ({names}) needs a cloud / IdP PAM configuration (AWS, Azure, GCP, Domain '
-                        f'or Okta); the Gateway cannot rotate it on this one (type "{cfg_type or "?"}")')
+            shown = ', '.join(f'"{_title(u)}"' for u in iam_users[:5])
+            more = f' and {len(iam_users) - 5} more' if len(iam_users) > 5 else ''
+            cfg_title = getattr(cfg, 'title', '') or pam_cfg_uid
+            msgs.append(f'rotation "iam_user" does not fit PAM configuration "{cfg_title}" (type '
+                        f'{cfg_type or "unknown"}): iam_user users belong to an AWS, Azure, GCP, Domain or Okta '
+                        f'configuration. Affected pamUser records ({len(iam_users)}): {shown}{more}')
 
     # 2) Service accounts: unknown / non-pamMachine references are skipped
     for res in resources:
