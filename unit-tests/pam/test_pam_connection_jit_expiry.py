@@ -223,10 +223,46 @@ def test_show_lists_the_expiry_next_to_the_elevation_fields(capsys):
     assert out.index('Elevation String') < out.index('Elevation Expiry')
 
 
-def test_show_without_expiry_is_unchanged(capsys):
+def test_show_says_not_set_when_elevation_is_on_without_an_expiry(capsys):
+    # also what a stored 0 looks like: get_resource_elevation_expiry maps missing/null/<=0 to None
     with Env(jit={'elevate': True}, expiry=None) as env:
         env.run(RECORD_UID, '--show')
-    assert 'Elevation Expiry' not in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert 'Elevation Expiry: not set' in out
+    assert 'still stored' not in out
+
+
+def test_show_without_elevation_and_expiry_prints_no_expiry_line(capsys):
+    with Env(jit={'elevate': False}, expiry=None) as env:
+        env.run(RECORD_UID, '--show')
+    out = capsys.readouterr().out
+    assert 'Elevation Expiry' not in out and 'still stored' not in out
+
+
+def test_show_flags_a_stale_expiry_when_elevation_is_off(capsys):
+    with Env(jit={'elevate': False}, expiry=HOUR) as env:
+        env.run(RECORD_UID, '--show')
+    out = capsys.readouterr().out
+    assert 'Elevation Expiry: 1 hour' in out
+    assert f'pam connection jit {RECORD_UID} --elevate false' in out and '--remove' in out
+
+
+def test_show_flags_a_stale_expiry_without_jit_settings(capsys):
+    with Env(jit=None, expiry=HOUR) as env:
+        env.run(RECORD_UID, '--show')
+    assert f'pam connection jit {RECORD_UID} --elevate false' in capsys.readouterr().out
+
+
+def test_show_does_not_flag_the_expiry_while_elevation_is_on(capsys):
+    with Env(jit={'elevate': True}, expiry=HOUR) as env:
+        env.run(RECORD_UID, '--show')
+    assert 'still stored' not in capsys.readouterr().out
+
+
+def test_show_does_not_flag_the_expiry_with_idp_elevation(capsys):
+    with Env(jit={'elevate': False, 'useIDPElevation': True}, expiry=HOUR) as env:
+        env.run(RECORD_UID, '--show')
+    assert 'still stored' not in capsys.readouterr().out
 
 
 def test_show_with_expiry_but_no_jit_settings(capsys):
@@ -302,3 +338,57 @@ def test_help_documents_format_note_and_limits():
     assert 'workflow access time takes precedence' in flat
     assert 'session' not in flat.lower()  # the expiry is about privilege elevation only
     assert 'cleared by --elevate false and by --remove' in flat
+
+
+# --------------------------------------------------------------------------- #
+# IdP elevation, stale-value hints, retry commands                             #
+# --------------------------------------------------------------------------- #
+
+def test_elevate_false_keeps_the_expiry_while_idp_elevation_is_on(capsys):
+    with Env(jit={'elevate': True, 'useIDPElevation': True}, expiry=HOUR) as env:
+        env.run(RECORD_UID, '--elevate', 'false')
+    env.mocks['clear_expiry'].assert_not_called()
+    out = capsys.readouterr().out
+    assert 'IdP elevation is still on' in out
+    assert 'Use Identity Provider Elevation' in out and f'pam connection jit {RECORD_UID} --remove' in out
+
+
+def test_expiry_is_accepted_with_idp_elevation_even_if_elevate_is_off():
+    with Env(jit={'elevate': False, 'useIDPElevation': True}) as env:
+        env.run(RECORD_UID, '--elevation-expiry', '2h')
+    env.mocks['set_expiry'].assert_called_once()
+
+
+def test_other_change_on_a_resource_with_a_stale_expiry_points_at_the_fix(capsys):
+    with Env(jit={'elevate': False}, expiry=HOUR) as env:
+        env.run(RECORD_UID, '--elevation-method', 'role')
+    env.mocks['clear_expiry'].assert_not_called()  # only reported: --elevate false / --remove do the clearing
+    out = capsys.readouterr().out
+    assert 'still stored' in out and f'pam connection jit {RECORD_UID} --elevate false' in out
+
+
+def test_other_change_without_a_stored_expiry_prints_no_hint(capsys):
+    with Env(jit={'elevate': False}, expiry=None) as env:
+        env.run(RECORD_UID, '--elevation-method', 'role')
+    assert 'still stored' not in capsys.readouterr().out
+
+
+def test_other_change_while_elevation_is_on_prints_no_hint_and_reads_no_expiry(capsys):
+    with Env(jit={'elevate': True}, expiry=HOUR) as env:
+        env.run(RECORD_UID, '--elevation-method', 'role')
+    env.mocks['get_expiry'].assert_not_called()
+    assert 'still stored' not in capsys.readouterr().out
+
+
+def test_elevate_false_failure_names_the_retry_command():
+    with Env(jit={'elevate': True}, expiry=HOUR, clear_expiry=False) as env:
+        with pytest.raises(CommandError) as exc:
+            env.run(RECORD_UID, '--elevate', 'false')
+    assert f'Retry: pam connection jit {RECORD_UID} --elevate false' in str(exc.value)
+
+
+def test_remove_failure_names_the_retry_command():
+    with Env(jit={'elevate': True}, expiry=HOUR, clear_expiry=False) as env:
+        with pytest.raises(CommandError) as exc:
+            env.run(RECORD_UID, '--remove')
+    assert f'Retry: pam connection jit {RECORD_UID} --remove' in str(exc.value)

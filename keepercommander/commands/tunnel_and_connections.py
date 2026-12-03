@@ -3788,11 +3788,14 @@ class PAMConnectionJitCommand(Command):
         # while JIT settings are empty (and --remove leaves it in place).
         expiry_ms = get_resource_elevation_expiry(params, record_uid, config_uid)
 
+        elevation_active = self._elevation_active(settings)
+
         print(f'\nJIT Settings for {bcolors.OKBLUE}{record.title}{bcolors.ENDC} ({record_uid}):')
         if not settings:
             print(f'  {bcolors.WARNING}No JIT settings configured.{bcolors.ENDC}')
             if expiry_ms is not None:
                 print(f'  Elevation Expiry: {format_elevation_expiry(expiry_ms)}')
+                self._print_stale_expiry_hint(record_uid)
             print()
             return
 
@@ -3807,8 +3810,14 @@ class PAMConnectionJitCommand(Command):
         for key, label in field_labels:
             if key in settings:
                 print(f'  {label}: {settings[key]}')
-            if key == 'elevationString' and expiry_ms is not None:
-                print(f'  Elevation Expiry: {format_elevation_expiry(expiry_ms)}')
+            if key == 'elevationString':
+                if expiry_ms is not None:
+                    print(f'  Elevation Expiry: {format_elevation_expiry(expiry_ms)}')
+                elif elevation_active:
+                    print('  Elevation Expiry: not set')
+
+        if expiry_ms is not None and not elevation_active:
+            self._print_stale_expiry_hint(record_uid)
 
         if settings.get('ephemeralAccountType') == 'domain':
             domain_dir_uid = get_resource_domain_dir_uid(params, record_uid, config_uid)
@@ -3831,9 +3840,22 @@ class PAMConnectionJitCommand(Command):
         # The elevation expiry (resource meta) must go with the JIT settings: KRouter cannot see that elevation
         # is off and would keep ending sessions when the time runs out. Also runs when the removal above
         # reported nothing to remove, so a resource left with a stale expiry can be repaired.
-        self._clear_elevation_expiry(params, record_uid, config_uid, jit_saved=ok)
+        self._clear_elevation_expiry(params, record_uid, config_uid, jit_saved=ok,
+                                     retry_command=f'pam connection jit {record_uid} --remove')
 
-    def _clear_elevation_expiry(self, params, record_uid, config_uid, jit_saved):
+    @staticmethod
+    def _elevation_active(settings):
+        """Elevation is effectively on with the Elevate checkbox or with IdP elevation (``useIDPElevation``;
+        the Web Vault keeps ``elevate`` true then, but the expiry still applies if only the IdP flag is set)."""
+        return isinstance(settings, dict) and bool(settings.get('elevate') or settings.get('useIDPElevation'))
+
+    @staticmethod
+    def _print_stale_expiry_hint(record_uid):
+        print(f'  {bcolors.WARNING}Elevation is off but an elevation expiry is still stored: connections to this '
+              f'resource are ended when it runs out. Clear it with: pam connection jit {record_uid} --elevate false '
+              f'(or --remove).{bcolors.ENDC}')
+
+    def _clear_elevation_expiry(self, params, record_uid, config_uid, jit_saved, retry_command=None):
         from .pam_import.keeper_ai_settings import clear_resource_elevation_expiry, get_resource_elevation_expiry
 
         stored_ms = get_resource_elevation_expiry(params, record_uid, config_uid)
@@ -3844,7 +3866,8 @@ class PAMConnectionJitCommand(Command):
                 f'{bcolors.FAIL}Failed to clear the elevation expiry ({format_elevation_expiry(stored_ms)})'
                 f'{" (the JIT settings were saved)" if jit_saved else ""}. While it is set, sessions on this '
                 f'resource are ended when it runs out. The KRouter must support the elevation expiry '
-                f'setting; run with --debug for details.{bcolors.ENDC}')
+                f'setting; run with --debug for details.'
+                f'{f" Retry: {retry_command}" if retry_command else ""}{bcolors.ENDC}')
         print(f'{bcolors.OKGREEN}Elevation expiry ({format_elevation_expiry(stored_ms)}) cleared.{bcolors.ENDC}')
 
     def _do_set(self, params, kwargs, record_uid, config_uid):
@@ -3880,7 +3903,7 @@ class PAMConnectionJitCommand(Command):
 
         # The elevation expiry only applies when elevation is on (existing setting or set in this same command).
         expiry_ms = kwargs.get('elevation_expiry_ms')
-        if expiry_ms is not None and not jit_dict.get('elevate'):
+        if expiry_ms is not None and not self._elevation_active(jit_dict):
             raise CommandError('',
                 f'{bcolors.FAIL}--elevation-expiry requires elevate to be true: pass --elevate true '
                 f'(with this command or an earlier one).{bcolors.ENDC}')
@@ -3892,9 +3915,23 @@ class PAMConnectionJitCommand(Command):
         if expiry_ms is not None:
             self._save_elevation_expiry(params, record_uid, config_uid, expiry_ms, jit_saved)
         elif kwargs.get('elevate') is not None and not value_to_boolean(kwargs.get('elevate')):
-            # Elevation switched off: clear the expiry too (stored on the resource meta, which KRouter reads
-            # without knowing elevation is off), otherwise sessions are ended when it runs out.
-            self._clear_elevation_expiry(params, record_uid, config_uid, jit_saved=jit_saved)
+            if self._elevation_active(jit_dict):
+                # IdP elevation (useIDPElevation) stays on, so the expiry still applies and is kept.
+                print(f'IdP elevation is still on; the elevation expiry was not changed. To clear it, turn off '
+                      f'"Use Identity Provider Elevation" in the Web Vault and run this command again, or run '
+                      f'pam connection jit {record_uid} --remove (removes all JIT settings).')
+            else:
+                # Elevation switched off: clear the expiry too (stored on the resource meta, which KRouter reads
+                # without knowing elevation is off), otherwise sessions are ended when it runs out.
+                self._clear_elevation_expiry(params, record_uid, config_uid, jit_saved=jit_saved,
+                                             retry_command=f'pam connection jit {record_uid} --elevate false')
+        elif jit_saved and not self._elevation_active(jit_dict):
+            # Another option was changed on a resource whose elevation is off: report a stale expiry left behind
+            # (e.g. by the Web Vault) instead of silently leaving sessions to be ended.
+            from .pam_import.keeper_ai_settings import get_resource_elevation_expiry
+            stale_ms = get_resource_elevation_expiry(params, record_uid, config_uid)
+            if stale_ms is not None:
+                self._print_stale_expiry_hint(record_uid)
 
     def _save_elevation_expiry(self, params, record_uid, config_uid, expiry_ms, jit_saved):
         from .pam_import.keeper_ai_settings import set_resource_elevation_expiry
