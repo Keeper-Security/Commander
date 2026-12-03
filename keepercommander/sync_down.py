@@ -734,11 +734,23 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
                     raise Exception('Unsupported key type')
                 team['team_key_unencrypted'] = team_key
                 if 'team_private_key' in team:
-                    encrypted_team_private_key = utils.base64_url_decode(team['team_private_key'])
-                    team['team_private_key_unencrypted'] = crypto.decrypt_aes_v1(encrypted_team_private_key, team_key)
+                    # Team RSA private keys can be wrapped with either AES-GCM (current)
+                    # or legacy AES-CBC: try GCM first, fall back to CBC.
+                    try:
+                        encrypted_team_private_key = utils.base64_url_decode(team['team_private_key'])
+                        try:
+                            team['team_private_key_unencrypted'] = crypto.decrypt_aes_v2(encrypted_team_private_key, team_key)
+                        except Exception:
+                            team['team_private_key_unencrypted'] = crypto.decrypt_aes_v1(encrypted_team_private_key, team_key)
+                    except Exception as e:
+                        logging.info('Could not decrypt team %s RSA private key: %s', team_uid, e)
                 if 'team_ec_private_key' in team:
-                    encrypted_team_private_key = utils.base64_url_decode(team['team_ec_private_key'])
-                    team['team_ec_private_key_unencrypted'] = crypto.decrypt_aes_v2(encrypted_team_private_key, team_key)
+                    # Separate try so a bad RSA key doesn't block the EC key.
+                    try:
+                        encrypted_team_private_key = utils.base64_url_decode(team['team_ec_private_key'])
+                        team['team_ec_private_key_unencrypted'] = crypto.decrypt_aes_v2(encrypted_team_private_key, team_key)
+                    except Exception as e:
+                        logging.info('Could not decrypt team %s EC private key: %s', team_uid, e)
             except Exception as e:
                 logging.info('Could not decrypt team %s key: %s', team_uid, e)
         if 'team_key_unencrypted' in team:
