@@ -95,7 +95,7 @@ class TestCrosswalk(unittest.TestCase):
         win_ps = crosswalk.resolve('Windows Account (Powershell)')
         self.assertEqual(
             (win_ps.record_type, win_ps.protocol, win_ps.port, win_ps.operating_system),
-            ('pamMachine', 'rdp', '3389', 'windows'))
+            ('pamMachine', 'rdp', '5986', 'windows'))
         self.assertEqual(crosswalk.resolve('TeraDataDB account').port, '1025')
         self.assertEqual(crosswalk.resolve('Okta Account').record_type, 'login')
         self.assertEqual(crosswalk.resolve('Nutanix Prism Central Account').port, '9440')
