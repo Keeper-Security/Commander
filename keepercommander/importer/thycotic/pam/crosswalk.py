@@ -86,8 +86,8 @@ def _index(mappings: Iterable[ChangerMapping]) -> Dict[str, ChangerMapping]:
 # The RDP connection stays on connection_port 3389: Delinea changes the
 # password over Windows RPC, which is not the connection port.
 _BUILTIN_CHANGERS: Tuple[ChangerMapping, ...] = (
-    _row('Windows Account', 'pamMachine', 'general', 'rdp', '3389', operating_system='windows'),
-    _row('Windows Account (Powershell)', 'pamMachine', 'general', 'rdp', '3389',
+    _row('Windows Account', 'pamMachine', 'general', 'rdp', '5986', connection_port='3389', operating_system='windows'),
+    _row('Windows Account (Powershell)', 'pamMachine', 'general', 'rdp', '5986', connection_port='3389',
          operating_system='windows'),
     _directory('Microsoft AD Secret Template for RPC', 'active_directory'),
     _directory('Active Directory Account', 'active_directory'),
