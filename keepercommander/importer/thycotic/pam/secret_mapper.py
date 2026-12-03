@@ -119,7 +119,8 @@ class SecretMapper:
                                 mapping=mapping, login=record)
 
         host = self.item_value(secret, HOST_SLUGS)
-        port = self.item_value(secret, PORT_SLUGS) or mapping.port or ''
+        secret_port = self.item_value(secret, PORT_SLUGS)
+        port = secret_port or mapping.port or ''
         if port != mapping.port:
             mapping = replace(mapping, port=port)
         if mapping.record_type == 'pamDirectory':
@@ -172,7 +173,7 @@ class SecretMapper:
                 # Directory secrets often launch via RDP against a DC/host; keep LDAP port on resource.
                 connection_mapping = replace(mapping, protocol='rdp', port='3389')
         elif self._is_windows(mapping):
-            connection_port = port or '3389'
+            session_port = secret_port or mapping.connection_port or '3389'
             resource['port'] = '5986'
             resource['ssl_verification'] = True
             if mapping.operating_system:
@@ -180,7 +181,7 @@ class SecretMapper:
                     else mapping.operating_system
             if domain:
                 resource['domain_name'] = domain
-            connection_mapping = replace(mapping, port=connection_port)
+            connection_mapping = replace(mapping, port='', connection_port=session_port)
         elif domain:
             resource['domain_name'] = domain
 
