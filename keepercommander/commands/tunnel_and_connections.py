@@ -3216,10 +3216,10 @@ class PAMConnectionEditCommand(Command):
         record_uid = record.record_uid
         record_type = record.record_type
         if record_type not in ("pamMachine pamDatabase pamDirectory pamNetworkConfiguration pamAwsConfiguration "
-                               "pamRemoteBrowser pamAzureConfiguration").split():
+                               "pamRemoteBrowser pamCloudResource pamAzureConfiguration").split():
             raise CommandError('', f"{bcolors.FAIL}This record's type is not supported for connections. "
                                    f"Connections are only supported on pamMachine, pamDatabase, pamDirectory, "
-                                   f"pamRemoteBrowser, pamNetworkConfiguration pamAwsConfiguration, and "
+                                   f"pamRemoteBrowser, pamCloudResource, pamNetworkConfiguration pamAwsConfiguration, and "
                                    f"pamAzureConfiguration records{bcolors.ENDC}")
 
         # Effective protocol (existing, or the one being set by this same call via
@@ -3367,30 +3367,46 @@ class PAMConnectionEditCommand(Command):
                     logging.warning(f'Connection override port and protocol can be set only when connections are enabled '
                             f'with {bcolors.OKGREEN}--connections=on{bcolors.ENDC} option')
 
-            # pam_settings.value already initialized above
+            # pam_settings.value already initialized above.  Keep the
+            # recordingIncludeKeys update independent of the DAG connection
+            # settings: pamCloudResource records commonly invoke this command
+            # with only --key-events.
             key_events = kwargs.get('key_events')  # on/off/default
             if key_events:
-                psv = pam_settings.value[0] if pam_settings and pam_settings.value else {}
-                vcon = psv.get('connection', {}) if isinstance(psv, dict) else {}
-                rik = vcon.get('recordingIncludeKeys') if isinstance(vcon, dict) else None
+                # PAM Cloud/RBI records persist this setting in
+                # pamRemoteBrowserSettings (the field consumed by the Web
+                # Vault), not pamSettings.
+                settings_field = pam_settings
+                if record_type == 'pamCloudResource':
+                    settings_field = record.get_typed_field('pamRemoteBrowserSettings')
+                    if not settings_field:
+                        settings_field = vault.TypedField.new_field(
+                            'pamRemoteBrowserSettings', {"connection": {}}, "")
+                        record.fields.append(settings_field)
+                        dirty = True
+                if not settings_field.value:
+                    settings_field.value.append({"connection": {}})
+                if not isinstance(settings_field.value[0], dict):
+                    settings_field.value[0] = {"connection": {}}
+                if not isinstance(settings_field.value[0].get("connection"), dict):
+                    settings_field.value[0]["connection"] = {}
+                connection = settings_field.value[0]["connection"]
                 if key_events == 'default':
-                    if rik is not None:
-                        pam_settings.value[0]["connection"].pop('recordingIncludeKeys', None)
+                    if 'recordingIncludeKeys' in connection:
+                        connection.pop('recordingIncludeKeys')
                         dirty = True
                     else:
                         logging.debug(f'recordingIncludeKeys is already set to "default" on record={record_uid}')
-                elif key_events == 'on':
-                    if value_to_boolean(key_events) != value_to_boolean(rik):
-                        pam_settings.value[0]["connection"]["recordingIncludeKeys"] = True
+                elif key_events in ('on', 'off'):
+                    target_value = key_events == 'on'
+                    if connection.get('recordingIncludeKeys') != target_value:
+                        connection['recordingIncludeKeys'] = target_value
                         dirty = True
                     else:
-                        logging.debug(f'recordingIncludeKeys is already enabled on record={record_uid}')
-                elif key_events == 'off':
-                    if value_to_boolean(key_events) != value_to_boolean(rik):
-                        pam_settings.value[0]["connection"]["recordingIncludeKeys"] = False
-                        dirty = True
-                    else:
-                        logging.debug(f'recordingIncludeKeys is already disabled on record={record_uid}')
+                        logging.debug(
+                            f'recordingIncludeKeys is already '
+                            f'{"enabled" if target_value else "disabled"} on record={record_uid}'
+                        )
                 else:
                     logging.debug(f'Unexpected value for --key-events {key_events} (ignored)')
 

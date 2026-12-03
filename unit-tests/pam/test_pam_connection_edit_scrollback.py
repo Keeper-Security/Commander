@@ -407,5 +407,34 @@ class TestPamConnectionEditScrollbackEarlyReturn(unittest.TestCase):
         mock_get_config_uid.assert_called_once()
 
 
+@unittest.skipIf(skip_tests, skip_reason)
+class TestPamConnectionEditCloudResourceKeyEvents(unittest.TestCase):
+    def test_key_events_updates_remote_browser_settings(self):
+        record = mock.MagicMock(spec=vault.TypedRecord)
+        record.record_uid = 'cloud-resource-uid'
+        record.record_type = 'pamCloudResource'
+        record.version = 6
+        record.fields = []
+        record.custom = []
+        record.get_record_type.return_value = 'pamCloudResource'
+        record.get_typed_field.side_effect = (
+            lambda name: next((f for f in record.fields + record.custom
+                               if f.type == name), None)
+        )
+        with mock.patch('keepercommander.commands.tunnel_and_connections.sync_down_preserving_nsf_keys'), \
+                mock.patch('keepercommander.commands.tunnel_and_connections.RecordMixin.resolve_single_record',
+                           side_effect=[record, None]), \
+                mock.patch('keepercommander.commands.tunnel_and_connections.get_keeper_tokens',
+                           return_value=(b'token', b'tkey', b'key')), \
+                mock.patch('keepercommander.commands.tunnel_and_connections.update_pam_record',
+                           return_value=False) as update_record:
+            PAMConnectionEditCommand().execute(
+                mock.MagicMock(), record=record.record_uid, key_events='off'
+            )
+        settings = record.get_typed_field('pamRemoteBrowserSettings')
+        self.assertFalse(settings.value[0]['connection']['recordingIncludeKeys'])
+        update_record.assert_called_once()
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1101,6 +1101,18 @@ class PedmPolicyMixin:
                         help='Policy time filter. Hour range in 24-hour format: HH-HH (e.g. 9-17)')
     policy_filter.add_argument('--day-filter', dest='day_filter', action='append',
                         help='Policy day filter. Day of Week')
+    policy_filter.add_argument('--clear-user-filter', dest='clear_user_filter', action='store_true',
+                        help='Clear all user filters')
+    policy_filter.add_argument('--clear-machine-filter', dest='clear_machine_filter', action='store_true',
+                        help='Clear all machine filters')
+    policy_filter.add_argument('--clear-app-filter', dest='clear_app_filter', action='store_true',
+                        help='Clear all application filters')
+    policy_filter.add_argument('--clear-date-filter', dest='clear_date_filter', action='store_true',
+                        help='Clear all date filters')
+    policy_filter.add_argument('--clear-time-filter', dest='clear_time_filter', action='store_true',
+                        help='Clear all time filters')
+    policy_filter.add_argument('--clear-day-filter', dest='clear_day_filter', action='store_true',
+                        help='Clear all day filters')
     policy_filter.add_argument('--risk-level', dest='risk_level', type=int, help='Policy risk level')
 
     @staticmethod
@@ -1306,10 +1318,34 @@ class PedmPolicyMixin:
     @staticmethod
     def get_policy_filter(plugin: admin_plugin.PedmPlugin, **kwargs) -> Dict[str, Any]:
         policy_filter: Dict[str, Any] = {}
+        clear_filter_names = {
+            'USER': 'clear_user_filter',
+            'MACHINE': 'clear_machine_filter',
+            'APP': 'clear_app_filter',
+            'DATE': 'clear_date_filter',
+            'TIME': 'clear_time_filter',
+            'DAY': 'clear_day_filter',
+        }
         for f in PedmPolicyMixin.ALL_FILTERS:
             arg_name = f'{f.lower()}_filter'
             p_filter: Any = kwargs.get(arg_name)
-            if not p_filter: continue
+            clear_filter = kwargs.get(clear_filter_names[f]) is True
+            if clear_filter and p_filter:
+                raise base.CommandError(f'--{arg_name.replace("_", "-")} cannot be used with '
+                                        f'--{clear_filter_names[f].replace("_", "-")}')
+            if clear_filter:
+                filter_name = {
+                    'USER': 'UserCheck',
+                    'MACHINE': 'MachineCheck',
+                    'APP': 'ApplicationCheck',
+                    'DATE': 'DateCheck',
+                    'TIME': 'TimeCheck',
+                    'DAY': 'DayCheck',
+                }[f]
+                policy_filter[filter_name] = []
+                continue
+            if not p_filter:
+                continue
             if isinstance(p_filter, str):
                 p_filter = [p_filter]
 
@@ -1486,16 +1522,12 @@ class PedmPolicyAddCommand(base.ArgparseCommand, PedmPolicyMixin):
         if policy_filter:
             policy_data.update(policy_filter)
 
-        collection_defaults = {
-            'PrivilegeElevation': {'UserCheck': ['*'], 'MachineCheck': ['*'], 'ApplicationCheck': ['*']},
-            'FileAccess':         {'UserCheck': ['*'], 'MachineCheck': ['*'], 'ApplicationCheck': ['*']},
-            'CommandLine':        {'UserCheck': ['*'], 'MachineCheck': ['*'], 'ApplicationCheck': []},
-            'LeastPrivilege':     {'UserCheck': [],    'MachineCheck': ['*'], 'ApplicationCheck': []},
-        }
-        for filter_name, default in {**collection_defaults.get(policy_type, {}),
-                                      **{'DateCheck': [], 'TimeCheck': [], 'DayCheck': []}}.items():
-            if policy_data.get(filter_name) is None:
-                policy_data[filter_name] = default
+        # An unspecified filter means no filter, not a wildcard. The admin
+        # console represents this as an empty array and wildcard values can
+        # still be requested explicitly with e.g. --user-filter '*'.
+        for filter_name in ('UserCheck', 'MachineCheck', 'ApplicationCheck',
+                            'DateCheck', 'TimeCheck', 'DayCheck'):
+            policy_data.setdefault(filter_name, [])
 
         arg_status = kwargs.get('status')
         if isinstance(arg_status, str):
