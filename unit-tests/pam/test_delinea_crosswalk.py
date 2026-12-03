@@ -87,6 +87,31 @@ class TestCrosswalk(unittest.TestCase):
         with self.assertRaises(OSError):
             Crosswalk.load(self.path + '.missing')
 
+    def test_builtin_aliases_for_former_empty_csv_rows(self):
+        crosswalk = Crosswalk()
+        entra = crosswalk.resolve('Entra ID Password')
+        self.assertEqual((entra.record_type, entra.port), ('login', '443'))
+        win_ps = crosswalk.resolve('Windows Account (Powershell)')
+        self.assertEqual(
+            (win_ps.record_type, win_ps.protocol, win_ps.port, win_ps.operating_system),
+            ('pamMachine', 'rdp', '3389', 'windows'))
+        self.assertEqual(crosswalk.resolve('TeraDataDB account').port, '1025')
+        self.assertEqual(crosswalk.resolve('Okta Account').record_type, 'login')
+        self.assertEqual(crosswalk.resolve('Nutanix Prism Central Account').port, '9440')
+        self.assertEqual(crosswalk.resolve('Splunk account').port, '8089')
+
+    def test_repo_crosswalk_csv_fills_former_gaps(self):
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+        path = os.path.join(root, 'crosswalk.csv')
+        if not os.path.isfile(path):
+            self.skipTest('crosswalk.csv not at repo root')
+        loaded = Crosswalk.load(path)
+        self.assertEqual(loaded.resolve('Entra ID Password').port, '443')
+        self.assertEqual(loaded.resolve('Windows Account').port, '3389')
+        self.assertEqual(loaded.resolve('Active Directory Account').port, '636')
+        self.assertEqual(loaded.resolve('Windows Account (Powershell)').protocol, 'rdp')
+        self.assertNotEqual(loaded.resolve('Unix Account Custom (SSH)').port, '-1')
+
     def test_check_samples_secrets_and_reports_problems(self):
         client = _Client()
         crosswalk = Crosswalk()
