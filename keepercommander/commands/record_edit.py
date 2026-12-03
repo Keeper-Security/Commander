@@ -17,7 +17,7 @@ import itertools
 import json
 import logging
 import os
-from typing import List, Optional, Any, Dict, Union, Sequence
+from typing import List, Optional, Any, Dict, Union, Sequence, Callable
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
@@ -26,6 +26,7 @@ from urllib.parse import urlunparse
 from .base import Command, RecordMixin, FolderMixin
 from .helpers.timeout import parse_timeout
 from .. import api, utils, vault, record_types, generator, crypto, attachment, record_facades, record_management
+from .. import key_value_pairs
 from ..breachwatch import BreachWatch
 from ..commands import recordv3
 from ..enforcement import PasswordComplexityEnforcer, RecordTypeEnforcer
@@ -183,6 +184,13 @@ paymentCard       Payment Card           object         {"cardNumber": "", "card
 bankAccount       Bank Account           object         {"accountType": "", "routingNumber": "", "accountNumber": ""}
                                                         Checking: 123456789 987654321
 keyPair           Key Pair               object         {"publicKey": "", "privateKey": ""}
+keyValuePairs     Key/Value pairs        array of       [{"key": "", "value": "", "notes": ""}]
+                  (propertyFile)         objects        connections=on; connections-override-port=443
+                                                        @config.env (load from .env | .properties | .json |
+                                                                     .yaml | .yml | .toml file)
+                                                        Nested JSON/YAML/TOML keys are flattened: address.city
+                                                        Password-type keys (password, secret, token, apiKey...)
+                                                        are stored as masked custom password fields
 
 oneTimeCode       TOTP URL               string         otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP&issuer=Keeper
 note              Masked multiline text  string
@@ -795,7 +803,12 @@ class RecordEditMixin:
                         value = action_params[0]
                 elif self.is_json_value(parsed_field.value, action_params):
                     if len(action_params) > 0:
-                        value = self.validate_json_value(record_field.type, action_params[0])
+                        if record_field.type == 'keyValuePairs':
+                            value = self._parse_key_value_pairs(key_value_pairs.from_object, action_params[0])
+                            if value is None:
+                                continue
+                        else:
+                            value = self.validate_json_value(record_field.type, action_params[0])
                 else:
                     rf = record_types.RecordFields[record_field.type]
                     ft = record_types.FieldTypes.get(rf.type)
@@ -847,8 +860,20 @@ class RecordEditMixin:
                             value = vault.TypedField.import_ssh_key_field(parsed_field.value)
                         elif ft.name == 'schedule':
                             value = vault.TypedField.import_schedule_field(parsed_field.value)
+                        elif ft.name == 'keyValuePairs':
+                            value = self._parse_key_value_pairs(
+                                vault.TypedField.import_key_value_pairs_field, parsed_field.value)
+                            if value is None:
+                                continue
+                            if not value:
+                                self.on_warning(f'Field "{record_field.type}": no key/value pairs found '
+                                                f'in "{parsed_field.value}"')
                         else:
                             self.on_warning(f'Unsupported field type: {record_field.type}')
+                if record_field.type == 'keyValuePairs' and isinstance(value, list):
+                    if is_field:
+                        record_field = self._key_value_pairs_custom_field(record)
+                    value = self._move_password_pairs(record, value)
                 if value is not None:
                     if record_field.type == 'password' and not generated_value:
                         self._remember_manual_password(value)
@@ -869,10 +894,49 @@ class RecordEditMixin:
             else:
                 if is_field:
                     record_field.value.clear()
+                    if record_field.type == 'keyValuePairs':
+                        record.custom[:] = [x for x in record.custom if not self._is_key_value_pairs_custom_field(x)]
                 else:
                     index = next((i for i, x in enumerate(record.custom) if x is record_field), -1)
                     if 0 <= index < len(record.custom):
                         record.custom.pop(index)
+
+    def _parse_key_value_pairs(self, parse, raw):   # type: (Callable[[Any], List[dict]], Any) -> Optional[List[dict]]
+        try:
+            return parse(raw)
+        except ValueError as e:
+            self.on_error(f'Field "keyValuePairs": {e}')
+
+    @staticmethod
+    def _is_key_value_pairs_custom_field(field):   # type: (vault.TypedField) -> bool
+        return field.type == 'keyValuePairs' and not field.label
+
+    @classmethod
+    def _key_value_pairs_custom_field(cls, record):   # type: (vault.TypedRecord) -> vault.TypedField
+        """The Vault UI keeps the main keyValuePairs field empty and stores the pairs
+        in an unlabeled custom keyValuePairs field."""
+        field = next((x for x in record.custom if cls._is_key_value_pairs_custom_field(x)), None)
+        if field is None:
+            field = vault.TypedField.new_field('keyValuePairs', None, '')
+            record.custom.append(field)
+        return field
+
+    def _move_password_pairs(self, record, pairs):   # type: (vault.TypedRecord, List[dict]) -> List[dict]
+        """Store password-type pairs as masked custom password fields labeled with the key
+        (same as ``c.password.<key>=<value>``); return the remaining pairs."""
+        plain, passwords = key_value_pairs.split_password_pairs(pairs)
+        for pair in passwords:
+            label, secret = pair['key'], pair['value']
+            if not secret:
+                continue
+            field = next((x for x in record.custom
+                          if x.type == 'password' and (x.label or '').lower() == label.lower()), None)
+            if field:
+                field.value = [secret]
+            else:
+                record.custom.append(vault.TypedField.new_field('password', secret, label))
+            self._remember_manual_password(secret)
+        return plain
 
     def upload_attachments(self, params, record, files, stop_on_error):
         # type: (KeeperParams, Union[vault.PasswordRecord, vault.TypedRecord], List[ParsedFieldValue], bool) -> None

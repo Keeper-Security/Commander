@@ -55,6 +55,8 @@ FieldTypes = {x[0]: x for x in (
     FieldType('pamSettings', {'allowSupplyHost': False, 'connection': {}, 'portForward': {}}, 'PAM Settings'),
     FieldType('pamRemoteBrowserSettings', {'connection': {}}, 'RBI Settings'),
     FieldType('rbiUrl', '', 'RBI URL'),
+    FieldType('keyValuePairs', {'key': '', 'value': '', 'notes': ''},
+              'list of key/value pairs; can be loaded from .env, .properties, .json, .yaml, .toml files'),
 
 )}   # type: Dict[str, FieldType]
 

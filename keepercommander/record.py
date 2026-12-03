@@ -12,7 +12,7 @@ import datetime
 import hashlib
 import hmac
 import itertools
-from typing import Tuple, Optional
+from typing import Any, Tuple, Optional
 
 from urllib import parse
 
@@ -225,6 +225,19 @@ class Record:
         """Return typed fields (for v3 records) - returns empty for legacy Record"""
         return []
 
+    @staticmethod
+    def _display_key_value_pairs(label, value):   # type: (str, Any) -> None
+        pairs = value if isinstance(value, list) else [value]
+        pairs = [x for x in pairs if isinstance(x, dict) and (x.get('key') or x.get('value'))]
+        if not pairs:
+            return
+        print('{0:>20s}:'.format(label or 'Key Value Pairs'))
+        for pair in pairs:
+            line = str(pair.get('value') or '')
+            if pair.get('notes'):
+                line += f'  ({pair["notes"]})'
+            print('{0:>28s}: {1}'.format(str(pair.get('key') or ''), line))
+
     def display(self, unmask=False):
         print('')
         print('{0:>20s}: {1:<20s}'.format('UID', self.record_uid))
@@ -272,15 +285,19 @@ class Record:
                         if relying_party:
                             print('{0:>28s}: {1}'.format('Relying Party', relying_party))
                         continue
+                kvp_type, _, kvp_label = field_name.partition(':')
+                if kvp_type == 'keyValuePairs':
+                    Record._display_key_value_pairs(kvp_label, c['value'])
+                    continue
                 # Strip type prefixes from field names (e.g., "text:Sign-In Address" -> "Sign-In Address")
-                field_type_prefixes = ('text:', 'multiline:', 'url:', 'phone:', 'email:', 'secret:', 'date:', 'name:', 'host:', 'address:')
+                field_type_prefixes = ('text:', 'multiline:', 'url:', 'phone:', 'email:', 'secret:', 'password:', 'date:', 'name:', 'host:', 'address:')
                 display_name = field_name
                 # v2 records carry the real type in c['type']; v3 encode it as "type:label" in the name.
                 # Keep this list in sync with _MASKED_FIELD_TYPES in commands/record.py.
                 # 'note' = Secured Note — sensitive, masked by design.
                 # 'passkey' omitted: early-exit handler above renders only non-sensitive sub-fields.
                 _MASKED_TYPES = frozenset({
-                    'secret', 'pinCode', 'note', 'json', 'oneTimeCode',
+                    'password', 'secret', 'pinCode', 'note', 'json', 'oneTimeCode',
                     'paymentCard', 'bankAccount', 'keyPair', 'securityQuestion',
                 })
                 is_secret_field = c.get('type') in _MASKED_TYPES
@@ -296,6 +313,7 @@ class Record:
                                 'phone:': 'Phone',
                                 'email:': 'Email',
                                 'secret:': 'Secret',
+                                'password:': 'Password',
                                 'date:': 'Date',
                                 'name:': 'Name',
                                 'host:': 'Host',
