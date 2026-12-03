@@ -881,19 +881,50 @@ def set_resource_elevation_expiry(
     The value lives on the plaintext ``meta`` edge, not in the encrypted ``jit_settings`` blob, so
     the router and Gateway can read it. Primary path: krouter ``configure_resource`` (Layer-B) with a
     minimal meta patch. Fallback (``KEEPER_DAG_LB_FALLBACK``): legacy DAG write of the full current
-    meta with the key updated. The value cannot be cleared from here: krouter keeps keys that are omitted
-    or null in a ``meta`` patch, and the Web Vault has no way to clear it either.
+    meta with the key updated. To remove the value use ``clear_resource_elevation_expiry``.
     """
     if isinstance(expiry_ms, bool) or not isinstance(expiry_ms, int) or expiry_ms <= 0:
         logging.error(f"Elevation expiry must be a positive number of milliseconds, got {expiry_ms!r}")
         return False
+    return _write_resource_elevation_expiry(params, resource_uid, expiry_ms, config_uid)
 
+
+def clear_resource_elevation_expiry(
+    params: KeeperParams,
+    resource_uid: str,
+    config_uid: Optional[str] = None
+) -> bool:
+    """Clear the JIT elevation expiry (``defaultElevationTime``) of a PAM resource, so no session time limit applies.
+
+    Used when elevation is switched off (``pam connection jit --elevate false`` / ``--remove``): KRouter
+    cannot read the encrypted ``elevate`` flag and treats any positive ``defaultElevationTime`` as a timed
+    launch, ending every connection when it runs out. The key must be overwritten with ``0`` (which KRouter
+    reads as "not set"): krouter merges ``meta`` key by key, so an omitted or null key keeps the old value.
+
+    Nothing is written when no positive expiry is stored, so a resource that never had one is not touched
+    (and an older KRouter that rejects the key is never sent it). Returns True when the expiry is cleared or
+    was not set.
+    """
+    return _write_resource_elevation_expiry(params, resource_uid, 0, config_uid, only_if_set=True)
+
+
+def _write_resource_elevation_expiry(
+    params: KeeperParams,
+    resource_uid: str,
+    expiry_ms: int,
+    config_uid: Optional[str],
+    only_if_set: bool = False
+) -> bool:
+    """Shared writer of ``defaultElevationTime``: ``expiry_ms`` > 0 sets it, 0 clears it (see the callers)."""
     common = _resolve_resource_settings_inputs(params, resource_uid, {ELEVATION_EXPIRY_META_KEY: expiry_ms}, config_uid)
     if common is None:
         return False
     record_key, resolved_config_uid = common
 
     current_meta = get_resource_meta(params, resource_uid, resolved_config_uid)
+    if only_if_set and get_elevation_expiry_ms(current_meta) is None:
+        logging.debug(f"No elevation expiry stored for {resource_uid}, nothing to clear")
+        return True
 
     from ..pam.router_helper import router_configure_resource, get_router_url
     host = get_router_url(params)
@@ -935,9 +966,16 @@ def apply_jit_elevation_expiry(
     Must run after ``TunnelDAG.set_resource_allowed(meta_version=1)`` (which writes the meta) and after
     the jit_settings write. A failure only logs a warning so the import continues. Returns True when
     there was nothing to do or the value was saved.
+
+    The value is not saved when ``elevate`` is not true: KRouter cannot read ``elevate`` and would treat
+    the stored expiry as a timed launch, ending every session on the resource (KC-1568). The resource is
+    new, so there is no previous value to clear.
     """
     expiry_ms = getattr(jit, 'default_elevation_time_ms', None)
     if not expiry_ms:
+        return True
+    if not getattr(jit, 'elevate', False):
+        logging.debug(f"Elevation expiry not saved for {title or resource_uid}: elevate is not true")
         return True
     if set_resource_elevation_expiry(params, resource_uid, expiry_ms, config_uid):
         return True

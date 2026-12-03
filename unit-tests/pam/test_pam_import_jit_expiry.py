@@ -20,8 +20,7 @@ DAY = 24 * HOUR
 BASE = {'elevate': True, 'elevation_method': 'group', 'elevation_string': 'sudo:admins'}
 
 # User-facing warning text of DagJitSettingsObject.load - keep in sync with base.py.
-NOT_ELEVATE_WARNING = ('jit_settings.default_elevation_time is set but "elevate" is not true: the Web Vault does not '
-                       'show this setting.')
+NOT_ELEVATE_WARNING = 'jit_settings.default_elevation_time is set but "elevate" is not true: the value is ignored.'
 
 
 def _load(**extra):
@@ -78,7 +77,7 @@ def test_valid_value_with_elevate_true_logs_no_warning(caplog):
 
 
 @pytest.mark.parametrize('settings', [{}, {'elevate': False}, {'elevate': 'false'}, {'create_ephemeral': True}])
-def test_value_without_elevate_is_kept_with_the_expected_warning(settings, caplog):
+def test_value_without_elevate_is_parsed_with_the_expected_warning(settings, caplog):
     with caplog.at_level(logging.WARNING):
         jit = DagJitSettingsObject.load({**settings, 'default_elevation_time': '1h'})
     assert jit is not None
@@ -119,7 +118,7 @@ def test_old_json_key_is_not_honored():
 # --------------------------------------------------------------------------- #
 
 def test_apply_saves_the_value_on_the_resource_meta():
-    jit = SimpleNamespace(default_elevation_time_ms=2 * HOUR)
+    jit = SimpleNamespace(default_elevation_time_ms=2 * HOUR, elevate=True)
     with mock.patch.object(ai_mod, 'set_resource_elevation_expiry', return_value=True) as setter:
         assert ai_mod.apply_jit_elevation_expiry('params', 'RES', jit, 'CFG', 'My Machine') is True
     setter.assert_called_once_with('params', 'RES', 2 * HOUR, 'CFG')
@@ -133,8 +132,21 @@ def test_apply_does_nothing_when_unset(jit):
 
 
 def test_apply_failure_only_warns(caplog):
-    jit = SimpleNamespace(default_elevation_time_ms=HOUR)
+    jit = SimpleNamespace(default_elevation_time_ms=HOUR, elevate=True)
     with mock.patch.object(ai_mod, 'set_resource_elevation_expiry', return_value=False), \
             caplog.at_level(logging.WARNING):
         assert ai_mod.apply_jit_elevation_expiry('params', 'RES', jit, 'CFG', 'My Machine') is False
     assert any('My Machine' in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize('jit', [
+    SimpleNamespace(default_elevation_time_ms=HOUR, elevate=False),
+    SimpleNamespace(default_elevation_time_ms=HOUR),
+    DagJitSettingsObject.load({'default_elevation_time': '1h'}),
+    DagJitSettingsObject.load({'elevate': 'false', 'default_elevation_time': '1h'}),
+])
+def test_apply_does_not_save_the_value_without_elevate(jit):
+    # KC-1568: KRouter cannot see that elevation is off, so a stored expiry would end every session on the resource.
+    with mock.patch.object(ai_mod, 'set_resource_elevation_expiry') as setter:
+        assert ai_mod.apply_jit_elevation_expiry('params', 'RES', jit, 'CFG', 'My Machine') is True
+    setter.assert_not_called()

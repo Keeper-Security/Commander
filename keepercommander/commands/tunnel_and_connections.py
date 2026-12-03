@@ -3663,7 +3663,7 @@ class PAMConnectionJitCommand(Command):
     parser.add_argument('--elevation-expiry', dest='elevation_expiry', type=str, action='store', default=None,
                         metavar='DURATION',
                         help='Expire privilege after, e.g. 30, 30m, 2h, 1d, 1d12h30m (5 minutes to 365 days). '
-                             'Requires elevate to be true. Once set, it cannot be cleared from Commander. '
+                             'Requires elevate to be true. It is cleared by --elevate false and by --remove. '
                              f'{ELEVATION_EXPIRY_NOTE}')
     parser.add_argument('--base-distinguished-name', dest='base_distinguished_name', type=str, action='store',
                         default=None, help='Base distinguished name')
@@ -3822,23 +3822,33 @@ class PAMConnectionJitCommand(Command):
     def _do_remove(self, params, record_uid, config_uid):
         from .pam_import.keeper_ai_settings import remove_resource_jit_settings
 
-        from .pam_import.keeper_ai_settings import get_resource_elevation_expiry
-
         ok = remove_resource_jit_settings(params, record_uid, config_uid)
         if ok:
             print(f'{bcolors.OKGREEN}JIT settings removed successfully.{bcolors.ENDC}')
         else:
             print(f'{bcolors.WARNING}No JIT settings found or removal failed.{bcolors.ENDC}')
 
-        # --remove only clears the JIT settings; the elevation expiry (resource meta) is a separate setting.
-        note = 'Only the JIT settings were cleared; no other settings were changed.'
-        expiry_ms = get_resource_elevation_expiry(params, record_uid, config_uid)
-        if expiry_ms is not None:
-            note += f' The elevation expiry ({format_elevation_expiry(expiry_ms)}) is still set.'
-        print(note)
+        # The elevation expiry (resource meta) must go with the JIT settings: KRouter cannot see that elevation
+        # is off and would keep ending sessions when the time runs out. Also runs when the removal above
+        # reported nothing to remove, so a resource left with a stale expiry can be repaired.
+        self._clear_elevation_expiry(params, record_uid, config_uid, jit_saved=ok)
+
+    def _clear_elevation_expiry(self, params, record_uid, config_uid, jit_saved):
+        from .pam_import.keeper_ai_settings import clear_resource_elevation_expiry, get_resource_elevation_expiry
+
+        stored_ms = get_resource_elevation_expiry(params, record_uid, config_uid)
+        if stored_ms is None:
+            return
+        if not clear_resource_elevation_expiry(params, record_uid, config_uid):
+            raise CommandError('',
+                f'{bcolors.FAIL}Failed to clear the elevation expiry ({format_elevation_expiry(stored_ms)})'
+                f'{" (the JIT settings were saved)" if jit_saved else ""}. While it is set, sessions on this '
+                f'resource are ended when it runs out. The KRouter must support the elevation expiry '
+                f'setting; run with --debug for details.{bcolors.ENDC}')
+        print(f'{bcolors.OKGREEN}Elevation expiry ({format_elevation_expiry(stored_ms)}) cleared.{bcolors.ENDC}')
 
     def _do_set(self, params, kwargs, record_uid, config_uid):
-        from .pam_import.keeper_ai_settings import get_resource_jit_settings, get_resource_elevation_expiry
+        from .pam_import.keeper_ai_settings import get_resource_jit_settings
 
         # Merge provided CLI args into existing settings
         existing = get_resource_jit_settings(params, record_uid, config_uid) or {}
@@ -3882,11 +3892,9 @@ class PAMConnectionJitCommand(Command):
         if expiry_ms is not None:
             self._save_elevation_expiry(params, record_uid, config_uid, expiry_ms, jit_saved)
         elif kwargs.get('elevate') is not None and not value_to_boolean(kwargs.get('elevate')):
-            # Elevation switched off: the expiry is a separate setting (resource meta) and is left untouched.
-            stored_ms = get_resource_elevation_expiry(params, record_uid, config_uid)
-            if stored_ms is not None:
-                print(f'Elevation disabled; the stored elevation expiry ({format_elevation_expiry(stored_ms)}) '
-                      f'was not cleared.')
+            # Elevation switched off: clear the expiry too (stored on the resource meta, which KRouter reads
+            # without knowing elevation is off), otherwise sessions are ended when it runs out.
+            self._clear_elevation_expiry(params, record_uid, config_uid, jit_saved=jit_saved)
 
     def _save_elevation_expiry(self, params, record_uid, config_uid, expiry_ms, jit_saved):
         from .pam_import.keeper_ai_settings import set_resource_elevation_expiry

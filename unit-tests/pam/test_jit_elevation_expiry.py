@@ -275,6 +275,59 @@ class TestSetResourceElevationExpiry(_MetaWriterBase):
         self.assertEqual(args[1:], (RESOURCE_UID, CONFIG_UID, RECORD_KEY, current, 300000))
 
 
+class TestClearResourceElevationExpiry(_MetaWriterBase):
+    """KC-1568: switching elevation off must overwrite defaultElevationTime with 0 (an omitted key is kept by KRouter)."""
+
+    def test_sends_zero_in_a_minimal_meta_patch(self):
+        captured = {}
+        current = {'version': 1, 'allowedSettings': {'connections': True}, 'defaultElevationTime': 7200000}
+        with self.inputs(), self.current_meta(current), \
+                mock.patch(CONFIGURE, side_effect=lambda params, rq: captured.update(rq=rq)):
+            ok = ai_mod.clear_resource_elevation_expiry(mock.MagicMock(), RESOURCE_UID, CONFIG_UID)
+        self.assertTrue(ok)
+        meta = json.loads(captured['rq'].meta.decode())
+        self.assertEqual(meta, {'allowedSettings': {}, 'version': 1, 'defaultElevationTime': 0})
+        self.assertIn('defaultElevationTime', meta)  # never omitted and never null
+        self.assertEqual(captured['rq'].jitSettings, b'')
+        self.assertEqual(captured['rq'].keeperAiSettings, b'')
+
+    def test_nothing_stored_writes_nothing(self):
+        for meta in (None, {}, {'version': 1}, {'defaultElevationTime': 0}, {'defaultElevationTime': None}):
+            with self.subTest(meta=meta), self.inputs(), self.current_meta(meta), mock.patch(CONFIGURE) as configure, \
+                    mock.patch.object(ai_mod, '_set_resource_elevation_expiry_legacy') as legacy:
+                self.assertTrue(ai_mod.clear_resource_elevation_expiry(mock.MagicMock(), RESOURCE_UID, CONFIG_UID))
+                configure.assert_not_called()
+                legacy.assert_not_called()
+
+    def test_unresolvable_record_returns_false(self):
+        with mock.patch.object(ai_mod, '_resolve_resource_settings_inputs', return_value=None), \
+                mock.patch(CONFIGURE) as configure:
+            self.assertFalse(ai_mod.clear_resource_elevation_expiry(mock.MagicMock(), RESOURCE_UID, CONFIG_UID))
+            configure.assert_not_called()
+
+    def test_router_error_returns_false(self):
+        with self.inputs(), self.current_meta({'version': 1, 'defaultElevationTime': 300000}), \
+                mock.patch(CONFIGURE, side_effect=KeeperApiError(500, 'Internal server error')), \
+                mock.patch.object(ai_mod, '_set_resource_elevation_expiry_legacy') as legacy:
+            self.assertFalse(ai_mod.clear_resource_elevation_expiry(mock.MagicMock(), RESOURCE_UID, CONFIG_UID))
+            legacy.assert_not_called()
+
+    def test_permission_denied_with_fallback_uses_legacy_with_zero(self):
+        err = RouterResponseError(13, 'RRC_NOT_ALLOWED', 'denied')
+        current = {'version': 1, 'allowedSettings': {'connections': True}, 'defaultElevationTime': 300000}
+        with mock.patch.dict(os.environ, {'KEEPER_DAG_LB_FALLBACK': '1'}), self.inputs(), self.current_meta(current), \
+                mock.patch(CONFIGURE, side_effect=err), \
+                mock.patch.object(ai_mod, '_set_resource_elevation_expiry_legacy', return_value=True) as legacy:
+            self.assertTrue(ai_mod.clear_resource_elevation_expiry(mock.MagicMock(), RESOURCE_UID, CONFIG_UID))
+        self.assertEqual(legacy.call_args[0][1:], (RESOURCE_UID, CONFIG_UID, RECORD_KEY, current, 0))
+
+    def test_set_still_rejects_zero(self):
+        # Clearing has its own entry point; the setter must not turn into a silent clear.
+        with mock.patch(CONFIGURE) as configure:
+            self.assertFalse(ai_mod.set_resource_elevation_expiry(mock.MagicMock(), RESOURCE_UID, 0, CONFIG_UID))
+            configure.assert_not_called()
+
+
 class TestLegacyElevationExpiryWrite(unittest.TestCase):
 
     def _run(self, current_meta):
@@ -299,6 +352,20 @@ class TestLegacyElevationExpiryWrite(unittest.TestCase):
         self.assertEqual(kwargs['content'], {**current, 'defaultElevationTime': 3600000})
         dag.save.assert_called_once()
         self.assertNotIn('defaultElevationTime', current)  # input not mutated
+
+    def test_zero_clears_the_value_and_keeps_every_other_key(self):
+        current = {'version': 1, 'allowedSettings': {'connections': True}, 'defaultElevationTime': 3600000}
+        vertex = mock.MagicMock()
+        dag = mock.MagicMock()
+        dag.get_vertex_by_uid.return_value = vertex
+        with mock.patch.object(ai_mod, 'get_keeper_tokens', return_value=(b'a', b'b', b'c')), \
+                mock.patch.object(ai_mod, 'Connection'), mock.patch.object(ai_mod, 'DAG', return_value=dag):
+            ok = ai_mod._set_resource_elevation_expiry_legacy(
+                mock.MagicMock(), RESOURCE_UID, CONFIG_UID, RECORD_KEY, current, 0)
+        self.assertTrue(ok)
+        self.assertEqual(vertex.add_data.call_args.kwargs['content'],
+                         {'version': 1, 'allowedSettings': {'connections': True}, 'defaultElevationTime': 0})
+        self.assertEqual(current['defaultElevationTime'], 3600000)  # input not mutated
 
     def test_no_meta_bootstraps_v1(self):
         ok, vertex, _ = self._run(None)

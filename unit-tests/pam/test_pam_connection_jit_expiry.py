@@ -31,7 +31,7 @@ def _record():
 class Env:
     """Patches everything outside the command so only its own logic runs."""
 
-    def __init__(self, jit=None, expiry=None, set_jit=True, set_expiry=True):
+    def __init__(self, jit=None, expiry=None, set_jit=True, set_expiry=True, clear_expiry=True, remove=True):
         self.jit = jit
         self.expiry = expiry
         self.patches = {
@@ -42,7 +42,8 @@ class Env:
             'get_expiry': mock.patch.object(ai_mod, 'get_resource_elevation_expiry', side_effect=lambda *a, **k: self.expiry),
             'set_jit': mock.patch.object(ai_mod, 'set_resource_jit_settings', return_value=set_jit),
             'set_expiry': mock.patch.object(ai_mod, 'set_resource_elevation_expiry', return_value=set_expiry),
-            'remove': mock.patch.object(ai_mod, 'remove_resource_jit_settings', return_value=True),
+            'clear_expiry': mock.patch.object(ai_mod, 'clear_resource_elevation_expiry', return_value=clear_expiry),
+            'remove': mock.patch.object(ai_mod, 'remove_resource_jit_settings', return_value=remove),
             'set_dir': mock.patch.object(ai_mod, 'set_resource_domain_dir', return_value=True),
         }
         self.mocks = {}
@@ -164,20 +165,49 @@ def test_command_without_expiry_is_unchanged(capsys):
     assert ju.ELEVATION_EXPIRY_NOTE not in out
 
 
-def test_elevate_false_keeps_stored_expiry_and_says_so(capsys):
+def test_elevate_false_clears_stored_expiry_and_says_so(capsys):
     with Env(jit={'elevate': True}, expiry=2 * HOUR) as env:
         env.run(RECORD_UID, '--elevate', 'false')
     env.mocks['set_expiry'].assert_not_called()
     assert env.mocks['set_jit'].call_args[0][2]['elevate'] is False
+    env.mocks['clear_expiry'].assert_called_once_with(mock.ANY, RECORD_UID, CONFIG_UID)
     out = capsys.readouterr().out
-    assert 'was not cleared' in out and '2 hours' in out
-    assert 'session' not in out.lower()
+    assert 'Elevation expiry (2 hours) cleared.' in out
+    assert 'was not cleared' not in out
 
 
-def test_elevate_false_without_stored_expiry_prints_no_notice(capsys):
+def test_elevate_false_clears_after_the_jit_settings_are_saved():
+    order = []
+    with Env(jit={'elevate': True}, expiry=HOUR) as env:
+        env.mocks['set_jit'].side_effect = lambda *a, **k: order.append('jit') or True
+        env.mocks['clear_expiry'].side_effect = lambda *a, **k: order.append('clear') or True
+        env.run(RECORD_UID, '--elevate', 'false')
+    assert order == ['jit', 'clear']
+
+
+def test_elevate_false_without_stored_expiry_writes_nothing_and_prints_no_notice(capsys):
     with Env(jit={'elevate': True}, expiry=None) as env:
         env.run(RECORD_UID, '--elevate', 'false')
-    assert 'was not cleared' not in capsys.readouterr().out
+    env.mocks['clear_expiry'].assert_not_called()
+    out = capsys.readouterr().out
+    assert 'JIT settings saved successfully' in out
+    assert 'Elevation expiry' not in out
+
+
+@pytest.mark.parametrize('args', [('--elevate', 'true'), ('--elevation-method', 'role'), ('--create-ephemeral', 'false')])
+def test_other_changes_never_clear_the_expiry(args):
+    with Env(jit={'elevate': True}, expiry=HOUR) as env:
+        env.run(RECORD_UID, *args)
+    env.mocks['clear_expiry'].assert_not_called()
+
+
+def test_elevate_false_clear_failure_is_an_error_and_mentions_saved_jit_settings():
+    with Env(jit={'elevate': True}, expiry=HOUR, clear_expiry=False) as env:
+        with pytest.raises(CommandError) as exc:
+            env.run(RECORD_UID, '--elevate', 'false')
+    assert 'Failed to clear the elevation expiry (1 hour)' in str(exc.value)
+    assert 'the JIT settings were saved' in str(exc.value)
+    env.mocks['set_jit'].assert_called_once()
 
 
 # --------------------------------------------------------------------------- #
@@ -215,23 +245,41 @@ def test_show_with_nothing_set_is_unchanged(capsys):
     assert 'Elevation Expiry' not in out
 
 
-def test_remove_says_only_jit_settings_were_cleared_and_names_the_expiry(capsys):
+def test_remove_clears_the_stored_expiry_too(capsys):
     with Env(jit={'elevate': True}, expiry=2 * HOUR) as env:
         env.run(RECORD_UID, '--remove')
     env.mocks['remove'].assert_called_once()
+    env.mocks['clear_expiry'].assert_called_once_with(mock.ANY, RECORD_UID, CONFIG_UID)
     env.mocks['set_expiry'].assert_not_called()
     out = capsys.readouterr().out
-    assert 'Only the JIT settings were cleared; no other settings were changed.' in out
-    assert 'elevation expiry (2 hours) is still set' in out
-    assert 'session' not in out.lower()
+    assert 'JIT settings removed successfully.' in out
+    assert 'Elevation expiry (2 hours) cleared.' in out
+    assert 'is still set' not in out
 
 
-def test_remove_without_expiry_still_prints_the_note(capsys):
+def test_remove_without_expiry_writes_nothing_extra(capsys):
     with Env(jit={'elevate': True}, expiry=None) as env:
         env.run(RECORD_UID, '--remove')
+    env.mocks['clear_expiry'].assert_not_called()
     out = capsys.readouterr().out
-    assert 'Only the JIT settings were cleared; no other settings were changed.' in out
-    assert 'is still set' not in out
+    assert 'JIT settings removed successfully.' in out
+    assert 'Elevation expiry' not in out
+
+
+def test_remove_repairs_a_stale_expiry_even_when_no_jit_settings_were_removed(capsys):
+    with Env(jit=None, expiry=HOUR, remove=False) as env:
+        env.run(RECORD_UID, '--remove')
+    env.mocks['clear_expiry'].assert_called_once()
+    out = capsys.readouterr().out
+    assert 'No JIT settings found or removal failed.' in out
+    assert 'Elevation expiry (1 hour) cleared.' in out
+
+
+def test_remove_clear_failure_is_an_error():
+    with Env(jit={'elevate': True}, expiry=HOUR, clear_expiry=False) as env:
+        with pytest.raises(CommandError) as exc:
+            env.run(RECORD_UID, '--remove')
+    assert 'Failed to clear the elevation expiry (1 hour)' in str(exc.value)
 
 
 # --------------------------------------------------------------------------- #
@@ -253,4 +301,4 @@ def test_help_documents_format_note_and_limits():
     assert 'Requires elevate to be true' in flat
     assert 'workflow access time takes precedence' in flat
     assert 'session' not in flat.lower()  # the expiry is about privilege elevation only
-    assert 'cannot be cleared' in flat
+    assert 'cleared by --elevate false and by --remove' in flat
