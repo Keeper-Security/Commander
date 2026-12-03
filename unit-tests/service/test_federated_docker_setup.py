@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import shlex
 import stat
 import tempfile
 import time
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import docker_ksm_utility
+from keepercommander import vault
 from keepercommander.error import CommandError
 from keepercommander.display import bcolors
 from keepercommander.proto import APIRequest_pb2, enterprise_pb2
@@ -23,10 +25,12 @@ from keepercommander.service.docker.federated_setup import (
     remove_managed_federated_client,
     remove_managed_federated_clients,
     read_jwt_claims,
+    upload_federated_artifacts,
 )
 from keepercommander.service.docker.models import (
     DockerLoginMode,
     DockerSetupConstants,
+    OidcTokenSource,
     ServiceConfig,
     SetupResult,
 )
@@ -64,7 +68,7 @@ class TestFederatedSetup(unittest.TestCase):
         with mock.patch.dict(os.environ, {
             'KEEPER_CONFIG_FILE': '/tmp/oidc-runtime-config.json',
             'KEEPER_FEDERATED_CONFIG': '/home/commander/.keeper/federated-config.json',
-            'KEEPER_OIDC_TOKEN_FILE': '/home/commander/.keeper/oidc-token.jwt',
+            'KEEPER_OIDC_TOKEN_FILE': '/home/commander/.keeper/oidc-token/token.jwt',
         }):
             loaded_params = ensure_params_loaded()
 
@@ -105,6 +109,36 @@ class TestFederatedSetup(unittest.TestCase):
                 self.assertEqual(args.oidc_token_file, '/tmp/provider.jwt')
                 self.assertEqual(args.oidc_issuer, 'https://id.example.test/')
                 self.assertEqual(args.oidc_subject, 'client-123@clients')
+
+                mounted_args = command.get_parser().parse_args([
+                    '--login-flow', 'oidc',
+                    '--oidc-token-source', 'mounted',
+                    '--oidc-issuer', 'https://id.example.test/',
+                    '--oidc-subject', 'system:serviceaccount:demo:commander',
+                ])
+                self.assertEqual(mounted_args.oidc_token_source, 'mounted')
+
+    def test_service_docker_setup_defaults_jwt_path_to_mounted_token_location(self):
+        from keepercommander.service.commands.service_docker_setup import (
+            ServiceDockerSetupCommand,
+        )
+
+        command = ServiceDockerSetupCommand()
+        config_path = os.path.join('/tmp', '.keeper', 'config.json')
+        with (
+            mock.patch.object(command, '_require_file_based_config'),
+            mock.patch.object(command, '_require_commander_config_file', return_value=config_path),
+            mock.patch.object(
+                command, 'collect_login_options', side_effect=RuntimeError('stop')
+            ) as collect_options,
+        ):
+            with self.assertRaisesRegex(RuntimeError, 'stop'):
+                command.execute(SimpleNamespace(server='keepersecurity.com'))
+
+        self.assertEqual(
+            collect_options.call_args.kwargs['default_oidc_token_file'],
+            os.path.join('/tmp', '.keeper', 'oidc-token', 'token.jwt'),
+        )
 
     def test_read_jwt_claims_extracts_issuer_and_subject_without_echoing_token(self):
         token = _jwt({
@@ -198,6 +232,67 @@ class TestFederatedSetup(unittest.TestCase):
         finally:
             os.unlink(token_path)
 
+    def test_missing_jwt_path_prompts_again_and_continues(self):
+        token = _jwt({
+            'iss': 'https://id.example.test/',
+            'sub': 'client-123@clients',
+        })
+        with tempfile.TemporaryDirectory() as temp_dir:
+            token_path = os.path.join(temp_dir, 'valid.jwt')
+            missing_path = os.path.join(temp_dir, 'missing.jwt')
+            with open(token_path, 'w', encoding='utf-8') as token_file:
+                token_file.write(token)
+            os.chmod(token_path, 0o600)
+            output = StringIO()
+            with mock.patch('builtins.input', return_value=token_path) as mock_input:
+                with redirect_stdout(output):
+                    mode, options = DockerSetupBase.collect_login_options(
+                        login_flow='oidc',
+                        oidc_token_file=missing_path,
+                        oidc_token_source='record',
+                        oidc_jwks_uri='',
+                        command_name='test-setup',
+                    )
+
+        self.assertEqual(mode, DockerLoginMode.OIDC)
+        self.assertEqual(options.token_path, token_path)
+        self.assertEqual(mock_input.call_count, 1)
+        self.assertIn('OIDC token file not found', output.getvalue())
+        self.assertIn('JWT file path?', mock_input.call_args.args[0])
+
+    def test_expired_jwt_path_prompts_again_and_continues(self):
+        expired_token = _jwt({
+            'iss': 'https://id.example.test/',
+            'sub': 'client-123@clients',
+            'exp': int(time.time()) - 60,
+        })
+        valid_token = _jwt({
+            'iss': 'https://id.example.test/',
+            'sub': 'client-123@clients',
+        })
+        with tempfile.TemporaryDirectory() as temp_dir:
+            expired_path = os.path.join(temp_dir, 'expired.jwt')
+            valid_path = os.path.join(temp_dir, 'valid.jwt')
+            for path, token in ((expired_path, expired_token), (valid_path, valid_token)):
+                with open(path, 'w', encoding='utf-8') as token_file:
+                    token_file.write(token)
+                os.chmod(path, 0o600)
+            output = StringIO()
+            with mock.patch('builtins.input', return_value=valid_path) as mock_input:
+                with redirect_stdout(output):
+                    mode, options = DockerSetupBase.collect_login_options(
+                        login_flow='oidc',
+                        oidc_token_file=expired_path,
+                        oidc_token_source='record',
+                        oidc_jwks_uri='',
+                        command_name='test-setup',
+                    )
+
+        self.assertEqual(mode, DockerLoginMode.OIDC)
+        self.assertEqual(options.token_path, valid_path)
+        self.assertEqual(mock_input.call_count, 1)
+        self.assertIn('already expired', output.getvalue())
+
     def test_read_jwt_claims_rejects_missing_or_invalid_audience(self):
         for audience in (None, 42, ['https://keepersecurity.com', 42]):
             claims = {
@@ -253,6 +348,39 @@ class TestFederatedSetup(unittest.TestCase):
         self.assertIn(f'chmod 600 {token_path}', output.getvalue())
         self.assertNotIn('before continuing', output.getvalue())
 
+    @mock.patch('keepercommander.service.docker.federated_setup.api.sync_down')
+    @mock.patch('keepercommander.service.docker.federated_setup.record_management.update_record')
+    @mock.patch('keepercommander.service.docker.federated_setup.attachment.upload_attachments')
+    @mock.patch('keepercommander.service.docker.federated_setup.attachment.FileUploadTask')
+    @mock.patch('keepercommander.service.docker.federated_setup.remove_managed_login_artifacts')
+    @mock.patch('keepercommander.service.docker.federated_setup.vault.KeeperRecord.load')
+    def test_mounted_token_uploads_only_federated_config(
+        self,
+        mock_load_record,
+        _remove_artifacts,
+        mock_file_upload_task,
+        mock_upload_attachments,
+        _update_record,
+        _sync_down,
+    ):
+        record = mock.Mock(spec=vault.TypedRecord)
+        mock_load_record.return_value = record
+        mock_file_upload_task.side_effect = lambda path: SimpleNamespace(path=path)
+        with redirect_stdout(StringIO()):
+            upload_federated_artifacts(
+                mock.Mock(),
+                'record-uid',
+                '/tmp/federated-config.json',
+                None,
+                'test-setup',
+            )
+
+        tasks = mock_upload_attachments.call_args.args[2]
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0].path, '/tmp/federated-config.json')
+        self.assertEqual(tasks[0].name, DockerSetupConstants.FEDERATED_CONFIG_FILENAME)
+        self.assertEqual(tasks[0].title, DockerSetupConstants.FEDERATED_CONFIG_FILENAME)
+
     @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.add_federated_client')
     @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.get_app_info',
                 return_value=[mock.Mock(clients=[])])
@@ -296,6 +424,48 @@ class TestFederatedSetup(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(os.stat(config_path).st_mode), 0o600)
             finally:
                 os.unlink(config_path)
+
+    @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.remove_client')
+    @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.get_app_info')
+    @mock.patch(
+        'keepercommander.service.docker.federated_setup.KSMCommand.add_federated_client',
+        side_effect=RuntimeError('config write failed'),
+    )
+    def test_federated_client_is_revoked_if_config_write_fails(
+        self, _add_client, mock_get_app_info, mock_remove_client
+    ):
+        client_name = DockerSetupConstants.DEFAULT_FEDERATED_CLIENT_NAME
+        managed_client = SimpleNamespace(
+            id=client_name,
+            authType=APIRequest_pb2.APP_CLIENT_AUTH_OAUTH,
+            allowedAccessType=APIRequest_pb2.APP_CLIENT_ACCESS_VAULT_SESSION,
+            appClientType=enterprise_pb2.GENERAL,
+        )
+        mock_get_app_info.side_effect = [
+            [SimpleNamespace(clients=[])],
+            [SimpleNamespace(clients=[managed_client])],
+        ]
+        with tempfile.TemporaryDirectory() as config_dir:
+            with mock.patch(
+                'keepercommander.service.docker.federated_setup.utils.get_default_path',
+                return_value=config_dir,
+            ):
+                with self.assertRaisesRegex(CommandError, 'config write failed'):
+                    create_federated_config(
+                        mock.Mock(),
+                        'app-uid',
+                        FederatedSetupOptions(
+                            token_path='/tmp/provider.jwt',
+                            issuer='https://id.example.test/',
+                            subject='client-123@clients',
+                        ),
+                        'test-setup',
+                    )
+
+            self.assertEqual(os.listdir(config_dir), [])
+        mock_remove_client.assert_called_once_with(
+            mock.ANY, 'app-uid', [client_name], force=True
+        )
 
     @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.remove_client')
     @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.get_app_info')
@@ -384,12 +554,12 @@ class TestFederatedSetup(unittest.TestCase):
             token_path = token_file.name
         try:
             output = StringIO()
-            with mock.patch('builtins.input', return_value='') as mock_input, redirect_stdout(output):
+            with mock.patch('builtins.input', side_effect=['1', '']) as mock_input, redirect_stdout(output):
                 mode, options = DockerSetupBase.collect_login_options(
                     login_flow='oidc',
                     oidc_token_file=token_path,
                     command_name='test-setup',
-                    default_oidc_token_file='/tmp/.keeper/oidc-token.jwt',
+                    default_oidc_token_file='/tmp/.keeper/oidc-token/token.jwt',
                 )
             rendered = output.getvalue()
         finally:
@@ -400,35 +570,242 @@ class TestFederatedSetup(unittest.TestCase):
         self.assertIn('provider-issued JWT', rendered)
         self.assertIn('expires within 24 hours', rendered)
         self.assertNotIn('not refreshed automatically', rendered)
-        self.assertEqual(mock_input.call_count, 1)  # JWKS only; iss/sub came from the JWT.
-        jwks_prompt = mock_input.call_args.args[0]
+        self.assertEqual(mock_input.call_count, 2)  # Token source and optional JWKS URI.
+        jwks_prompt = mock_input.call_args_list[1].args[0]
         self.assertIn('JWKS URI?', jwks_prompt)
         self.assertIn(bcolors.OKBLUE, jwks_prompt)
         self.assertIn('OIDC JWKS URI (optional)', rendered)
 
-    def test_oidc_jwt_path_defaults_to_current_config_directory(self):
+    def test_oidc_jwt_path_defaults_to_mounted_token_location(self):
         token = _jwt({
             'iss': 'https://id.example.test/',
             'sub': 'client-123@clients',
         })
         with tempfile.TemporaryDirectory() as config_dir:
-            default_token_path = os.path.join(config_dir, 'oidc-token.jwt')
+            token_directory = os.path.join(config_dir, 'oidc-token')
+            os.makedirs(token_directory)
+            default_token_path = os.path.join(token_directory, 'token.jwt')
             with open(default_token_path, 'w', encoding='utf-8') as token_file:
                 token_file.write(token)
             os.chmod(default_token_path, 0o600)
             output = StringIO()
-            with mock.patch('builtins.input', side_effect=['', '']) as mock_input, redirect_stdout(output):
-                mode, options = DockerSetupBase.collect_login_options(
-                    login_flow='oidc',
-                    command_name='test-setup',
-                    default_oidc_token_file=default_token_path,
-                )
+            with mock.patch(
+                'builtins.input', side_effect=['', '1', '']
+            ) as mock_input:
+                with mock.patch(
+                    'keepercommander.service.docker.setup_base.runtime_mounted_token_directory',
+                    return_value=token_directory,
+                ), redirect_stdout(output):
+                    mode, options = DockerSetupBase.collect_login_options(
+                        login_flow='oidc',
+                        command_name='test-setup',
+                    )
 
         self.assertEqual(mode, DockerLoginMode.OIDC)
         self.assertEqual(options.token_path, default_token_path)
         self.assertIn(default_token_path, mock_input.call_args_list[0].args[0])
         self.assertIn(bcolors.OKBLUE, mock_input.call_args_list[0].args[0])
-        self.assertEqual(mock_input.call_count, 2)  # JWT path and JWKS URI; iss/sub came from JWT.
+        self.assertEqual(mock_input.call_count, 3)  # JWT path, source, and JWKS URI.
+
+    def test_mounted_oidc_moves_validated_jwt_to_keeper_directory(self):
+        token = _jwt({
+            'iss': 'https://cluster.example.test/',
+            'sub': 'system:serviceaccount:keeper-oidc:commander',
+            'aud': 'https://keepersecurity.com',
+        })
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = os.path.join(temp_dir, 'provider.jwt')
+            keeper_dir = os.path.join(temp_dir, '.keeper')
+            with open(source, 'w', encoding='utf-8') as token_file:
+                token_file.write(token)
+            os.chmod(source, 0o600)
+            output = StringIO()
+            with (
+                mock.patch('builtins.input', side_effect=['2', '', '', '']) as mock_input,
+                mock.patch(
+                    'keepercommander.service.docker.federated_setup.utils.get_default_path',
+                    return_value=keeper_dir,
+                ),
+                redirect_stdout(output),
+            ):
+                mode, options = DockerSetupBase.collect_login_options(
+                    login_flow='oidc',
+                    oidc_token_file=source,
+                    command_name='test-setup',
+                    keeper_server='keepersecurity.com',
+                )
+
+            expected_path = os.path.join(keeper_dir, 'oidc-token', 'token.jwt')
+            self.assertEqual(mode, DockerLoginMode.OIDC)
+            self.assertEqual(options.token_source, OidcTokenSource.RUNTIME_MOUNT)
+            self.assertTrue(options.generate_kubernetes_manifest)
+            self.assertEqual(options.token_path, expected_path)
+            self.assertFalse(os.path.exists(source))
+            with open(expected_path, encoding='utf-8') as mounted_file:
+                self.assertEqual(mounted_file.read(), token)
+            self.assertEqual(stat.S_IMODE(os.stat(expected_path).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(expected_path)).st_mode), 0o700)
+            self.assertEqual(mock_input.call_count, 4)
+            self.assertIn(
+                '[Press Enter for Yes]',
+                mock_input.call_args_list[2].args[0],
+            )
+            self.assertIn(expected_path, output.getvalue())
+            self.assertIn('JWT moved to', output.getvalue())
+
+    def test_declining_inferred_kubernetes_identity_prompts_for_namespace_and_account(self):
+        token = _jwt({
+            'iss': 'https://cluster.example.test/',
+            'sub': 'system:serviceaccount:keeper-oidc:commander',
+            'aud': 'https://keepersecurity.com',
+        })
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = os.path.join(temp_dir, 'provider.jwt')
+            with open(source, 'w', encoding='utf-8') as token_file:
+                token_file.write(token)
+            os.chmod(source, 0o600)
+            answers = [
+                'https://cluster.example.test/openid/v1/jwks',
+                'y',
+                'n',
+                'keeper-oidc',
+                'commander',
+            ]
+            output = StringIO()
+            with (
+                mock.patch('builtins.input', side_effect=answers) as mock_input,
+                mock.patch(
+                    'keepercommander.service.docker.federated_setup.utils.get_default_path',
+                    return_value=os.path.join(temp_dir, '.keeper'),
+                ),
+                redirect_stdout(output),
+            ):
+                mode, options = DockerSetupBase.collect_login_options(
+                    login_flow='oidc',
+                    oidc_token_file=source,
+                    oidc_token_source='mounted',
+                    command_name='test-setup',
+                    keeper_server='keepersecurity.com',
+                )
+
+        self.assertEqual(mode, DockerLoginMode.OIDC)
+        self.assertTrue(options.generate_kubernetes_manifest)
+        self.assertEqual(options.kubernetes_namespace, 'keeper-oidc')
+        self.assertEqual(options.kubernetes_service_account, 'commander')
+        self.assertEqual(mock_input.call_count, 5)
+        prompts = [call.args[0] for call in mock_input.call_args_list]
+        self.assertIn('JWKS URI?', prompts[0])
+        self.assertIn('Generate a Kubernetes manifest?', prompts[1])
+        self.assertIn('Use this Kubernetes identity?', prompts[2])
+        self.assertIn('Kubernetes namespace?', prompts[3])
+        self.assertIn('Kubernetes ServiceAccount?', prompts[4])
+
+    def test_kubernetes_yes_no_prompts_retry_on_invalid_input(self):
+        token = _jwt({
+            'iss': 'https://cluster.example.test/',
+            'sub': 'system:serviceaccount:keeper-oidc:commander',
+        })
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = os.path.join(temp_dir, 'provider.jwt')
+            with open(source, 'w', encoding='utf-8') as token_file:
+                token_file.write(token)
+            os.chmod(source, 0o600)
+            output = StringIO()
+            with (
+                mock.patch(
+                    'builtins.input',
+                    side_effect=['maybe', 'y', 'maybe', ''],
+                ) as mock_input,
+                mock.patch(
+                    'keepercommander.service.docker.federated_setup.utils.get_default_path',
+                    return_value=os.path.join(temp_dir, '.keeper'),
+                ),
+                redirect_stdout(output),
+            ):
+                mode, options = DockerSetupBase.collect_login_options(
+                    login_flow='oidc',
+                    oidc_token_file=source,
+                    oidc_token_source='mounted',
+                    oidc_jwks_uri='',
+                    command_name='test-setup',
+                )
+
+        self.assertEqual(mode, DockerLoginMode.OIDC)
+        self.assertTrue(options.generate_kubernetes_manifest)
+        self.assertEqual(options.kubernetes_namespace, 'keeper-oidc')
+        self.assertEqual(options.kubernetes_service_account, 'commander')
+        self.assertEqual(mock_input.call_count, 4)
+        self.assertEqual(output.getvalue().count('Error: Enter y, n'), 2)
+
+    def test_manual_kubernetes_identity_must_match_jwt_subject(self):
+        token = _jwt({
+            'iss': 'https://cluster.example.test/',
+            'sub': 'system:serviceaccount:keeper-oidc:commander',
+        })
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = os.path.join(temp_dir, 'provider.jwt')
+            with open(source, 'w', encoding='utf-8') as token_file:
+                token_file.write(token)
+            os.chmod(source, 0o600)
+            with (
+                mock.patch(
+                    'builtins.input',
+                    side_effect=['', 'y', 'n', 'other-namespace', 'commander'],
+                ),
+                mock.patch(
+                    'keepercommander.service.docker.federated_setup.utils.get_default_path',
+                    return_value=os.path.join(temp_dir, '.keeper'),
+                ),
+                self.assertRaisesRegex(
+                    CommandError, 'must match the OIDC subject in the JWT'
+                ),
+            ):
+                DockerSetupBase.collect_login_options(
+                    login_flow='oidc',
+                    oidc_token_file=source,
+                    oidc_token_source='mounted',
+                    command_name='test-setup',
+                )
+
+    def test_mounted_oidc_cli_options_need_no_local_jwt_prompt(self):
+        token = _jwt({
+            'iss': 'https://cluster.example.test/',
+            'sub': 'system:serviceaccount:keeper-oidc:commander',
+        })
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = os.path.join(temp_dir, 'provider.jwt')
+            with open(source, 'w', encoding='utf-8') as token_file:
+                token_file.write(token)
+            os.chmod(source, 0o600)
+            with (
+                mock.patch('builtins.input', return_value='n') as mock_input,
+                mock.patch(
+                    'keepercommander.service.docker.federated_setup.utils.get_default_path',
+                    return_value=os.path.join(temp_dir, '.keeper'),
+                ),
+            ):
+                mode, options = DockerSetupBase.collect_login_options(
+                    login_flow='oidc',
+                    oidc_token_file=source,
+                    oidc_token_source='mounted',
+                    oidc_issuer='https://cluster.example.test/',
+                    oidc_subject='system:serviceaccount:keeper-oidc:commander',
+                    oidc_jwks_uri='',
+                    command_name='test-setup',
+                )
+
+        self.assertEqual(mode, DockerLoginMode.OIDC)
+        self.assertEqual(options.token_source, OidcTokenSource.RUNTIME_MOUNT)
+        self.assertEqual(
+            options.token_path,
+            os.path.join(temp_dir, '.keeper', 'oidc-token', 'token.jwt'),
+        )
+        self.assertIsNone(options.jwks_uri)
+        self.assertEqual(mock_input.call_count, 1)
+        self.assertIn(
+            'Generate a Kubernetes manifest?',
+            mock_input.call_args.args[0],
+        )
 
     def test_oidc_prompts_for_issuer_and_subject_only_when_claims_are_missing(self):
         with tempfile.NamedTemporaryFile(mode='w', delete=False) as token_file:
@@ -438,7 +815,12 @@ class TestFederatedSetup(unittest.TestCase):
             os.chmod(token_path, 0o600)
             with mock.patch(
                 'builtins.input',
-                side_effect=['https://id.example.test/', 'client-123@clients', ''],
+                side_effect=[
+                    'https://id.example.test/',
+                    'client-123@clients',
+                    '1',
+                    '',
+                ],
             ) as mock_input, redirect_stdout(StringIO()):
                 mode, options = DockerSetupBase.collect_login_options(
                     login_flow='oidc',
@@ -451,7 +833,7 @@ class TestFederatedSetup(unittest.TestCase):
         self.assertEqual(mode, DockerLoginMode.OIDC)
         self.assertEqual(options.issuer, 'https://id.example.test/')
         self.assertEqual(options.subject, 'client-123@clients')
-        self.assertEqual(mock_input.call_count, 3)
+        self.assertEqual(mock_input.call_count, 4)
         self.assertTrue(all(bcolors.OKBLUE in call.args[0] for call in mock_input.call_args_list))
 
     @mock.patch('keepercommander.service.docker.setup_base.DockerSetupPrinter')
@@ -516,6 +898,61 @@ class TestFederatedSetup(unittest.TestCase):
         self.assertEqual(result.cleanup_paths, ['/tmp/provider.jwt'])
         self.assertFalse(os.path.exists(federated_config_path))
         self.assertEqual(result.b64_config, 'ksm-b64')
+
+    @mock.patch('keepercommander.service.docker.setup_base.DockerSetupPrinter')
+    @mock.patch('keepercommander.service.docker.setup_base.upload_federated_artifacts')
+    @mock.patch('keepercommander.service.docker.setup_base.remove_managed_federated_clients')
+    @mock.patch('keepercommander.service.docker.setup_base.create_federated_config')
+    @mock.patch('keepercommander.service.docker.setup_base.RecordHandler.has_file_storage',
+                return_value=True)
+    def test_setup_steps_store_only_federated_config_for_mounted_token(
+        self, _has_storage, _create_config, mock_remove_clients, mock_upload, _printer
+    ):
+        setup = DockerSetupBase()
+        options = FederatedSetupOptions(
+            token_path='/tmp/oidc-token/token.jwt',
+            issuer='https://cluster.example.test/',
+            subject='system:serviceaccount:keeper-oidc:commander',
+            token_source=OidcTokenSource.RUNTIME_MOUNT,
+        )
+        with tempfile.TemporaryDirectory() as config_dir:
+            federated_config_path = os.path.join(config_dir, 'federated-config.json')
+            with open(federated_config_path, 'w', encoding='utf-8') as config_file:
+                config_file.write('{"dataKey":"secret"}')
+            _create_config.return_value = (
+                federated_config_path,
+                'Commander Service Mode - Federated Client',
+            )
+            with (
+                mock.patch.object(setup, '_setup_device'),
+                mock.patch.object(setup, '_create_shared_folder', return_value='folder-uid'),
+                mock.patch.object(setup, '_create_config_record', return_value='record-uid'),
+                mock.patch.object(setup, '_create_ksm_app', return_value='app-uid'),
+                mock.patch.object(setup, '_share_folder_with_app'),
+                mock.patch.object(setup, '_create_client_device', return_value='ksm-b64'),
+                mock.patch.object(setup, '_upload_config_file') as mock_upload_config,
+            ):
+                result = setup.run_setup_steps(
+                    params=mock.Mock(),
+                    folder_name='folder',
+                    app_name='app',
+                    record_name='record',
+                    config_path=os.path.join(config_dir, 'config.json'),
+                    timeout='30d',
+                    skip_device_setup=True,
+                    login_mode=DockerLoginMode.OIDC,
+                    federated_options=options,
+                    command_name='test-setup',
+                )
+
+        mock_upload_config.assert_not_called()
+        mock_upload.assert_called_once_with(
+            mock.ANY, 'record-uid', federated_config_path, None, 'test-setup'
+        )
+        self.assertEqual(result.oidc_token_source, OidcTokenSource.RUNTIME_MOUNT)
+        self.assertEqual(result.oidc_token_mount_source, '/tmp/oidc-token')
+        self.assertEqual(result.cleanup_paths, [])
+        self.assertFalse(os.path.exists(federated_config_path))
 
     @mock.patch('keepercommander.service.docker.setup_base.upload_federated_artifacts',
                 side_effect=CommandError('test-setup', 'upload failed'))
@@ -617,7 +1054,12 @@ class TestFederatedDockerCompose(unittest.TestCase):
             'cloudflare_custom_domain': '',
         }
 
-    def _setup_result(self, login_mode):
+    def _setup_result(
+        self,
+        login_mode,
+        token_source=OidcTokenSource.KEEPER_RECORD,
+        token_mount_source=None,
+    ):
         return SetupResult(
             folder_uid='folder-uid',
             folder_name='folder',
@@ -626,6 +1068,8 @@ class TestFederatedDockerCompose(unittest.TestCase):
             record_uid='docker-record',
             b64_config='ksm-b64',
             login_mode=login_mode,
+            oidc_token_source=token_source,
+            oidc_token_mount_source=token_mount_source,
         )
 
     def test_oidc_environment_is_only_added_to_commander_service(self):
@@ -665,6 +1109,31 @@ class TestFederatedDockerCompose(unittest.TestCase):
         self.assertNotIn(DockerSetupConstants.FEDERATED_CONFIG_ENV, environment)
         self.assertNotIn(DockerSetupConstants.OIDC_TOKEN_ENV, environment)
         self.assertIn('--ksm-config ksm-b64', result['services']['commander']['command'])
+
+    def test_mounted_oidc_compose_binds_keeper_token_directory_to_commander(self):
+        with tempfile.TemporaryDirectory() as mount_source:
+            setup_result = self._setup_result(
+                DockerLoginMode.OIDC,
+                OidcTokenSource.RUNTIME_MOUNT,
+                mount_source,
+            )
+            result = DockerComposeBuilder(setup_result, self._config()).build_dict()
+
+        environment = result['services']['commander']['environment']
+
+        self.assertEqual(
+            environment[DockerSetupConstants.OIDC_TOKEN_ENV],
+            DockerSetupConstants.OIDC_MOUNTED_TOKEN_CONTAINER_PATH,
+        )
+        self.assertEqual(
+            result['services']['commander']['volumes'],
+            [{
+                'type': 'bind',
+                'source': mount_source,
+                'target': DockerSetupConstants.OIDC_MOUNTED_TOKEN_CONTAINER_DIRECTORY,
+                'read_only': True,
+            }],
+        )
 
     def test_specialized_compose_builders_keep_oidc_on_commander(self):
         from keepercommander.service.commands.service_now_app_setup import ServiceNowAppSetupCommand
@@ -708,11 +1177,35 @@ class TestFederatedDockerCompose(unittest.TestCase):
             )
 
         rendered = output.getvalue()
+        compose_path = shlex.quote(os.path.abspath('docker-compose.yml'))
         self.assertIn('Step 2: Remove the local JWT file', rendered)
         self.assertIn('rm /tmp/provider.jwt', rendered)
         self.assertNotIn('federated-config.json', rendered)
-        self.assertIn('Keep your local config.json for normal Commander login', rendered)
+        self.assertNotIn('config.json', rendered)
+        self.assertIn(f'docker compose -f {compose_path} up -d', rendered)
         self.assertNotIn('rm /home/user/.keeper/config.json', rendered)
+
+    def test_mounted_oidc_outputs_runtime_mount_instructions_without_jwt_cleanup(self):
+        output = StringIO()
+        with redirect_stdout(output):
+            DockerSetupPrinter.print_common_deployment_steps(
+                '8900',
+                '/home/user/.keeper/config.json',
+                login_mode=DockerLoginMode.OIDC,
+                oidc_token_source=OidcTokenSource.RUNTIME_MOUNT,
+                oidc_token_mount_source='/home/user/.keeper/oidc-token',
+            )
+
+        rendered = output.getvalue()
+        compose_path = shlex.quote(os.path.abspath('docker-compose.yml'))
+        self.assertIn('Step 2: Use the mounted JWT', rendered)
+        self.assertIn('/home/user/.keeper/oidc-token/token.jwt', rendered)
+        self.assertIn('(mounted read-only in Commander)', rendered)
+        self.assertNotIn('configure your token manager', rendered)
+        self.assertNotIn('provider refresh token', rendered)
+        self.assertNotIn('config.json', rendered)
+        self.assertIn(f'docker compose -f {compose_path} up -d', rendered)
+        self.assertNotIn('rm /', rendered)
 
     def test_ksm_cleanup_instruction_is_unchanged(self):
         output = StringIO()
@@ -728,6 +1221,51 @@ class TestFederatedDockerCompose(unittest.TestCase):
 
     def test_service_status_is_in_federated_login_command_allowlist(self):
         self.assertIn('service-status', FEDERATED_LOGIN_COMMANDS)
+
+
+class TestDockerKsmPathValidation(unittest.TestCase):
+    def test_accepts_kubernetes_projected_secret_symlink_path(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            volume = os.path.join(temp_dir, 'ksm-bootstrap')
+            timestamped_dir = os.path.join(
+                volume, '..2026_12_03_16_00_00.000000000'
+            )
+            os.makedirs(timestamped_dir)
+            with open(os.path.join(timestamped_dir, 'ksm-config'), 'w', encoding='utf-8') as f:
+                f.write('{"clientId":"example"}')
+
+            os.symlink(
+                os.path.basename(timestamped_dir),
+                os.path.join(volume, '..data'),
+            )
+            os.symlink(
+                os.path.join('..data', 'ksm-config'),
+                os.path.join(volume, 'ksm-config'),
+            )
+
+            is_valid, resolved_path = docker_ksm_utility.validate_file_path(
+                os.path.join(volume, 'ksm-config')
+            )
+
+            self.assertTrue(is_valid)
+            self.assertEqual(
+                resolved_path,
+                os.path.realpath(os.path.join(timestamped_dir, 'ksm-config')),
+            )
+
+    def test_rejects_parent_directory_traversal(self):
+        is_valid, resolved_path = docker_ksm_utility.validate_file_path(
+            '/home/commander/.keeper/../config.json'
+        )
+
+        self.assertFalse(is_valid)
+        self.assertIsNone(resolved_path)
+
+    def test_rejects_paths_resolving_into_protected_system_directories(self):
+        is_valid, resolved_path = docker_ksm_utility.validate_file_path('/etc/passwd')
+
+        self.assertFalse(is_valid)
+        self.assertIsNone(resolved_path)
 
 
 class TestDockerKsmOidcAttachmentDownload(unittest.TestCase):
