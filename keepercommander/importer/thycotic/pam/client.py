@@ -7,7 +7,7 @@
 # Keeper Commander — Delinea PAM import
 
 import logging
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from ..thycotic import ThycoticAuth, ThycoticMixin, normalize_checkout_comment
 
@@ -34,6 +34,9 @@ ENDPOINTS = {
     'sites': '/v1/distributed-engine/sites',
 }
 
+# Cache only inaccessible replies. Retry network errors, throttling, and 5xx.
+_CACHED_MISS = (403, 404)
+
 
 class DelineaPamClient:
     """Read-only Secret Server REST access for the PAM import.
@@ -52,6 +55,8 @@ class DelineaPamClient:
         self._password_types: Optional[Dict[int, dict]] = None
         self._sites: Optional[Dict[int, dict]] = None
         self._secrets: Dict[int, Optional[dict]] = {}
+        self.unreadable: List[Tuple[str, int]] = []
+        self._unreadable_seen: Set[Tuple[str, int]] = set()
 
     @classmethod
     def connect(cls, server: str, proxy: Optional[dict] = None,
@@ -63,14 +68,32 @@ class DelineaPamClient:
             auth.checkout_comment = normalize_checkout_comment(checkout_comment)
         return cls(auth)
 
-    def _get(self, key: str, entity_id: int) -> Optional[dict]:
-        """Fetch and cache an entity by key and id. None responses are cached 
-        to avoid re-fetching inaccessible entities during a single import session."""
+    def _get_cached_entity(self, key: str, entity_id: int) -> Optional[dict]:
+        """Cache 403 and 404. Retry other misses. Record every miss."""
         bucket = self._cache.setdefault(key, {})
-        if entity_id not in bucket:
-            bucket[entity_id] = self.auth.thycotic_entity(
-                ENDPOINTS[key].format(id=entity_id))
-        return bucket[entity_id]
+        if entity_id in bucket:
+            return bucket[entity_id]
+        data, status = self._read_entity_or_record_miss(key, entity_id)
+        if data is not None or status in _CACHED_MISS:
+            bucket[entity_id] = data
+        return data
+
+    def _read_entity_or_record_miss(
+            self, key: str, entity_id: int, ignored: tuple = ()):
+        """Read one entity. A miss is recorded unless its status is ignored."""
+        response = self.auth._read_entity(ENDPOINTS[key].format(id=entity_id))
+        if response.data is not None:
+            return response.data, response.status
+        if response.status not in ignored:
+            self._record_unreadable_entity(key, entity_id)
+        return None, response.status
+
+    def _record_unreadable_entity(self, key: str, entity_id: int) -> None:
+        entry = (key, entity_id)
+        if entry in self._unreadable_seen:
+            return
+        self._unreadable_seen.add(entry)
+        self.unreadable.append(entry)
 
     def _list(self, key: str, entity_id: Optional[int] = None) -> List[dict]:
         return self.auth.thycotic_search(ENDPOINTS[key].format(id=entity_id))
@@ -91,7 +114,7 @@ class DelineaPamClient:
 
     def folder(self, folder_id: int) -> Optional[dict]:
         """FolderModel: ``inheritSecretPolicy``, ``secretPolicyId``, ``secretTemplates[]``."""
-        return self._get('folder', folder_id)
+        return self._get_cached_entity('folder', folder_id)
 
     def users(self) -> Dict[int, dict]:
         if self._users is None:
@@ -185,30 +208,35 @@ class DelineaPamClient:
                 logging.warning('Secret %s field %s: %s', secret_id, slug, exc)
 
     def rpc_script_secrets(self, secret_id: int) -> Optional[dict]:
-        """``GET /v3/secrets/{id}/rpc-script-secrets``."""
-        payload = self.auth.thycotic_entity(ENDPOINTS['rpc_script_secrets'].format(id=secret_id))
-        return payload if isinstance(payload, dict) else None
+        """Privileged-account and script schedule for one secret."""
+        data, _status = self._read_entity_or_record_miss(
+            'rpc_script_secrets', secret_id)
+        return data if isinstance(data, dict) else None
 
     def secret_settings(self, secret_id: int) -> Optional[dict]:
         """``expirationDayInterval``, ``rdpLauncherSettings``, ``sshLauncherSettings``."""
-        return self.auth.thycotic_entity(ENDPOINTS['secret_settings'].format(id=secret_id))
+        data, _status = self._read_entity_or_record_miss(
+            'secret_settings', secret_id)
+        return data
 
     def secret_rpc(self, secret_id: int) -> Optional[dict]:
-        """SecretDetailRpcModel; ``None`` on servers that don't expose it (pre-11.7)."""
-        return self.auth.thycotic_entity(ENDPOINTS['secret_rpc'].format(id=secret_id))
+        """Remote password-change settings. HTTP 404 is pre-11.7, not a miss."""
+        data, _status = self._read_entity_or_record_miss(
+            'secret_rpc', secret_id, ignored=(404,))
+        return data if isinstance(data, dict) else None
 
     def secret_permissions(self, secret_id: int) -> List[dict]:
         return self._list('secret_permissions', secret_id)
 
     def secret_policy(self, policy_id: int) -> Optional[dict]:
         """SecretPolicyDetailModelV2: ``rpcItems``, ``launcherItems``, ``securityItems``, ``generalItems``."""
-        return self._get('secret_policy', policy_id)
+        return self._get_cached_entity('secret_policy', policy_id)
 
     def secret_templates(self) -> List[dict]:
         return self._list('secret_templates')
 
     def secret_template(self, template_id: int) -> Optional[dict]:
-        return self._get('secret_template', template_id)
+        return self._get_cached_entity('secret_template', template_id)
 
     def secrets_for_template(self, template_id: int, limit: int) -> List[dict]:
         """Up to *limit* SecretSummary rows (``id``, ``name``) using *template_id*; one page, no items."""
@@ -226,10 +254,10 @@ class DelineaPamClient:
 
     def password_type(self, password_type_id: int) -> Optional[dict]:
         """Changer detail: ``customPort``, ``windowsCustomPorts``, ``isWeb``, ``runnerType``."""
-        return self._get('password_type', password_type_id)
+        return self._get_cached_entity('password_type', password_type_id)
 
     def password_requirement(self, requirement_id: int) -> Optional[dict]:
-        return self._get('password_requirement', requirement_id)
+        return self._get_cached_entity('password_requirement', requirement_id)
 
     def sites(self) -> Dict[int, dict]:
         if self._sites is None:

@@ -331,6 +331,11 @@ class DelineaImportOrchestrator:
             self.findings.add(
                 'Gateway', ', '.join(sites),
                 'More than one Delinea site; Keeper uses one gateway per PAM configuration')
+        for key, entity_id in getattr(self.client, 'unreadable', ()) or ():
+            self.findings.add(
+                'Secret Server read', f'{key} {entity_id}',
+                'Could not be read; related settings were imported '
+                'with defaults')
         return DelineaMappedImport(
             resources=SecretMapper.merge_resources(resources),
             users=users,

@@ -87,7 +87,8 @@ class SecretMapper:
         """
         secret_id = _positive(secret.get('id')) or 0
         name = str(secret.get('name') or secret_id)
-        settings = _dict(self._call(self.client.secret_settings, secret_id))
+        settings = _dict(self._read_entity_or_record_failure(
+            self.client.secret_settings, secret_id))
         policy = self.resolver.policy_for(secret)
         rotation = self.rotation.resolve(secret, settings)
         mapping = self._mapping(rotation)
@@ -195,7 +196,8 @@ class SecretMapper:
         ``pamUser`` is ``None`` when the secret cannot be read. The title still
         names that secret so ``administrative_credentials`` stays stable.
         """
-        secret = self._call(self.client.secret, secret_id)
+        secret = self._read_entity_or_record_failure(
+            self.client.secret, secret_id)
         if not isinstance(secret, dict):
             self.findings.add('Administrative credentials', str(secret_id), 'Could not be read')
             return self.title_for(secret_id, f'Secret {secret_id}'), None
@@ -230,25 +232,30 @@ class SecretMapper:
     def _mapping(self, rotation: RotationPolicy) -> Optional[ChangerMapping]:
         detail = None
         if rotation.changer_id:
-            detail = self._call(self.client.password_type, rotation.changer_id)
+            detail = self._read_entity_or_record_failure(
+                self.client.password_type, rotation.changer_id)
         name = rotation.changer_name
         if isinstance(detail, dict) and not name:
             name = str(detail.get('name') or detail.get('passwordTypeName') or '')
         return self.crosswalk.resolve(name, detail if isinstance(detail, dict) else None)
 
     def _secret_name(self, secret_id: int) -> str:
-        secret = self._call(self.client.secret, secret_id)
+        secret = self._read_entity_or_record_failure(
+            self.client.secret, secret_id)
         if isinstance(secret, dict) and secret.get('name'):
             return str(secret['name'])
         return f'Secret {secret_id}'
 
-    @staticmethod
-    def _call(method, entity_id: int):
+    def _read_entity_or_record_failure(self, method, entity_id: int):
+        """Record a finding when the read raises. Skip ids below 1."""
         if entity_id <= 0:
             return None
         try:
             return method(entity_id)
-        except Exception:
+        except Exception as exc:
+            self.findings.add(
+                'Secret Server read', f'{method.__name__} {entity_id}',
+                f'Could not be read: {exc}')
             return None
 
     def title_for(self, secret_id: int, name: str) -> str:
