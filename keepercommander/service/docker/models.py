@@ -13,7 +13,7 @@
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List
+from typing import List, Optional
 
 
 # ========================
@@ -30,8 +30,12 @@ class DockerSetupConstants:
 
     FEDERATED_CONFIG_FILENAME = 'federated-config.json'
     OIDC_TOKEN_FILENAME = 'oidc-token.jwt'
+    OIDC_MOUNTED_TOKEN_DIRECTORY = 'oidc-token'
+    OIDC_MOUNTED_TOKEN_FILENAME = 'token.jwt'
     FEDERATED_CONFIG_CONTAINER_PATH = '/home/commander/.keeper/federated-config.json'
-    OIDC_TOKEN_CONTAINER_PATH = '/home/commander/.keeper/oidc-token.jwt'
+    OIDC_TOKEN_CONTAINER_PATH = '/home/commander/.keeper/oidc-token/token.jwt'
+    OIDC_MOUNTED_TOKEN_CONTAINER_DIRECTORY = '/home/commander/.keeper/oidc-token'
+    OIDC_MOUNTED_TOKEN_CONTAINER_PATH = '/home/commander/.keeper/oidc-token/token.jwt'
     FEDERATED_CONFIG_ENV = 'KEEPER_FEDERATED_CONFIG'
     OIDC_TOKEN_ENV = 'KEEPER_OIDC_TOKEN_FILE'
     
@@ -62,6 +66,13 @@ class DockerLoginMode(str, Enum):
     OIDC = 'oidc'
 
 
+class OidcTokenSource(str, Enum):
+    """Where a Docker Commander container reads its OIDC JWT."""
+
+    KEEPER_RECORD = 'record'
+    RUNTIME_MOUNT = 'mounted'
+
+
 @dataclass
 class SetupResult:
     folder_uid: str
@@ -72,6 +83,8 @@ class SetupResult:
     b64_config: str
     login_mode: DockerLoginMode = DockerLoginMode.KSM
     cleanup_paths: List[str] = field(default_factory=list)
+    oidc_token_source: OidcTokenSource = OidcTokenSource.KEEPER_RECORD
+    oidc_token_mount_source: Optional[str] = None
 
 
 @dataclass

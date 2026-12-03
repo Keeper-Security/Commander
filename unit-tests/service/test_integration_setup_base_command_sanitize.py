@@ -15,6 +15,17 @@ import tempfile
 import unittest
 
 from keepercommander.service.commands.integrations.gchat_app_setup import GChatAppSetupCommand
+from keepercommander.service.commands.integrations.sailpoint_app_setup import SailPointAppSetupCommand
+from keepercommander.service.commands.integrations.slack_app_setup import SlackAppSetupCommand
+from keepercommander.service.commands.integrations.teams_app_setup import TeamsAppSetupCommand
+from keepercommander.service.commands.service_now_app_setup import (
+    ServiceNowAppSetupCommand,
+    ServiceNowSetupConstants,
+)
+from keepercommander.service.commands.terraform_app_setup import (
+    TerraformAppSetupCommand,
+    TerraformSetupConstants,
+)
 from keepercommander.service.docker.models import ServiceConfig, SetupResult
 
 _COMMAND_LIST_RE = re.compile(r"-c '([^']*)'")
@@ -22,6 +33,24 @@ _COMMAND_LIST_RE = re.compile(r"-c '([^']*)'")
 
 class TestIntegrationSetupBaseCommandSanitize(unittest.TestCase):
     """A tampered/injected commands string must be confined to the integration's own get_service_commands() list."""
+
+    def test_app_setup_commands_have_integration_specific_default_apps(self):
+        commands_and_expected_names = (
+            (SlackAppSetupCommand(), 'Commander Service Mode - Slack KSM App'),
+            (TeamsAppSetupCommand(), 'Commander Service Mode - Teams KSM App'),
+            (GChatAppSetupCommand(), 'Commander Service Mode - Google Chat KSM App'),
+            (SailPointAppSetupCommand(), 'Commander Service Mode - SailPoint KSM App'),
+            (ServiceNowAppSetupCommand(), ServiceNowSetupConstants.DEFAULT_APP_NAME),
+            (TerraformAppSetupCommand(), TerraformSetupConstants.DEFAULT_APP_NAME),
+        )
+
+        actual_names = []
+        for command, expected_name in commands_and_expected_names:
+            app_name = command.get_parser().parse_args([]).app_name
+            self.assertEqual(app_name, expected_name)
+            actual_names.append(app_name)
+
+        self.assertEqual(len(actual_names), len(set(actual_names)))
 
     def _make_service_config(self, commands):
         return ServiceConfig(

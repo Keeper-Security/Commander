@@ -20,6 +20,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import stat
 import tempfile
 import time
@@ -32,8 +33,12 @@ from ... import api, attachment, record_management, utils, vault
 from ...commands.ksm import KSMCommand
 from ...error import CommandError
 from ...proto import APIRequest_pb2, enterprise_pb2
-from .models import DockerSetupConstants
+from .models import DockerSetupConstants, OidcTokenSource
 from .printer import DockerSetupPrinter
+
+
+class RetryableOidcTokenError(CommandError):
+    """An OIDC token file can be replaced and checked again during setup."""
 
 
 @dataclass(frozen=True)
@@ -44,6 +49,59 @@ class FederatedSetupOptions:
     issuer: str
     subject: str
     jwks_uri: Optional[str] = None
+    token_source: OidcTokenSource = OidcTokenSource.KEEPER_RECORD
+    generate_kubernetes_manifest: bool = False
+    kubernetes_namespace: Optional[str] = None
+    kubernetes_service_account: Optional[str] = None
+
+
+def runtime_mounted_token_directory() -> str:
+    """Return the local directory bind-mounted for a runtime-provided JWT."""
+    return os.path.join(
+        str(utils.get_default_path()),
+        DockerSetupConstants.OIDC_MOUNTED_TOKEN_DIRECTORY,
+    )
+
+
+def move_jwt_to_runtime_mount(token_path: str, command_name: str) -> str:
+    """Move the validated JWT into Commander's private, mounted token directory."""
+    source = os.path.abspath(os.path.expanduser(token_path))
+    token_directory = runtime_mounted_token_directory()
+    destination = os.path.join(
+        token_directory,
+        DockerSetupConstants.OIDC_MOUNTED_TOKEN_FILENAME,
+    )
+    temporary_path = None
+    try:
+        os.makedirs(token_directory, mode=0o700, exist_ok=True)
+        os.chmod(token_directory, 0o700)
+        try:
+            same_file = os.path.samefile(source, destination)
+        except OSError:
+            same_file = source == destination
+        if same_file:
+            os.chmod(destination, 0o600)
+            if source != destination:
+                os.unlink(source)
+            return destination
+
+        descriptor, temporary_path = tempfile.mkstemp(
+            prefix='.oidc-token-', dir=token_directory
+        )
+        with open(source, 'rb') as source_file, os.fdopen(descriptor, 'wb') as target_file:
+            shutil.copyfileobj(source_file, target_file)
+        os.chmod(temporary_path, 0o600)
+        os.replace(temporary_path, destination)
+        temporary_path = None
+        os.unlink(source)
+        return destination
+    except OSError as e:
+        if temporary_path and os.path.exists(temporary_path):
+            try:
+                os.unlink(temporary_path)
+            except OSError:
+                pass
+        raise CommandError(command_name, f'Unable to move OIDC JWT into the Keeper data directory: {e}')
 
 
 def keeper_token_audience(server: str) -> str:
@@ -70,7 +128,7 @@ def read_jwt_claims(
     """
     path = os.path.abspath(os.path.expanduser(token_path or ''))
     if not os.path.isfile(path):
-        raise CommandError(command_name, f'OIDC token file not found: {path}')
+        raise RetryableOidcTokenError(command_name, f'OIDC token file not found: {path}')
     if os.name == 'posix':
         try:
             token_permissions = stat.S_IMODE(os.stat(path).st_mode)
@@ -119,11 +177,13 @@ def read_jwt_claims(
         if not finite_exp:
             raise CommandError(command_name, 'OIDC JWT has an invalid exp claim')
         if exp <= time.time():
-            raise CommandError(command_name, 'The supplied OIDC JWT is already expired')
+            raise RetryableOidcTokenError(
+                command_name, 'The supplied OIDC JWT is already expired'
+            )
         if exp <= time.time() + 24 * 60 * 60:
             DockerSetupPrinter.print_warning(
-                'The OIDC JWT expires within 24 hours. Replace its Keeper attachment and restart '
-                'the container before expiry; the running container cannot refresh the provider JWT.'
+                'The OIDC JWT expires within 24 hours. Ensure the selected token source is '
+                'updated before expiry.'
             )
 
     if expected_audience:
@@ -162,7 +222,6 @@ def create_federated_config(params, app_uid: str, options: FederatedSetupOptions
     """Register a vault-session federated client and write its config privately."""
     config_path = None
     client_name = None
-    client_registered = False
     try:
         config_dir = output_dir or utils.get_default_path()
         os.makedirs(config_dir, mode=0o700, exist_ok=True)
@@ -187,7 +246,6 @@ def create_federated_config(params, app_uid: str, options: FederatedSetupOptions
                 config_file=config_path,
                 force=True,
             )
-        client_registered = True
 
         if not os.path.isfile(config_path) or os.path.getsize(config_path) == 0:
             raise CommandError(command_name, 'Federated client config was not generated')
@@ -199,7 +257,7 @@ def create_federated_config(params, app_uid: str, options: FederatedSetupOptions
         )
         return config_path, client_name
     except Exception as e:
-        if client_registered and client_name:
+        if client_name:
             try:
                 remove_managed_federated_client(params, app_uid, client_name)
             except Exception as cleanup_error:
@@ -220,7 +278,7 @@ def create_federated_config(params, app_uid: str, options: FederatedSetupOptions
 
 
 def upload_federated_artifacts(params, record_uid: str, config_path: str,
-                               token_path: str, command_name: str) -> None:
+                               token_path: Optional[str], command_name: str) -> None:
     """Replace managed login attachments on the Docker config record."""
     try:
         record = vault.KeeperRecord.load(params, record_uid)
@@ -230,10 +288,10 @@ def upload_federated_artifacts(params, record_uid: str, config_path: str,
         remove_managed_login_artifacts(record, params)
 
         upload_tasks = []
-        for path, name in (
-            (config_path, DockerSetupConstants.FEDERATED_CONFIG_FILENAME),
-            (token_path, DockerSetupConstants.OIDC_TOKEN_FILENAME),
-        ):
+        files = [(config_path, DockerSetupConstants.FEDERATED_CONFIG_FILENAME)]
+        if token_path:
+            files.append((token_path, DockerSetupConstants.OIDC_TOKEN_FILENAME))
+        for path, name in files:
             task = attachment.FileUploadTask(path)
             task.name = name
             task.title = name
@@ -246,7 +304,10 @@ def upload_federated_artifacts(params, record_uid: str, config_path: str,
             api.sync_down(params)
         except Exception as e:
             logging.warning('OIDC artifacts were uploaded, but vault refresh failed: %s', e)
-        DockerSetupPrinter.print_success('Federated config and OIDC token uploaded')
+        if token_path:
+            DockerSetupPrinter.print_success('Federated config and OIDC token uploaded')
+        else:
+            DockerSetupPrinter.print_success('Federated config uploaded; JWT will be runtime-mounted')
     except CommandError:
         raise
     except Exception as e:

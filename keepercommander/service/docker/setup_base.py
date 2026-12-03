@@ -30,7 +30,9 @@ from ... import api, vault, utils, crypto, attachment, record_management, loginv
 from ...display import bcolors
 from ...error import CommandError, KeeperApiError
 
-from .models import DockerLoginMode, DockerSetupConstants, SetupResult, SetupStep
+from .models import (
+    DockerLoginMode, DockerSetupConstants, OidcTokenSource, SetupResult, SetupStep,
+)
 from .printer import DockerSetupPrinter
 from .federated_setup import (
     FederatedSetupOptions,
@@ -40,6 +42,9 @@ from .federated_setup import (
     remove_managed_federated_clients,
     remove_managed_federated_client,
     read_jwt_claims,
+    RetryableOidcTokenError,
+    move_jwt_to_runtime_mount,
+    runtime_mounted_token_directory,
     upload_federated_artifacts,
 )
 from ..config.record_handler import RecordHandler
@@ -62,7 +67,13 @@ class DockerSetupBase:
         parser.add_argument(
             '--oidc-token-file',
             dest='oidc_token_file',
-            help='Path to an OIDC JWT file (required for --login-flow oidc)',
+            help='Path to the current provider-issued JWT (required for OIDC)',
+        )
+        parser.add_argument(
+            '--oidc-token-source',
+            dest='oidc_token_source',
+            choices=[source.value for source in OidcTokenSource],
+            help='Store the JWT in Keeper or mount it from the Keeper data directory',
         )
         parser.add_argument(
             '--oidc-issuer',
@@ -110,6 +121,74 @@ class DockerSetupBase:
             print('Please enter 1 or 2.')
 
     @staticmethod
+    def _prompt_yes_no(question: str, default: bool = False) -> bool:
+        suffix = '[Press Enter for Yes] (y/n):' if default else '[Press Enter for No] (y/n):'
+        while True:
+            response = input(
+                f"{bcolors.OKBLUE}{question} {suffix}{bcolors.ENDC} "
+            ).strip().lower()
+            if not response:
+                return default
+            if response == 'y':
+                return True
+            if response == 'n':
+                return False
+            print(f"{bcolors.FAIL}Error: Enter y, n, or press Enter for default{bcolors.ENDC}")
+
+    @staticmethod
+    def _collect_kubernetes_manifest_options(
+        token_source: OidcTokenSource,
+        subject: str,
+        command_name: str,
+    ) -> Tuple[bool, Optional[str], Optional[str]]:
+        if token_source is not OidcTokenSource.RUNTIME_MOUNT:
+            return False, None, None
+
+        print(f'\n{bcolors.BOLD}Kubernetes Manifest (optional){bcolors.ENDC}')
+        if not DockerSetupBase._prompt_yes_no(
+            'Generate a Kubernetes manifest?', default=True
+        ):
+            return False, None, None
+
+        from .kubernetes_builder import parse_service_account_subject
+
+        identity = parse_service_account_subject(subject)
+        if identity:
+            inferred_namespace, inferred_service_account = identity
+            print(f'  Namespace: {inferred_namespace}')
+            print(f'  ServiceAccount: {inferred_service_account}')
+            print('  These values come from the OIDC subject.')
+            use_inferred_identity = DockerSetupBase._prompt_yes_no(
+                'Use this Kubernetes identity?', default=True
+            )
+        else:
+            use_inferred_identity = False
+
+        if use_inferred_identity:
+            namespace, service_account = identity
+        else:
+            namespace = input(
+                f'{bcolors.OKBLUE}Kubernetes namespace?{bcolors.ENDC} '
+            ).strip()
+            service_account = input(
+                f'{bcolors.OKBLUE}Kubernetes ServiceAccount?{bcolors.ENDC} '
+            ).strip()
+            supplied_subject = f'system:serviceaccount:{namespace}:{service_account}'
+            if not parse_service_account_subject(supplied_subject):
+                raise CommandError(
+                    command_name,
+                    'The Kubernetes namespace or ServiceAccount name is invalid',
+                )
+            if supplied_subject != subject:
+                raise CommandError(
+                    command_name,
+                    'The Kubernetes namespace and ServiceAccount must match '
+                    f'the OIDC subject in the JWT: {subject}',
+                )
+
+        return True, namespace, service_account
+
+    @staticmethod
     def collect_login_options(
         login_flow: Optional[str] = None,
         oidc_token_file: Optional[str] = None,
@@ -119,11 +198,18 @@ class DockerSetupBase:
         command_name: str = 'docker-setup',
         default_oidc_token_file: Optional[str] = None,
         keeper_server: Optional[str] = None,
+        oidc_token_source: Optional[str] = None,
     ) -> Tuple[DockerLoginMode, Optional[FederatedSetupOptions]]:
         """Resolve login mode and validate OIDC input before provisioning resources."""
         login_mode = DockerSetupBase._select_login_mode(login_flow, command_name)
         if login_mode is DockerLoginMode.KSM:
-            if any((oidc_token_file, oidc_issuer, oidc_subject, oidc_jwks_uri)):
+            if any((
+                oidc_token_file,
+                oidc_token_source,
+                oidc_issuer,
+                oidc_subject,
+                oidc_jwks_uri,
+            )):
                 raise CommandError(
                     command_name,
                     'OIDC-specific options require --login-flow oidc',
@@ -131,26 +217,35 @@ class DockerSetupBase:
             return login_mode, None
 
         print(f'\n{bcolors.BOLD}OIDC JWT{bcolors.ENDC}')
-        print('  Provide a provider-issued JWT; Keeper uses it to validate federated login.')
+        print('  Provide a current provider-issued JWT; setup checks its claims before provisioning.')
+        default_token = default_oidc_token_file or os.path.join(
+            runtime_mounted_token_directory(),
+            DockerSetupConstants.OIDC_MOUNTED_TOKEN_FILENAME,
+        )
+        default_token = os.path.abspath(os.path.expanduser(default_token))
         token_input = oidc_token_file
         if not token_input:
-            default_token = default_oidc_token_file or os.path.join(
-                str(utils.get_default_path()), DockerSetupConstants.OIDC_TOKEN_FILENAME
-            )
-            default_token = os.path.abspath(os.path.expanduser(default_token))
-            prompt = (
+            token_input = input(
                 f'{bcolors.OKBLUE}JWT file path? [Press Enter for {default_token}]:'
                 f'{bcolors.ENDC} '
-            )
-            token_input = input(prompt).strip() or default_token
-        token_path = os.path.abspath(os.path.expanduser(token_input))
+            ).strip() or default_token
         expected_audience = None
         if keeper_server:
             try:
                 expected_audience = keeper_token_audience(keeper_server)
             except (TypeError, ValueError) as e:
                 raise CommandError(command_name, f'Unable to determine Keeper token audience: {e}')
-        claims = read_jwt_claims(token_path, command_name, expected_audience)
+        while True:
+            token_path = os.path.abspath(os.path.expanduser(token_input))
+            try:
+                claims = read_jwt_claims(token_path, command_name, expected_audience)
+                break
+            except RetryableOidcTokenError as e:
+                print(f'{bcolors.FAIL}Error: {e.message}{bcolors.ENDC}')
+                token_input = input(
+                    f'{bcolors.OKBLUE}JWT file path? '
+                    f'[Press Enter to retry {token_path}]:{bcolors.ENDC} '
+                ).strip() or token_path
 
         issuer_default = claims.get('iss')
         subject_default = claims.get('sub')
@@ -181,6 +276,38 @@ class DockerSetupBase:
                 'The configured OIDC subject must exactly match the JWT sub claim',
             )
 
+        if oidc_token_source:
+            try:
+                token_source = OidcTokenSource(oidc_token_source)
+            except ValueError:
+                raise CommandError(
+                    command_name,
+                    f'Unsupported OIDC token source: {oidc_token_source}',
+                )
+        else:
+            mounted_token_path = os.path.join(
+                runtime_mounted_token_directory(),
+                DockerSetupConstants.OIDC_MOUNTED_TOKEN_FILENAME,
+            )
+            print(f'\n{bcolors.BOLD}OIDC token storage{bcolors.ENDC}')
+            print(f'{bcolors.BOLD}1. Keeper record{bcolors.ENDC}')
+            print('  Store the JWT in Keeper; Commander downloads it at startup.')
+            print(f'\n{bcolors.BOLD}2. Mounted JWT{bcolors.ENDC}')
+            print(f'  Move the JWT to {mounted_token_path} and mount it into Commander.')
+            while True:
+                prompt = (
+                    f'{bcolors.OKBLUE}Store JWT in Keeper or mount it? '
+                    f'[Press Enter for 1] (1/2):{bcolors.ENDC} '
+                )
+                choice = input(prompt).strip().lower()
+                if not choice or choice == '1':
+                    token_source = OidcTokenSource.KEEPER_RECORD
+                    break
+                if choice == '2':
+                    token_source = OidcTokenSource.RUNTIME_MOUNT
+                    break
+                print('Please enter 1 or 2.')
+
         if oidc_jwks_uri is None:
             print(f'\n{bcolors.BOLD}OIDC JWKS URI (optional){bcolors.ENDC}')
             print(
@@ -193,11 +320,27 @@ class DockerSetupBase:
         else:
             oidc_jwks_uri = oidc_jwks_uri.strip()
 
+        (
+            generate_kubernetes_manifest,
+            kubernetes_namespace,
+            kubernetes_service_account,
+        ) = DockerSetupBase._collect_kubernetes_manifest_options(
+            token_source, subject, command_name
+        )
+
+        if token_source is OidcTokenSource.RUNTIME_MOUNT:
+            token_path = move_jwt_to_runtime_mount(token_path, command_name)
+            print(f'  JWT moved to {token_path}.')
+
         return login_mode, FederatedSetupOptions(
             token_path=token_path,
             issuer=issuer,
             subject=subject,
             jwks_uri=oidc_jwks_uri or None,
+            token_source=token_source,
+            generate_kubernetes_manifest=generate_kubernetes_manifest,
+            kubernetes_namespace=kubernetes_namespace,
+            kubernetes_service_account=kubernetes_service_account,
         )
 
     @staticmethod
@@ -292,11 +435,12 @@ class DockerSetupBase:
         if login_mode is DockerLoginMode.OIDC and not RecordHandler.has_file_storage(params):
             raise CommandError(
                 command_name,
-                'Federated OIDC setup requires Keeper file storage to upload federated-config.json '
-                'and the OIDC JWT as record attachments.',
+                'Federated OIDC setup requires Keeper file storage to upload federated-config.json.',
             )
         if login_mode is DockerLoginMode.OIDC and not federated_options:
             raise CommandError(command_name, 'OIDC login options were not supplied')
+        if login_mode is DockerLoginMode.OIDC and not federated_options.token_path:
+            raise CommandError(command_name, 'OIDC token file is required')
         if login_mode is DockerLoginMode.OIDC:
             try:
                 token_is_commander_config = os.path.samefile(
@@ -355,7 +499,7 @@ class DockerSetupBase:
             DockerSetupPrinter.print_step(
                 SetupStep.STORE_LOGIN_ARTIFACTS.value,
                 total_steps,
-                'Registering federated login and uploading OIDC artifacts...',
+                'Registering federated login and storing its config...',
             )
             federated_config_path = None
             client_name = None
@@ -371,7 +515,11 @@ class DockerSetupBase:
                     params,
                     record_uid,
                     federated_config_path,
-                    federated_options.token_path,
+                    (
+                        federated_options.token_path
+                        if federated_options.token_source is OidcTokenSource.KEEPER_RECORD
+                        else None
+                    ),
                     command_name,
                 )
                 try:
@@ -403,7 +551,11 @@ class DockerSetupBase:
                             federated_config_path,
                             cleanup_error,
                         )
-            cleanup_paths = [federated_options.token_path]
+            cleanup_paths = (
+                [federated_options.token_path]
+                if federated_options.token_source is OidcTokenSource.KEEPER_RECORD
+                else []
+            )
         else:
             DockerSetupPrinter.print_step(
                 SetupStep.STORE_LOGIN_ARTIFACTS.value, total_steps, 'Storing config.json...'
@@ -425,6 +577,19 @@ class DockerSetupBase:
             record_uid=record_uid,
             b64_config=b64_config,
             login_mode=login_mode,
+            oidc_token_source=(
+                federated_options.token_source
+                if login_mode is DockerLoginMode.OIDC
+                else OidcTokenSource.KEEPER_RECORD
+            ),
+            oidc_token_mount_source=(
+                os.path.dirname(federated_options.token_path)
+                if (
+                    login_mode is DockerLoginMode.OIDC
+                    and federated_options.token_source is OidcTokenSource.RUNTIME_MOUNT
+                )
+                else None
+            ),
             cleanup_paths=cleanup_paths,
         )
 
