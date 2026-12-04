@@ -67,8 +67,8 @@ from ...importer.cyberark.cyberark_pam import (
     RECORD_TYPE_PAM_REMOTE_BROWSER,
     SCHEDULE_ON_DEMAND,
     ROTATION_UNMAPPED,
+    DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT,
 )
-from ...importer.cyberark.pam.constants import DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT
 from ...importer.cyberark.pam.idempotency import (
     ExistingRecordIndex,
     IdempotencyDecision,
@@ -1988,6 +1988,23 @@ _DASH_TRANSLATE = str.maketrans({
 })
 
 
+def _positive_int_arg(flag: str):
+    """Argparse type for an integer >= 1. The flag name is included in the error."""
+
+    def parse(value):
+        if isinstance(value, bool):
+            raise argparse.ArgumentTypeError(f"{flag} must be an integer >= 1")
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            raise argparse.ArgumentTypeError(f"{flag} must be an integer >= 1")
+        if number < 1:
+            raise argparse.ArgumentTypeError(f"{flag} must be an integer >= 1")
+        return number
+
+    return parse
+
+
 class CyberArkPAMImportCommand(Command):
     parser = argparse.ArgumentParser(
         prog="pam project cyberark-import",
@@ -2107,10 +2124,10 @@ Examples:
                         action="store_true", default=False,
                         help="Create CybeArk Users in Keeper Admin Console")
     parser.add_argument('--api-page-size-limit', required=False, dest='api_page_size_limit',
-                        action='store', type=int,
+                        action='store', type=_positive_int_arg('--api-page-size-limit'),
                         default=DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT,
                         help='Page size limit for API requests. '
-                             'Currently supported for accounts endpoint. Default: 500.')
+                             'Currently supported for accounts endpoint. Default: %(default)s.')
 
     def get_parser(self):
         return CyberArkPAMImportCommand.parser
@@ -2137,20 +2154,29 @@ Examples:
         platform_map_file = kwargs.get("platform_map", "")
         state_filter_str = kwargs.get("state_filter", "")
         add_cyberark_users = kwargs.get("add_cyberark_users", False)
-        api_page_size_limit = kwargs.get("api_page_size_limit", DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT)
+        raw_page_size = kwargs.get("api_page_size_limit")
+        api_page_size_limit = (
+            DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT if raw_page_size is None else raw_page_size
+        )
 
         # Validate batch parameters
         if batch_size < 1:
             raise CommandError("pam project cyberark-import", "--batch-size must be >= 1")
         if batch_delay < 0:
             raise CommandError("pam project cyberark-import", "--batch-delay must be >= 0")
+        if (
+            isinstance(api_page_size_limit, bool)
+            or not isinstance(api_page_size_limit, int)
+            or api_page_size_limit < 1
+        ):
+            raise CommandError(
+                "pam project cyberark-import",
+                "--api-page-size-limit must be an integer >= 1",
+            )
 
         if not server:
             raise CommandError("pam project cyberark-import", "CyberArk PVWA server is required")
 
-        if isinstance(api_page_size_limit, int) and api_page_size_limit < 1:
-            raise CommandError("pam project cyberark-import", "--api-page-size-limit must be a number >= 1")
-        
         # Load and validate platform map override
         platform_map_override = None
         if platform_map_file:
