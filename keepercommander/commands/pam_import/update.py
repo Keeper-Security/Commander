@@ -35,6 +35,7 @@ from .ksm_scope import collect_ksm_scope
 from .nsf_helpers import find_pam_configuration, get_ksm_app_folders, nsf_record_can_edit, refresh_stale_nsf_records
 from .port_forward_validation import preflight_port_forward
 from .record_matcher import RecordIndex
+from .service_files import service_mode_files_warning, strip_files
 from .update_apply import apply_graph
 from .update_records import apply_records
 from .update_files import apply_files
@@ -105,7 +106,7 @@ ERRORS, SERVICE MODE
   Plan errors stop the run before anything is written. An error while writing is reported for that record and the
   run goes on; run the same command again to finish. In Service Mode and when input is not a terminal -y is
   required; in Service Mode attachment / script files are skipped with a warning (--skip-attachments skips them
-  in any mode).
+  in any mode) and a request whose FILEDATA names such a file is refused with HTTP 403.
   --format json needs -y, -d or --estimate. In Service Mode a plan error is answered with status "error" (HTTP
   400, the list is in data.errors); a failure while writing stays "success": check data.summary.failed.
 
@@ -338,6 +339,10 @@ class PAMProjectUpdateCommand(Command):
             raise CommandError(PROG, f'''PAM configuration not found: "{config_name}" ''')
 
         data = load_import_json(file_name)
+        # Service Mode never reads the host disk: attachment / script entries are dropped before they are loaded
+        # (the plan reports them as one warning, like `import` and `extend`)
+        service_mode = bool(getattr(params, 'service_mode', False))
+        removed_files = strip_files(data) if service_mode else 0
         pam_data = data.get('pam_data') if isinstance(data.get('pam_data'), dict) else {}
         if not (pam_data.get('resources') or pam_data.get('users')):
             raise CommandError(PROG, f'''PAM data missing - file "{file_name}" must be a valid JSON ex. '''
@@ -372,8 +377,10 @@ class PAMProjectUpdateCommand(Command):
                                 mode=mode, include_passwords=include_passwords,
                                 scope_records=scope.record_tuples(), problems=problems,
                                 skip_files=bool(kwargs.get('skip_attachments')),
-                                service_mode=bool(getattr(params, 'service_mode', False)))
+                                service_mode=service_mode)
         plan.errors.extend(state.errors)
+        if removed_files:
+            plan.warnings.append(service_mode_files_warning(removed_files))
         # a workflow approver who is not a Keeper user would make the workflow fail when it is written
         plan.warnings.extend(approver_warnings(params, [i.obj for i in matched if i.kind == KIND_RESOURCE
                                                         and _wants_workflow(i)]))

@@ -289,9 +289,9 @@ class FakeScope:
 class TestBuildPlanGlue(Quiet):
     """The I/O side of the command with every server call replaced: the wiring between the modules."""
 
-    def run_build(self, pam_json, state=None, config=True):
+    def run_build(self, pam_json, state=None, config=True, service_mode=False):
         cfg = SimpleNamespace(record_uid=tp.CFG, version=6)
-        params = SimpleNamespace(record_cache={tp.M1: {}, tp.U1: {}})
+        params = SimpleNamespace(record_cache={tp.M1: {}, tp.U1: {}}, service_mode=service_mode)
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, 'in.json')
             with open(path, 'w', encoding='utf-8') as fh:
@@ -323,6 +323,41 @@ class TestBuildPlanGlue(Quiet):
         self.assertNotIn('WARNING: WARNING', text)
         self.assertEqual(sorted(reader.call_args.args[2]), sorted([tp.M1, tp.U1]))   # only matched records are read
         self.assertEqual(reader.call_args.kwargs['workflow_uids'], [])
+
+    def test_service_mode_drops_the_files_before_they_are_loaded(self):
+        raw = tp.machine_json()
+        raw['attachments'] = [{'file': '/etc/passwd', 'title': 'p'}]
+        raw['scripts'] = ['/etc/shadow']
+        seen = []
+        real = upd.load_items
+
+        def spy(pam_data, config_uid):
+            seen.append(json.dumps(pam_data))
+            return real(pam_data, config_uid)
+
+        with patch.object(upd, 'load_items', side_effect=spy):
+            plan, _ = self.run_build({'pam_data': {'resources': [raw]}}, service_mode=True)
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn('/etc/passwd', seen[0])
+        self.assertNotIn('/etc/shadow', seen[0])
+        self.assertEqual([w for w in plan.warnings if 'disabled in Service Mode' in w],
+                         ['attachments and script files are disabled in Service Mode - skipped 2 file(s)'])
+        self.assertEqual(plan.errors, [])
+
+    def test_outside_service_mode_the_files_are_kept(self):
+        raw = tp.machine_json()
+        raw['attachments'] = [{'file': '/no/such/file.txt', 'title': 'p'}]
+        seen = []
+        real = upd.load_items
+
+        def spy(pam_data, config_uid):
+            seen.append(json.dumps(pam_data))
+            return real(pam_data, config_uid)
+
+        with patch.object(upd, 'load_items', side_effect=spy):
+            plan, _ = self.run_build({'pam_data': {'resources': [raw]}})
+        self.assertIn('/no/such/file.txt', seen[0])
+        self.assertFalse([w for w in plan.warnings if 'Service Mode' in w])
 
     def test_a_missing_record_is_a_plan_error_and_is_not_read(self):
         plan, reader = self.run_build({'pam_data': {'resources': [tp.machine_json(title='Nope', users=[])]}})
