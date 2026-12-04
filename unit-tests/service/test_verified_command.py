@@ -367,6 +367,27 @@ class TestServiceModeCommandPolicy(TestCase):
             )
         )
 
+    def test_pam_project_update_filename_follows_the_import_and_extend_rules(self):
+        check = Verifycommand.validate_service_mode_restrictions
+        ban = 'Local filesystem access'
+        for cmd in (
+            'pam project update -c CFG -f /etc/passwd',
+            'pam project update -c CFG --filename /etc/passwd',
+            'pam project update -c CFG -f \'{"pam_data": {}}\'',     # inline JSON text is not a FILEDATA path either
+            'pam project u -c CFG -f /etc/passwd',
+            'pam p u -c CFG -f /etc/passwd',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertIn(ban, check(_tokens(cmd)))
+
+        request_temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, request_temp_dir, ignore_errors=True)
+        temp_path = os.path.join(request_temp_dir, 'service_filedata_test.json')
+        for cmd in (f'pam project update -c CFG -f {shlex.quote(temp_path)}',
+                    f'pam p u --config CFG --filename {shlex.quote(temp_path)}'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(check(_tokens(cmd), request_temp_dir))
+
     def test_command_aliases_do_not_bypass_host_path_checks(self):
         check = Verifycommand.validate_service_mode_restrictions
         ban = 'Local filesystem access'

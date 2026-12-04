@@ -87,7 +87,7 @@ class Verifycommand:
     # pam's 'project' subcommand alias (discoveryrotation.py: register_command('project', ..., 'p')).
     _PAM_PROJECT_ALIASES = {'p': 'project'}
     # pam project's own subcommand aliases (pam_import/commands.py: register_command(...)).
-    _PAM_PROJECT_SUBCOMMAND_ALIASES = {'x': 'export', 'i': 'import', 'e': 'extend'}
+    _PAM_PROJECT_SUBCOMMAND_ALIASES = {'x': 'export', 'i': 'import', 'e': 'extend', 'u': 'update'}
     # --output values that select a mode/format, not a host path.
     _NON_PATH_OUTPUT_VALUES = frozenset({
         'clipboard', 'stdout', 'stdouthidden', 'variable',
@@ -459,7 +459,7 @@ class Verifycommand:
             if not Verifycommand._is_service_temp_path(value, request_temp_dir):
                 return Verifycommand._HOST_FS_MSG
 
-        # pam project import/extend use -f as --filename (not --force).
+        # pam project import/extend/update use -f as --filename (not --force).
         if Verifycommand._is_pam_project_filename_cmd(tokens):
             for value in Verifycommand._option_values(tokens, '-f'):
                 if not Verifycommand._is_service_temp_path(value, request_temp_dir):
@@ -558,7 +558,7 @@ class Verifycommand:
 
     @staticmethod
     def _is_pam_project_filename_cmd(command_tokens):
-        return Verifycommand._pam_project_verb(command_tokens) in ('import', 'extend')
+        return Verifycommand._pam_project_verb(command_tokens) in ('import', 'extend', 'update')
 
     # Flags we separately check for. Some are literal prefixes of others
     # (--output/--output-dir, --file/--filename, --file/--file-cache) - a

@@ -51,6 +51,7 @@ from .base import (
     set_user_record_uid
 )
 from .dry_run_log import log_severity_prefix, print_dry_run_plan
+from .service_files import skip_files_in_service_mode
 from .eta import print_total_took
 from .port_forward_validation import preflight_port_forward
 from .workflow_apply import validate_workflow_principals
@@ -459,6 +460,9 @@ class PAMProjectExtendCommand(Command):
                     data = json.load(f)
             except Exception as e:
                 raise CommandError("pam project extend", f"""Unable to read file "{file_name}": {e}""")
+
+        # Service Mode never reads the host disk: attachment / script files are skipped (as in import, update)
+        skip_files_in_service_mode(params, data)
 
         pam_data = data.get("pam_data") if isinstance(data, dict) else {}
         pam_data = pam_data if isinstance(pam_data, dict) else {}

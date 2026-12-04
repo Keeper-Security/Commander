@@ -28,6 +28,7 @@ from . import update_compare as uc
 from . import update_diff as ud
 from . import update_schema as us
 from .import_items import KIND_NESTED_USER, KIND_RESOURCE, KIND_USER, ImportItem
+from .service_files import service_mode_files_warning
 from .record_matcher import (
     MODE_UPDATE, STATUS_EXISTING, STATUS_MISSING, RecordIndex, match_record,
 )
@@ -396,7 +397,7 @@ def file_problems(items: List[ImportItem], skip_files: bool, service_mode: bool 
     errors: List[str] = []
     named = [(item, kind, path) for item in items for kind, path in _raw_files(item)]
     if service_mode and named:
-        return [], [f'attachments and script files are disabled in Service Mode - skipped {len(named)} file(s)']
+        return [], [service_mode_files_warning(len(named))]
     if skip_files:
         return [], ([f'attachments and script files are skipped (--skip-attachments): {len(named)} file(s)']
                     if named else [])

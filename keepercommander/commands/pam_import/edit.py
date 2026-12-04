@@ -24,6 +24,7 @@ from .batch_nsf import sync_down_after_batch
 from .import_tail import run_import_tail
 from .playground import compute_network_id as _pg_compute_network_id
 from .dry_run_log import log_severity_prefix, print_dry_run_plan
+from .service_files import skip_files_in_service_mode
 from .eta import print_total_took
 from .port_forward_validation import preflight_port_forward
 from .workflow_apply import validate_workflow_principals
@@ -194,6 +195,8 @@ class PAMProjectImportCommand(Command):
             if project["options"]["file_name"] != "" and os.path.isfile(project["options"]["file_name"]):
                 with open(project["options"]["file_name"], encoding="utf-8") as f:
                     project["data"] = json.load(f)
+                # Service Mode never reads the host disk: attachment / script files are skipped (as in extend, update)
+                skip_files_in_service_mode(params, project["data"])
 
         # Verify min required entries - project name, etc.
         # Project name from command line overrides project name from JSON file
