@@ -388,6 +388,78 @@ class TestServiceModeCommandPolicy(TestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(check(_tokens(cmd), request_temp_dir))
 
+    def test_attached_clustered_and_abbreviated_file_options_are_blocked(self):
+        """KC-1571 review item 1: spellings the parser accepts but a token scan misses."""
+        check = Verifycommand.validate_service_mode_restrictions
+        ban = 'Local filesystem access'
+        for cmd in (
+            'pam project update -c cfg -f/etc/passwd',
+            'pam project update -c cfg -yf /etc/passwd',
+            'pam project update -c cfg -df /etc/passwd',
+            'pam project update -c cfg --file passwd',
+            'pam project update -c cfg --fil passwd',
+            'pam project extend -c cfg -f/etc/passwd',
+            'pam project extend -c cfg -df /etc/passwd',
+            'pam project extend -c cfg --file passwd',
+            'pam project import -f/etc/passwd',
+            'pam project import -df /etc/passwd',
+            'pam project import -vf /etc/passwd',
+            'pam project import --file passwd',
+            'pam p u -c cfg -yf /etc/passwd',
+            'pam p i -f/etc/passwd',
+            'pam p e -c cfg -f/etc/passwd',
+            'pam project update -c cfg -f',            # unresolvable: fail closed
+        ):
+            with self.subTest(cmd=cmd):
+                err = check(_tokens(cmd))
+                self.assertIsNotNone(err)
+                self.assertIn(ban, err)
+
+    def test_attached_and_clustered_file_options_allow_request_temp_path(self):
+        check = Verifycommand.validate_service_mode_restrictions
+        request_temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, request_temp_dir, ignore_errors=True)
+        q = shlex.quote(os.path.join(request_temp_dir, 'svc.json'))
+        for cmd in (
+            f'pam project update -c cfg -yf {q}',
+            f'pam project update -c cfg -df {q}',
+            f'pam project update -c cfg -f{q}',
+            f'pam project update -c cfg --file {q}',
+            f'pam project extend -c cfg --file {q}',
+            f'pam project import -df {q}',
+            'pam project import --show-template',      # no file at all
+            'pam project update -c cfg --estimate',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(check(_tokens(cmd), request_temp_dir))
+
+    def test_export_and_generate_output_is_never_a_mode(self):
+        """For export / generate -o is a file path, so 'json' / 'stdout' would create such a file."""
+        check = Verifycommand.validate_service_mode_restrictions
+        ban = 'Local filesystem access'
+        for cmd in (
+            'pam project export -p UID -o json',
+            'pam project export -p UID -ojson',
+            'pam project export -p UID -o/tmp/x.json',
+            'pam project export -p UID --output json',
+            'pam project export -p UID --out json',
+            'pam project export -p UID --output=text',
+            'pam p x -p UID -o stdout',
+            'generate -o json',
+            'generate --output stdout',
+            'generate -ofile.txt',
+            'gen --out stdout',
+        ):
+            with self.subTest(cmd=cmd):
+                err = check(_tokens(cmd))
+                self.assertIsNotNone(err)
+                self.assertIn(ban, err)
+
+        # Without an output option both run and return their result in the API response.
+        self.assertIsNone(check(_tokens('pam project export -p UID')))
+        self.assertIsNone(check(_tokens('pam p x --project-uid UID')))
+        self.assertIsNone(check(_tokens('generate --format json')))
+
     def test_command_aliases_do_not_bypass_host_path_checks(self):
         check = Verifycommand.validate_service_mode_restrictions
         ban = 'Local filesystem access'
@@ -408,7 +480,7 @@ class TestServiceModeCommandPolicy(TestCase):
         request_temp_dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, request_temp_dir, ignore_errors=True)
         temp_path = os.path.join(request_temp_dir, 'service_filedata_alias_test.json')
-        self.assertIsNone(check(_tokens('gen --output stdout')))
+        self.assertIsNone(check(_tokens('gen --format json')))
         self.assertIsNone(
             check(_tokens(f'pam p i -f {shlex.quote(temp_path)}'), request_temp_dir)
         )
