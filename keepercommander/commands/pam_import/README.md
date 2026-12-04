@@ -82,7 +82,7 @@ Brings **existing** PAM records in line with the same import JSON that `import` 
 
 Never touched: the record UID, type, folder and (when the match was made by title) the title; `locked`; `service_names`; attachments are only added or replaced, never removed.
 
-**Passwords** (password, private key, one-time-code seed) are replaced only with `--include-passwords`; by default a differing password is only counted in a warning. Omitting a password from the JSON never removes it. Passwords, secrets and notes are never printed (`<hidden>`).
+**Passwords** (password, private key, one-time-code seed, custom fields of a secret type such as `password`, `secret`, `oneTimeCode`, `pinCode`, and the connection keys `client_key` and `preconnection_blob`) are replaced only with `--include-passwords`; by default a differing password is only counted in a warning. Omitting a password from the JSON never removes it. Passwords, secrets and notes are never printed (`<hidden>`).
 
 **What a write run does** (`-y`, or the confirmation prompt), in this order:
 

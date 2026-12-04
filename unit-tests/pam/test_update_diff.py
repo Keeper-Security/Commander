@@ -308,6 +308,116 @@ class TestCustomFields(unittest.TestCase):
         self.assertEqual([c.path for c in result.changes], ['custom "Team"'])
 
 
+class TestSecretsAreNeverPrinted(unittest.TestCase):
+    """KC-1571 review item 3: custom secret fields, connection.client_key and preconnection_blob."""
+
+    def setUp(self):
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+
+    def user_diff(self, custom, current_custom, **kw):
+        raw = {'type': 'pamUser', 'title': 'u', 'login': 'l', 'custom': custom}
+        current = {'title': 'u', 'notes': '', 'type': 'pamUser', 'fields': [_field('login', 'l')],
+                   'custom': current_custom}
+        return ud.diff_record(raw, 'pamUser', PamUserObject.load(raw), current, **kw)
+
+    def test_custom_secret_types_are_skipped_without_the_flag(self):
+        for type_ in ('password', 'secret', 'oneTimeCode', 'pinCode', 'Password', 'hidden', 'keyPair'):
+            with self.subTest(type=type_):
+                result = self.user_diff([{'type': type_, 'label': 'Tok', 'value': 'NEW-VALUE'}],
+                                        [_field(type_, 'OLD-VALUE', 'Tok')])
+                self.assertEqual(result.changes, [])
+                self.assertEqual((result.passwords_skipped, result.passwords_to_write), (1, 0))
+
+    def test_new_custom_secret_is_skipped_without_the_flag(self):
+        result = self.user_diff([{'type': 'secret', 'label': 'Tok', 'value': 'NEW-VALUE'}], [])
+        self.assertEqual((result.changes, result.passwords_skipped), ([], 1))
+
+    def test_custom_secret_with_the_flag_is_written_but_never_printed(self):
+        result = self.user_diff([{'type': 'secret', 'label': 'Tok', 'value': 'NEW-VALUE'}],
+                                [_field('secret', 'OLD-VALUE', 'Tok')], include_passwords=True)
+        change, = result.changes
+        self.assertTrue(change.secret and change.hidden)
+        self.assertEqual(change.new, 'NEW-VALUE')          # the writer still gets the value
+        self.assertEqual(change.shown(), (ud.HIDDEN, ud.HIDDEN))
+        self.assertNotIn('VALUE', repr(change.shown()))
+        self.assertEqual((result.passwords_to_write, result.passwords_skipped), (1, 0))
+
+    def test_custom_text_field_is_still_printed(self):
+        result = self.user_diff([{'label': 'Owner', 'value': 'ops'}], [_field('text', 'old', 'Owner')])
+        change, = result.changes
+        self.assertFalse(change.hidden or change.secret)
+        self.assertEqual(change.shown(), ('old', 'ops'))
+
+    def test_custom_note_field_is_hidden_but_not_gated(self):
+        result = self.user_diff([{'type': 'note', 'label': 'N', 'value': 'new text'}], [_field('note', 'old text', 'N')])
+        change, = result.changes
+        self.assertTrue(change.hidden)
+        self.assertFalse(change.secret)
+        self.assertEqual(change.shown(), (ud.HIDDEN, ud.HIDDEN))
+
+    def test_equal_custom_secret_is_not_counted(self):
+        result = self.user_diff([{'type': 'secret', 'label': 'Tok', 'value': 'SAME'}], [_field('secret', 'SAME', 'Tok')],
+                                include_passwords=True)
+        self.assertEqual((result.changes, result.passwords_to_write, result.passwords_skipped), ([], 0, 0))
+
+    def test_overwrite_never_removes_custom_secrets_of_any_secret_type(self):
+        raw = {'type': 'pamUser', 'title': 'u', 'login': 'l', 'custom': [{'label': 'Owner', 'value': 'ops'}]}
+        current = {'title': 'u', 'notes': '', 'type': 'pamUser', 'fields': [_field('login', 'l')],
+                   'custom': [_field('oneTimeCode', 'otp://x', 'Otp'), _field('pinCode', '1234', 'Pin'),
+                              _field('text', 'keep', 'Other')]}
+        result = ud.diff_record(raw, 'pamUser', PamUserObject.load(raw), current, mode=ud.MODE_OVERWRITE)
+        self.assertEqual([c.path for c in result.changes if c.op == ud.OP_REMOVE], ['custom "Other"'])
+
+    def test_schema_marks_the_connection_secrets(self):
+        for path in ('pam_settings.connection.client_key', 'pam_settings.connection.preconnection_blob'):
+            with self.subTest(path=path):
+                self.assertTrue(us.resolve(path, 'pamMachine', 'rdp').secret)
+        self.assertFalse(us.resolve('pam_settings.connection.client_certificate', 'pamMachine', 'rdp').secret)
+        self.assertFalse(us.resolve('pam_settings.connection.port', 'pamMachine', 'rdp').secret)
+        self.assertTrue(us.is_secret_sub('connection.clientKey'))
+        self.assertTrue(us.is_secret_sub('connection.preconnectionBlob'))
+        self.assertFalse(us.is_secret_sub('connection.clientCert'))
+
+    def connection_diff(self, protocol, key, vault_key, **kw):
+        raw = {'type': 'pamMachine', 'title': 'M1', 'host': 'h1', 'operating_system': 'linux',
+               'pam_settings': {'connection': {'protocol': protocol, key: 'NEW-SECRET-VALUE'}}}
+        current = vault_machine()
+        current['fields'][4] = _field('pamSettings', {'allowSupplyHost': False, 'portForward': {},
+                                                      'connection': {'protocol': protocol, vault_key: 'OLD-SECRET-VALUE'}})
+        return diff(raw, current, **kw)
+
+    def test_connection_secrets_are_skipped_without_the_flag(self):
+        for protocol, key, vault_key in (('kubernetes', 'client_key', 'clientKey'),
+                                         ('rdp', 'preconnection_blob', 'preconnectionBlob')):
+            with self.subTest(key=key):
+                result = self.connection_diff(protocol, key, vault_key)
+                self.assertEqual([c for c in result.changes if vault_key in c.path or key in c.path], [])
+                self.assertEqual(result.passwords_skipped, 1)
+
+    def test_connection_secrets_with_the_flag_are_hidden(self):
+        for protocol, key, vault_key in (('kubernetes', 'client_key', 'clientKey'),
+                                         ('rdp', 'preconnection_blob', 'preconnectionBlob')):
+            with self.subTest(key=key):
+                result = self.connection_diff(protocol, key, vault_key, include_passwords=True)
+                change, = [c for c in result.changes if c.target and c.target.secret]
+                self.assertTrue(change.hidden and change.secret)
+                self.assertEqual(change.shown(), (ud.HIDDEN, ud.HIDDEN))
+                self.assertNotIn('SECRET-VALUE', repr(change.shown()))
+                self.assertEqual(result.passwords_to_write, 1)
+
+    def test_overwrite_neither_prints_nor_removes_a_connection_secret(self):
+        raw = {'type': 'pamMachine', 'title': 'M1', 'host': 'h1', 'operating_system': 'linux',
+               'pam_settings': {'connection': {'protocol': 'ssh'}}}
+        current = vault_machine()
+        current['fields'][4] = _field('pamSettings', {'allowSupplyHost': False, 'portForward': {},
+                                                      'connection': {'protocol': 'ssh', 'clientKey': 'OLD-SECRET-VALUE'}})
+        result = diff(raw, current, mode=ud.MODE_OVERWRITE, include_passwords=True)
+        self.assertEqual([c for c in result.changes if 'clientKey' in c.path], [])
+        for change in result.changes:
+            self.assertNotIn('SECRET-VALUE', repr(change.shown()))
+
+
 class TestMeta(unittest.TestCase):
     CURRENT = {'version': 1, 'rotateOnTermination': False, 'locked': True,
                'allowedSettings': {'connections': True, 'portForwards': False, 'rotation': True}}

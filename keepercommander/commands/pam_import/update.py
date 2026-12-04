@@ -97,7 +97,9 @@ WHAT IS WRITTEN (in this order)
 PASSWORDS (--include-passwords)
   By default passwords are skipped (rotation may have changed them in the vault). If some differ you get one
   warning with the count. With --include-passwords the vault passwords are REPLACED by the JSON ones. Omitting a
-  password from the JSON never removes it. Passwords, secrets and notes are never printed.
+  password from the JSON never removes it. Passwords, secrets and notes are never printed. Secrets are the user
+  password, private key and one-time-code seed, custom fields of a secret type (password, secret, oneTimeCode,
+  pinCode, keyPair ...), and the connection keys client_key and preconnection_blob.
 
 ERRORS, SERVICE MODE
   Plan errors stop the run before anything is written. An error while writing is reported for that record and the

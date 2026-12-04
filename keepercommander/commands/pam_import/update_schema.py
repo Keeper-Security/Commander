@@ -323,6 +323,32 @@ def connection_output_key(raw_key: str, protocol: str = '') -> str:
     return rename if rename else camel(raw_key)
 
 
+# Connection keys that hold a secret: written only with --include-passwords and never printed (their values are
+# private keys / opaque credentials). Output names are the keys of the vault `connection` object.
+SECRET_CONNECTION_KEYS = frozenset({'client_key', 'preconnection_blob'})
+SECRET_SUB_NAMES = frozenset(connection_output_key(k, p) for k in SECRET_CONNECTION_KEYS for p in ('', 'http'))
+
+# Custom field types: the first group is a secret (gated by --include-passwords, never printed), the second is
+# never printed (a note) but is not a password. Compared case-insensitively; the JSON may name any field type.
+SECRET_CUSTOM_TYPES = frozenset(t.casefold() for t in (
+    'password', 'secret', 'otp', 'oneTimeCode', 'pinCode', 'hidden', 'keyPair', 'securityQuestion',
+    'paymentCard', 'bankAccount'))
+HIDDEN_CUSTOM_TYPES = frozenset({'note', 'json'})
+
+
+def is_secret_custom_type(field_type: str) -> bool:
+    return str(field_type or '').casefold() in SECRET_CUSTOM_TYPES
+
+
+def is_hidden_custom_type(field_type: str) -> bool:
+    return is_secret_custom_type(field_type) or str(field_type or '').casefold() in HIDDEN_CUSTOM_TYPES
+
+
+def is_secret_sub(sub: str) -> bool:
+    """True when the dotted path *sub* inside a settings object ends in a secret connection key."""
+    return str(sub or '').rsplit('.', 1)[-1] in SECRET_SUB_NAMES
+
+
 def sftp_output_key(raw_key: str) -> str:
     return SFTP_RENAMES.get(raw_key) or camel(raw_key)
 
@@ -382,7 +408,8 @@ def _connection_row(rest: List[str], family: str, protocol: str) -> Optional[Tar
     if key in CONNECTION_REFS:
         return CONNECTION_REFS[key]
     if key in CONNECTION_KEYS:
-        return Target(KIND_RECORD, field=field_type, sub=f'{root}.{connection_output_key(key, protocol)}', scope=scope)
+        return Target(KIND_RECORD, field=field_type, sub=f'{root}.{connection_output_key(key, protocol)}', scope=scope,
+                      secret=key in SECRET_CONNECTION_KEYS)
     return None
 
 

@@ -103,7 +103,7 @@ class Change:
 
     def shown(self) -> Tuple[Any, Any]:
         """(old, new) as they may be printed."""
-        if self.hidden:
+        if self.hidden or (self.target is not None and self.target.secret):
             return (HIDDEN if self.old is not None else None, HIDDEN if self.new is not None else None)
         return self.old, self.new
 
@@ -335,7 +335,7 @@ def _removals(current: Any, wanted: Any, prefix: str) -> Iterable[Tuple[str, Any
 
 
 def _diff_custom(result: RecordDiff, raw_custom: Any, current: Dict[str, Any], mode: str, target: us.Target,
-                 loaded: List[Dict[str, Any]]) -> None:
+                 loaded: List[Dict[str, Any]], include_passwords: bool = False) -> None:
     """Custom text fields: matched by (type, label), like the Web Vault does.
 
     Only called when the JSON item HAS a ``custom`` list. In ``overwrite`` the vault's custom fields that are not
@@ -352,20 +352,31 @@ def _diff_custom(result: RecordDiff, raw_custom: Any, current: Dict[str, Any], m
         values = (existing or {}).get('value') or []
         old = values[0] if values else None
         # one target per custom field (type + label), so a writer knows which field the change is about
-        own = replace(target, field=item['type'], label=item['label'])
+        secret = us.is_secret_custom_type(item['type'])
+        own = replace(target, field=item['type'], label=item['label'], secret=secret)
+        hidden = us.is_hidden_custom_type(item['type'])
         if existing is None or is_blank(old):
-            result.changes.append(Change(KIND_RECORD, OP_ADD, path, None, item['value'], target=own))
+            op = OP_ADD
         elif not same(old, item['value']):
-            result.changes.append(Change(KIND_RECORD, OP_CHANGE, path, old, item['value'], target=own))
+            op = OP_CHANGE
+        else:
+            continue
+        if secret:                  # same rule as the password of a user: written only with --include-passwords
+            if not include_passwords:
+                result.passwords_skipped += 1
+                continue
+            result.passwords_to_write += 1
+        result.changes.append(Change(KIND_RECORD, op, path, old if op == OP_CHANGE else None, item['value'],
+                                     hidden=hidden, secret=secret, target=own))
     if mode == MODE_OVERWRITE:
         for existing in current.get('custom') or []:
             key = (existing.get('type'), (existing.get('label') or '').casefold())
-            if key in wanted_keys or existing.get('type') in ('password', 'secret', 'otp'):
+            if key in wanted_keys or us.is_secret_custom_type(existing.get('type')):
                 continue
             values = existing.get('value') or []
             if values and not is_blank(values[0]):
                 result.changes.append(Change(KIND_RECORD, OP_REMOVE, f'custom "{existing.get("label")}"',
-                                             values[0], None,
+                                             values[0], None, hidden=us.is_hidden_custom_type(existing.get('type')),
                                              target=replace(target, field=existing.get('type') or 'text',
                                                             label=existing.get('label') or '')))
 
@@ -386,7 +397,8 @@ def diff_record(raw: Dict[str, Any], record_type: str, obj: Any, current: Dict[s
         if target.kind != us.KIND_RECORD:
             continue
         if path == 'custom':
-            _diff_custom(result, raw.get('custom'), current, mode, target, getattr(obj, 'custom', None) or [])
+            _diff_custom(result, raw.get('custom'), current, mode, target, getattr(obj, 'custom', None) or [],
+                         include_passwords)
             continue
         if target.field in OWNED_CONTAINERS:
             touches_container = True
@@ -434,14 +446,16 @@ def _overwrite_record(result, classification, family, record_type, obj, current,
         for sub, wanted in _flatten(container).items():
             if isinstance(wanted, dict) and not wanted:
                 continue          # an empty object (no port_forward written): nothing to set, extras are removed below
-            target = us.Target(us.KIND_RECORD, field=owner, sub=sub, scope=scope)
+            target = us.Target(us.KIND_RECORD, field=owner, sub=sub, scope=scope, secret=us.is_secret_sub(sub))
             if (owner, '', sub) in written or (sub.split('.')[0] == 'connection'
                                                and sub.split('.')[-1] in REF_OUTPUT_KEYS):
                 continue
             found, old = _dig(vault_object, sub.split('.'))
             _compare(result, target, _display(target), found, old, wanted, include_passwords, rotating)
         for sub, old in _removals(vault_object, container, ''):
-            target = us.Target(us.KIND_RECORD, field=owner, sub=sub, scope=scope)
+            target = us.Target(us.KIND_RECORD, field=owner, sub=sub, scope=scope, secret=us.is_secret_sub(sub))
+            if target.secret:                       # a secret is never removed (as for the other secrets)
+                continue
             result.changes.append(Change(KIND_RECORD, OP_REMOVE, _display(target), old, None, target=target))
     # 2. known fields the JSON does not set
     rows = {**us.COMMON_ROWS, **us.FAMILY_ROWS.get(family or '', {})}
