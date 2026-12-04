@@ -473,3 +473,25 @@ def test_extend_parser_accepts_folder_overrides():
 
     assert (args.resources_folder, args.users_folder) == ('R', 'U')
     assert PAMProjectExtendCommand.parser.parse_args(['-c', 'c', '-f', 'f']).resources_folder == ''
+
+
+def test_autodetect_nsf_share_is_not_recursive_import_nsf_layout():
+    """`import --nsf` shares the project folder AND its Resources / Users children: the records of a child must not
+    make the project folder a second holder (seen live: "found in multiple folders (TestNSF, TestNSF - Resources)")."""
+    tree = {'TestNSF - Resources': {'uid': 'res', 'name': 'TestNSF - Resources', 'subfolders': {}},
+            'TestNSF - Users': {'uid': 'usr', 'name': 'TestNSF - Users', 'subfolders': {}}}
+    shared = [dict(_shf('proj', 'TestNSF', tree), source='nested'),
+              dict(_shf('usr', 'TestNSF - Users'), source='nested'),
+              dict(_shf('res', 'TestNSF - Resources'), source='nested')]
+    project = _new_project(shared)
+
+    assert _autodetect(project, {'res': ['pamMachine'], 'usr': ['pamUser']}) == []
+    assert project['folders'] == {'resources_folder_uid': 'res', 'users_folder_uid': 'usr'}
+
+
+def test_autodetect_classic_share_still_looks_into_subfolders_of_a_nested_named_tree():
+    tree = {'Prod': {'uid': 'a_prod', 'name': 'Prod', 'subfolders': {}}}
+    project = _new_project([dict(_shf('a', 'Alpha', tree), source='classic'), dict(_shf('b', 'Beta'), source='classic')])
+
+    assert _autodetect(project, {'a_prod': ['pamDirectory'], 'b': ['login']}) == []
+    assert project['folders'] == {'resources_folder_uid': 'a', 'users_folder_uid': 'b'}

@@ -293,8 +293,14 @@ def _get_records_in_folder(params, folder_uid: str):
 
 
 def _folder_uids_under_shf(shf: dict) -> set:
-    """Return set of folder UIDs under this shared folder (root + all descendants from folder_tree)."""
+    """Return set of folder UIDs under this shared folder (root + all descendants from folder_tree).
+
+    A Nested Share Folder share is NOT recursive (same rule as ksm_scope): only the folder itself counts. Its child
+    folders are separate shares (`import --nsf` shares the project folder AND its Resources / Users folders), so
+    counting them under the project folder made every one of its children look like a second holder of the records."""
     out = {shf.get("uid")}
+    if shf.get("source") in ("nested", "nested_share_folder"):
+        return out
     tree = shf.get("folder_tree") or {}
 
     def walk(t):
