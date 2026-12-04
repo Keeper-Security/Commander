@@ -225,3 +225,57 @@ URL: https://example.com"""
 
                 self.assertEqual(result['status'], 'success')
                 self.assertNotIn('status_code', result)
+
+
+class TestPamProjectUpdateStatus(TestCase):
+    """`pam project update --format json`: plan errors are a failed request (HTTP 400); a failure while writing is a
+    partial result that stays "success" and is reported in the data."""
+
+    PLAN_ERRORS = {'summary': {'errors': 2, 'failed': 0}, 'errors': ['record "A" not found', 'record "B" not found'],
+                   'warnings': [], 'changes': []}
+    WRITE_FAILURE = {'summary': {'errors': 0, 'failed': 1, 'applied': 3},
+                     'errors': [], 'warnings': [], 'changes': [],
+                     'apply': {'applied': ['a', 'b', 'c'], 'errors': ['record "D": write failed'], 'warnings': [],
+                               'not_applied': []}}
+    CLEAN = {'summary': {'errors': 0, 'failed': 0}, 'errors': [], 'warnings': [], 'changes': []}
+
+    COMMANDS = (
+        'pam project update -c CFG -f /tmp/keeper_svc_x/f.json -d --format json',
+        'pam project update -c CFG -f /tmp/keeper_svc_x/f.json -y --format=json',
+        'pam project u -c CFG -f /tmp/keeper_svc_x/f.json --estimate --format json',
+        'pam p u -c CFG -f /tmp/keeper_svc_x/f.json -d --format json',
+    )
+
+    def _finalize(self, command, body):
+        from keepercommander.service.util.command_util import CommandExecutor
+        parsed = KeeperResponseParser.parse_response(command, json.dumps(body))
+        return CommandExecutor._finalize_parsed_response(parsed)
+
+    def test_plan_errors_make_the_request_fail_and_keep_the_full_list(self):
+        for command in self.COMMANDS:
+            with self.subTest(command=command):
+                response, status_code = self._finalize(command, self.PLAN_ERRORS)
+                self.assertEqual(response['status'], 'error')
+                self.assertEqual(status_code, 400)
+                self.assertIn('2 error(s); nothing was written', response['error'])
+                self.assertEqual(response['data']['errors'], self.PLAN_ERRORS['errors'])
+
+    def test_a_clean_result_is_a_success(self):
+        for command in self.COMMANDS:
+            with self.subTest(command=command):
+                response, status_code = self._finalize(command, self.CLEAN)
+                self.assertEqual((response['status'], status_code), ('success', 200))
+                self.assertEqual(response['data'], self.CLEAN)
+
+    def test_a_write_failure_is_a_partial_success_reported_in_the_data(self):
+        response, status_code = self._finalize(self.COMMANDS[1], self.WRITE_FAILURE)
+        self.assertEqual((response['status'], status_code), ('success', 200))
+        self.assertEqual(response['data']['summary']['failed'], 1)
+        self.assertEqual(response['data']['apply']['errors'], ['record "D": write failed'])
+
+    def test_other_json_commands_with_an_errors_key_are_not_affected(self):
+        for command in ('audit-report --format json', 'pam project export -p UID --format json',
+                        'pam project extend -c CFG -f /tmp/f.json --format json'):
+            with self.subTest(command=command):
+                response, status_code = self._finalize(command, self.PLAN_ERRORS)
+                self.assertEqual((response['status'], status_code), ('success', 200))

@@ -557,6 +557,10 @@ class Verifycommand:
         return Verifycommand._pam_project_verb(command_tokens) == 'export'
 
     @staticmethod
+    def _is_pam_project_update(command_tokens):
+        return Verifycommand._pam_project_verb(command_tokens) == 'update'
+
+    @staticmethod
     def _is_pam_project_filename_cmd(command_tokens):
         return Verifycommand._pam_project_verb(command_tokens) in ('import', 'extend', 'update')
 

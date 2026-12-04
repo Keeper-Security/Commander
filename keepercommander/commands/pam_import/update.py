@@ -104,7 +104,8 @@ ERRORS, SERVICE MODE
   run goes on; run the same command again to finish. In Service Mode and when input is not a terminal -y is
   required; in Service Mode attachment / script files are skipped with a warning (--skip-attachments skips them
   in any mode).
-  --format json needs -y, -d or --estimate.
+  --format json needs -y, -d or --estimate. In Service Mode a plan error is answered with status "error" (HTTP
+  400, the list is in data.errors); a failure while writing stays "success": check data.summary.failed.
 
 READING THE REPORT
   Record = changed record fields    Graph = changed graph / rotation / workflow settings

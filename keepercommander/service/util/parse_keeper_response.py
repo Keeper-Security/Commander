@@ -887,6 +887,16 @@ class KeeperResponseParser:
         return Verifycommand._is_pam_project_export(tokens)
 
     @staticmethod
+    def _is_pam_project_update(command: str) -> bool:
+        """Whether command is 'pam project update' (alias-aware)."""
+        from .verified_command import Verifycommand
+        try:
+            tokens = Verifycommand.tokenize_service_command(command)
+        except ValueError:
+            return False
+        return Verifycommand._is_pam_project_update(tokens)
+
+    @staticmethod
     def _parse_pam_project_export_command(command: str, response: str) -> Dict[str, Any]:
         """Parse 'pam project export' output; the project JSON is returned in 'data'."""
         result = {
@@ -961,7 +971,16 @@ class KeeperResponseParser:
                 result.pop("data", None)
                 return result
             result["data"] = parsed_data
-        
+            # `pam project update` returns its plan errors in "errors" (nothing was written). That is a failed
+            # request, so the status is "error" (HTTP 400) and "data" keeps the complete list. A failure while
+            # writing is a partial result: it stays "success" and is reported in data.apply.errors / summary.failed.
+            plan_errors = parsed_data.get("errors") if isinstance(parsed_data, dict) else None
+            if plan_errors and KeeperResponseParser._is_pam_project_update(command):
+                count = len(plan_errors) if isinstance(plan_errors, list) else 1
+                result["status"] = "error"
+                result["error"] = (f"pam project update: {count} error(s); nothing was written "
+                                   f"(the complete list is in data.errors)")
+
         except TypeError:
             result["data"] = response
             
