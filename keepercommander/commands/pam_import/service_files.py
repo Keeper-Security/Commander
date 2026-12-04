@@ -75,3 +75,17 @@ def skip_files_in_service_mode(params: Any, data: Any) -> int:
     if removed:
         logging.warning(f'{bcolors.WARNING}WARNING: {service_mode_files_warning(removed)}{bcolors.ENDC}')
     return removed
+
+
+SAMPLE_DATA_SERVICE_MODE_MSG = (
+    'sample data (--sample-data / -s, JSON "options.generate_sample_data") is not available in Service Mode: '
+    'it writes docker-compose.yaml and docker-seccomp.json to the host disk'
+)
+
+
+def refuse_sample_data_in_service_mode(params: Any) -> bool:
+    """In Service Mode: log the refusal and return True (the caller must stop before any vault write)."""
+    if not getattr(params, 'service_mode', False):
+        return False
+    logging.error(f'{bcolors.FAIL}{SAMPLE_DATA_SERVICE_MODE_MSG}{bcolors.ENDC}')
+    return True

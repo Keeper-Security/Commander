@@ -433,6 +433,30 @@ class TestServiceModeCommandPolicy(TestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(check(_tokens(cmd), request_temp_dir))
 
+    def test_import_sample_data_is_blocked_in_every_spelling(self):
+        """KC-1571 review item 2: --sample-data writes docker-compose.yaml / docker-seccomp.json to the host."""
+        check = Verifycommand.validate_service_mode_restrictions
+        for cmd in (
+            'pam project import -s',
+            'pam project import --sample-data',
+            'pam project import --sample',
+            'pam project import --sam',
+            'pam project import -ds',
+            'pam project import -sd',
+            'pam project import -s -d',
+            'pam project import -s --name X',
+            'pam p i -s',
+        ):
+            with self.subTest(cmd=cmd):
+                err = check(_tokens(cmd))
+                self.assertIsNotNone(err)
+                self.assertIn('sample-data', err)
+
+        # Everything else about import without a file stays allowed.
+        for cmd in ('pam project import --show-template', 'pam project import -t', 'pam project extend -c cfg -d'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(check(_tokens(cmd)))
+
     def test_export_and_generate_output_is_never_a_mode(self):
         """For export / generate -o is a file path, so 'json' / 'stdout' would create such a file."""
         check = Verifycommand.validate_service_mode_restrictions

@@ -24,7 +24,7 @@ from .batch_nsf import sync_down_after_batch
 from .import_tail import run_import_tail
 from .playground import compute_network_id as _pg_compute_network_id
 from .dry_run_log import log_severity_prefix, print_dry_run_plan
-from .service_files import skip_files_in_service_mode
+from .service_files import skip_files_in_service_mode, refuse_sample_data_in_service_mode
 from .eta import print_total_took
 from .port_forward_validation import preflight_port_forward
 from .workflow_apply import validate_workflow_principals
@@ -178,6 +178,8 @@ class PAMProjectImportCommand(Command):
         # --sample-data|-s is highest priority after --show-template|-t
         # and resets all other options (--show-template|-t is already processed)
         if project["options"]["sample_data"] is True:
+            if refuse_sample_data_in_service_mode(params):    # writes host files: refused before anything is created
+                return
             if not project["options"]["project_name"]:
                 project["options"]["project_name"] = "Discovery Playground"
             project["options"]["file_name"] = ""
@@ -197,6 +199,10 @@ class PAMProjectImportCommand(Command):
                     project["data"] = json.load(f)
                 # Service Mode never reads the host disk: attachment / script files are skipped (as in extend, update)
                 skip_files_in_service_mode(params, project["data"])
+            # the JSON can switch sample data on too ("options": {"generate_sample_data": true})
+            _json_options = project["data"].get("options") if isinstance(project["data"], dict) else None
+            if isinstance(_json_options, dict) and _json_options.get("generate_sample_data")                     and refuse_sample_data_in_service_mode(params):
+                return
 
         # Verify min required entries - project name, etc.
         # Project name from command line overrides project name from JSON file
@@ -1055,6 +1061,8 @@ class PAMProjectImportCommand(Command):
         # All sample-data logic (records + credentials + docker-compose) lives
         # in playground.py; this method just orchestrates it.
         from .playground import PlaygroundSession, COMPOSE_FILENAME, SECCOMP_URL
+        if refuse_sample_data_in_service_mode(params):    # last line of defence: never write the compose files
+            return
         session = PlaygroundSession(params, project)
         if project["options"].get("dry_run", False) is True:
             intended = os.path.abspath(os.path.join(os.getcwd(), COMPOSE_FILENAME))

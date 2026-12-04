@@ -10,9 +10,13 @@
 #
 
 import copy
+import json
 import logging
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from keepercommander.commands.pam_import import service_files as sf
 from keepercommander.commands.pam_import import update_plan as up
@@ -117,6 +121,61 @@ class TestSkipInServiceMode(unittest.TestCase):
         data = {'pam_data': {'resources': [{'title': 'M'}]}}
         with self.assertNoLogs(level=logging.WARNING):
             self.assertEqual(sf.skip_files_in_service_mode(SimpleNamespace(service_mode=True), data), 0)
+
+
+class TestSampleDataInServiceMode(unittest.TestCase):
+    """KC-1571 review item 2: sample data writes docker-compose.yaml / docker-seccomp.json to the host."""
+
+    class _Reached(Exception):
+        pass
+
+    def _run(self, params, **kwargs):
+        from keepercommander.commands.pam_import import edit
+        cmd = edit.PAMProjectImportCommand()
+        with mock.patch.object(edit.api, 'sync_down', side_effect=self._Reached) as sync,                 mock.patch.object(edit.PAMProjectImportCommand, 'generate_sample_data') as gen:
+            try:
+                cmd._execute(params, **kwargs)
+                reached = False
+            except self._Reached:
+                reached = True
+        return reached, sync, gen
+
+    def test_sample_data_flag_is_refused_before_anything_is_created(self):
+        with self.assertLogs(level=logging.ERROR) as logs:
+            reached, sync, gen = self._run(SimpleNamespace(service_mode=True), sample_data=True)
+        self.assertFalse(reached)
+        sync.assert_not_called()
+        gen.assert_not_called()
+        self.assertIn('not available in Service Mode', logs.output[0])
+
+    def test_sample_data_flag_with_dry_run_is_refused_too(self):
+        with self.assertLogs(level=logging.ERROR):
+            reached, _sync, gen = self._run(SimpleNamespace(service_mode=True), sample_data=True, dry_run=True)
+        self.assertFalse(reached)
+        gen.assert_not_called()
+
+    def test_json_option_generate_sample_data_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'p.json')
+            with open(path, 'w', encoding='utf-8') as fh:
+                json.dump({'project': 'P', 'options': {'generate_sample_data': True}, 'pam_data': {}}, fh)
+            with self.assertLogs(level=logging.ERROR) as logs:
+                reached, sync, gen = self._run(SimpleNamespace(service_mode=True), file_name=path)
+        self.assertFalse(reached)
+        sync.assert_not_called()
+        gen.assert_not_called()
+        self.assertIn('generate_sample_data', logs.output[0])
+
+    def test_generate_sample_data_itself_refuses(self):
+        from keepercommander.commands.pam_import import edit
+        project = {'options': {'dry_run': False}}
+        with mock.patch('keepercommander.commands.pam_import.playground.PlaygroundSession') as session,                 self.assertLogs(level=logging.ERROR):
+            edit.PAMProjectImportCommand().generate_sample_data(SimpleNamespace(service_mode=True), project)
+        session.assert_not_called()
+
+    def test_outside_service_mode_the_flag_is_honored(self):
+        reached, _sync, _gen = self._run(SimpleNamespace(service_mode=False), sample_data=True)
+        self.assertTrue(reached)
 
 
 class TestUpdateUsesTheSameText(unittest.TestCase):

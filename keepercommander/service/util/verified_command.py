@@ -102,6 +102,10 @@ class Verifycommand:
     _HOST_FS_MSG = (
         'Local filesystem access is not permitted through Service Mode'
     )
+    _SAMPLE_DATA_MSG = (
+        'pam project import --sample-data is not permitted through Service Mode: '
+        'it writes docker-compose.yaml and docker-seccomp.json to the host disk'
+    )
     _AUTOMATOR_DATA_EXPANSION_MSG = (
         'Automator file and environment expansions are not permitted through Service Mode'
     )
@@ -548,6 +552,9 @@ class Verifycommand:
             return Verifycommand._HOST_FS_MSG + (
                 ': the file / output arguments of this command could not be validated'
             )
+
+        if getattr(ns, 'sample_data', False):
+            return Verifycommand._SAMPLE_DATA_MSG
 
         value = getattr(ns, dest, None)
         if not value:
