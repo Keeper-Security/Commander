@@ -512,20 +512,28 @@ def apply_nsf_folder_permissions(params, folders, manage_users=False, manage_rec
 
     # Keeper keeps parent grants that already flowed into a subfolder when its
     # inheritance is turned off later, so every break must land before any grant.
+    inheritance_failures = []
     for fol in nsf_folders:
         if getattr(fol, 'break_inheritance', False) is True:
+            label = fol.path or fol.uid
             try:
                 _call_with_throttle_retry(
-                    f'NSF folder break inheritance for "{fol.path or fol.uid}"',
+                    f'NSF folder break inheritance for "{label}"',
                     update_folder_v3,
                     params,
                     fol.uid,
                     inherit_permissions=False,
                 )
             except Exception as exc:
-                logging.warning(
+                inheritance_failures.append(label)
+                logging.error(
                     'Failed to break inheritance on NSF folder "%s": %s',
-                    fol.path or fol.uid, exc)
+                    label, exc)
+    if inheritance_failures:
+        logging.error(
+            'These folders still inherit access from their parent and need '
+            'manual review: %s',
+            '; '.join(str(label) for label in inheritance_failures))
 
     granted = 0
     for fol in nsf_folders:

@@ -289,6 +289,49 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
             self.assertEqual(orchestrator.map(Crosswalk()).resources, [])
         self.assertIn('Nope, Nada', logs.output[0])
 
+    def test_map_records_finding_when_secret_cannot_be_read(self):
+        """None/403-style secret reads must not be silent (M-5)."""
+        # Keep the lookup entry so the id is discovered; secret() returns None (403/404).
+        self.client.secret = lambda secret_id: None if secret_id == 1 else self.client.secrets.get(secret_id)
+        orchestrator = self.orchestrator(folders=['Servers'])
+        mapped = orchestrator.map(Crosswalk())
+        self.assertEqual(mapped.resources, [])
+        findings = {(f.category, f.item, f.action) for f in orchestrator.findings}
+        self.assertIn(('Secret', '1', 'Could not be read'), findings)
+
+    def test_map_continues_when_folder_permissions_fail(self):
+        """One folder ACL failure must not abort mapping; grants fail closed (M-5)."""
+        self.client.folder_permissions = mock.Mock(side_effect=RuntimeError('denied'))
+        orchestrator = self.orchestrator(folders=['Servers'])
+        mapped = orchestrator.map(Crosswalk())
+        self.assertEqual([r['title'] for r in mapped.resources], ['web01'])
+        self.assertEqual(mapped.folder_grants.get('Servers'), [])
+        self.assertTrue(any(
+            f.category == 'Folder permission' and f.item == '5'
+            for f in orchestrator.findings))
+
+    def test_map_continues_when_map_secret_raises(self):
+        """A single map_secret failure skips that secret and keeps going (M-5)."""
+        from keepercommander.importer.thycotic.pam import secret_mapper as sm
+
+        self.client.secrets[3] = secret(
+            3, 'ok', 6007, folderId=5, autoChangeEnabled=False,
+            items=items(machine='web03', username='u', password='p'))
+        orchestrator = self.orchestrator(folders=['Servers'])
+        real = sm.SecretMapper.map_secret
+
+        def map_secret(self, secret, folder_name):
+            if secret.get('id') == 1:
+                raise RuntimeError('boom')
+            return real(self, secret, folder_name)
+
+        with mock.patch.object(sm.SecretMapper, 'map_secret', map_secret):
+            mapped = orchestrator.map(Crosswalk())
+        self.assertEqual([r['title'] for r in mapped.resources], ['web03'])
+        self.assertTrue(any(
+            f.category == 'Secret' and f.item == '1' and 'Could not be mapped' in f.action
+            for f in orchestrator.findings))
+
     def test_nested_inheriting_folder_keeps_its_own_shared_folder(self):
         """A secret stays in its own folder even when that folder inherits permissions."""
         self.client.folders_by_id = {

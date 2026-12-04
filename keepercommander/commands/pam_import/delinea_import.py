@@ -264,29 +264,28 @@ class DelineaImportOrchestrator:
         references: set = set()
         mapped_ids: set = set()
 
-        for secret_id in self.client.secret_ids(selected):
+        for secret_id in self._secret_ids(selected):
             if secret_id in mapped_ids:
                 continue
-            try:
-                secret = self.client.secret(secret_id)
-            except Exception as exc:
-                self.findings.add('Secret', str(secret_id), f'Could not be read: {exc}')
+            secret = self._read_secret(secret_id, selected)
+            if secret is None:
                 continue
-            if not isinstance(secret, dict):
-                continue
-            folder_id = secret.get('folderId')
-            if not isinstance(folder_id, int) or folder_id not in selected:
-                continue
+            folder_id = secret['folderId']
             if folder_id not in folder_names:
                 folder = folders.get(folder_id) or {}
                 raw_name = str(folder.get('folderName') or folder.get('folderPath') or folder_id)
                 names._cache.pop(raw_name, None)
                 folder_names[folder_id] = names.map_safe(raw_name, self.options.project_name)
-                rows = [] if self.options.skip_permissions else self.client.folder_permissions(folder_id)
+                rows = self._folder_permission_rows(folder_id)
                 folder_rows[folder_id] = rows
                 folder_grants[folder_names[folder_id]] = self.permissions.folder_grants(rows)
             folder_name = folder_names[folder_id]
-            mapped = secret_mapper.map_secret(secret, folder_name)
+            try:
+                mapped = secret_mapper.map_secret(secret, folder_name)
+            except Exception as exc:
+                logging.debug('map_secret failed for %s', secret_id, exc_info=True)
+                self.findings.add('Secret', str(secret_id), f'Could not be mapped: {exc}')
+                continue
             mapped_ids.add(secret_id)
             rotations.append(mapped.rotation)
             references.update(mapped.references)
@@ -322,9 +321,11 @@ class DelineaImportOrchestrator:
             except Exception as exc:
                 self.findings.add('Secret', str(ref_id), f'Could not be read: {exc}')
                 continue
-            if isinstance(secret, dict):
-                users.append(secret_mapper.map_reference(secret))
-                mapped_ids.add(ref_id)
+            if not isinstance(secret, dict):
+                self.findings.add('Secret', str(ref_id), 'Could not be read')
+                continue
+            users.append(secret_mapper.map_reference(secret))
+            mapped_ids.add(ref_id)
 
         sites = sorted({policy.site_name for policy in rotations if policy.site_name})
         if len(sites) > 1:
@@ -343,6 +344,51 @@ class DelineaImportOrchestrator:
             secret_grants=secret_grants,
             rotations=rotations,
         )
+
+    def _secret_ids(self, selected: Set[int]) -> List[int]:
+        """Secret ids under *selected* folders; one failed folder lookup does not abort the run."""
+        ids: List[int] = []
+        # Prefer the real client method; avoid __getattr__ stubs that return None.
+        use_lookup = callable(getattr(type(self.client), 'secrets_lookup', None))
+        for folder_id in sorted(selected):
+            try:
+                if use_lookup:
+                    rows = self.client.secrets_lookup(folder_id) or []
+                    ids.extend(
+                        row['id'] for row in rows
+                        if isinstance(row, dict) and row.get('id') is not None)
+                else:
+                    ids.extend(self.client.secret_ids([folder_id]))
+            except Exception as exc:
+                self.findings.add(
+                    'Folder', str(folder_id), f'Could not list secrets: {exc}')
+        return ids
+
+    def _read_secret(self, secret_id: int, selected: Set[int]) -> Optional[dict]:
+        """Load one secret in scope, or None with a Finding when it cannot be read."""
+        try:
+            secret = self.client.secret(secret_id)
+        except Exception as exc:
+            self.findings.add('Secret', str(secret_id), f'Could not be read: {exc}')
+            return None
+        if not isinstance(secret, dict):
+            self.findings.add('Secret', str(secret_id), 'Could not be read')
+            return None
+        folder_id = secret.get('folderId')
+        if not isinstance(folder_id, int) or folder_id not in selected:
+            return None  # out of scope by design
+        return secret
+
+    def _folder_permission_rows(self, folder_id: int) -> List[dict]:
+        """Folder ACL rows, or [] with a Finding when the read fails (fail closed)."""
+        if self.options.skip_permissions:
+            return []
+        try:
+            return self.client.folder_permissions(folder_id) or []
+        except Exception as exc:
+            self.findings.add(
+                'Folder permission', str(folder_id), f'Could not be read: {exc}')
+            return []
 
     def _selected_folders(self, folders: Dict[int, dict]) -> Set[int]:
         """Ids of the folders chosen by ``--folders`` (all when the filter is empty)."""

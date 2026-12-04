@@ -296,6 +296,25 @@ class TestNsfImport(TestCase):
             self.assertEqual(roles, ['content-manager', 'viewer', 'full-manager', 'content-manager'])
             self.assertEqual(grant.call_args_list[0].args[2], 'user@example.com')
 
+    def test_break_inheritance_failure_is_logged_loudly(self):
+        """Failed break-inheritance must not be a quiet warning (M-7)."""
+        params = _params({'f1': {'name': 'Restricted', 'parent_uid': ''}})
+        sf = SharedFolder()
+        sf.uid = 'f1'
+        sf.path = 'Restricted'
+        sf.break_inheritance = True
+        sf.permissions = [_perm(name='user@example.com', manage_records=True)]
+        update = 'keepercommander.nested_share_folder.folder_api.update_folder_v3'
+        with mock.patch(update, side_effect=KeeperApiError('denied', 'nope')), \
+                mock.patch(GRANT, return_value={'success': True}) as grant, \
+                self.assertLogs(level='ERROR') as logs:
+            nsf_import.apply_nsf_folder_permissions(params, [sf])
+        self.assertTrue(grant.called)
+        joined = '\n'.join(logs.output)
+        self.assertIn('Failed to break inheritance on NSF folder "Restricted"', joined)
+        self.assertIn('still inherit access from their parent', joined)
+        self.assertIn('Restricted', joined)
+
     def test_json_loads_permissions_and_roles(self):
         payload = {
             'shared_folders': [{
