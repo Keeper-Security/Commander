@@ -7,7 +7,7 @@
 # Keeper Commander — Delinea PAM import
 
 from dataclasses import dataclass, field, replace
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from .client import DelineaPamClient
 from .crosswalk import Crosswalk
@@ -22,6 +22,9 @@ PASSWORD_SLUGS = ('password',)
 PORT_SLUGS = ('port',)
 DOMAIN_SLUGS = ('domain',)
 PRIVATE_KEY_SLUGS = ('private-key',)
+DATABASE_SLUGS = ('database', 'database-name', 'initial-catalog')
+DISTINGUISHED_NAME_SLUGS = ('distinguished-name', 'distinguishedname')
+URL_SLUGS = ('url', 'website')
 
 
 def resources_path(folder_name: str) -> str:
@@ -96,6 +99,7 @@ class SecretMapper:
         login = self.item_value(secret, LOGIN_SLUGS)
         password = self.item_value(secret, PASSWORD_SLUGS)
         private_key = self.item_value(secret, PRIVATE_KEY_SLUGS)
+        domain, login = self.normalize_domain_login(self.item_value(secret, DOMAIN_SLUGS), login)
 
         if mapping is None or mapping.record_type == 'login':
             if mapping is None:
@@ -109,31 +113,25 @@ class SecretMapper:
                 'password': password,
                 'folder_path': users_path(folder_name),
             }
+            url = self.item_value(secret, URL_SLUGS)
+            if url:
+                record['url'] = url
             return MappedSecret(secret_id=secret_id, title=user_title, rotation=rotation,
                                 mapping=mapping, login=record)
 
         host = self.item_value(secret, HOST_SLUGS)
-        domain = self.item_value(secret, DOMAIN_SLUGS)
         secret_port = self.item_value(secret, PORT_SLUGS)
-        is_directory = mapping.record_type == 'pamDirectory'
-        is_windows = (
-            mapping.record_type == 'pamMachine'
-            and (mapping.operating_system or '').casefold() == 'windows'
-        )
-        if is_windows:
-            # The secret's port item is the RDP connection. Rotation uses WinRM.
-            port = mapping.port or '5986'
-            connection_port = secret_port or mapping.connection_port or '3389'
-            if port != mapping.port or connection_port != mapping.connection_port:
-                mapping = replace(mapping, port=port, connection_port=connection_port)
-        elif secret_port and secret_port != mapping.port:
-            mapping = replace(mapping, port=secret_port)
-            port = secret_port
-        else:
-            port = secret_port or mapping.port or ''
-        resource_host = (domain or host) if is_directory else host
-        if not resource_host:
+        port = secret_port or mapping.port or ''
+        if port != mapping.port:
+            mapping = replace(mapping, port=port)
+        if mapping.record_type == 'pamDirectory':
+            host = domain or host
+            if not host:
+                self.findings.add('Host', name, 'No host field; the resource cannot be connected')
+        elif not host:
             self.findings.add('Host', name, 'No host field; the resource cannot be connected')
+
+        login = self.qualify_login(login, domain, mapping)
 
         launch_title = user_title
         admin_title = user_title
@@ -146,23 +144,13 @@ class SecretMapper:
         if rotation.admin_secret_id and rotation.admin_secret_id != secret_id:
             admin_title, admin_user = self._admin_user(rotation.admin_secret_id, folder_name)
 
-        pam_user = {
-            'type': 'pamUser',
-            'title': user_title,
-            'login': login,
-            'password': password,
-            'folder_path': users_path(folder_name),
-        }
-        if private_key:
-            pam_user['private_pem_key'] = private_key
-        rotation_settings = RotationMapper.to_rotation_settings(rotation, mapping)
-        if rotation_settings:
-            pam_user['rotation_settings'] = rotation_settings
+        pam_user = self._pam_user(
+            secret, user_title, login, password, private_key, folder_name, mapping, rotation)
 
         resource = {
             'type': mapping.record_type,
-            'title': resource_host or name,
-            'host': resource_host,
+            'title': host or name,
+            'host': host,
             'port': port,
             'folder_path': resources_path(folder_name),
             'users': [pam_user],
@@ -172,23 +160,72 @@ class SecretMapper:
         if mapping.directory_type:
             resource['directory_type'] = mapping.directory_type
         if mapping.operating_system:
-            resource['operating_system'] = 'Windows' if is_windows else mapping.operating_system
-        if is_windows:
+            resource['operating_system'] = mapping.operating_system
+
+        connection_mapping = mapping
+        if mapping.record_type == 'pamDirectory':
+            resource['host'] = host or domain or name
+            resource['title'] = resource['host']
+            if domain or host:
+                resource['domain_name'] = domain or host
+            resource['port'] = port or mapping.port or '636'
+            resource['use_ssl'] = str(resource['port']) == '636'
+            if mapping.directory_type == 'active_directory' and not mapping.protocol:
+                # Directory secrets often launch via RDP against a DC/host; keep LDAP port on resource.
+                connection_mapping = replace(mapping, protocol='rdp', port='3389')
+        elif self._is_windows(mapping):
+            session_port = secret_port or mapping.connection_port or '3389'
+            resource['port'] = '5986'
             resource['ssl_verification'] = True
-        if is_directory:
-            resource['domain_name'] = resource_host
-            resource['use_ssl'] = str(port) == '636'
+            if mapping.operating_system:
+                resource['operating_system'] = 'Windows' if mapping.operating_system.casefold() == 'windows' \
+                    else mapping.operating_system
+            if domain:
+                resource['domain_name'] = domain
+            connection_mapping = replace(mapping, port='', connection_port=session_port)
         elif domain:
             resource['domain_name'] = domain
+
         if admin_user is not None and all(user.get('title') != admin_user['title'] for user in resource['users']):
             resource['users'].append(admin_user)
         pam_settings = self.launcher.pam_settings(
-            secret, settings, policy, mapping,
+            secret, settings, policy, connection_mapping,
             rotation.state is RotationState.ENABLED, launch_title, admin_title)
         if pam_settings:
             resource['pam_settings'] = pam_settings
         return MappedSecret(secret_id=secret_id, title=user_title, rotation=rotation,
                             mapping=mapping, resource=resource, references=references)
+
+    def _pam_user(self, secret: dict, title: str, login: str, password: str, private_key: str,
+                  folder_name: str, mapping: ChangerMapping, rotation: RotationPolicy) -> dict:
+        user = {
+            'type': 'pamUser',
+            'title': title,
+            'login': login,
+            'password': password,
+            'folder_path': users_path(folder_name),
+        }
+        if private_key:
+            user['private_pem_key'] = private_key
+        self._enrich_pam_user(user, secret, mapping)
+        rotation_settings = RotationMapper.to_rotation_settings(rotation, mapping)
+        if rotation_settings:
+            user['rotation_settings'] = rotation_settings
+        return user
+
+    def _enrich_pam_user(self, user: dict, secret: dict, mapping: Optional[ChangerMapping] = None) -> None:
+        """Add CyberArk-parity fields: managed, DN, connect_database."""
+        password = str(user.get('password') or '')
+        private_key = str(user.get('private_pem_key') or '')
+        if password or private_key:
+            user['managed'] = True
+        dn = self.item_value(secret, DISTINGUISHED_NAME_SLUGS)
+        if dn:
+            user['distinguished_name'] = dn
+        if mapping and mapping.record_type == 'pamDatabase':
+            database = self.item_value(secret, DATABASE_SLUGS)
+            if database:
+                user['connect_database'] = database
 
     def _admin_user(self, secret_id: int, folder_name: str):
         """Fetch the privileged secret and return ``(title, pamUser)`` for this resource.
@@ -202,31 +239,39 @@ class SecretMapper:
             self.findings.add('Administrative credentials', str(secret_id), 'Could not be read')
             return self.title_for(secret_id, f'Secret {secret_id}'), None
         title = self.title_for(secret_id, str(secret.get('name') or secret_id))
+        login = self.item_value(secret, LOGIN_SLUGS)
+        password = self.item_value(secret, PASSWORD_SLUGS)
+        domain, login = self.normalize_domain_login(self.item_value(secret, DOMAIN_SLUGS), login)
         user = {
             'type': 'pamUser',
             'title': title,
-            'login': self.item_value(secret, LOGIN_SLUGS),
-            'password': self.item_value(secret, PASSWORD_SLUGS),
+            'login': login,
+            'password': password,
             'folder_path': users_path(folder_name),
         }
         private_key = self.item_value(secret, PRIVATE_KEY_SLUGS)
         if private_key:
             user['private_pem_key'] = private_key
+        self._enrich_pam_user(user, secret)
         return title, user
 
     def map_reference(self, secret: dict) -> dict:
         """Top-level ``pamUser`` for a privileged or connect-as secret (no rotation, no ``folder_path``)."""
         secret_id = _positive(secret.get('id')) or 0
         name = str(secret.get('name') or secret_id)
+        login = self.item_value(secret, LOGIN_SLUGS)
+        password = self.item_value(secret, PASSWORD_SLUGS)
+        domain, login = self.normalize_domain_login(self.item_value(secret, DOMAIN_SLUGS), login)
         record = {
             'type': 'pamUser',
             'title': self.title_for(secret_id, name),
-            'login': self.item_value(secret, LOGIN_SLUGS),
-            'password': self.item_value(secret, PASSWORD_SLUGS),
+            'login': login,
+            'password': password,
         }
         private_key = self.item_value(secret, PRIVATE_KEY_SLUGS)
         if private_key:
             record['private_pem_key'] = private_key
+        self._enrich_pam_user(record, secret)
         return record
 
     def _mapping(self, rotation: RotationPolicy) -> Optional[ChangerMapping]:
@@ -274,6 +319,49 @@ class SecretMapper:
             if item.get('slug') in slugs and item.get('itemValue'):
                 return str(item['itemValue'])
         return ''
+
+    @staticmethod
+    def normalize_domain_login(domain: str, login: str) -> Tuple[str, str]:
+        """Split ``DOMAIN\\user`` packed into Domain/Username fields."""
+        domain = (domain or '').strip()
+        login = (login or '').strip()
+        if '\\' in domain:
+            left, right = domain.split('\\', 1)
+            left, right = left.strip(), right.strip()
+            if left and right:
+                if not login or login.casefold() in (domain.casefold(), right.casefold(),
+                                                     f'{left}\\{right}'.casefold()):
+                    login = right
+                domain = left
+        if '\\' in login:
+            left, right = login.split('\\', 1)
+            left, right = left.strip(), right.strip()
+            if left and right:
+                if not domain:
+                    domain = left
+                login = right
+        return domain, login
+
+    @staticmethod
+    def qualify_login(login: str, domain: str, mapping: ChangerMapping) -> str:
+        """Domain-qualify bare usernames for directory and Windows machines."""
+        login = (login or '').strip()
+        domain = (domain or '').strip()
+        if not login or not domain or '@' in login or '\\' in login:
+            return login
+        if mapping.record_type == 'pamDirectory':
+            return f'{login}@{domain}'
+        if SecretMapper._is_windows(mapping):
+            if '.' in domain:
+                return f'{login}@{domain}'
+            return f'{domain}\\{login}'
+        return login
+
+    @staticmethod
+    def _is_windows(mapping: ChangerMapping) -> bool:
+        if (mapping.operating_system or '').casefold() == 'windows':
+            return True
+        return (mapping.protocol or '').casefold() == 'rdp'
 
     @staticmethod
     def merge_resources(resources: List[dict]) -> List[dict]:

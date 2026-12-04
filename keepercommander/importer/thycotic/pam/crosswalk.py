@@ -25,6 +25,19 @@ _CSV_FORMULA_PREFIXES = ('=', '+', '-', '@')
 # Record types SecretMapper can build from a crosswalk row.
 RECORD_TYPES = frozenset(('pamMachine', 'pamDatabase', 'pamDirectory', 'login'))
 
+# Field names from Delinea API responses
+FIELD_CUSTOM_PORT = 'customPort'
+FIELD_PASSWORD_TYPE_ID = 'passwordTypeId'
+FIELD_PASSWORD_TYPE_IDS = 'passwordTypeIds'
+FIELD_SECRET_TEMPLATE_PASSWORD_TYPES = 'secretTemplatePasswordTypes'
+FIELD_PASSWORD_TYPES = 'passwordTypes'
+FIELD_NAME = 'name'
+FIELD_PASSWORD_TYPE_NAME = 'passwordTypeName'
+FIELD_ITEMS = 'items'
+FIELD_SLUG = 'slug'
+FIELD_ITEM_VALUE = 'itemValue'
+FIELD_ID = 'id'
+
 
 def _row(name: str, record_type: str, rotation: Optional[str], protocol: Optional[str], port: str,
          **extra: str) -> ChangerMapping:
@@ -73,8 +86,9 @@ def _index(mappings: Iterable[ChangerMapping]) -> Dict[str, ChangerMapping]:
 # The RDP connection stays on connection_port 3389: Delinea changes the
 # password over Windows RPC, which is not the connection port.
 _BUILTIN_CHANGERS: Tuple[ChangerMapping, ...] = (
-    _row('Windows Account', 'pamMachine', 'general', 'rdp', '5986',
-         operating_system='windows', connection_port='3389'),
+    _row('Windows Account', 'pamMachine', 'general', 'rdp', '5986', connection_port='3389', operating_system='windows'),
+    _row('Windows Account (Powershell)', 'pamMachine', 'general', 'rdp', '5986', connection_port='3389',
+         operating_system='windows'),
     _directory('Microsoft AD Secret Template for RPC', 'active_directory'),
     _directory('Active Directory Account', 'active_directory'),
     _directory('Active Directory LDS', 'active_directory'),
@@ -135,17 +149,25 @@ _BUILTIN_CHANGERS: Tuple[ChangerMapping, ...] = (
     _login('Amazon IAM Key', '443'),
     _login('Azure AD', '443'),
     _login('Entra ID', '443'),
+    _login('Entra ID Password', '443'),
     _login('Azure Application Registrations (Account Client Secret Rotation)', '443'),
     _login('Azure Application Registrations (Privileged Account Client Secret Rotation)', '443'),
     _login('GCP Console User', '443'),
     _login('Google IAM Service Account Key', '443'),
     _login('Web User Account', '443'),
     _login('Web Password', '443'),
+    _login('Okta Account', '443'),
     _login('Okta Secret Template for RPC', '443'),
+    _login('ServiceNow Account', '443'),
     _login('ServiceNow Template for RPC', '443'),
     _login('Workday', '443'),
+    _login('Workday ISU/Implementer Account', '443'),
+    _login('SailpointIIQ Account', '443'),
     _login('SailPoint IIQ Secret Template for RPC', '443'),
+    _login('Salesforce Account', '443'),
+    _login('Snowflake account', '443'),
     _login('Snowflake Secret Template for RPC', '443'),
+    _login('Snowflake Key Pair Auth', '443'),
     _login('Snowflake Key Pair Auth Secret Template for RPC', '443'),
     _login('Jamf Account', '443'),
     _login('Jamf Privileged Account', '443'),
@@ -153,11 +175,21 @@ _BUILTIN_CHANGERS: Tuple[ChangerMapping, ...] = (
     _login('SonicWall NSA Web Admin Account', '443'),
     _login('SonicWall NSA Web Local User Account', '443'),
     _login('ESX/ESXi (API)', '443'),
+    _login('Nutanix CVM AHV', '9440'),
+    _login('Nutanix Prism Central Account', '9440'),
     _login('Nutanix Prism Central Template for RPC', '9440'),
     _login('Nutanix Service Account API Key', '9440'),
+    _login('Splunk account', '8089'),
     _login('Splunk Enterprise Secret Template for RPC', '8089'),
+    _login('Oracle Cloud Infrastructure Account', '443'),
+    _login('Oracle Cloud Infrastructure API Key', '443'),
+    _login('Oracle Fusion Cloud (IDCS) Account', '443'),
+    _login('Oracle Fusion Cloud (IDCS) Application', '443'),
+    _login('SAP Cloud Identity Account', '443'),
+    _login('SAP SNC Account'),
     _login('Sybase Account', '5000'),
     _login('Teradata', '1025'),
+    _login('TeraDataDB account', '1025'),
     _login('Generic ODBC (DataSource)'),
     _login('z/OS Mainframe', '23'),
     _login('z/OS Mainframe (Priv Account)', '23'),
@@ -201,7 +233,7 @@ def _custom_port(password_type: Optional[dict]) -> str:
     """Non-zero ``customPort`` from a password type detail, or ''."""
     if not isinstance(password_type, dict):
         return ''
-    raw = password_type.get('customPort')
+    raw = password_type.get(FIELD_CUSTOM_PORT)
     if raw in (None, '', 0, '0'):
         return ''
     text = str(raw).strip()
@@ -223,14 +255,14 @@ def _password_type_ids(template: dict) -> List[int]:
         if isinstance(value, str) and value.strip().isdigit():
             found.append(int(value.strip()))
 
-    add(template.get('passwordTypeId'))
-    for key in ('passwordTypeIds', 'secretTemplatePasswordTypes', 'passwordTypes'):
+    add(template.get(FIELD_PASSWORD_TYPE_ID))
+    for key in (FIELD_PASSWORD_TYPE_IDS, FIELD_SECRET_TEMPLATE_PASSWORD_TYPES, FIELD_PASSWORD_TYPES):
         value = template.get(key)
         if not isinstance(value, list):
             continue
         for item in value:
             if isinstance(item, dict):
-                add(item.get('passwordTypeId', item.get('id')))
+                add(item.get(FIELD_PASSWORD_TYPE_ID, item.get(FIELD_ID)))
             else:
                 add(item)
     unique: List[int] = []
@@ -243,23 +275,23 @@ def _password_type_ids(template: dict) -> List[int]:
 
 
 def _changer_name(password_type: dict) -> str:
-    return str(password_type.get('name') or password_type.get('passwordTypeName') or '').strip()
+    return str(password_type.get(FIELD_NAME) or password_type.get(FIELD_PASSWORD_TYPE_NAME) or '').strip()
 
 
 def _has_slug(secret: dict, slugs: frozenset) -> bool:
-    for item in secret.get('items') or []:
+    for item in secret.get(FIELD_ITEMS) or []:
         if not isinstance(item, dict):
             continue
-        if item.get('slug') in slugs and str(item.get('itemValue') or '').strip():
+        if item.get(FIELD_SLUG) in slugs and str(item.get(FIELD_ITEM_VALUE) or '').strip():
             return True
     return False
 
 
 def _secret_port(secret: dict, mapping: Optional[ChangerMapping]) -> str:
-    for item in secret.get('items') or []:
-        if not isinstance(item, dict) or item.get('slug') not in _PORT_SLUGS:
+    for item in secret.get(FIELD_ITEMS) or []:
+        if not isinstance(item, dict) or item.get(FIELD_SLUG) not in _PORT_SLUGS:
             continue
-        text = str(item.get('itemValue') or '').strip()
+        text = str(item.get(FIELD_ITEM_VALUE) or '').strip()
         if text:
             return text
     if mapping and mapping.port:
@@ -281,7 +313,11 @@ class Crosswalk:
 
     @classmethod
     def load(cls, path: str) -> 'Crosswalk':
-        """Read a CSV produced by ``write_template``; rows with empty ``record_type`` are skipped."""
+        """Read a CSV produced by ``write_template``; rows with empty ``record_type`` are skipped.
+
+        Empty cells and Delinea's port sentinel ``-1`` keep the matching built-in
+        defaults so a discover dump does not wipe known ports / connection_port.
+        """
         overrides: Dict[str, ChangerMapping] = {}
         try:
             handle = open(path, newline='', encoding='utf-8-sig')
@@ -302,18 +338,30 @@ class Crosswalk:
                     raise ValueError(
                         f'Crosswalk line {reader.line_num}: record_type "{record_type}" must be one of '
                         f'{", ".join(sorted(RECORD_TYPES))}')
-                rotation = _uncsv_cell(rec.get('rotation') or '') or None
-                protocol = _uncsv_cell(rec.get('protocol') or '') or None
+                base = DEFAULT_CROSSWALK.get(name.casefold())
+                rotation = _uncsv_cell(rec.get('rotation') or '') or (base.rotation if base else None)
+                protocol = _uncsv_cell(rec.get('protocol') or '') or (base.protocol if base else None)
+                port = _uncsv_cell(rec.get('port') or '')
+                if port in ('', '-1'):
+                    port = base.port if base else ''
+                connection_port = _uncsv_cell(rec.get('connection_port') or '') or (
+                    base.connection_port if base else '')
+                database_type = _uncsv_cell(rec.get('database_type') or '') or (
+                    base.database_type if base else '')
+                directory_type = _uncsv_cell(rec.get('directory_type') or '') or (
+                    base.directory_type if base else '')
+                operating_system = _uncsv_cell(rec.get('operating_system') or '') or (
+                    base.operating_system if base else '')
                 overrides[name.casefold()] = ChangerMapping(
                     changer_name=name,
                     record_type=record_type,
                     rotation=rotation,
                     protocol=protocol,
-                    port=_uncsv_cell(rec.get('port') or ''),
-                    connection_port=_uncsv_cell(rec.get('connection_port') or ''),
-                    database_type=_uncsv_cell(rec.get('database_type') or ''),
-                    directory_type=_uncsv_cell(rec.get('directory_type') or ''),
-                    operating_system=_uncsv_cell(rec.get('operating_system') or ''),
+                    port=port,
+                    connection_port=connection_port,
+                    database_type=database_type,
+                    directory_type=directory_type,
+                    operating_system=operating_system,
                 )
         return cls(overrides)
 

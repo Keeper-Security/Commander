@@ -26,6 +26,18 @@ class _ReadSecretResult:
         self.error = error
 
 
+class _ReadSecretError:
+    def __init__(self, status='N/A', message='unreadable'):
+        self.status = status
+        self.message = message
+
+
+class _ReadSecretResult:
+    def __init__(self, secret=None, error=None):
+        self.secret = secret
+        self.error = error
+
+
 class _Auth:
     """Fake ``ThycoticAuth``: entity payloads by path, lookup rows by folder id."""
 
