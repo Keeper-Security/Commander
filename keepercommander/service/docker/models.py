@@ -38,6 +38,7 @@ class DockerSetupConstants:
     OIDC_MOUNTED_TOKEN_CONTAINER_PATH = '/home/commander/.keeper/oidc-token/token.jwt'
     FEDERATED_CONFIG_ENV = 'KEEPER_FEDERATED_CONFIG'
     OIDC_TOKEN_ENV = 'KEEPER_OIDC_TOKEN_FILE'
+    OIDC_TOKEN_SOURCE_ENV = 'KEEPER_OIDC_TOKEN_SOURCE'
     
     # Default service configuration
     DEFAULT_PORT = 8900

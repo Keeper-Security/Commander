@@ -20,7 +20,7 @@ from typing import Dict, Optional, Tuple
 import yaml
 
 from .compose_builder import DockerComposeBuilder
-from .models import DockerLoginMode, DockerSetupConstants
+from .models import DockerLoginMode, DockerSetupConstants, OidcTokenSource
 
 
 KUBERNETES_MANIFEST_FILENAME = 'commander-k8s.yaml'
@@ -292,11 +292,16 @@ class KubernetesManifestBuilder:
                 'name': DockerSetupConstants.OIDC_TOKEN_ENV,
                 'value': DockerSetupConstants.OIDC_MOUNTED_TOKEN_CONTAINER_PATH,
             },
+            {
+                'name': DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV,
+                'value': OidcTokenSource.RUNTIME_MOUNT.value,
+            },
         ]
         managed_names = {
             'KSM_CONFIG',
             DockerSetupConstants.FEDERATED_CONFIG_ENV,
             DockerSetupConstants.OIDC_TOKEN_ENV,
+            DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV,
         }
         for name, value in (commander_service.get('environment') or {}).items():
             if name not in managed_names:

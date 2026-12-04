@@ -98,6 +98,8 @@ class DockerComposeBuilder:
                     DockerSetupConstants.FEDERATED_CONFIG_CONTAINER_PATH,
                 DockerSetupConstants.OIDC_TOKEN_ENV:
                     token_path,
+                DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV:
+                    token_source.value,
             })
             if token_source is OidcTokenSource.RUNTIME_MOUNT:
                 mount_source = getattr(self.setup_result, 'oidc_token_mount_source', None)

@@ -54,6 +54,30 @@ class DockerSetupBase:
     """Base class for Docker setup with reusable core logic"""
 
     @staticmethod
+    def _write_private_file(file_path: str, content: str) -> None:
+        """Write sensitive setup output atomically using private temporary-file permissions."""
+        absolute_path = os.path.abspath(file_path)
+        descriptor, temporary_path = tempfile.mkstemp(
+            prefix=f'.{os.path.basename(absolute_path)}.',
+            dir=os.path.dirname(absolute_path),
+        )
+        try:
+            output = os.fdopen(descriptor, 'w', encoding='utf-8')
+            descriptor = None
+            with output:
+                output.write(content)
+            os.replace(temporary_path, absolute_path)
+            temporary_path = None
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            if temporary_path:
+                try:
+                    os.unlink(temporary_path)
+                except OSError:
+                    pass
+
+    @staticmethod
     def add_login_flow_arguments(parser) -> None:
         """Add the common login-flow arguments to a Docker setup parser."""
         parser.add_argument(
@@ -61,7 +85,7 @@ class DockerSetupBase:
             choices=[mode.value for mode in DockerLoginMode],
             help=(
                 'Service Mode login: ksm (Commander config.json) or oidc (federated OIDC); '
-                'if omitted, prompt interactively'
+                'if omitted, prompt on a terminal and default to ksm otherwise'
             ),
         )
         parser.add_argument(
@@ -99,6 +123,13 @@ class DockerSetupBase:
             except ValueError:
                 raise CommandError(command_name, f'Unsupported login flow: {login_flow}')
 
+        try:
+            interactive = sys.stdin.isatty()
+        except (AttributeError, OSError):
+            interactive = False
+        if not interactive:
+            return DockerLoginMode.KSM
+
         DockerSetupPrinter.print_header('Config Setup')
         print(f'{bcolors.BOLD}1. Commander config.json{bcolors.ENDC}')
         print(
@@ -119,6 +150,19 @@ class DockerSetupBase:
             if choice == '2':
                 return DockerLoginMode.OIDC
             print('Please enter 1 or 2.')
+
+    @staticmethod
+    def _move_mounted_oidc_token(
+        federated_options: Optional[FederatedSetupOptions],
+        command_name: str,
+    ) -> None:
+        if (
+            federated_options
+            and federated_options.token_source is OidcTokenSource.RUNTIME_MOUNT
+        ):
+            move_jwt_to_runtime_mount(
+                federated_options.token_path, command_name
+            )
 
     @staticmethod
     def _prompt_yes_no(question: str, default: bool = False) -> bool:
@@ -327,10 +371,6 @@ class DockerSetupBase:
         ) = DockerSetupBase._collect_kubernetes_manifest_options(
             token_source, subject, command_name
         )
-
-        if token_source is OidcTokenSource.RUNTIME_MOUNT:
-            token_path = move_jwt_to_runtime_mount(token_path, command_name)
-            print(f'  JWT moved to {token_path}.')
 
         return login_mode, FederatedSetupOptions(
             token_path=token_path,
@@ -583,7 +623,7 @@ class DockerSetupBase:
                 else OidcTokenSource.KEEPER_RECORD
             ),
             oidc_token_mount_source=(
-                os.path.dirname(federated_options.token_path)
+                runtime_mounted_token_directory()
                 if (
                     login_mode is DockerLoginMode.OIDC
                     and federated_options.token_source is OidcTokenSource.RUNTIME_MOUNT

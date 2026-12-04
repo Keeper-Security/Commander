@@ -287,6 +287,8 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
                 integration_service_name=self.get_docker_service_name(),
             )
 
+        self._move_mounted_oidc_token(federated_options, command_name)
+
         # Consolidated success output
         self._print_success_message(
             setup_result, service_config, record_uid, config, config_path,
@@ -524,8 +526,7 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
             )
             yaml_content = builder.build()
 
-            with open(compose_file, 'w') as f:
-                f.write(yaml_content)
+            self._write_private_file(compose_file, yaml_content)
 
             DockerSetupPrinter.print_success(
                 "docker-compose.yml regenerated successfully" if compose_exists else "docker-compose.yml created successfully"
