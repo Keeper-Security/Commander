@@ -13,7 +13,7 @@
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List
+from typing import List, Optional
 
 
 # ========================
@@ -26,6 +26,19 @@ class DockerSetupConstants:
     DEFAULT_APP_NAME = 'Commander Service Mode - KSM App'
     DEFAULT_RECORD_NAME = 'Commander Service Mode Docker Config'
     DEFAULT_CLIENT_NAME = 'Commander Service Mode - KSM App Client'
+    DEFAULT_FEDERATED_CLIENT_NAME = 'Commander Service Mode - Federated Client'
+
+    FEDERATED_CONFIG_FILENAME = 'federated-config.json'
+    OIDC_TOKEN_FILENAME = 'oidc-token.jwt'
+    OIDC_MOUNTED_TOKEN_DIRECTORY = 'oidc-token'
+    OIDC_MOUNTED_TOKEN_FILENAME = 'token.jwt'
+    FEDERATED_CONFIG_CONTAINER_PATH = '/home/commander/.keeper/federated-config.json'
+    OIDC_TOKEN_CONTAINER_PATH = '/home/commander/.keeper/oidc-token/token.jwt'
+    OIDC_MOUNTED_TOKEN_CONTAINER_DIRECTORY = '/home/commander/.keeper/oidc-token'
+    OIDC_MOUNTED_TOKEN_CONTAINER_PATH = '/home/commander/.keeper/oidc-token/token.jwt'
+    FEDERATED_CONFIG_ENV = 'KEEPER_FEDERATED_CONFIG'
+    OIDC_TOKEN_ENV = 'KEEPER_OIDC_TOKEN_FILE'
+    OIDC_TOKEN_SOURCE_ENV = 'KEEPER_OIDC_TOKEN_SOURCE'
     
     # Default service configuration
     DEFAULT_PORT = 8900
@@ -41,10 +54,24 @@ class SetupStep(Enum):
     DEVICE_SETUP = 1
     CREATE_FOLDER = 2
     CREATE_RECORD = 3
-    UPLOAD_CONFIG = 4
-    CREATE_KSM_APP = 5
-    SHARE_FOLDER = 6
-    CREATE_CLIENT = 7
+    CREATE_KSM_APP = 4
+    SHARE_FOLDER = 5
+    CREATE_CLIENT = 6
+    STORE_LOGIN_ARTIFACTS = 7
+
+
+class DockerLoginMode(str, Enum):
+    """Authentication artifact mode used by a Docker Service Mode setup."""
+
+    KSM = 'ksm'
+    OIDC = 'oidc'
+
+
+class OidcTokenSource(str, Enum):
+    """Where a Docker Commander container reads its OIDC JWT."""
+
+    KEEPER_RECORD = 'record'
+    RUNTIME_MOUNT = 'mounted'
 
 
 @dataclass
@@ -55,6 +82,10 @@ class SetupResult:
     app_name: str
     record_uid: str
     b64_config: str
+    login_mode: DockerLoginMode = DockerLoginMode.KSM
+    cleanup_paths: List[str] = field(default_factory=list)
+    oidc_token_source: OidcTokenSource = OidcTokenSource.KEEPER_RECORD
+    oidc_token_mount_source: Optional[str] = None
 
 
 @dataclass

@@ -13,10 +13,11 @@
 Output formatting utilities for Docker setup commands.
 """
 
+import os
 import shlex
 
 from ...display import bcolors
-from .models import SetupResult
+from .models import DockerLoginMode, DockerSetupConstants, OidcTokenSource, SetupResult
 
 
 class DockerSetupPrinter:
@@ -58,31 +59,120 @@ class DockerSetupPrinter:
         print(f"{indent}• Shared Folder: {bcolors.OKBLUE}{setup_result.folder_name}{bcolors.ENDC}")
         print(f"{indent}• KSM App: {bcolors.OKBLUE}{setup_result.app_name}{bcolors.ENDC} (with edit permissions)")
         print(f"{indent}• Config Record: {bcolors.OKBLUE}{setup_result.record_uid}{bcolors.ENDC}")
-        print(f"{indent}• KSM Base64 Config: {bcolors.OKGREEN}✓ Generated{bcolors.ENDC}")
+        print(
+            f"{indent}• KSM Bootstrap Config: {bcolors.OKGREEN}✓ Generated{bcolors.ENDC} "
+            f"(used to fetch the Docker record)"
+        )
     
     @staticmethod
-    def print_common_deployment_steps(port: str, config_path: str = None,
-                                      container_name: str = 'keeper-service') -> None:
+    def print_common_deployment_steps(
+        port: str,
+        config_path: str = None,
+        container_name: str = 'keeper-service',
+        login_mode: DockerLoginMode = DockerLoginMode.KSM,
+        cleanup_paths=None,
+        oidc_token_source: OidcTokenSource = OidcTokenSource.KEEPER_RECORD,
+        oidc_token_mount_source: str = None,
+        kubernetes_setup=None,
+        integration_container_name: str = None,
+    ) -> None:
         """Print common deployment steps (header + steps 1-5)"""
         DockerSetupPrinter.print_header("Next Steps to Deploy")
         
         print(f"\n{bcolors.BOLD}Step 1: Quit from this session{bcolors.ENDC}")
         print(f"  {bcolors.OKGREEN}quit{bcolors.ENDC}")
         
-        from ... import utils
-        config_file = config_path if config_path else str(utils.get_default_path() / 'config.json')
-        print(f"\n{bcolors.BOLD}Step 2: Delete the local config.json file{bcolors.ENDC}")
-        print(f"  {bcolors.OKGREEN}rm {shlex.quote(config_file)}{bcolors.ENDC}")
-        print(f"  Why? Prevents device token conflicts - Docker will download its own config.")
+        if login_mode == DockerLoginMode.OIDC:
+            if oidc_token_source is OidcTokenSource.RUNTIME_MOUNT:
+                print(f"\n{bcolors.BOLD}Step 2: Use the mounted JWT{bcolors.ENDC}")
+                mounted_jwt = os.path.join(
+                    oidc_token_mount_source or '',
+                    DockerSetupConstants.OIDC_MOUNTED_TOKEN_FILENAME,
+                )
+                print(
+                    f"  JWT moved to {bcolors.OKBLUE}{mounted_jwt}{bcolors.ENDC} "
+                    "and mounted read-only in Commander."
+                )
+            else:
+                paths = cleanup_paths or []
+                print(f"\n{bcolors.BOLD}Step 2: Remove the local JWT file{bcolors.ENDC}")
+                if paths:
+                    quoted_paths = ' '.join(shlex.quote(path) for path in paths)
+                    print(f"  {bcolors.OKGREEN}rm {quoted_paths}{bcolors.ENDC}")
+                else:
+                    print("  Remove the local JWT after confirming its upload.")
+        else:
+            from ... import utils
+            config_file = config_path if config_path else str(utils.get_default_path() / 'config.json')
+            print(f"\n{bcolors.BOLD}Step 2: Delete the local config.json file{bcolors.ENDC}")
+            print(f"  {bcolors.OKGREEN}rm {shlex.quote(config_file)}{bcolors.ENDC}")
+            print(f"  Why? Prevents device token conflicts - Docker will download its own config.")
         
-        print(f"\n{bcolors.BOLD}Step 3: Review docker-compose.yml{bcolors.ENDC}")
-        print(f"  {bcolors.OKGREEN}cat docker-compose.yml{bcolors.ENDC}")
+        step_3_title = (
+            "Step 3: Review deployment files"
+            if kubernetes_setup
+            else "Step 3: Review docker-compose.yml"
+        )
+        compose_path = shlex.quote(os.path.abspath('docker-compose.yml'))
+        print(f"\n{bcolors.BOLD}{step_3_title}{bcolors.ENDC}")
+        print(f"  {bcolors.OKGREEN}cat {compose_path}{bcolors.ENDC}")
+        if kubernetes_setup:
+            print(
+                f"  {bcolors.OKGREEN}cat "
+                f"{shlex.quote(kubernetes_setup['manifest_path'])}{bcolors.ENDC}"
+            )
         
-        print(f"\n{bcolors.BOLD}Step 4: Start the services{bcolors.ENDC}")
-        print(f"  {bcolors.OKGREEN}docker compose up -d{bcolors.ENDC}")
+        step_4_title = (
+            "Step 4: Start the services (choose one)"
+            if kubernetes_setup
+            else "Step 4: Start the services"
+        )
+        print(f"\n{bcolors.BOLD}{step_4_title}{bcolors.ENDC}")
+        print(
+            f"  {bcolors.OKGREEN}docker compose -f {compose_path} up -d"
+            f"{bcolors.ENDC}"
+        )
+        if kubernetes_setup:
+            print(
+                f"  Namespace '{kubernetes_setup['namespace']}' and ServiceAccount "
+                f"'{kubernetes_setup['service_account']}' must exist."
+            )
+            manifest_path = shlex.quote(kubernetes_setup['manifest_path'])
+            print(f"  {bcolors.OKGREEN}kubectl apply -f {manifest_path}{bcolors.ENDC}")
+            print(
+                f"  {bcolors.OKGREEN}rm {manifest_path}{bcolors.ENDC} "
+                "(optional, after applying; contains bootstrap credentials)"
+            )
         
-        print(f"\n{bcolors.BOLD}Step 5: Check services health{bcolors.ENDC}")
+        step_5_title = (
+            "Step 5: Check deployment status"
+            if kubernetes_setup
+            else "Step 5: Check services health"
+        )
+        print(f"\n{bcolors.BOLD}{step_5_title}{bcolors.ENDC}")
         print(f"  {bcolors.OKGREEN}docker ps{bcolors.ENDC} - View container status")
         print(f"  {bcolors.OKGREEN}docker logs {container_name}{bcolors.ENDC} - View Commander logs")
+        if integration_container_name:
+            print(
+                f"  {bcolors.OKGREEN}docker logs {integration_container_name}{bcolors.ENDC} "
+                "- View integration logs"
+            )
         print(f"  {bcolors.OKGREEN}curl http://localhost:{port}/health{bcolors.ENDC} - Test health endpoint")
+        if kubernetes_setup:
+            namespace = shlex.quote(kubernetes_setup['namespace'])
+            commander_deployment = shlex.quote(
+                kubernetes_setup.get('commander_service_name', 'commander')
+            )
+            print(f"  {bcolors.OKGREEN}kubectl get pods -n {namespace}{bcolors.ENDC}")
+            print(
+                f"  {bcolors.OKGREEN}kubectl logs deployment/{commander_deployment} "
+                f"-n {namespace}{bcolors.ENDC} - Commander logs"
+            )
+            integration_deployment = kubernetes_setup.get('integration_service_name')
+            if integration_deployment:
+                integration_deployment = shlex.quote(integration_deployment)
+                print(
+                    f"  {bcolors.OKGREEN}kubectl logs deployment/{integration_deployment} "
+                    f"-n {namespace}{bcolors.ENDC} - Integration logs"
+                )
 
