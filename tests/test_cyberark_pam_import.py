@@ -1096,6 +1096,7 @@ class TestCyberArkPAMImportCommandParser:
             "--client-cert-p12", "client.p12",
             "--client-cert-password", "secret",
             "--nsf",
+            "--api-page-size-limit", "25",
         ])
         assert args.server == "pvwa.example.com"
         assert args.project_name == "My Project"
@@ -1123,14 +1124,20 @@ class TestCyberArkPAMImportCommandParser:
         assert args.client_cert_p12 == "client.p12"
         assert args.client_cert_password == "secret"
         assert args.use_nsf is True
+        assert args.api_page_size_limit == 25
 
     def test_minimal_args(self):
+        from keepercommander.importer.cyberark.pam.constants import (
+            DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT,
+        )
+
         cmd = CyberArkPAMImportCommand()
         args = cmd.parser.parse_args(["pvwa.example.com"])
         assert args.server == "pvwa.example.com"
         assert args.project_name == ""
         assert args.dry_run is False
         assert args.use_nsf is False
+        assert args.api_page_size_limit == DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT
 
     def test_nsf_flag(self):
         cmd = CyberArkPAMImportCommand()
@@ -1151,6 +1158,234 @@ class TestCyberArkPAMImportCommandParser:
         assert args.dry_run is True
         assert args.yes is True
         assert args.output == "out.json"
+
+
+class TestAccountsApiPageSizeLimit:
+    """--api-page-size-limit is parsed, validated, and sent on account fetches."""
+
+    @staticmethod
+    def _options(**overrides):
+        from keepercommander.importer.cyberark.pam.constants import (
+            DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT,
+        )
+
+        values = dict(
+            server="pvwa.example.com",
+            project_name="CyberArk Migration",
+            config_uid="",
+            gateway_name="",
+            folder_mode="safe",
+            dry_run=False,
+            output_file="",
+            include_creds=False,
+            estimate_only=False,
+            skip_confirm=True,
+            skip_users=False,
+            skip_linked=False,
+            skip_members=False,
+            skip_dependents=False,
+            safe_include="",
+            safe_exclude="",
+            list_safes=False,
+            batch_size=100,
+            batch_delay=0.5,
+            platform_map_override=None,
+            state_filter=None,
+            include_system_safes=False,
+            user_map_file="",
+            sync_mode="upsert",
+            strict_policies=False,
+            use_nsf=False,
+            raw_kwargs={},
+            api_page_size_limit=DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT,
+        )
+        values.update(overrides)
+        return ImportRunOptions(**values)
+
+    def test_parser_rejects_non_integer_page_size(self):
+        cmd = CyberArkPAMImportCommand()
+        with pytest.raises(SystemExit):
+            cmd.parser.parse_args(["pvwa.example.com", "--api-page-size-limit", "abc"])
+
+    def test_parser_accepts_page_size_of_one(self):
+        cmd = CyberArkPAMImportCommand()
+        args = cmd.parser.parse_args(["pvwa.example.com", "--api-page-size-limit", "1"])
+        assert args.api_page_size_limit == 1
+
+    def test_run_options_default_page_size(self):
+        from keepercommander.importer.cyberark.pam.constants import (
+            DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT,
+        )
+
+        assert self._options().api_page_size_limit == DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT
+
+    @pytest.mark.parametrize("page_size", [0, -1, -500])
+    def test_execute_rejects_non_positive_page_size(self, page_size):
+        from keepercommander.error import CommandError
+
+        cmd = CyberArkPAMImportCommand()
+        with pytest.raises(CommandError, match="--api-page-size-limit must be a number >= 1"):
+            cmd.execute(
+                MagicMock(),
+                server="pvwa.example.com",
+                api_page_size_limit=page_size,
+            )
+
+    @pytest.mark.parametrize("page_size", [1, 25, 500])
+    @patch("keepercommander.commands.pam_import.cyberark_import.CyberArkImportOrchestrator")
+    @patch("keepercommander.commands.pam_import.cyberark_import.CyberArkPVWAClient")
+    def test_execute_stores_page_size_on_run_options(self, mock_client_cls, mock_orch_cls, page_size):
+        mock_client_cls.return_value.authenticate.return_value = True
+        cmd = CyberArkPAMImportCommand()
+
+        cmd.execute(
+            MagicMock(),
+            server="pvwa.example.com",
+            api_page_size_limit=page_size,
+        )
+
+        options = mock_orch_cls.call_args.args[3]
+        assert options.api_page_size_limit == page_size
+        mock_orch_cls.return_value.run.assert_called_once()
+        mock_client_cls.return_value.logoff.assert_called_once()
+
+    @patch("keepercommander.commands.pam_import.cyberark_import.CyberArkImportOrchestrator")
+    @patch("keepercommander.commands.pam_import.cyberark_import.CyberArkPVWAClient")
+    def test_execute_defaults_page_size_when_omitted(self, mock_client_cls, mock_orch_cls):
+        from keepercommander.importer.cyberark.pam.constants import (
+            DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT,
+        )
+
+        mock_client_cls.return_value.authenticate.return_value = True
+        cmd = CyberArkPAMImportCommand()
+        cmd.execute(MagicMock(), server="pvwa.example.com")
+
+        options = mock_orch_cls.call_args.args[3]
+        assert options.api_page_size_limit == DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT
+
+    @patch("keepercommander.commands.pam_import.cyberark_import.print_formatted_text")
+    def test_orchestrator_forwards_page_size_and_state_filter(self, _print):
+        client = MagicMock()
+        client.fetch_accounts.return_value = {"Prod": [{"id": "1"}]}
+        orchestrator = CyberArkImportOrchestrator(
+            CyberArkPAMImportCommand(),
+            MagicMock(),
+            client,
+            self._options(api_page_size_limit=40, state_filter=["active"]),
+        )
+
+        assert orchestrator._fetch_accounts(["Prod"]) == {"Prod": [{"id": "1"}]}
+        client.fetch_accounts.assert_called_once_with(
+            ["Prod"],
+            state_filter=["active"],
+            page_size_limit=40,
+        )
+
+    @patch("keepercommander.importer.cyberark.cyberark_pam.print_formatted_text")
+    @patch("keepercommander.importer.cyberark.cyberark_pam.time.sleep")
+    def test_fetch_accounts_sends_page_size_as_limit(self, _mock_sleep, _print):
+        client = CyberArkPVWAClient("pvwa.example.com")
+        client.query_params = {"search": "root"}
+
+        def page(items):
+            response = MagicMock()
+            response.status_code = 200
+            response.json.return_value = {"value": items}
+            return response
+
+        client._get = MagicMock(side_effect=[
+            page([{"id": "a1"}]),
+            page([{"id": "a2"}]),
+            page([]),
+            page([]),
+        ])
+
+        result = client.fetch_accounts(["Prod", "EmptySafe"], page_size_limit=1)
+
+        assert [account["id"] for account in result["Prod"]] == ["a1", "a2"]
+        assert "EmptySafe" not in result
+        assert client._get.call_count == 4
+        prod_calls = [
+            call.kwargs["params"]
+            for call in client._get.call_args_list
+            if call.kwargs["params"]["filter"] == "safeName eq Prod"
+        ]
+        empty_calls = [
+            call.kwargs["params"]
+            for call in client._get.call_args_list
+            if call.kwargs["params"]["filter"] == "safeName eq EmptySafe"
+        ]
+        assert [params["limit"] for params in prod_calls] == ["1", "1", "1"]
+        assert [params["offset"] for params in prod_calls] == ["0", "1", "2"]
+        assert prod_calls[0]["search"] == "root"
+        assert empty_calls == [{
+            "search": "root",
+            "filter": "safeName eq EmptySafe",
+            "limit": "1",
+            "offset": "0",
+        }]
+
+    @patch("keepercommander.importer.cyberark.cyberark_pam.print_formatted_text")
+    @patch("keepercommander.importer.cyberark.cyberark_pam.time.sleep")
+    def test_fetch_accounts_defaults_page_size_when_omitted(self, _mock_sleep, _print):
+        from keepercommander.importer.cyberark.pam.constants import (
+            DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT,
+        )
+
+        client = CyberArkPVWAClient("pvwa.example.com")
+        response = MagicMock()
+        response.status_code = 200
+        response.json.return_value = {"value": [{"id": "a1"}]}
+        client._get = MagicMock(return_value=response)
+
+        result = client.fetch_accounts(["Prod"])
+
+        assert [account["id"] for account in result["Prod"]] == ["a1"]
+        assert client._get.call_args.kwargs["params"]["limit"] == str(
+            DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT
+        )
+
+    @patch("keepercommander.commands.pam_import.cyberark_import.CyberArkImportOrchestrator")
+    @patch("keepercommander.commands.pam_import.cyberark_import.CyberArkPVWAClient")
+    def test_execute_warns_when_page_size_exceeds_max(self, mock_client_cls, mock_orch_cls, caplog):
+        from keepercommander.importer.cyberark.pam.constants import (
+            DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT,
+        )
+
+        mock_client_cls.return_value.authenticate.return_value = True
+        cmd = CyberArkPAMImportCommand()
+        with caplog.at_level("WARNING"):
+            cmd.execute(
+                MagicMock(),
+                server="pvwa.example.com",
+                api_page_size_limit=DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT + 1,
+            )
+
+        assert "exceeds the CyberArk accounts endpoint maximum" in caplog.text
+
+    @patch("keepercommander.importer.cyberark.cyberark_pam.print_formatted_text")
+    @patch("keepercommander.importer.cyberark.cyberark_pam.time.sleep")
+    def test_fetch_accounts_applies_state_filter_after_paged_fetch(self, _mock_sleep, _print):
+        client = CyberArkPVWAClient("pvwa.example.com")
+        response = MagicMock()
+        response.status_code = 200
+        response.json.return_value = {
+            "value": [
+                {"id": "active", "secretManagement": {"status": "active"}},
+                {"id": "inactive", "secretManagement": {"status": "inactive"}},
+                {"id": "unset"},
+            ],
+        }
+        client._get = MagicMock(return_value=response)
+
+        result = client.fetch_accounts(
+            ["Prod"],
+            state_filter=["Active"],
+            page_size_limit=25,
+        )
+
+        assert [account["id"] for account in result["Prod"]] == ["active", "unset"]
+        assert client._get.call_args.kwargs["params"]["limit"] == "25"
 
 
 class TestCyberArkPAMImportNsfMode:

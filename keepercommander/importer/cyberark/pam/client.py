@@ -29,6 +29,7 @@ import requests as _requests_module
 from urllib3.exceptions import InsecureRequestWarning
 
 from .constants import (
+    DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT,
     MAX_FETCH_RECORDS,
     VALID_LOGON_TYPES,
     IDENTITY_LOGIN_SUCCESS,
@@ -1627,7 +1628,7 @@ class CyberArkPVWAClient:
         return None
 
     def fetch_accounts(self, safe_names: List[str], query_params: Optional[dict] = None,
-                       state_filter: Optional[List[str]] = None) -> Dict[str, List[dict]]:
+                       state_filter: Optional[List[str]] = None, page_size_limit: Optional[int] = DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT) -> Dict[str, List[dict]]:
         """Fetch accounts for given safes with pagination. Returns {safe_name: [account_dicts]}."""
         result = {}
         base_params = query_params or self.query_params or {}
@@ -1635,7 +1636,7 @@ class CyberArkPVWAClient:
             params = dict(base_params, filter=f"safeName eq {safe}")
             accounts = self._paginate(
                 self._get_url("accounts"), params=params,
-                limit=500,  # CyberArk max for accounts endpoint
+                limit=page_size_limit,
             )
             if not accounts:
                 print_formatted_text(HTML(f"<ansiyellow>No accounts in safe {_esc(safe)}</ansiyellow>"))
