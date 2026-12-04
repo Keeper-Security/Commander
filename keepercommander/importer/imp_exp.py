@@ -1616,11 +1616,17 @@ def _import(params, file_format, filename, **kwargs):
         if len(v3_atts) > 0:
             upload_v3_attachments(params, v3_atts)
 
-    if use_nsf and declared_nsf_folders and not dry_run:
+    if use_nsf and not dry_run:
         from .nsf_import import apply_nsf_folder_permissions, apply_nsf_record_permissions
-        apply_nsf_folder_permissions(
-            params, declared_nsf_folders, manage_users, manage_records, can_edit, can_share)
-        apply_nsf_record_permissions(params, records, dry_run=dry_run)
+        # Folder ACL needs declared NSF folders; record shares can exist on
+        # secrets with no folder (README: secret's own permissions).
+        if declared_nsf_folders:
+            apply_nsf_folder_permissions(
+                params, declared_nsf_folders, manage_users, manage_records, can_edit, can_share)
+        apply_nsf_record_permissions(params, records)
+    elif use_nsf and dry_run:
+        from .nsf_import import apply_nsf_record_permissions
+        apply_nsf_record_permissions(params, records, dry_run=True)
 
     if hasattr(importer, 'cleanup') and callable(importer.cleanup):
         importer.cleanup()

@@ -315,6 +315,35 @@ class TestNsfImport(TestCase):
         self.assertIn('still inherit access from their parent', joined)
         self.assertIn('Restricted', joined)
 
+    def test_record_permissions_run_without_declared_nsf_folders(self):
+        """M-11: record shares apply even when no NSF folders were declared."""
+        rec = Record()
+        rec.uid = 'rec1'
+        rec.title = 'lonely'
+        share = NsfRecordShare()
+        share.uid = 'user@example.com'
+        share.role = 'viewer'
+        rec.nsf_record_shares = [share]
+
+        class FakeImporter:
+            verbose_import_summary = False
+
+            def execute(self, *args, **kwargs):
+                yield rec
+
+        with mock.patch('keepercommander.importer.imp_exp.importer_for_format', return_value=FakeImporter), \
+                mock.patch('keepercommander.importer.imp_exp.sync_down.sync_down'), \
+                mock.patch('keepercommander.commands.pam_import.nsf_helpers.sync_down_preserving_nsf_keys'), \
+                mock.patch('keepercommander.importer.nsf_import.prepare_nsf_folders',
+                           return_value=(0, [])) as prepare, \
+                mock.patch('keepercommander.importer.nsf_import.apply_nsf_folder_permissions') as folders, \
+                mock.patch('keepercommander.importer.nsf_import.apply_nsf_record_permissions') as records:
+            imp_exp._import(_params(), 'json', 'sample.json', use_nsf=True)
+        prepare.assert_called_once()
+        folders.assert_not_called()
+        records.assert_called_once()
+        self.assertIs(records.call_args.args[1][0], rec)
+
     def test_json_loads_permissions_and_roles(self):
         payload = {
             'shared_folders': [{
@@ -444,7 +473,8 @@ class TestNsfImport(TestCase):
         with mock.patch('keepercommander.importer.imp_exp.importer_for_format', return_value=FakeImporter), \
              mock.patch('keepercommander.importer.imp_exp.sync_down.sync_down'), \
              mock.patch('keepercommander.importer.nsf_import.prepare_nsf_folders') as prepare, \
-             mock.patch('keepercommander.importer.nsf_import.apply_nsf_folder_permissions'):
+             mock.patch('keepercommander.importer.nsf_import.apply_nsf_folder_permissions'), \
+             mock.patch('keepercommander.importer.nsf_import.apply_nsf_record_permissions'):
             imp_exp._import(_params(), 'json', 'sample.json', use_nsf=True, users_only=True, folder_depth=2)
 
         prepare.assert_called_once_with(mock.ANY, [sf], [], '', folder_depth=2)

@@ -88,6 +88,17 @@ class TestCrosswalk(unittest.TestCase):
         with self.assertRaises(OSError):
             Crosswalk.load(self.path + '.missing')
 
+    def test_load_rejects_invalid_rotation_protocol_and_port(self):
+        self.write('changer_name,record_type,rotation\nUnix Account (SSH),pamMachine,genral\n')
+        with self.assertRaisesRegex(ValueError, 'rotation.*"genral"'):
+            Crosswalk.load(self.path)
+        self.write('changer_name,record_type,protocol\nUnix Account (SSH),pamMachine,ssl\n')
+        with self.assertRaisesRegex(ValueError, 'protocol.*"ssl"'):
+            Crosswalk.load(self.path)
+        self.write('changer_name,record_type,port\nUnix Account (SSH),pamMachine,ssh\n')
+        with self.assertRaisesRegex(ValueError, 'port.*"ssh"'):
+            Crosswalk.load(self.path)
+
     def test_builtin_aliases_for_former_empty_csv_rows(self):
         crosswalk = Crosswalk()
         entra = crosswalk.resolve('Entra ID Password')
@@ -221,9 +232,11 @@ class TestPrivilegedAccount(unittest.TestCase):
         rpc = {'passwordTypeId': 9, 'passwordTypeName': 'Unix Account (SSH)', 'autoChangeEnabled': True,
                'privilegedAccountSecretId': '20'}
         policy = {'rpcItems': {'privilegedSecretId': {'policyApplyType': 'NotSet', 'value': None}}}
-        found, client = self.resolve(rpc, {'privilegedAccountSecretId': '99'}, policy)
+        # rpc-script-secrets is always fetched; secret_rpc wins when script has no
+        # privileged id / NotSet policy leaves the secret value.
+        found, client = self.resolve(rpc, {}, policy)
         self.assertEqual(found.admin_secret_id, 20)
-        client.rpc_script_secrets.assert_not_called()
+        client.rpc_script_secrets.assert_called_once_with(4)
 
     def test_enforced_policy_privileged_id_wins(self):
         rpc = {'passwordTypeId': 9, 'passwordTypeName': 'Unix Account (SSH)'}

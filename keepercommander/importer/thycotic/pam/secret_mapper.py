@@ -363,9 +363,20 @@ class SecretMapper:
             return True
         return (mapping.protocol or '').casefold() == 'rdp'
 
-    @staticmethod
-    def merge_resources(resources: List[dict]) -> List[dict]:
-        """Combine resources that share (type, host, port, folder_path) into one with all users."""
+    def merge_resources(self, resources: List[dict]) -> List[dict]:
+        """Combine resources sharing (type, host, port, folder_path).
+
+        Merges resources with identical key into one resource with combined
+        users. After merge, ``pam_settings.options.rotation`` is recomputed from
+        the combined users so a later rotation-enabled account is not dropped.
+        Conflicting administrative credentials keep the first and add a Finding.
+
+        Args:
+            resources: List of resource dicts to merge.
+
+        Returns:
+            List of merged resources.
+        """
         merged: Dict[tuple, dict] = {}
         for res in resources:
             key = (
@@ -375,11 +386,34 @@ class SecretMapper:
                 res.get('folder_path')
             )
             if key[1] and key in merged:
-                merged[key].setdefault('users', []).extend(
-                    res.get('users') or [])
+                existing = merged[key]
+                self._note_admin_credential_conflict(existing, res)
+                existing.setdefault('users', []).extend(res.get('users') or [])
             else:
                 merged[key if key[1] else (id(res),)] = res
+        for res in merged.values():
+            options = (res.get('pam_settings') or {}).get('options')
+            if options is not None:
+                enabled = any(
+                    (user.get('rotation_settings') or {}).get('enabled') == 'on'
+                    for user in res.get('users') or [])
+                options['rotation'] = 'on' if enabled else 'off'
         return list(merged.values())
+
+    def _note_admin_credential_conflict(
+        self, kept: dict, discarded: dict) -> None:
+        """Log when merging resources discards conflicting admin credentials."""
+        kept_conn = (kept.get('pam_settings') or {}).get('connection') or {}
+        new_conn = (discarded.get('pam_settings') or {}).get('connection') or {}
+        kept_admin = kept_conn.get('administrative_credentials')
+        new_admin = new_conn.get('administrative_credentials')
+        if kept_admin and new_admin and kept_admin != new_admin:
+            title = str(kept.get('title') or kept.get('host') or '')
+            self.findings.add(
+                'Administrative credentials',
+                title,
+                f'Kept "{kept_admin}"; discarded "{new_admin}" '
+                'when merging resources')
 
 
 def _dict(value) -> Optional[dict]:

@@ -28,9 +28,12 @@ SECRET_ROLE_MAP = {
 }
 
 # Higher wins when the same email appears more than once (user rows and groups).
+# Include share-manager / content-share-manager so they are not weighed as 0.
 ROLE_WEIGHT = {
-    'full-manager': 3,
-    'content-manager': 2,
+    'full-manager': 5,
+    'content-share-manager': 4,
+    'content-manager': 3,
+    'share-manager': 2,
     'viewer': 1,
 }
 

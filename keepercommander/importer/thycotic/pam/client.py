@@ -208,9 +208,8 @@ class DelineaPamClient:
                 logging.warning('Secret %s field %s: %s', secret_id, slug, exc)
 
     def rpc_script_secrets(self, secret_id: int) -> Optional[dict]:
-        """Privileged-account and script schedule for one secret."""
-        data, _status = self._read_entity_or_record_miss(
-            'rpc_script_secrets', secret_id)
+        """Privileged-account and script schedule for one secret (cached)."""
+        data = self._get_cached_entity('rpc_script_secrets', secret_id)
         return data if isinstance(data, dict) else None
 
     def secret_settings(self, secret_id: int) -> Optional[dict]:

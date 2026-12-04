@@ -10,9 +10,11 @@ from typing import Dict, Optional, Tuple
 
 # (folder role is Owner, secret role) -> NSF role. Never grants more than Delinea did:
 # folder Edit / Add Secret / View have no NSF equivalent beyond the secret dimension.
+# Folder Owner + secret Edit is content-share-manager (not full-manager): full-manager
+# can delete / change ownership, which is more than Delinea Edit on the secret.
 FOLDER_ROLE_MAP: Dict[Tuple[bool, str], str] = {
     (True, 'owner'): 'full-manager',
-    (True, 'edit'): 'full-manager',
+    (True, 'edit'): 'content-share-manager',
     (True, 'view'): 'share-manager',
     (True, 'list'): 'viewer',
     (False, 'owner'): 'content-share-manager',
@@ -29,9 +31,11 @@ SECRET_ROLE_MAP: Dict[str, str] = {
 }
 
 # NSF role -> classic (manage_users, manage_records); None = no classic equivalent.
+# content-share-manager is (True, True) so it round-trips with
+# classic_shared_folder_permissions_to_nsf_role(manage_users=True, manage_records=True).
 CLASSIC_FOLDER_FLAGS: Dict[str, Optional[Tuple[bool, bool]]] = {
     'full-manager': (True, True),
-    'content-share-manager': (False, True),
+    'content-share-manager': (True, True),
     'content-manager': (False, True),
     'share-manager': (True, False),
     'viewer': (False, False),

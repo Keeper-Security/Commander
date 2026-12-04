@@ -12,8 +12,9 @@ from unittest import mock
 
 from keepercommander.error import CommandError
 from keepercommander.importer.thycotic.pam import Crosswalk
-from keepercommander.importer.thycotic.pam.models import FindingLog, PrincipalKind
+from keepercommander.importer.thycotic.pam.models import AccessGrant, FindingLog, Principal, PrincipalKind
 from keepercommander.importer.thycotic.pam.permission_mapper import PermissionMapper
+from keepercommander.importer.thycotic.pam.role_mapper import RoleResolver
 from keepercommander.commands.pam_import.delinea_import import (
     DEFAULT_IMPORT_JSON,
     DelineaImportOptions,
@@ -577,6 +578,39 @@ class TestPermissionMapperPrincipals(unittest.TestCase):
         team = mapper.principal({'groupId': 9})
         self.assertEqual((user.kind, user.name), (PrincipalKind.USER, '7'))
         self.assertEqual((team.kind, team.name), (PrincipalKind.TEAM, '9'))
+
+
+class TestFolderGrantFindings(unittest.TestCase):
+    def test_unmatched_folder_principal_is_a_finding(self):
+        """M-9: folder grants that cannot match Keeper must not vanish silently."""
+        params = mock.Mock(enterprise={'users': []}, available_team_cache=[])
+        client = FakeClient()
+        orchestrator = DelineaImportOrchestrator(
+            params, client, DelineaImportOptions(server='ss'))
+        orchestrator.matcher = orchestrator.build_matcher()
+        grant = AccessGrant(
+            Principal(PrincipalKind.USER, 99, 'nobody', 'nobody@example.com'),
+            'viewer')
+        mapped = DelineaMappedImport(
+            resources=[], users=[], folder_grants={'Servers': [grant]})
+        document = orchestrator.build_import_json(mapped, use_nsf=True)
+        self.assertEqual(document['safe_folders'][0]['permissions'], [])
+        self.assertTrue(any(
+            f.category == 'Folder permission'
+            and f.item == 'Servers/nobody'
+            and 'access not migrated' in f.action
+            for f in orchestrator.findings))
+
+
+class TestRoleMapperOwnerEdit(unittest.TestCase):
+    def test_folder_owner_plus_secret_edit_is_not_full_manager(self):
+        """M-10: Folder Owner + secret Edit must not over-grant full-manager."""
+        self.assertEqual(
+            RoleResolver.delinea_folder_to_nsf('Owner', 'Edit'),
+            'content-share-manager')
+        self.assertEqual(
+            RoleResolver.nsf_to_classic_folder_flags('content-share-manager'),
+            (True, True))
 
 
 if __name__ == '__main__':

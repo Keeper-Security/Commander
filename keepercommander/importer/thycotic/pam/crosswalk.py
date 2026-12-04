@@ -25,6 +25,53 @@ _CSV_FORMULA_PREFIXES = ('=', '+', '-', '@')
 # Record types SecretMapper can build from a crosswalk row.
 RECORD_TYPES = frozenset(('pamMachine', 'pamDatabase', 'pamDirectory', 'login'))
 
+# Kept local so importer/ does not depend on commands/ (same values as ROTATION_TYPES /
+# ConnectionProtocol in pam_import.base).
+_ROTATION_TYPES = frozenset(('general', 'iam_user', 'scripts_only'))
+_PROTOCOLS = frozenset((
+    'rdp', 'vnc', 'telnet', 'ssh', 'kubernetes',
+    'sql-server', 'postgresql', 'mysql', 'mariadb', 'oracle',
+    'mongodb', 'redis', 'elasticsearch', 'clickhouse', 'dynamodb', 'http',
+))
+_DATABASE_TYPES = frozenset(('mssql', 'mysql', 'postgresql', 'oracle'))
+_DIRECTORY_TYPES = frozenset(('active_directory', 'openldap'))
+_OPERATING_SYSTEMS = frozenset(('windows', 'linux'))
+
+
+def _check_choice(value: str, allowed: frozenset, field: str, line: int
+                  ) -> None:
+  """Validate that a value is in the allowed set.
+
+  Args:
+    value: The value to check (empty string is valid, skips validation).
+    allowed: Set of allowed values.
+    field: Field name for error messages.
+    line: CSV line number for error messages.
+
+  Raises:
+    ValueError: If value is not empty and not in allowed set.
+  """
+  if value and value not in allowed:
+    raise ValueError(
+        f'Crosswalk line {line}: {field} "{value}" must be one of '
+        f'{", ".join(sorted(allowed))}')
+
+
+def _check_port(value: str, field: str, line: int) -> None:
+  """Validate that a value is numeric.
+
+  Args:
+    value: The port value to check (empty string is valid).
+    field: Field name for error messages.
+    line: CSV line number for error messages.
+
+  Raises:
+    ValueError: If value is not empty and not numeric.
+  """
+  if value and not value.isdigit():
+    raise ValueError(
+        f'Crosswalk line {line}: {field} "{value}" must be numeric')
+
 # Field names from Delinea API responses
 FIELD_CUSTOM_PORT = 'customPort'
 FIELD_PASSWORD_TYPE_ID = 'passwordTypeId'
@@ -339,18 +386,37 @@ class Crosswalk:
                         f'Crosswalk line {reader.line_num}: record_type "{record_type}" must be one of '
                         f'{", ".join(sorted(RECORD_TYPES))}')
                 base = DEFAULT_CROSSWALK.get(name.casefold())
-                rotation = _uncsv_cell(rec.get('rotation') or '') or (base.rotation if base else None)
-                protocol = _uncsv_cell(rec.get('protocol') or '') or (base.protocol if base else None)
+                rotation_raw = _uncsv_cell(rec.get('rotation') or '')
+                protocol_raw = _uncsv_cell(rec.get('protocol') or '')
+                # Validate the CSV cells (before inheriting builtins) so typos fail loudly.
+                _check_choice(rotation_raw, _ROTATION_TYPES, 'rotation', reader.line_num)
+                _check_choice(protocol_raw, _PROTOCOLS, 'protocol', reader.line_num)
                 port = _uncsv_cell(rec.get('port') or '')
+                if port not in ('', '-1'):
+                    _check_port(port, 'port', reader.line_num)
+                connection_port_raw = _uncsv_cell(rec.get('connection_port') or '')
+                if connection_port_raw:
+                    _check_port(connection_port_raw, 'connection_port', reader.line_num)
+                database_type_raw = _uncsv_cell(rec.get('database_type') or '')
+                directory_type_raw = _uncsv_cell(rec.get('directory_type') or '')
+                operating_system_raw = _uncsv_cell(rec.get('operating_system') or '')
+                _check_choice(database_type_raw, _DATABASE_TYPES, 'database_type', reader.line_num)
+                _check_choice(directory_type_raw, _DIRECTORY_TYPES, 'directory_type', reader.line_num)
+                _check_choice(
+                    operating_system_raw.casefold() if operating_system_raw else '',
+                    _OPERATING_SYSTEMS, 'operating_system', reader.line_num)
+
+                rotation = rotation_raw or (base.rotation if base else None)
+                protocol = protocol_raw or (base.protocol if base else None)
                 if port in ('', '-1'):
                     port = base.port if base else ''
-                connection_port = _uncsv_cell(rec.get('connection_port') or '') or (
+                connection_port = connection_port_raw or (
                     base.connection_port if base else '')
-                database_type = _uncsv_cell(rec.get('database_type') or '') or (
+                database_type = database_type_raw or (
                     base.database_type if base else '')
-                directory_type = _uncsv_cell(rec.get('directory_type') or '') or (
+                directory_type = directory_type_raw or (
                     base.directory_type if base else '')
-                operating_system = _uncsv_cell(rec.get('operating_system') or '') or (
+                operating_system = operating_system_raw or (
                     base.operating_system if base else '')
                 overrides[name.casefold()] = ChangerMapping(
                     changer_name=name,

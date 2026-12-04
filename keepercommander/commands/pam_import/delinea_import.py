@@ -338,7 +338,7 @@ class DelineaImportOrchestrator:
                 'Could not be read; related settings were imported '
                 'with defaults')
         return DelineaMappedImport(
-            resources=SecretMapper.merge_resources(resources),
+            resources=secret_mapper.merge_resources(resources),
             users=users,
             folder_grants=folder_grants,
             secret_grants=secret_grants,
@@ -465,8 +465,15 @@ class DelineaImportOrchestrator:
             entries = []
             for grant in grants:
                 keeper_name = self.keeper_name(grant.principal)
-                entry = self.permissions.to_permission_entry(
-                    grant, keeper_name, use_nsf) if keeper_name else None
+                if not keeper_name:
+                    label = (grant.principal.name or
+                             grant.principal.source_id)
+                    self.findings.add(
+                        'Folder permission', f'{name}/{label}',
+                        'No Keeper user or team matched this principal; '
+                        'access not migrated')
+                    continue
+                entry = self.permissions.to_permission_entry(grant, keeper_name, use_nsf)
                 if entry:
                     entries.append(entry)
             safe_folders.append({'name': name, 'safe_name': name, 'permissions': entries,

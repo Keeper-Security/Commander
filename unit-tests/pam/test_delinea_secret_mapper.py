@@ -149,3 +149,36 @@ class TestSecretMapperParity(unittest.TestCase):
         mapper, _ = _mapper({3: row}, {3: 'Windows Account'})
         user = mapper.map_secret(row, 'F').resource['users'][0]
         self.assertEqual(user['login'], r'DELINEALAB\connect.user')
+
+    def test_merge_resources_recomputes_rotation_flag(self):
+        """M-12: merged users with rotation on must flip resource options.rotation."""
+        mapper, findings = _mapper({}, {})
+        off = {
+            'type': 'pamMachine', 'host': 'web01', 'port': '22',
+            'folder_path': 'F/F - Resources', 'title': 'web01',
+            'users': [{'title': 'a', 'rotation_settings': {'enabled': 'off'}}],
+            'pam_settings': {
+                'options': {'rotation': 'off'},
+                'connection': {'administrative_credentials': 'AdminA'},
+            },
+        }
+        on = {
+            'type': 'pamMachine', 'host': 'web01', 'port': '22',
+            'folder_path': 'F/F - Resources', 'title': 'web01',
+            'users': [{'title': 'b', 'rotation_settings': {'enabled': 'on'}}],
+            'pam_settings': {
+                'options': {'rotation': 'on'},
+                'connection': {'administrative_credentials': 'AdminB'},
+            },
+        }
+        merged = mapper.merge_resources([off, on])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]['pam_settings']['options']['rotation'], 'on')
+        self.assertEqual(
+            [u['title'] for u in merged[0]['users']], ['a', 'b'])
+        self.assertEqual(
+            merged[0]['pam_settings']['connection']['administrative_credentials'],
+            'AdminA')
+        self.assertTrue(any(
+            f.category == 'Administrative credentials' and 'AdminB' in f.action
+            for f in findings))

@@ -62,9 +62,10 @@ class RotationMapper:
         """
         secret_id = _int_id(secret.get('id')) or 0
         policy = self.resolver.policy_for(secret) or {}
-        rpc_script_secrets = {}
-        if policy == {}:
-            rpc_script_secrets = self.client.rpc_script_secrets(secret_id) or {}
+        # Always read rpc-script-secrets (schedule / privileged account). Policy
+        # may still override via SecretPolicyResolver.effective; skipping the
+        # call when a policy exists dropped admin/schedule for governed secrets.
+        rpc_script_secrets = self.client.rpc_script_secrets(secret_id) or {}
         rpc = self._get_secret_rpc(secret_id)
         changer_id, changer_name = self._get_password_changer(secret, rpc)
         rpc_items = (policy or {}).get('rpcItems') or {}
