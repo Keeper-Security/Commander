@@ -713,16 +713,16 @@ def _try_decrypt_with_user_keys(enc_key, params):
     result = _try_decrypt_symmetric(enc_key, params.data_key)
     if result:
         return result
-    if params.rsa_key2:
+    if params.ecc_key:
         try:
-            result = crypto.decrypt_rsa(enc_key, params.rsa_key2)
+            result = crypto.decrypt_ec(enc_key, params.ecc_key)
             if result:
                 return result
         except Exception:
             pass
-    if params.ecc_key:
+    if params.rsa_key2:
         try:
-            result = crypto.decrypt_ec(enc_key, params.ecc_key)
+            result = crypto.decrypt_rsa(enc_key, params.rsa_key2)
             if result:
                 return result
         except Exception:
