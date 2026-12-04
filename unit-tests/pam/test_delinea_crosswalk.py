@@ -101,6 +101,19 @@ class TestCrosswalk(unittest.TestCase):
         self.assertEqual(crosswalk.resolve('Nutanix Prism Central Account').port, '9440')
         self.assertEqual(crosswalk.resolve('Splunk account').port, '8089')
 
+    def test_load_keeps_builtin_defaults_for_sentinel_port(self):
+        # Discover CSVs use Delinea's -1 "no custom port" sentinel and often omit
+        # connection_port; loading must not wipe built-in management/RDP ports.
+        self.write(
+            'changer_name,record_type,rotation,protocol,port,operating_system\n'
+            "Windows Account,pamMachine,general,rdp,'-1,windows\n"
+            "Entra ID Password,login,,,'-1,\n"
+        )
+        loaded = Crosswalk.load(self.path)
+        windows = loaded.resolve('Windows Account')
+        self.assertEqual((windows.port, windows.connection_port), ('5986', '3389'))
+        self.assertEqual(loaded.resolve('Entra ID Password').port, '443')
+
     def test_repo_crosswalk_csv_fills_former_gaps(self):
         root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
         path = os.path.join(root, 'crosswalk.csv')
@@ -108,7 +121,8 @@ class TestCrosswalk(unittest.TestCase):
             self.skipTest('crosswalk.csv not at repo root')
         loaded = Crosswalk.load(path)
         self.assertEqual(loaded.resolve('Entra ID Password').port, '443')
-        self.assertEqual(loaded.resolve('Windows Account').port, '3389')
+        windows = loaded.resolve('Windows Account')
+        self.assertEqual((windows.port, windows.connection_port), ('5986', '3389'))
         self.assertEqual(loaded.resolve('Active Directory Account').port, '636')
         self.assertEqual(loaded.resolve('Windows Account (Powershell)').protocol, 'rdp')
         self.assertNotEqual(loaded.resolve('Unix Account Custom (SSH)').port, '-1')

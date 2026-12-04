@@ -313,7 +313,11 @@ class Crosswalk:
 
     @classmethod
     def load(cls, path: str) -> 'Crosswalk':
-        """Read a CSV produced by ``write_template``; rows with empty ``record_type`` are skipped."""
+        """Read a CSV produced by ``write_template``; rows with empty ``record_type`` are skipped.
+
+        Empty cells and Delinea's port sentinel ``-1`` keep the matching built-in
+        defaults so a discover dump does not wipe known ports / connection_port.
+        """
         overrides: Dict[str, ChangerMapping] = {}
         try:
             handle = open(path, newline='', encoding='utf-8-sig')
@@ -334,18 +338,30 @@ class Crosswalk:
                     raise ValueError(
                         f'Crosswalk line {reader.line_num}: record_type "{record_type}" must be one of '
                         f'{", ".join(sorted(RECORD_TYPES))}')
-                rotation = _uncsv_cell(rec.get('rotation') or '') or None
-                protocol = _uncsv_cell(rec.get('protocol') or '') or None
+                base = DEFAULT_CROSSWALK.get(name.casefold())
+                rotation = _uncsv_cell(rec.get('rotation') or '') or (base.rotation if base else None)
+                protocol = _uncsv_cell(rec.get('protocol') or '') or (base.protocol if base else None)
+                port = _uncsv_cell(rec.get('port') or '')
+                if port in ('', '-1'):
+                    port = base.port if base else ''
+                connection_port = _uncsv_cell(rec.get('connection_port') or '') or (
+                    base.connection_port if base else '')
+                database_type = _uncsv_cell(rec.get('database_type') or '') or (
+                    base.database_type if base else '')
+                directory_type = _uncsv_cell(rec.get('directory_type') or '') or (
+                    base.directory_type if base else '')
+                operating_system = _uncsv_cell(rec.get('operating_system') or '') or (
+                    base.operating_system if base else '')
                 overrides[name.casefold()] = ChangerMapping(
                     changer_name=name,
                     record_type=record_type,
                     rotation=rotation,
                     protocol=protocol,
-                    port=_uncsv_cell(rec.get('port') or ''),
-                    connection_port=_uncsv_cell(rec.get('connection_port') or ''),
-                    database_type=_uncsv_cell(rec.get('database_type') or ''),
-                    directory_type=_uncsv_cell(rec.get('directory_type') or ''),
-                    operating_system=_uncsv_cell(rec.get('operating_system') or ''),
+                    port=port,
+                    connection_port=connection_port,
+                    database_type=database_type,
+                    directory_type=directory_type,
+                    operating_system=operating_system,
                 )
         return cls(overrides)
 

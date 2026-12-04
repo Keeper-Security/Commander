@@ -222,15 +222,17 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
             2: secret(2, 'ldap', folderId=5, autoChangeEnabled=False,
                       items=items(domain='corp.local', username='svc', password='pw', port='389')),
         })
+        # AD template stores Domain + bare Username; SecretMapper qualifies
+        # pamUser.login as user@domain for Keeper (same idea as CyberArk).
         by_login = {resource['users'][0]['login']: resource for resource in mapped.resources}
-        directory = by_login['jdoe']
+        directory = by_login['jdoe@corp.local']
         self.assertEqual((directory['type'], directory['title'], directory['host'],
                           directory['domain_name'], directory['directory_type'], directory['port']),
                          ('pamDirectory', 'corp.local', 'corp.local', 'corp.local',
                           'active_directory', '636'))
         self.assertTrue(directory['use_ssl'])
-        self.assertFalse(by_login['svc']['use_ssl'])
-        self.assertEqual(by_login['svc']['port'], '389')
+        self.assertFalse(by_login['svc@corp.local']['use_ssl'])
+        self.assertEqual(by_login['svc@corp.local']['port'], '389')
         self.assertFalse(any(finding.category == 'Host' for finding in orchestrator.findings))
 
     def test_same_host_merges_users(self):
