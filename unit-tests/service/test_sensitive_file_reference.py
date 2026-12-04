@@ -1,6 +1,7 @@
 import os
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase, mock
@@ -50,6 +51,9 @@ class TestServiceModeSensitiveFileReference(TestCase):
     def _check(self, command):
         return Verifycommand.validate_service_mode_restrictions(_tokens(command))
 
+    def _check_sensitive(self, command):
+        return Verifycommand.validate_service_mode_sensitive_file_reference(_tokens(command))
+
     def test_blocks_protected_files_in_any_argument_form(self):
         cfg = self.config_json
         commands = [
@@ -74,12 +78,8 @@ class TestServiceModeSensitiveFileReference(TestCase):
         ]
         for command in commands:
             with self.subTest(command=command):
-                # Blocked by the full Service Mode chain...
                 self.assertIsNotNone(self._check(command))
-                # ...and by the global check on its own, regardless of command/flag.
-                err = Verifycommand.validate_service_mode_sensitive_file_reference(_tokens(command))
-                self.assertIsNotNone(err)
-                self.assertIn('configuration and credential files', err)
+                self.assertEqual(self._check_sensitive(command), Verifycommand._SENSITIVE_FILE_MSG)
 
     def test_blocks_every_protected_file(self):
         for path in (self.config_json, self.service_json, self.service_yaml,
@@ -119,11 +119,9 @@ class TestServiceModeSensitiveFileReference(TestCase):
             'record-add -t "PF-Inline" -rt propertyFile keyValuePairs=\'$JSON:[{"a": "on"}]\'',
         ):
             with self.subTest(command=command):
-                err = Verifycommand.validate_service_mode_sensitive_file_reference(_tokens(command))
-                self.assertIsNone(err)
+                self.assertIsNone(self._check_sensitive(command))
 
     def test_blocks_all_four_files_inside_keeper_folder(self):
-        """config.json, service_config.json, federated config and OIDC token inside .keeper are blocked."""
         federated = os.path.join(self.keeper_dir, 'federated-config.json')
         token = os.path.join(self.keeper_dir, 'oidc-token')
         for path in (federated, token):
@@ -137,13 +135,12 @@ class TestServiceModeSensitiveFileReference(TestCase):
                     self.assertEqual(err, Verifycommand._SENSITIVE_FILE_MSG)
 
     def test_default_federated_names_inside_keeper_blocked_without_env(self):
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop('KEEPER_FEDERATED_CONFIG', None)
-            os.environ.pop('KEEPER_OIDC_TOKEN_FILE', None)
-            for name in ('federated-config.json', 'federated-ksm-config.json'):
-                with self.subTest(name=name):
-                    path = os.path.join(self.keeper_dir, name)
-                    self.assertIsNotNone(self._check(f'generate --word-list {path}'))
+        del os.environ['KEEPER_FEDERATED_CONFIG']
+        del os.environ['KEEPER_OIDC_TOKEN_FILE']
+        for name in ('federated-config.json', 'federated-ksm-config.json'):
+            with self.subTest(name=name):
+                path = os.path.join(self.keeper_dir, name)
+                self.assertIsNotNone(self._check(f'generate --word-list {path}'))
 
     def test_same_names_outside_keeper_folder_allowed(self):
         other_dir = os.path.join(self.home, 'other')
@@ -153,11 +150,36 @@ class TestServiceModeSensitiveFileReference(TestCase):
             with open(path, 'w') as f:
                 f.write('{}')
             with self.subTest(name=name):
-                self.assertIsNone(
-                    Verifycommand.validate_service_mode_sensitive_file_reference(
-                        _tokens(f'generate --word-list {path}')))
+                self.assertIsNone(self._check_sensitive(f'generate --word-list {path}'))
 
     def test_inline_federated_config_is_not_treated_as_path(self):
         with mock.patch.dict(os.environ, {'KEEPER_FEDERATED_CONFIG': '{"authType": "oauth"}'}):
             paths = Verifycommand._sensitive_file_paths()
         self.assertFalse(any('authType' in p for p in paths))
+
+    def test_file_expansion_forms(self):
+        cfg = self.config_json
+        for value in (f'${{FILE:{cfg}}}', f'${{base64:{cfg}}}', f'${{file: {cfg} }}',
+                      f'prefix ${{file:{cfg}}} suffix', f'${{env:X}}${{file:{cfg}}}'):
+            with self.subTest(value=value):
+                self.assertIn(cfg, Verifycommand._path_candidates(value))
+                self.assertIsNotNone(self._check_sensitive(f"add -t x --custom 'k:{value}'"))
+
+    def test_file_expansion_values(self):
+        values = Verifycommand._file_expansion_values
+        self.assertEqual(values('${file:a}${base64:b}'), ['a', 'b'])
+        self.assertEqual(values('${file:a'), [])
+        self.assertEqual(values('${env:a}'), [])
+        self.assertEqual(values('${file:a${file:b}'), ['a${file:b'])
+
+    def test_file_expansion_scan_is_linear(self):
+        # Many openings with no closing brace is the worst case for a backtracking regex.
+        token = '${file:' * 100000
+        start = time.perf_counter()
+        self.assertEqual(Verifycommand._file_expansion_values(token), [])
+        self.assertIsNone(Verifycommand.validate_service_mode_sensitive_file_reference(
+            ['add', '-t', 'x', '--custom', f'k:{token}']))
+        self.assertLess(time.perf_counter() - start, 1.0)
+
+    def test_unresolvable_argument_is_ignored(self):
+        self.assertIsNone(self._check_sensitive('generate --word-list bad\0path'))
