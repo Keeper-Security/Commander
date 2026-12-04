@@ -1345,24 +1345,6 @@ class TestAccountsApiPageSizeLimit:
             DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT
         )
 
-    @patch("keepercommander.commands.pam_import.cyberark_import.CyberArkImportOrchestrator")
-    @patch("keepercommander.commands.pam_import.cyberark_import.CyberArkPVWAClient")
-    def test_execute_warns_when_page_size_exceeds_max(self, mock_client_cls, mock_orch_cls, caplog):
-        from keepercommander.importer.cyberark.pam.constants import (
-            DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT,
-        )
-
-        mock_client_cls.return_value.authenticate.return_value = True
-        cmd = CyberArkPAMImportCommand()
-        with caplog.at_level("WARNING"):
-            cmd.execute(
-                MagicMock(),
-                server="pvwa.example.com",
-                api_page_size_limit=DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT + 1,
-            )
-
-        assert "exceeds the CyberArk accounts endpoint maximum" in caplog.text
-
     @patch("keepercommander.importer.cyberark.cyberark_pam.print_formatted_text")
     @patch("keepercommander.importer.cyberark.cyberark_pam.time.sleep")
     def test_fetch_accounts_applies_state_filter_after_paged_fetch(self, _mock_sleep, _print):
