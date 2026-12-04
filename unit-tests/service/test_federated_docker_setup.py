@@ -140,6 +140,117 @@ class TestFederatedSetup(unittest.TestCase):
             os.path.join('/tmp', '.keeper', 'oidc-token', 'token.jwt'),
         )
 
+    def test_standalone_setup_moves_mounted_jwt_after_deployment_files(self):
+        from keepercommander.service.commands.service_docker_setup import (
+            ServiceDockerSetupCommand,
+        )
+
+        command = ServiceDockerSetupCommand()
+        options = FederatedSetupOptions(
+            token_path='/tmp/provider.jwt',
+            issuer='https://cluster.example.test/',
+            subject='system:serviceaccount:keeper-oidc:commander',
+            token_source=OidcTokenSource.RUNTIME_MOUNT,
+        )
+        setup_result = mock.Mock(
+            login_mode=DockerLoginMode.OIDC,
+            oidc_token_source=OidcTokenSource.RUNTIME_MOUNT,
+        )
+        events = []
+        with (
+            mock.patch.object(command, '_require_file_based_config'),
+            mock.patch.object(
+                command, '_require_commander_config_file', return_value='/tmp/config.json'
+            ),
+            mock.patch.object(
+                command, 'collect_login_options',
+                return_value=(DockerLoginMode.OIDC, options),
+            ),
+            mock.patch.object(command, 'run_setup_steps', return_value=setup_result),
+            mock.patch.object(command, 'get_service_configuration', return_value=mock.Mock()),
+            mock.patch.object(
+                command, 'generate_and_save_docker_compose',
+                side_effect=lambda *_: events.append('compose'),
+            ),
+            mock.patch.object(
+                command, '_generate_kubernetes_manifest_if_requested',
+                side_effect=lambda *_args, **_kwargs: events.append('manifest'),
+            ),
+            mock.patch.object(
+                command, '_move_mounted_oidc_token',
+                side_effect=lambda *_: events.append('move'),
+            ),
+            mock.patch.object(
+                command, 'print_standalone_success_message',
+                side_effect=lambda *_: events.append('instructions'),
+            ),
+        ):
+            command.execute(SimpleNamespace(server='keepersecurity.com'))
+
+        self.assertEqual(events, ['compose', 'manifest', 'move', 'instructions'])
+
+    def test_integration_setup_moves_mounted_jwt_after_deployment_files(self):
+        from keepercommander.service.commands.integrations.slack_app_setup import (
+            SlackAppSetupCommand,
+        )
+        from keepercommander.service.commands.service_docker_setup import (
+            ServiceDockerSetupCommand,
+        )
+
+        command = SlackAppSetupCommand()
+        options = FederatedSetupOptions(
+            token_path='/tmp/provider.jwt',
+            issuer='https://cluster.example.test/',
+            subject='system:serviceaccount:keeper-oidc:commander',
+            token_source=OidcTokenSource.RUNTIME_MOUNT,
+        )
+        setup_result = mock.Mock(
+            login_mode=DockerLoginMode.OIDC,
+            oidc_token_source=OidcTokenSource.RUNTIME_MOUNT,
+        )
+        events = []
+        compose_builder = mock.Mock()
+        compose_builder.build_dict.return_value = {'services': {}}
+        with (
+            mock.patch.object(command, '_require_file_based_config'),
+            mock.patch.object(
+                command, '_require_commander_config_file', return_value='/tmp/config.json'
+            ),
+            mock.patch.object(
+                command, 'collect_login_options',
+                return_value=(DockerLoginMode.OIDC, options),
+            ),
+            mock.patch.object(
+                command, '_run_base_docker_setup',
+                return_value=(setup_result, mock.Mock(), '/tmp/config.json'),
+            ),
+            mock.patch.object(
+                command, '_run_integration_setup',
+                side_effect=lambda *_: (events.append('compose') or 'record-uid', mock.Mock()),
+            ),
+            mock.patch.object(
+                command, '_build_docker_compose_builder',
+                return_value=compose_builder,
+            ),
+            mock.patch.object(
+                ServiceDockerSetupCommand, '_generate_kubernetes_manifest_if_requested',
+                autospec=True,
+                side_effect=lambda *_args, **_kwargs: events.append('manifest'),
+            ),
+            mock.patch.object(
+                command, '_move_mounted_oidc_token',
+                side_effect=lambda *_: events.append('move'),
+            ),
+            mock.patch.object(
+                command, '_print_success_message',
+                side_effect=lambda *_: events.append('instructions'),
+            ),
+            redirect_stdout(StringIO()),
+        ):
+            command.execute(SimpleNamespace(server='keepersecurity.com'))
+
+        self.assertEqual(events, ['compose', 'manifest', 'move', 'instructions'])
+
     def test_read_jwt_claims_extracts_issuer_and_subject_without_echoing_token(self):
         token = _jwt({
             'iss': 'https://id.example.test/',
@@ -520,7 +631,9 @@ class TestFederatedSetup(unittest.TestCase):
     @mock.patch('builtins.input', return_value='1')
     def test_config_setup_prompt_explains_both_login_paths(self, mock_input):
         output = StringIO()
-        with redirect_stdout(output):
+        stdin = mock.Mock()
+        stdin.isatty.return_value = True
+        with mock.patch('sys.stdin', stdin), redirect_stdout(output):
             mode = DockerSetupBase._select_login_mode(None, 'test-setup')
 
         rendered = output.getvalue()
@@ -537,11 +650,23 @@ class TestFederatedSetup(unittest.TestCase):
 
     @mock.patch('builtins.input', return_value='2')
     def test_config_setup_prompt_selects_federated_oidc(self, _input):
-        with redirect_stdout(StringIO()):
+        stdin = mock.Mock()
+        stdin.isatty.return_value = True
+        with mock.patch('sys.stdin', stdin), redirect_stdout(StringIO()):
             self.assertEqual(
                 DockerSetupBase._select_login_mode(None, 'test-setup'),
                 DockerLoginMode.OIDC,
             )
+
+    def test_config_setup_defaults_to_ksm_without_interactive_stdin(self):
+        stdin = mock.Mock()
+        stdin.isatty.return_value = False
+        with mock.patch('sys.stdin', stdin), mock.patch('builtins.input') as mock_input:
+            self.assertEqual(
+                DockerSetupBase._select_login_mode(None, 'test-setup'),
+                DockerLoginMode.KSM,
+            )
+        mock_input.assert_not_called()
 
     def test_oidc_jwt_prompt_explains_provider_token_and_expiry(self):
         token = _jwt({
@@ -607,7 +732,7 @@ class TestFederatedSetup(unittest.TestCase):
         self.assertIn(bcolors.OKBLUE, mock_input.call_args_list[0].args[0])
         self.assertEqual(mock_input.call_count, 3)  # JWT path, source, and JWKS URI.
 
-    def test_mounted_oidc_moves_validated_jwt_to_keeper_directory(self):
+    def test_mounted_oidc_jwt_is_moved_only_when_setup_is_finalized(self):
         token = _jwt({
             'iss': 'https://cluster.example.test/',
             'sub': 'system:serviceaccount:keeper-oidc:commander',
@@ -639,7 +764,18 @@ class TestFederatedSetup(unittest.TestCase):
             self.assertEqual(mode, DockerLoginMode.OIDC)
             self.assertEqual(options.token_source, OidcTokenSource.RUNTIME_MOUNT)
             self.assertTrue(options.generate_kubernetes_manifest)
-            self.assertEqual(options.token_path, expected_path)
+            self.assertEqual(options.token_path, source)
+            self.assertTrue(os.path.exists(source))
+            self.assertFalse(os.path.exists(expected_path))
+            self.assertNotIn('JWT moved to', output.getvalue())
+
+            with mock.patch(
+                'keepercommander.service.docker.federated_setup.utils.get_default_path',
+                return_value=keeper_dir,
+            ):
+                DockerSetupBase._move_mounted_oidc_token(options, 'test-setup')
+
+            self.assertEqual(options.token_path, source)
             self.assertFalse(os.path.exists(source))
             with open(expected_path, encoding='utf-8') as mounted_file:
                 self.assertEqual(mounted_file.read(), token)
@@ -650,8 +786,6 @@ class TestFederatedSetup(unittest.TestCase):
                 '[Press Enter for Yes]',
                 mock_input.call_args_list[2].args[0],
             )
-            self.assertIn(expected_path, output.getvalue())
-            self.assertIn('JWT moved to', output.getvalue())
 
     def test_declining_inferred_kubernetes_identity_prompts_for_namespace_and_account(self):
         token = _jwt({
@@ -796,10 +930,7 @@ class TestFederatedSetup(unittest.TestCase):
 
         self.assertEqual(mode, DockerLoginMode.OIDC)
         self.assertEqual(options.token_source, OidcTokenSource.RUNTIME_MOUNT)
-        self.assertEqual(
-            options.token_path,
-            os.path.join(temp_dir, '.keeper', 'oidc-token', 'token.jwt'),
-        )
+        self.assertEqual(options.token_path, source)
         self.assertIsNone(options.jwks_uri)
         self.assertEqual(mock_input.call_count, 1)
         self.assertIn(
@@ -931,6 +1062,10 @@ class TestFederatedSetup(unittest.TestCase):
                 mock.patch.object(setup, '_share_folder_with_app'),
                 mock.patch.object(setup, '_create_client_device', return_value='ksm-b64'),
                 mock.patch.object(setup, '_upload_config_file') as mock_upload_config,
+                mock.patch(
+                    'keepercommander.service.docker.setup_base.runtime_mounted_token_directory',
+                    return_value='/home/commander/.keeper/oidc-token',
+                ),
             ):
                 result = setup.run_setup_steps(
                     params=mock.Mock(),
@@ -950,7 +1085,10 @@ class TestFederatedSetup(unittest.TestCase):
             mock.ANY, 'record-uid', federated_config_path, None, 'test-setup'
         )
         self.assertEqual(result.oidc_token_source, OidcTokenSource.RUNTIME_MOUNT)
-        self.assertEqual(result.oidc_token_mount_source, '/tmp/oidc-token')
+        self.assertEqual(
+            result.oidc_token_mount_source,
+            '/home/commander/.keeper/oidc-token',
+        )
         self.assertEqual(result.cleanup_paths, [])
         self.assertFalse(os.path.exists(federated_config_path))
 
@@ -1097,10 +1235,15 @@ class TestFederatedDockerCompose(unittest.TestCase):
             commander_env[DockerSetupConstants.OIDC_TOKEN_ENV],
             DockerSetupConstants.OIDC_TOKEN_CONTAINER_PATH,
         )
+        self.assertEqual(
+            commander_env[DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV],
+            OidcTokenSource.KEEPER_RECORD.value,
+        )
         self.assertEqual(sidecar_env['KSM_CONFIG'], 'ksm-b64')
         self.assertEqual(sidecar_env['COMMANDER_RECORD'], 'docker-record')
         self.assertNotIn(DockerSetupConstants.FEDERATED_CONFIG_ENV, sidecar_env)
         self.assertNotIn(DockerSetupConstants.OIDC_TOKEN_ENV, sidecar_env)
+        self.assertNotIn(DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV, sidecar_env)
 
     def test_ksm_environment_remains_unchanged_for_existing_flow(self):
         setup_result = self._setup_result(DockerLoginMode.KSM)
@@ -1108,7 +1251,29 @@ class TestFederatedDockerCompose(unittest.TestCase):
         environment = result['services']['commander'].get('environment', {})
         self.assertNotIn(DockerSetupConstants.FEDERATED_CONFIG_ENV, environment)
         self.assertNotIn(DockerSetupConstants.OIDC_TOKEN_ENV, environment)
+        self.assertNotIn(DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV, environment)
         self.assertIn('--ksm-config ksm-b64', result['services']['commander']['command'])
+
+    def test_generated_compose_file_is_private(self):
+        from keepercommander.service.commands.service_docker_setup import (
+            ServiceDockerSetupCommand,
+        )
+
+        command = ServiceDockerSetupCommand()
+        setup_result = self._setup_result(DockerLoginMode.KSM)
+        original_directory = os.getcwd()
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                os.chdir(directory)
+                path = command.generate_and_save_docker_compose(
+                    setup_result,
+                    ServiceConfig(**self._config()),
+                )
+            finally:
+                os.chdir(original_directory)
+
+            if os.name == 'posix':
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
     def test_mounted_oidc_compose_binds_keeper_token_directory_to_commander(self):
         with tempfile.TemporaryDirectory() as mount_source:
@@ -1124,6 +1289,10 @@ class TestFederatedDockerCompose(unittest.TestCase):
         self.assertEqual(
             environment[DockerSetupConstants.OIDC_TOKEN_ENV],
             DockerSetupConstants.OIDC_MOUNTED_TOKEN_CONTAINER_PATH,
+        )
+        self.assertEqual(
+            environment[DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV],
+            OidcTokenSource.RUNTIME_MOUNT.value,
         )
         self.assertEqual(
             result['services']['commander']['volumes'],
@@ -1180,6 +1349,7 @@ class TestFederatedDockerCompose(unittest.TestCase):
         compose_path = shlex.quote(os.path.abspath('docker-compose.yml'))
         self.assertIn('Step 2: Remove the local JWT file', rendered)
         self.assertIn('rm /tmp/provider.jwt', rendered)
+        self.assertNotIn('JWT moved to', rendered)
         self.assertNotIn('federated-config.json', rendered)
         self.assertNotIn('config.json', rendered)
         self.assertIn(f'docker compose -f {compose_path} up -d', rendered)
@@ -1199,8 +1369,9 @@ class TestFederatedDockerCompose(unittest.TestCase):
         rendered = output.getvalue()
         compose_path = shlex.quote(os.path.abspath('docker-compose.yml'))
         self.assertIn('Step 2: Use the mounted JWT', rendered)
+        self.assertIn('JWT moved to ', rendered)
         self.assertIn('/home/user/.keeper/oidc-token/token.jwt', rendered)
-        self.assertIn('(mounted read-only in Commander)', rendered)
+        self.assertIn('mounted read-only in Commander', rendered)
         self.assertNotIn('configure your token manager', rendered)
         self.assertNotIn('provider refresh token', rendered)
         self.assertNotIn('config.json', rendered)

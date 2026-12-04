@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from keepercommander.service.docker.models import DockerSetupConstants
+
 
 class TestDockerEntrypointFederatedLogin(unittest.TestCase):
     def setUp(self):
@@ -68,6 +70,7 @@ if [[ "$1" == "docker_ksm_utility.py" ]]; then
             if [[ "${file_name}" == "${FAIL_ATTACHMENT_NAME:-}" ]]; then
                 exit 1
             fi
+            mkdir -p "$(dirname "${output_file}")"
             if [[ "${file_name}" == "federated-config.json" ]]; then
                 printf '%s\\n' '{"authType":"oauth","hostname":"keepersecurity.com","clientId":"demo","dataKey":"ZGF0YQ=="}' > "${output_file}"
             else
@@ -134,6 +137,27 @@ fi
         self.assertTrue(all('fed=|token=' in call for call in keeper_calls))
         self.assertFalse(any('download-attachment' in call for call in self._calls()))
 
+    def test_ksm_bootstrap_resyncs_config_and_restarts_monitor_after_container_restart(self):
+        args = (
+            '--ksm-token', 'bootstrap-token',
+            '--record', 'record-uid',
+            'service-create', '-p', '8900',
+        )
+
+        results = [self._run_entrypoint(*args) for _ in range(2)]
+
+        for result in results:
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn('KSM authentication detected', result.stderr)
+            self.assertIn('Starting config.json monitoring', result.stderr)
+
+        config_downloads = [
+            call for call in self._calls()
+            if 'docker_ksm_utility.py download ' in call
+        ]
+        self.assertEqual(len(config_downloads), 2)
+        self.assertTrue((self.keeper_dir / 'config.json').is_file())
+
     def test_direct_federated_environment_does_not_require_ksm_bootstrap(self):
         config = self.root / 'mounted-federated-config.json'
         token = self.root / 'mounted-token.jwt'
@@ -177,13 +201,16 @@ fi
 
     def test_managed_oidc_downloads_config_and_jwt_attachments(self):
         managed_config = self.keeper_dir / 'federated-config.json'
-        managed_token = self.keeper_dir / 'oidc-token.jwt'
+        managed_token = self.keeper_dir / Path(
+            DockerSetupConstants.OIDC_TOKEN_CONTAINER_PATH
+        ).relative_to('/home/commander/.keeper')
         result = self._run_entrypoint(
             '--ksm-token', 'bootstrap-token',
             '--record', 'record-uid',
             'service-create', '-p', '8900',
             KEEPER_FEDERATED_CONFIG=str(managed_config),
             KEEPER_OIDC_TOKEN_FILE=str(managed_token),
+            KEEPER_OIDC_TOKEN_SOURCE='record',
         )
 
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -203,13 +230,18 @@ fi
 
     def test_managed_oidc_downloads_config_but_uses_mounted_token(self):
         managed_config = self.keeper_dir / 'federated-config.json'
-        mounted_token = self.keeper_dir / 'oidc-token' / 'token.jwt'
+        mounted_token = self.keeper_dir / Path(
+            DockerSetupConstants.OIDC_MOUNTED_TOKEN_CONTAINER_PATH
+        ).relative_to('/home/commander/.keeper')
+        mounted_token.parent.mkdir()
+        mounted_token.write_text('runtime token')
         result = self._run_entrypoint(
             '--ksm-token', 'bootstrap-token',
             '--record', 'record-uid',
             'service-create', '-p', '8900',
             KEEPER_FEDERATED_CONFIG=str(managed_config),
             KEEPER_OIDC_TOKEN_FILE=str(mounted_token),
+            KEEPER_OIDC_TOKEN_SOURCE='mounted',
         )
 
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -221,15 +253,17 @@ fi
         self.assertIn('federated-config.json', downloads[0])
         self.assertNotIn('oidc-token.jwt', downloads[0])
         self.assertTrue(managed_config.is_file())
-        self.assertFalse(mounted_token.exists())
+        self.assertTrue(mounted_token.is_file())
         self.assertIn(
             f'using the runtime-mounted OIDC token file: {mounted_token}',
-            result.stdout,
+            result.stderr,
         )
 
     def test_managed_oidc_reads_ksm_config_from_environment(self):
         managed_config = self.keeper_dir / 'federated-config.json'
-        mounted_token = self.keeper_dir / 'oidc-token' / 'token.jwt'
+        mounted_token = self.keeper_dir / Path(
+            DockerSetupConstants.OIDC_MOUNTED_TOKEN_CONTAINER_PATH
+        ).relative_to('/home/commander/.keeper')
         bootstrap_config = self.root / 'ksm-config'
         bootstrap_config.write_text('bootstrap-config-secret')
         result = self._run_entrypoint(
@@ -238,6 +272,7 @@ fi
             KSM_CONFIG=str(bootstrap_config),
             KEEPER_FEDERATED_CONFIG=str(managed_config),
             KEEPER_OIDC_TOKEN_FILE=str(mounted_token),
+            KEEPER_OIDC_TOKEN_SOURCE='mounted',
         )
 
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -255,11 +290,13 @@ fi
             'service-create -p 8900' in call and '--ksm-config' not in call
             for call in keeper_calls
         ))
-        self.assertNotIn('bootstrap-config-secret', result.stdout)
+        self.assertNotIn('bootstrap-config-secret', result.stdout + result.stderr)
 
     def test_failed_config_download_does_not_delete_mounted_token(self):
         managed_config = self.keeper_dir / 'federated-config.json'
-        mounted_token = self.keeper_dir / 'oidc-token' / 'token.jwt'
+        mounted_token = self.keeper_dir / Path(
+            DockerSetupConstants.OIDC_MOUNTED_TOKEN_CONTAINER_PATH
+        ).relative_to('/home/commander/.keeper')
         mounted_token.parent.mkdir()
         mounted_token.write_text('runtime token')
         result = self._run_entrypoint(
@@ -268,6 +305,7 @@ fi
             'service-create', '-p', '8900',
             KEEPER_FEDERATED_CONFIG=str(managed_config),
             KEEPER_OIDC_TOKEN_FILE=str(mounted_token),
+            KEEPER_OIDC_TOKEN_SOURCE='mounted',
             FAIL_ATTACHMENT_NAME='federated-config.json',
         )
 

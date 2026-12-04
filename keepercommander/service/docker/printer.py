@@ -90,8 +90,8 @@ class DockerSetupPrinter:
                     DockerSetupConstants.OIDC_MOUNTED_TOKEN_FILENAME,
                 )
                 print(
-                    f"  JWT stored at {bcolors.OKBLUE}{mounted_jwt}{bcolors.ENDC} "
-                    "(mounted read-only in Commander)."
+                    f"  JWT moved to {bcolors.OKBLUE}{mounted_jwt}{bcolors.ENDC} "
+                    "and mounted read-only in Commander."
                 )
             else:
                 paths = cleanup_paths or []

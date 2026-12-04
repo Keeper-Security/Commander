@@ -28,7 +28,7 @@ from ...config.config_validation import ConfigValidator, ValidationError
 from ...docker import (
     SetupResult, DockerSetupPrinter, DockerSetupConstants, DockerLoginMode,
     OidcTokenSource, ServiceConfig, DockerComposeBuilder, DockerSetupBase,
-    ApprovalsConfig, write_compose_file,
+    ApprovalsConfig,
 )
 from .approvals_setup import ApprovalsChannelProfile, collect_approvals_config, is_valid_keeper_uid
 from .approvals_sync import merge_approvals_custom_fields, run_approvals_sync_down
@@ -288,6 +288,8 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
                 integration_service_name=self.get_docker_service_name(),
             )
 
+        self._move_mounted_oidc_token(federated_options, command_name)
+
         # Consolidated success output
         self._print_success_message(
             setup_result, service_config, record_uid, config, config_path,
@@ -525,7 +527,7 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
             )
             yaml_content = builder.build()
 
-            write_compose_file(compose_file, yaml_content)
+            self._write_private_file(compose_file, yaml_content)
 
             DockerSetupPrinter.print_success(
                 "docker-compose.yml regenerated successfully" if compose_exists else "docker-compose.yml created successfully"
