@@ -13,7 +13,6 @@ set -e
 readonly KEEPER_DIR="/home/commander/.keeper"
 readonly CONFIG_FILE="${KEEPER_DIR}/config.json"
 readonly OIDC_CONFIG_FILE="${KEEPER_DIR}/federated-config.json"
-readonly OIDC_TOKEN_FILE="${KEEPER_DIR}/oidc-token.jwt"
 readonly MONITOR_LOG="${KEEPER_DIR}/config_monitor.log"
 readonly MONITOR_PID_FILE="${KEEPER_DIR}/config_monitor.pid"
 readonly DEFAULT_SERVER="keepersecurity.com"
@@ -466,10 +465,10 @@ parse_credentials "$@"
 # Ensure keeper directory exists
 mkdir -p "${KEEPER_DIR}"
 
-# Existing config.json takes precedence over federated environment settings,
-# matching the local Service Mode login order.
+# Explicit KSM bootstrap is handled before the local config file below.
 OIDC_CONFIG_PATH="${KEEPER_FEDERATED_CONFIG:-}"
 OIDC_TOKEN_PATH="${KEEPER_OIDC_TOKEN_FILE:-}"
+OIDC_TOKEN_SOURCE="${KEEPER_OIDC_TOKEN_SOURCE:-}"
 OIDC_REQUESTED=false
 if [[ -n "${OIDC_CONFIG_PATH}" || -n "${OIDC_TOKEN_PATH}" ]]; then
     OIDC_REQUESTED=true
@@ -501,10 +500,31 @@ prepare_ksm_bootstrap() {
 # AUTHENTICATION METHOD DETECTION AND EXECUTION
 # =============================================================================
 
+# Keep explicit KSM bootstrap ahead of the local config file. The downloaded
+# config must be refreshed on every container start so monitoring resumes.
+if [[ "${OIDC_REQUESTED}" != true &&
+      ( -n "${KSM_CONFIG}" || -n "${KSM_TOKEN}" ) && -n "${RECORD}" ]]; then
+    log "KSM authentication detected, downloading config from record: ${RECORD}"
+    prepare_ksm_bootstrap
+
+    download_config_from_ksm "${KSM_CONFIG}" "${KSM_TOKEN}" "${RECORD}"
+    filter_args "$@"
+
+    if should_keep_alive; then
+        start_config_monitor "${KSM_CONFIG}" "${KSM_TOKEN}" "${RECORD}"
+        status=0
+        run_command_args "${CONFIG_FILE}" || status=$?
+        finish "${status}"
+    fi
+
+    status=0
+    run_command_args "${CONFIG_FILE}" || status=$?
+    upload_config_to_ksm "${KSM_CONFIG}" "${KSM_TOKEN}" "${RECORD}"
+    exit "${status}"
 # An existing local config.json wins over federated environment variables.
-if [[ -f "${CONFIG_FILE}" ]]; then
+elif [[ -f "${CONFIG_FILE}" ]]; then
     log "Config file found at ${CONFIG_FILE}, using config-based authentication"
-    unset KEEPER_FEDERATED_CONFIG KEEPER_OIDC_TOKEN_FILE
+    unset KEEPER_FEDERATED_CONFIG KEEPER_OIDC_TOKEN_FILE KEEPER_OIDC_TOKEN_SOURCE
     filter_args "$@"
     status=0
     run_command_args "${CONFIG_FILE}" || status=$?
@@ -518,24 +538,31 @@ elif [[ "${OIDC_REQUESTED}" == true ]]; then
     log "Federated OIDC authentication requested"
 
     # Setup-generated Compose files use KSM to fetch the federated config.
-    # The JWT may either be another Keeper attachment or supplied by a runtime
-    # mount, indicated by a token path other than the managed attachment path.
+    # Token source is explicit because Keeper-record and mounted tokens may
+    # share the same container path.
     if [[ "${OIDC_CONFIG_PATH}" == "${OIDC_CONFIG_FILE}" &&
           ( -n "${KSM_CONFIG}" || -n "${KSM_TOKEN}" ) && -n "${RECORD}" ]]; then
         prepare_ksm_bootstrap
-        if [[ "${OIDC_TOKEN_PATH}" == "${OIDC_CONFIG_PATH}" ]]; then
+        OIDC_TOKEN_SOURCE="${OIDC_TOKEN_SOURCE:-record}"
+        if [[ "${OIDC_TOKEN_SOURCE}" != "record" &&
+              "${OIDC_TOKEN_SOURCE}" != "mounted" ]]; then
+            log "ERROR: Unsupported OIDC token source: ${OIDC_TOKEN_SOURCE}"
+            exit 1
+        fi
+        if [[ "${OIDC_TOKEN_SOURCE}" == "record" &&
+              "${OIDC_TOKEN_PATH}" == "${OIDC_CONFIG_PATH}" ]]; then
             log "ERROR: Federated config and OIDC token paths must be different"
             exit 1
         fi
         if ! download_oidc_attachment_from_ksm \
             "${KSM_CONFIG}" "${KSM_TOKEN}" "${RECORD}" \
             "federated-config.json" "${OIDC_CONFIG_PATH}"; then
-            if [[ "${OIDC_TOKEN_PATH}" == "${OIDC_TOKEN_FILE}" ]]; then
+            if [[ "${OIDC_TOKEN_SOURCE}" == "record" ]]; then
                 rm -f -- "${OIDC_TOKEN_PATH}"
             fi
             exit 1
         fi
-        if [[ "${OIDC_TOKEN_PATH}" == "${OIDC_TOKEN_FILE}" ]]; then
+        if [[ "${OIDC_TOKEN_SOURCE}" == "record" ]]; then
             if ! download_oidc_attachment_from_ksm \
                 "${KSM_CONFIG}" "${KSM_TOKEN}" "${RECORD}" \
                 "oidc-token.jwt" "${OIDC_TOKEN_PATH}"; then
@@ -553,25 +580,6 @@ elif [[ "${OIDC_REQUESTED}" == true ]]; then
     status=0
     run_command_args "" || status=$?
     finish "${status}"
-# KSM bootstrap downloads config.json when neither local config nor OIDC is selected.
-elif [[ ( -n "${KSM_CONFIG}" || -n "${KSM_TOKEN}" ) && -n "${RECORD}" ]]; then
-    log "KSM bootstrap authentication detected for record: ${RECORD}"
-    prepare_ksm_bootstrap
-
-    download_config_from_ksm "${KSM_CONFIG}" "${KSM_TOKEN}" "${RECORD}"
-    filter_args "$@"
-
-    if should_keep_alive; then
-        start_config_monitor "${KSM_CONFIG}" "${KSM_TOKEN}" "${RECORD}"
-        status=0
-        run_command_args "${CONFIG_FILE}" || status=$?
-        finish "${status}"
-    fi
-
-    status=0
-    run_command_args "${CONFIG_FILE}" || status=$?
-    upload_config_to_ksm "${KSM_CONFIG}" "${KSM_TOKEN}" "${RECORD}"
-    exit "${status}"
 # Check if user/password authentication is provided
 elif [[ -n "${USER}" && -n "${PASSWORD}" ]]; then
     log "No config file found, using user/password authentication"

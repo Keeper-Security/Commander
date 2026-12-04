@@ -11,6 +11,7 @@
 
 import os
 import re
+import stat
 import tempfile
 import unittest
 
@@ -18,6 +19,7 @@ from keepercommander.service.commands.integrations.gchat_app_setup import GChatA
 from keepercommander.service.commands.integrations.sailpoint_app_setup import SailPointAppSetupCommand
 from keepercommander.service.commands.integrations.slack_app_setup import SlackAppSetupCommand
 from keepercommander.service.commands.integrations.teams_app_setup import TeamsAppSetupCommand
+from keepercommander.service.commands.integrations.zoom_app_setup import ZoomAppSetupCommand
 from keepercommander.service.commands.service_now_app_setup import (
     ServiceNowAppSetupCommand,
     ServiceNowSetupConstants,
@@ -39,6 +41,7 @@ class TestIntegrationSetupBaseCommandSanitize(unittest.TestCase):
             (SlackAppSetupCommand(), 'Commander Service Mode - Slack KSM App'),
             (TeamsAppSetupCommand(), 'Commander Service Mode - Teams KSM App'),
             (GChatAppSetupCommand(), 'Commander Service Mode - Google Chat KSM App'),
+            (ZoomAppSetupCommand(), 'Commander Service Mode - Zoom Chat KSM App'),
             (SailPointAppSetupCommand(), 'Commander Service Mode - SailPoint KSM App'),
             (ServiceNowAppSetupCommand(), ServiceNowSetupConstants.DEFAULT_APP_NAME),
             (TerraformAppSetupCommand(), TerraformSetupConstants.DEFAULT_APP_NAME),
@@ -80,9 +83,22 @@ class TestIntegrationSetupBaseCommandSanitize(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             os.chdir(tmp_dir)
             try:
-                cmd._update_docker_compose(setup_result, service_config, 'integration-record-uid')
-                with open(os.path.join(tmp_dir, 'docker-compose.yml')) as f:
+                compose_path = os.path.join(
+                    os.path.realpath(tmp_dir), 'docker-compose.yml'
+                )
+                with open(compose_path, 'w', encoding='utf-8') as f:
+                    f.write('gchat-app: stale\n')
+                if os.name == 'posix':
+                    os.chmod(compose_path, 0o644)
+                cmd._update_docker_compose(
+                    setup_result, service_config, 'integration-record-uid'
+                )
+                with open(compose_path) as f:
                     yaml_content = f.read()
+                if os.name == 'posix':
+                    self.assertEqual(
+                        stat.S_IMODE(os.stat(compose_path).st_mode), 0o600
+                    )
             finally:
                 os.chdir(cwd)
 
