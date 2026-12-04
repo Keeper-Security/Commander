@@ -2,6 +2,7 @@ import argparse
 import contextlib
 import io
 import os
+import re
 
 
 class Verifycommand:
@@ -104,6 +105,11 @@ class Verifycommand:
     _AUTOMATOR_DATA_EXPANSION_MSG = (
         'Automator file and environment expansions are not permitted through Service Mode'
     )
+    _SENSITIVE_FILE_MSG = (
+        'Access to Service Mode configuration and credential files is not permitted through Service Mode'
+    )
+    # ${file:...} / ${base64:...} value expansions (recordv2.RecordUtils, automator edit).
+    _FILE_EXPANSION_PATTERN = re.compile(r'\$\{\s*(?:file|base64)\s*:\s*([^}]*)\}', re.IGNORECASE)
 
     @staticmethod
     def validate_service_mode_restrictions(command_tokens, request_temp_dir=None):
@@ -127,10 +133,118 @@ class Verifycommand:
             Verifycommand.validate_service_mode_host_filesystem_command,
             Verifycommand.validate_service_mode_host_path_args,
             Verifycommand.validate_service_mode_file_input_command,
+            Verifycommand.validate_service_mode_sensitive_file_reference,
         ):
             error = validator(command_tokens, request_temp_dir)
             if error:
                 return error
+        return None
+
+    @staticmethod
+    def _sensitive_file_paths():
+        """Host files that hold Service Mode / session secrets, as absolute paths.
+
+        Covers the active Commander config (config.json), the Service Mode
+        config (service_config.json/.yaml), and the federated login files
+        named by KEEPER_FEDERATED_CONFIG and KEEPER_OIDC_TOKEN_FILE.
+        """
+        from ... import utils
+        from ..core.globals import get_current_params
+
+        paths = []
+        default_dir = str(utils.get_default_path())
+        paths.append(os.path.join(default_dir, 'config.json'))
+        paths.append(os.path.join(default_dir, 'service_config.json'))
+        paths.append(os.path.join(default_dir, 'service_config.yaml'))
+        paths.append(os.path.join(default_dir, 'federated-config.json'))
+        paths.append(os.path.join(default_dir, 'federated-ksm-config.json'))
+
+        params = get_current_params()
+        config_filename = getattr(params, 'config_filename', None) if params else None
+        if isinstance(config_filename, str) and config_filename:
+            paths.append(config_filename)
+
+        env_config = os.environ.get('KEEPER_CONFIG_FILE')
+        if env_config:
+            paths.append(env_config)
+
+        federated_config = (os.environ.get('KEEPER_FEDERATED_CONFIG') or '').strip()
+        if federated_config and (federated_config.startswith(('/', '~', '.'))
+                                 or os.path.isfile(federated_config)):
+            paths.append(federated_config)
+
+        token_file = (os.environ.get('KEEPER_OIDC_TOKEN_FILE') or '').strip()
+        if token_file:
+            paths.append(token_file)
+
+        result = []
+        for path in paths:
+            try:
+                result.append(os.path.abspath(os.path.expanduser(path)))
+            except (OSError, ValueError, TypeError):
+                continue
+        return result
+
+    @staticmethod
+    def _path_candidates(token):
+        """Strings inside a token that a command could open as a host path.
+
+        Handles the forms commands accept: a bare value, ``--flag=value`` /
+        ``file=value`` / ``KEY:$FILE=value``, ``@value``, and
+        ``${file:value}`` / ``${base64:value}`` expansions.
+        """
+        candidates = {token}
+        if '=' in token:
+            candidates.add(token.split('=', 1)[1])
+            candidates.add(token.rsplit('=', 1)[1])
+        for match in Verifycommand._FILE_EXPANSION_PATTERN.finditer(token):
+            candidates.add(match.group(1))
+        expanded = set()
+        for value in candidates:
+            value = value.strip().strip('"\'')
+            if value.startswith('@'):
+                value = value[1:]
+            if value:
+                expanded.add(value)
+        return expanded
+
+    @staticmethod
+    def _is_same_path(candidate, protected_real):
+        try:
+            resolved = os.path.realpath(os.path.abspath(os.path.expanduser(candidate)))
+        except (OSError, ValueError, TypeError):
+            return False
+        if os.path.normcase(resolved) in protected_real:
+            return True
+        if os.path.isfile(resolved):
+            for protected in protected_real:
+                try:
+                    if os.path.exists(protected) and os.path.samefile(resolved, protected):
+                        return True
+                except OSError:
+                    continue
+        return False
+
+    @staticmethod
+    def validate_service_mode_sensitive_file_reference(command_tokens, request_temp_dir=None):
+        """Block any argument that points at a Service Mode secret file, whatever the command or flag."""
+        if not command_tokens:
+            return None
+        protected = Verifycommand._sensitive_file_paths()
+        if not protected:
+            return None
+        protected_real = set()
+        for path in protected:
+            try:
+                protected_real.add(os.path.normcase(os.path.realpath(path)))
+            except (OSError, ValueError):
+                continue
+        for token in command_tokens[1:]:
+            if not isinstance(token, str) or not token:
+                continue
+            for candidate in Verifycommand._path_candidates(token):
+                if Verifycommand._is_same_path(candidate, protected_real):
+                    return Verifycommand._SENSITIVE_FILE_MSG
         return None
 
     @staticmethod
