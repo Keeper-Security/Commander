@@ -567,7 +567,8 @@ the default config cannot be loaded accidentally.
    ```bash
    My Vault> quit
    # Run the local-file cleanup command printed by setup.
-   $ docker compose up -d
+   # Then run the absolute-path Docker Compose command printed by setup.
+   $ docker compose -f /absolute/path/to/docker-compose.yml up -d
    ```
 
 **Example Output:**
@@ -579,7 +580,9 @@ Resources Created:
   • KSM Bootstrap Config: ✓ Generated
 ```
 
-The generated `docker-compose.yml` includes all your configuration and can be customized before deployment.
+The generated `docker-compose.yml` includes all your configuration, including
+the base64-encoded KSM bootstrap credential. Setup writes it with private file
+permissions; protect it and any copies you create.
 
 For federated OIDC setup, the command can also optionally generate
 `commander-k8s.yaml`. All setup commands use this filename, overwriting it on
@@ -704,11 +707,11 @@ The command validates that the endpoint is an absolute HTTPS URL with a
 public-looking hostname. It does not check that the endpoint is live. Use the
 public URL and callback path configured for the Zoom bot image.
 
-The generated compose file is deployed from the directory containing it:
+Use the absolute Compose path printed by setup:
 
 ```bash
-docker compose up -d
-docker compose logs -f zoom-app
+docker compose -f /absolute/path/to/docker-compose.yml up -d
+docker compose -f /absolute/path/to/docker-compose.yml logs -f zoom-app
 ```
 
 ### Google Chat App Integration Setup

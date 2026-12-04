@@ -22,6 +22,7 @@ from keepercommander.service.docker.kubernetes_builder import (
 )
 from keepercommander.service.docker.models import (
     DockerLoginMode,
+    DockerSetupConstants,
     OidcTokenSource,
     ServiceConfig,
     SetupResult,
@@ -139,6 +140,14 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
         self.assertEqual(
             ksm_config_env['value'],
             '/home/commander/.keeper/ksm-bootstrap/ksm-config',
+        )
+        token_source_env = next(
+            item for item in container['env']
+            if item['name'] == DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV
+        )
+        self.assertEqual(
+            token_source_env['value'],
+            OidcTokenSource.RUNTIME_MOUNT.value,
         )
         bootstrap_volume = pod_spec['volumes'][0]['secret']
         self.assertEqual(
@@ -306,7 +315,11 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
             self.assertEqual(result['namespace'], 'keeper-oidc')
             self.assertEqual(result['service_account'], 'oidc-rotation-test')
             self.assertTrue(os.path.isfile(result['manifest_path']))
-            self.assertEqual(stat.S_IMODE(os.stat(result['manifest_path']).st_mode), 0o600)
+            if os.name == 'posix':
+                self.assertEqual(
+                    stat.S_IMODE(os.stat(result['manifest_path']).st_mode),
+                    0o600,
+                )
             with open(result['manifest_path'], encoding='utf-8') as file:
                 manifest = file.read()
             compose_path = shlex.quote(

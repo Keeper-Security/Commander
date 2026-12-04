@@ -15,7 +15,6 @@ Standalone Docker service mode setup command.
 
 import argparse
 import os
-import tempfile
 from dataclasses import asdict
 
 from ...commands.base import Command, raise_parse_exception, suppress_exit
@@ -125,6 +124,7 @@ class ServiceDockerSetupCommand(Command, DockerSetupBase):
             params.server,
             commander_service_name=self.get_commander_service_name(),
         )
+        self._move_mounted_oidc_token(federated_options, command_name)
         DockerSetupPrinter.print_completion("Service Mode Configuration Complete!")
         self.print_standalone_success_message(
             setup_result, service_config, config_path, kubernetes_setup
@@ -204,9 +204,7 @@ class ServiceDockerSetupCommand(Command, DockerSetupBase):
         print(f"\n{bcolors.BOLD}Generating docker-compose.yml...{bcolors.ENDC}")
         yaml_content = self.generate_docker_compose_yaml(setup_result, config)
         compose_file = os.path.join(os.getcwd(), 'docker-compose.yml')
-        
-        with open(compose_file, 'w') as f:
-            f.write(yaml_content)
+        self._write_private_file(compose_file, yaml_content)
         
         DockerSetupPrinter.print_success(f"docker-compose.yml created at {compose_file}", indent=True)
         
@@ -268,21 +266,7 @@ class ServiceDockerSetupCommand(Command, DockerSetupBase):
         manifest = builder.build()
         manifest_filename = KUBERNETES_MANIFEST_FILENAME
         manifest_path = os.path.join(os.getcwd(), manifest_filename)
-        temporary_path = None
-        try:
-            descriptor, temporary_path = tempfile.mkstemp(
-                prefix=f'.{manifest_filename}.',
-                dir=os.getcwd(),
-            )
-            with os.fdopen(descriptor, 'w', encoding='utf-8') as manifest_file:
-                os.fchmod(manifest_file.fileno(), 0o600)
-                manifest_file.write(manifest)
-            os.replace(temporary_path, manifest_path)
-            temporary_path = None
-        except OSError:
-            if temporary_path and os.path.exists(temporary_path):
-                os.unlink(temporary_path)
-            raise
+        self._write_private_file(manifest_path, manifest)
 
         DockerSetupPrinter.print_success(
             f"Kubernetes manifest created at {manifest_path}", indent=True
