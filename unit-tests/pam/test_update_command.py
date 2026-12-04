@@ -282,6 +282,9 @@ class FakeScope:
     def nsf_warnings(self, ignored=True):
         return ['WARNING: NSF "x" is not shared to the KSM app']
 
+    def readonly_warnings(self):
+        return ['Folder "x" is shared READ-ONLY to the KSM app']
+
 
 class TestBuildPlanGlue(Quiet):
     """The I/O side of the command with every server call replaced: the wiring between the modules."""
@@ -310,6 +313,14 @@ class TestBuildPlanGlue(Quiet):
         self.assertEqual(plan.errors, [])
         self.assertEqual([r.title for r in plan.changed], ['M1'])
         self.assertTrue(any('NSF "x"' in w for w in plan.warnings))        # scope warnings reach the report
+        self.assertIn('Folder "x" is shared READ-ONLY to the KSM app', plan.warnings)   # so does the read-only share
+        # the scope lines come with their own "WARNING: " (extend prints them as they are); the report adds it once
+        self.assertIn('NSF "x" is not shared to the KSM app', plan.warnings)
+        self.assertFalse([w for w in plan.warnings if w.startswith('WARNING')])
+        text = rep.format_text(plan)
+        self.assertIn('WARNING: NSF "x" is not shared to the KSM app', text)
+        self.assertIn('WARNING: Folder "x" is shared READ-ONLY to the KSM app', text)
+        self.assertNotIn('WARNING: WARNING', text)
         self.assertEqual(sorted(reader.call_args.args[2]), sorted([tp.M1, tp.U1]))   # only matched records are read
         self.assertEqual(reader.call_args.kwargs['workflow_uids'], [])
 

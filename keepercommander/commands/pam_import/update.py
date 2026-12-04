@@ -374,8 +374,11 @@ class PAMProjectUpdateCommand(Command):
         # a workflow approver who is not a Keeper user would make the workflow fail when it is written
         plan.warnings.extend(approver_warnings(params, [i.obj for i in matched if i.kind == KIND_RESOURCE
                                                         and _wants_workflow(i)]))
+        # The scope lines carry their own "WARNING: " (``extend`` prints them with print(), so nothing else would mark
+        # them); the report adds the prefix to every entry of plan.warnings, so it is taken off here.
         for line in scope.nsf_warnings(ignored=False):
-            plan.warnings.append(line)
+            plan.warnings.append(line[len('WARNING: '):] if line.startswith('WARNING: ') else line)
+        plan.warnings.extend(scope.readonly_warnings())
         return plan
 
     def apply(self, params, plan: up.UpdatePlan, kwargs: Dict[str, Any]):

@@ -559,6 +559,8 @@ class PAMProjectExtendCommand(Command):
         scope = self._get_ksm_scope(params, project)
         for line in scope.nsf_warnings(ignored=False):
             print(f"{'[DRY RUN] ' if dry_run else ''}{line}")
+        for line in scope.readonly_warnings():
+            print(f"{'[DRY RUN] ' if dry_run else ''}WARNING: {line}")
 
         self.process_folders(params, project)
         self.map_records(params, project)

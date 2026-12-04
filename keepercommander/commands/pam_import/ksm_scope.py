@@ -61,6 +61,9 @@ class AppShares:
     folder_uids: List[str] = field(default_factory=list)
     record_uids: List[str] = field(default_factory=list)
     ok: bool = True
+    # the shares above that are NOT editable (``AppShare.editable`` is false), by UID
+    readonly_folder_uids: List[str] = field(default_factory=list)
+    readonly_record_uids: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -97,6 +100,9 @@ class KsmScope:
     unreadable_direct: List[str] = field(default_factory=list)
     unreadable_folders: List[str] = field(default_factory=list)
     app_shares_ok: bool = True
+    app_uid: str = ''
+    readonly_folder_uids: List[str] = field(default_factory=list)
+    readonly_record_uids: List[str] = field(default_factory=list)
 
     # ---- views -------------------------------------------------------------------
     def match_records(self) -> List[MatchRecord]:
@@ -169,6 +175,48 @@ class KsmScope:
                          f'could not be read')
         return lines
 
+    def _records_covered_by(self, root_uid: str) -> set:
+        """Record UIDs a folder share reaches: a classic shared folder and ALL its subfolders, an NSF only itself
+        (an NSF share is not recursive)."""
+        root = self.folders.get(root_uid)
+        if root is None:
+            return set()
+        if root.kind == KIND_NSF:
+            return set(root.record_uids)
+        covered = set()
+        for folder in self.folders.values():
+            uid, seen = folder.uid, set()
+            while uid and uid not in seen:
+                if uid == root_uid:
+                    covered.update(folder.record_uids)
+                    break
+                seen.add(uid)
+                parent = self.folders.get(uid)
+                uid = parent.parent_uid if parent else ''
+        return covered
+
+    def readonly_warnings(self) -> List[str]:
+        """One line (no ``WARNING:`` prefix) per folder share that is READ-ONLY for the KSM app, plus one for the
+        records shared directly as read-only. For ``extend`` and ``update``, which work on a project that already
+        exists (``import`` shares its own folders as editable). A share this user cannot resolve is not listed
+        (``nsf_warnings`` reports it)."""
+        app = self.app_uid or '<app>'
+        fix = 'make it editable with `secrets-manager share update --app {app} --secret {uid} --editable`'
+        lines: List[str] = []
+        for uid in self.readonly_folder_uids:
+            folder = self.folders.get(uid)
+            if folder is None:
+                continue
+            count = len(self._records_covered_by(uid))
+            lines.append(f'Folder "{folder.path or folder.name}" is shared READ-ONLY to the KSM app - the Gateway '
+                         f'may not be able to write results back to its {count} record(s) (for example a rotated '
+                         f'password); ' + fix.format(app=app, uid=uid))
+        if self.readonly_record_uids:
+            lines.append(f'{len(self.readonly_record_uids)} record(s) shared directly to the KSM app are READ-ONLY - '
+                         f'the Gateway may not be able to write results back to them; '
+                         + fix.format(app=app, uid='<record uid>'))
+        return lines
+
 
 # ---------------------------------------------------------------------------------------
 # vault helpers
@@ -220,10 +268,15 @@ def read_app_shares(params, app_uid: str) -> AppShares:
             return shares
         for share in info_list[0].shares:
             uid = keeper_utils.base64_url_encode(share.secretUid)
+            readonly = not getattr(share, 'editable', True)
             if share.shareType == APIRequest_pb2.SHARE_TYPE_FOLDER:  # pylint: disable=no-member
                 shares.folder_uids.append(uid)
+                if readonly:
+                    shares.readonly_folder_uids.append(uid)
             elif share.shareType == APIRequest_pb2.SHARE_TYPE_RECORD:  # pylint: disable=no-member
                 shares.record_uids.append(uid)
+                if readonly:
+                    shares.readonly_record_uids.append(uid)
     except Exception as exc:
         logging.warning('Could not read the shares of KSM application %s: %s', app_uid, exc)
         shares.ok = False
@@ -262,6 +315,9 @@ def collect_ksm_scope(params, app_uid: str, folder_roots: Optional[List[dict]] =
     if shares is None:
         shares = read_app_shares(params, app_uid) if app_uid else AppShares(ok=False)
     scope.app_shares_ok = shares.ok
+    scope.app_uid = app_uid or ''
+    scope.readonly_folder_uids = list(shares.readonly_folder_uids)
+    scope.readonly_record_uids = list(shares.readonly_record_uids)
 
     if folder_roots is None:
         roots, scope.unresolved_shares = _roots_from_shares(params, shares.folder_uids)

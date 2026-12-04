@@ -237,6 +237,66 @@ class TestReadAppShares(unittest.TestCase):
             shares = ksm_scope.read_app_shares(_params(), 'app1')
         self.assertFalse(shares.ok)
 
+    def test_editable_flag_splits_read_only_shares_from_editable_ones(self):
+        from keepercommander import utils
+        from keepercommander.proto import APIRequest_pb2
+        folder_ro, folder_rw, record_ro, record_rw = (bytes([n]) * 16 for n in (1, 2, 3, 4))
+        folder_type, record_type = APIRequest_pb2.SHARE_TYPE_FOLDER, APIRequest_pb2.SHARE_TYPE_RECORD
+        info = SimpleNamespace(shares=[
+            SimpleNamespace(secretUid=folder_ro, shareType=folder_type, editable=False),
+            SimpleNamespace(secretUid=folder_rw, shareType=folder_type, editable=True),
+            SimpleNamespace(secretUid=record_ro, shareType=record_type, editable=False),
+            SimpleNamespace(secretUid=record_rw, shareType=record_type, editable=True)])
+        with patch('keepercommander.commands.ksm.KSMCommand.get_app_info', return_value=[info]):
+            shares = ksm_scope.read_app_shares(_params(), 'app1')
+        self.assertEqual(len(shares.folder_uids), 2)
+        self.assertEqual(len(shares.record_uids), 2)
+        self.assertEqual(shares.readonly_folder_uids, [utils.base64_url_encode(folder_ro)])
+        self.assertEqual(shares.readonly_record_uids, [utils.base64_url_encode(record_ro)])
+
+
+class TestReadonlyWarnings(unittest.TestCase):
+    """`extend` / `update` pre-flight: a share that is READ-ONLY for the KSM app."""
+
+    def test_editable_shares_give_no_warning(self):
+        p = TestClassicScope()._classic()
+        self.assertEqual(_collect(p, AppShares(folder_uids=['SHF'], record_uids=['direct1'])).readonly_warnings(), [])
+
+    def test_classic_folder_counts_the_records_of_all_its_subfolders(self):
+        p = TestClassicScope()._classic()
+        scope = _collect(p, AppShares(folder_uids=['SHF'], readonly_folder_uids=['SHF']))
+        lines = scope.readonly_warnings()
+        self.assertEqual(len(lines), 1)
+        self.assertIn('Folder "shf_test" is shared READ-ONLY to the KSM app', lines[0])
+        self.assertIn('its 2 record(s)', lines[0])                      # shfrec + subrec (in SUB2)
+        self.assertIn('--app app1 --secret SHF --editable', lines[0])
+        self.assertFalse(lines[0].startswith('WARNING'))                # the caller adds the prefix
+
+    def test_nsf_share_is_not_recursive_so_only_its_own_records_count(self):
+        scope = _collect(_nsf_tree(), AppShares(folder_uids=['P'], readonly_folder_uids=['P']))
+        lines = scope.readonly_warnings()
+        self.assertEqual(len(lines), 1)
+        self.assertIn('Folder "P" is shared READ-ONLY', lines[0])
+        self.assertIn('its 2 record(s)', lines[0])                      # p1rec1 + p1rec2, not C / G1
+
+    def test_only_the_read_only_folder_is_listed(self):
+        scope = _collect(_nsf_tree(), AppShares(folder_uids=['P', 'C'], readonly_folder_uids=['C']))
+        lines = scope.readonly_warnings()
+        self.assertEqual(len(lines), 1)
+        self.assertIn('Folder "P/C"', lines[0])
+        self.assertIn('its 1 record(s)', lines[0])
+
+    def test_direct_read_only_record_shares_are_one_line_with_a_count(self):
+        scope = _collect(_params(), AppShares(record_uids=['direct1'], readonly_record_uids=['direct1']))
+        lines = scope.readonly_warnings()
+        self.assertEqual(len(lines), 1)
+        self.assertIn('1 record(s) shared directly to the KSM app are READ-ONLY', lines[0])
+
+    def test_read_only_share_this_user_cannot_resolve_is_not_listed(self):
+        scope = _collect(_params(), AppShares(folder_uids=['GONE'], readonly_folder_uids=['GONE']))
+        self.assertEqual(scope.readonly_warnings(), [])
+        self.assertEqual(scope.unresolved_shares, 1)                    # nsf_warnings reports it instead
+
 
 if __name__ == '__main__':
     unittest.main()
