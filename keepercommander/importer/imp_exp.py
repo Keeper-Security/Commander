@@ -1616,10 +1616,17 @@ def _import(params, file_format, filename, **kwargs):
         if len(v3_atts) > 0:
             upload_v3_attachments(params, v3_atts)
 
-    if use_nsf and declared_nsf_folders and not dry_run:
-        from .nsf_import import apply_nsf_folder_permissions
-        apply_nsf_folder_permissions(
-            params, declared_nsf_folders, manage_users, manage_records, can_edit, can_share)
+    if use_nsf and not dry_run:
+        from .nsf_import import apply_nsf_folder_permissions, apply_nsf_record_permissions
+        # Folder ACL needs declared NSF folders; record shares can exist on
+        # secrets with no folder (README: secret's own permissions).
+        if declared_nsf_folders:
+            apply_nsf_folder_permissions(
+                params, declared_nsf_folders, manage_users, manage_records, can_edit, can_share)
+        apply_nsf_record_permissions(params, records)
+    elif use_nsf and dry_run:
+        from .nsf_import import apply_nsf_record_permissions
+        apply_nsf_record_permissions(params, records, dry_run=True)
 
     if hasattr(importer, 'cleanup') and callable(importer.cleanup):
         importer.cleanup()
@@ -3216,7 +3223,6 @@ def grant_imported_record_shares(params, records):
     if not pending:
         return
     from ..commands.register import ShareRecordCommand
-    from ..error import CommandError
 
     owner_email = (getattr(params, 'user', None) or '').strip().casefold()
 
