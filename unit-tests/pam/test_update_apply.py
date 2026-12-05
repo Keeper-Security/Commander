@@ -44,6 +44,7 @@ class Recorder:
     def __init__(self, fail=False):
         self.requests = []
         self.workflows = []
+        self.workflow_current = []
         self.fail = fail
 
     def send(self, rq):
@@ -51,10 +52,11 @@ class Recorder:
             raise RuntimeError('RRC_NOT_ALLOWED: you may not')
         self.requests.append(rq)
 
-    def workflow(self, uid, title, opts):
+    def workflow(self, uid, title, opts, current='not passed'):
         if self.fail:
             raise RuntimeError('workflow boom')
         self.workflows.append((uid, title, opts))
+        self.workflow_current.append(current)
 
 
 def run(plan, recorder=None):
@@ -213,6 +215,18 @@ class TestWorkflow(Quiet):
         wf = {'approvals_needed': 1, 'approvers': [{'principal': {'type': 'user', 'email': 'b@x.com'}}]}
         _, rec = run(self.plan(wf, mode='overwrite', graph_overwrite=True))
         self.assertEqual([a['email'] for a in rec.workflows[0][2].approvers], ['b@x.com'])
+
+    def test_the_stored_workflow_the_plan_read_is_handed_to_the_apply_step(self):
+        """KC-1571 review item 17: no second read of the workflow."""
+        _, rec = run(self.plan({'checkout_needed': True}))
+        self.assertEqual(rec.workflow_current, [self.STORED])
+
+    def test_a_new_workflow_hands_over_none_not_a_missing_value(self):
+        raw = machine(workflow={'approvals_needed': 1, 'approvers': [{'principal': {'type': 'user', 'email': 'a@x.com'}}]})
+        st = tp.state()
+        st.workflows[tp.M1] = None
+        _, rec = run(plan_for(raw, st=st))
+        self.assertEqual(rec.workflow_current, [None])
 
     def test_a_new_workflow_is_sent_as_the_json_options(self):
         raw = machine(workflow={'approvals_needed': 1, 'approvers': [{'principal': {'type': 'user', 'email': 'a@x.com'}}]})

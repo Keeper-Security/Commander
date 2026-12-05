@@ -11,7 +11,7 @@
 
 import logging
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..pam.router_helper import _post_request_to_router
 from ..workflow.helpers import (
@@ -243,6 +243,9 @@ def read_workflow_config(params: KeeperParams, record_uid: str, record_title: st
     return MessageToDict(existing, preserving_proto_field_name=True)
 
 
+_NOT_READ = object()      # apply_workflow(existing_config=...): "read the workflow yourself"
+
+
 def apply_workflow(
     params: KeeperParams,
     record_uid: str,
@@ -250,25 +253,40 @@ def apply_workflow(
     opts: PamWorkflowOptions,
     *,
     reconcile_approvers: bool = False,
+    check_permission: bool = True,
+    existing_config: Any = _NOT_READ,
 ) -> None:
     """Create or update workflow config via Krouter. Raises CommandError on failure.
 
     *reconcile_approvers* (`pam project update`): the approvers of *opts* are the list that must exist AFTER the call
     (the stored ones plus the JSON's, or exactly the JSON's in a graph overwrite - the plan shows every removal), so
     they are reconciled whatever ``approvals_needed`` says. Without it (import / extend) ``approvals_needed == 0`` on an
-    existing workflow deletes ALL its approvers, which `update` must never do silently."""
-    ensure_can_configure_workflow_settings(params, refresh=True, action='apply')
+    existing workflow deletes ALL its approvers, which `update` must never do silently.
+
+    *check_permission* False (`update`): the "Can manage workflow settings" enforcement was checked ONCE when the plan
+    was built (a plan error), so it is not asked again for every resource (an account-summary call each).
+    *existing_config* (`update`): the stored workflow the plan read, as ``read_workflow_config`` returns it (a dict, or
+    None = the resource has no workflow); the options to send were built from that same snapshot, so it is used instead
+    of reading it again. Left out, the workflow is read here."""
+    if check_permission:
+        ensure_can_configure_workflow_settings(params, refresh=True, action='apply')
 
     record_uid_bytes = utils.base64_url_decode(record_uid)
     ref = ProtobufRefBuilder.record_ref(record_uid_bytes, record_title)
 
-    try:
-        existing = _post_with_throttle_retry(
-            params, 'read_workflow_config',
-            rq_proto=ref, rs_type=workflow_pb2.WorkflowConfig,
-        )
-    except Exception as e:
-        raise CommandError('', f'workflow read failed for "{record_title}": {sanitize_router_error(e)}')
+    if existing_config is _NOT_READ:
+        try:
+            existing = _post_with_throttle_retry(
+                params, 'read_workflow_config',
+                rq_proto=ref, rs_type=workflow_pb2.WorkflowConfig,
+            )
+        except Exception as e:
+            raise CommandError('', f'workflow read failed for "{record_title}": {sanitize_router_error(e)}')
+    elif existing_config:
+        from google.protobuf.json_format import ParseDict
+        existing = ParseDict(existing_config, workflow_pb2.WorkflowConfig(), ignore_unknown_fields=True)
+    else:
+        existing = None
 
     parameters = _build_parameters(record_uid_bytes, record_title, opts)
 

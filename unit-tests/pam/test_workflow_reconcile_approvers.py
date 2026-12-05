@@ -149,8 +149,50 @@ class TestApplyWorkflowApprovers(unittest.TestCase):
     def test_the_update_apply_step_asks_for_it(self):
         from keepercommander.commands.pam_import import update_apply as ua
         with patch('keepercommander.commands.pam_import.workflow_apply.apply_workflow') as apply:
-            ua._default_workflow(MagicMock())('UID', 'M1', 'OPTS')
+            ua._default_workflow(MagicMock())('UID', 'M1', 'OPTS', current={'approvers': []})
         self.assertTrue(apply.call_args.kwargs.get('reconcile_approvers'))
+        self.assertIs(apply.call_args.kwargs.get('check_permission'), False)        # checked once by the plan
+        self.assertEqual(apply.call_args.kwargs.get('existing_config'), {'approvers': []})
+
+
+class TestApplyWorkflowSkipsWhatThePlanDid(unittest.TestCase):
+    """KC-1571 review item 17: no permission call and no second read per resource when the plan did them."""
+
+    def run_apply(self, **kwargs):
+        from keepercommander.commands.pam_import.base import PamWorkflowOptions
+        opts = PamWorkflowOptions()
+        opts.approvals_needed = 1
+        opts.approvers = [wanted('a@x.com'), wanted('new@x.com')]
+        calls = []
+
+        def post(_params, endpoint, rq_proto=None, rs_type=None, **_kw):
+            calls.append((endpoint, [a.user for a in getattr(rq_proto, 'approvers', [])]))
+            return workflow_pb2.WorkflowConfig() if endpoint == 'read_workflow_config' else None
+
+        with patch.object(wa, '_post_with_throttle_retry', side_effect=post), \
+                patch.object(wa, 'ensure_can_configure_workflow_settings') as ensure:
+            wa.apply_workflow(MagicMock(), utils.generate_uid(), 'M1', opts, reconcile_approvers=True, **kwargs)
+        return calls, ensure
+
+    STORED = {'parameters': {'approvalsNeeded': 1}, 'approvers': [{'user': 'a@x.com'}]}
+
+    def test_the_default_checks_the_permission_and_reads(self):
+        calls, ensure = self.run_apply()
+        ensure.assert_called_once()
+        self.assertIn('read_workflow_config', [c[0] for c in calls])
+
+    def test_no_check_and_the_given_workflow_replaces_the_read(self):
+        calls, ensure = self.run_apply(check_permission=False, existing_config=self.STORED)
+        ensure.assert_not_called()
+        self.assertNotIn('read_workflow_config', [c[0] for c in calls])
+        # a@x.com exists in the given workflow: only the new approver is added; the workflow itself is updated
+        self.assertEqual([c for c in calls if c[0] == 'add_workflow_approvers'], [('add_workflow_approvers', ['new@x.com'])])
+        self.assertIn('update_workflow_config', [c[0] for c in calls])
+
+    def test_a_given_none_means_no_workflow_yet(self):
+        calls, _ = self.run_apply(check_permission=False, existing_config=None)
+        self.assertNotIn('read_workflow_config', [c[0] for c in calls])
+        self.assertEqual([c[0] for c in calls], ['create_workflow_config', 'add_workflow_approvers'])
 
 
 if __name__ == '__main__':

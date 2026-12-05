@@ -36,7 +36,7 @@ from .nsf_helpers import find_pam_configuration, get_ksm_app_folders, nsf_record
 from .port_forward_validation import preflight_port_forward
 from .record_matcher import RecordIndex
 from .service_files import service_mode_files_warning, strip_files
-from .update_apply import apply_graph
+from .update_apply import _comparator as change_comparator, apply_graph
 from .update_records import apply_records
 from .update_files import apply_files
 from .update_rotation import apply_rotations
@@ -47,6 +47,7 @@ from .update_report import print_report
 from .vault_reader import read_vault_state
 from .workflow_apply import approver_warnings
 from ..base import Command
+from ..workflow.helpers import can_configure_workflow_settings
 from ..pam import gateway_helper
 from ..pam.config_helper import configuration_controller_get
 from ... import api, utils, vault
@@ -381,6 +382,7 @@ class PAMProjectUpdateCommand(Command):
                                 skip_files=bool(kwargs.get('skip_attachments')),
                                 service_mode=service_mode)
         plan.errors.extend(state.errors)
+        plan.errors.extend(self.workflow_permission_errors(params, plan))
         if removed_files:
             plan.warnings.append(service_mode_files_warning(removed_files))
         # a workflow approver who is not a Keeper user would make the workflow fail when it is written
@@ -392,6 +394,21 @@ class PAMProjectUpdateCommand(Command):
             plan.warnings.append(line[len('WARNING: '):] if line.startswith('WARNING: ') else line)
         plan.warnings.extend(scope.readonly_warnings())
         return plan
+
+    @staticmethod
+    def workflow_permission_errors(params, plan: up.UpdatePlan) -> List[str]:
+        """A plan error when the plan changes a workflow and the account may not manage workflow settings (the
+        "Can manage workflow settings" role enforcement): checked ONCE here, before any write, so a user without the right
+        does not get the graph writes of every resource followed by one workflow error each. The enforcement is read
+        fresh (the same account-summary refresh `pam workflow` commands do)."""
+        titles = [r.title or r.uid for r in plan.results
+                  if any(change_comparator(c) == 'workflow' for c in r.changes)]
+        if not titles or can_configure_workflow_settings(params, refresh=True):
+            return []
+        shown = ', '.join(f'"{t}"' for t in titles[:5]) + (f' and {len(titles) - 5} more' if len(titles) > 5 else '')
+        return [f'You do not have permission to manage workflow settings, which the workflow changes of {len(titles)} '
+                f'resource(s) need ({shown}): the "Can manage workflow settings" enforcement policy is not enabled for '
+                'your role. Ask your Keeper administrator to enable it, or take the workflow section out of the JSON.']
 
     def apply(self, params, plan: up.UpdatePlan, kwargs: Dict[str, Any]):
         """Write the changes of *plan*: the graph side (router), then the record fields. Errors are collected per

@@ -324,6 +324,44 @@ class TestBuildPlanGlue(Quiet):
         self.assertEqual(sorted(reader.call_args.args[2]), sorted([tp.M1, tp.U1]))   # only matched records are read
         self.assertEqual(reader.call_args.kwargs['workflow_uids'], [])
 
+    # ---- KC-1571 review item 17: the workflow permission is a plan error, checked once ----
+    STORED_WF = {'parameters': {'approvalsNeeded': 1}, 'approvers': []}
+
+    def build_with_workflow(self, workflow, allowed):
+        raw = tp.machine_json(users=[])
+        raw['pam_settings'] = {'options': {'workflow': workflow}}
+        state = tp.state()
+        state.workflows[tp.M1] = self.STORED_WF
+        with patch.object(upd, 'can_configure_workflow_settings', return_value=allowed) as check, \
+                patch.object(upd, 'approver_warnings', return_value=[]):
+            plan, _ = self.run_build({'pam_data': {'resources': [raw]}}, state=state)
+        return plan, check
+
+    def test_a_workflow_change_without_the_right_is_a_plan_error_checked_once(self):
+        plan, check = self.build_with_workflow({'approvals_needed': 2, 'require_reason': True}, allowed=False)
+        self.assertEqual(len(plan.errors), 1, plan.errors)
+        self.assertIn('permission to manage workflow settings', plan.errors[0])
+        self.assertIn('1 resource(s)', plan.errors[0])
+        self.assertIn('"M1"', plan.errors[0])
+        check.assert_called_once()
+        self.assertTrue(check.call_args.kwargs.get('refresh'))          # read fresh, as the pam workflow commands do
+
+    def test_a_workflow_change_with_the_right_is_no_error(self):
+        plan, check = self.build_with_workflow({'approvals_needed': 2}, allowed=True)
+        self.assertEqual(plan.errors, [])
+        check.assert_called_once()
+
+    def test_an_unchanged_workflow_needs_no_permission_and_is_not_asked_about(self):
+        plan, check = self.build_with_workflow({'approvals_needed': 1}, allowed=False)
+        self.assertEqual(plan.errors, [])
+        check.assert_not_called()
+
+    def test_without_a_workflow_section_the_permission_is_not_asked_about(self):
+        with patch.object(upd, 'can_configure_workflow_settings', return_value=False) as check:
+            plan, _ = self.run_build({'pam_data': {'resources': [tp.machine_json(operating_system='windows')]}})
+        self.assertEqual(plan.errors, [])
+        check.assert_not_called()
+
     def test_service_mode_drops_the_files_before_they_are_loaded(self):
         raw = tp.machine_json()
         raw['attachments'] = [{'file': '/etc/passwd', 'title': 'p'}]

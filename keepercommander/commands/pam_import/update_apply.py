@@ -156,11 +156,13 @@ def _default_send(params) -> Callable[[pam_pb2.PAMResourceConfig], Any]:
 
 
 def _default_workflow(params) -> Callable[..., Any]:
-    from .workflow_apply import apply_workflow
+    from .workflow_apply import _NOT_READ, apply_workflow
 
-    def apply(uid, title, opts):
-        # update never deletes approvers on its own: they are reconciled to the planned list (KC-1571 review item 15)
-        return apply_workflow(params, uid, title, opts, reconcile_approvers=True)
+    def apply(uid, title, opts, current=_NOT_READ):
+        # update never deletes approvers on its own: they are reconciled to the planned list (KC-1571 review item 15);
+        # the permission was checked once by the plan and the stored workflow is the one the plan read (item 17)
+        return apply_workflow(params, uid, title, opts, reconcile_approvers=True, check_permission=False,
+                              existing_config=current)
     return apply
 
 
@@ -197,7 +199,10 @@ def apply_graph(params, plan: UpdatePlan, config_uid: str, *, send: Optional[Cal
                 report.errors.append(f'{label}: graph settings were not written: {_short(err)}')
         if result.workflow_options is not None and any(_comparator(c) == 'workflow' for c in graph_changes):
             try:
-                workflow(result.uid, result.title, result.workflow_options)
+                if result.workflow_read:
+                    workflow(result.uid, result.title, result.workflow_options, current=result.workflow_current)
+                else:
+                    workflow(result.uid, result.title, result.workflow_options)
                 report.applied.append(f'{label}: workflow')
             except Exception as err:   # pylint: disable=broad-except
                 logging.debug('workflow failed for %s: %s', result.uid, err, exc_info=True)

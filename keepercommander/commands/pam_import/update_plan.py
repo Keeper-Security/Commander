@@ -51,6 +51,8 @@ class ItemResult:
     new_jit_blob: Optional[Dict[str, Any]] = None    # the whole jit_settings blob: stored one + the changed keys
     acl_holders: Dict[str, List[str]] = field(default_factory=dict)   # {'admin': [uids], 'launch': [uids]} now
     workflow_options: Any = None                     # PamWorkflowOptions to send (stored + written keys)
+    workflow_read: bool = False                      # the stored workflow was read for the plan (workflow_current is valid)
+    workflow_current: Optional[Dict[str, Any]] = None  # that stored workflow (read_workflow_config dict; None = none yet)
     meta_version: int = 0                            # version of the stored meta edge
     vault_rotation_profile: Optional[str] = None     # profile of the vault rotation from the graph ('' = general / none); None = not read
     vault_saas_uids: List[str] = field(default_factory=list)    # the SaaS configuration record(s) of a saas rotation (graph)
@@ -341,6 +343,7 @@ def _resource_graph_changes(item: ImportItem, result: ItemResult, state, config_
             result.changes.extend(changes)
             result.warnings.extend(warnings)
             if changes and getattr(loaded, 'workflow', None) is not None:
+                result.workflow_read, result.workflow_current = True, current_wf
                 try:
                     result.workflow_options = uc.merged_workflow_options(
                         loaded.workflow, options['workflow'], current_wf, mode=mode, graph_overwrite=graph_overwrite)
