@@ -1735,9 +1735,13 @@ class PAMCreateRecordRotationCommand(Command):
                     router_set_record_rotation_information(params, rq, transmission_key, encrypted_transmission_key,
                                                            encrypted_session_token)
                 except KeeperApiError as kae:
+                    if kwargs.get('raise_router_errors'):
+                        raise       # bulk callers (pam project import / extend / update): throttles are retried, errors reported
                     logging.warning('Record "%s": Set rotation error "%s": %s',
                                     record_uid, kae.result_code, kae.message)
                 except RouterResponseError as rre:
+                    if kwargs.get('raise_router_errors'):
+                        raise
                     logging.warning('Record "%s": Set rotation error: %s', record_uid, rre)
             params.sync_data = True
 

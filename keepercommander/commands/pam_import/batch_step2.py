@@ -108,13 +108,13 @@ def run_step2_full(
             continue
         _link_nested_user(tdag, user, mach, admin_uid)
         if user.rotation_settings and not _rotation_exists(params, user.uid, mach.uid):
-            _apply_rotation(
-                params, prc, user, mach, admin_uid, pam_cfg_uid,
-                rotation_throttle=rotation_throttle,
-            )
-            # Service accounts are sent LAST (after the deferred graph flush) so a later graph write on the same
-            # user->machine ACL edge cannot overwrite controls_services; see apply_service_rotations().
-            if service_queue is not None and user.rotation_settings.service_resources:
+            # a failed rotation is recorded and the other users of the resource go on (and no service re-send is
+            # queued for a rotation that was never set)
+            if (_apply_rotation_safely(params, prc, user, mach, admin_uid, pam_cfg_uid, errors_out,
+                                       rotation_throttle=rotation_throttle)
+                    and service_queue is not None and user.rotation_settings.service_resources):
+                # Service accounts are sent LAST (after the deferred graph flush) so a later graph write on the same
+                # user->machine ACL edge cannot overwrite controls_services; see apply_service_rotations().
                 service_queue.append((user, mach))
 
     # Launch credential (and admin, folded in) via Layer-B set_launch_credentials.
@@ -145,6 +145,7 @@ def run_step2_extend_existing(
     *,
     rotation_throttle: Optional[RotationThrottle] = None,
     service_queue: Optional[list] = None,
+    errors_out: Optional[list] = None,
 ):
     """Step 2 for an EXISTING machine in `pam project extend`: add the NEW nested users only.
 
@@ -180,13 +181,11 @@ def run_step2_extend_existing(
             if existing_admin is _UNSET:
                 # read-only lookup in the already loaded graph (no request)
                 existing_admin = tdag.check_if_resource_has_admin(mach.uid) or None
-            _apply_rotation(
-                params, prc, user, mach, existing_admin, pam_cfg_uid,
-                rotation_throttle=rotation_throttle,
-            )
-            # Service accounts are sent LAST (after the deferred graph flush) so a later graph write on the same
-            # user->machine ACL edge cannot overwrite controls_services; see apply_service_rotations().
-            if service_queue is not None and user.rotation_settings.service_resources:
+            if (_apply_rotation_safely(params, prc, user, mach, existing_admin, pam_cfg_uid, errors_out,
+                                       rotation_throttle=rotation_throttle)
+                    and service_queue is not None and user.rotation_settings.service_resources):
+                # Service accounts are sent LAST (after the deferred graph flush) so a later graph write on the same
+                # user->machine ACL edge cannot overwrite controls_services; see apply_service_rotations().
                 service_queue.append((user, mach))
 
 
@@ -420,6 +419,34 @@ def _rotation_common_args(user) -> dict:
     return args
 
 
+def _run_rotation_command(params, prc, **args):
+    """`pam rotation edit` for the batch: a router error is RAISED (not logged and dropped), so that
+    call_with_throttle_retry sees a throttle and the caller can report any other failure."""
+    return prc.execute(params, silent=True, raise_router_errors=True, **args)
+
+
+def _step2_rotation_error(errors_out, user, err) -> None:
+    """A failed rotation of one user must not stop the other users of the resource. With *errors_out* it is recorded
+    (a configuration error: the user gets the recovery hint) and logged as ONE line; without it the error is raised."""
+    if errors_out is None:
+        raise err
+    title = getattr(user, 'title', '') or getattr(user, 'uid', '')
+    logging.debug('rotation of %s failed', title, exc_info=True)
+    message = str(err).strip().splitlines()[0] if str(err).strip() else err.__class__.__name__
+    errors_out.append(f'rotation of {title}: {message}')
+    logging.error(f'DAG setup: rotation of "{title}" was not applied: {message}')
+
+
+def _apply_rotation_safely(params, prc, user, mach, admin_uid, pam_cfg_uid, errors_out, **kwargs) -> bool:
+    """_apply_rotation that records its failure in *errors_out*; True when the rotation was set."""
+    try:
+        _apply_rotation(params, prc, user, mach, admin_uid, pam_cfg_uid, **kwargs)
+    except Exception as err:   # pylint: disable=broad-except
+        _step2_rotation_error(errors_out, user, err)
+        return False
+    return True
+
+
 def _apply_rotation(
     params, prc, user, mach, admin_uid, pam_cfg_uid,
     *,
@@ -442,7 +469,7 @@ def _apply_rotation(
     if rotation_throttle:
         rotation_throttle.before_call()
     call_with_throttle_retry(
-        lambda: prc.execute(params, silent=True, **args),
+        lambda: _run_rotation_command(params, prc, **args),
         max_retries=5,
         label=f'rotation {user.uid}',
         fail_on_throttle=rest_fail_on_throttle(params),
@@ -502,7 +529,8 @@ def resolve_service_resource_uids(params, refs, resources, owner_title='') -> Li
 
 
 def apply_service_rotations(params, prc, queue, resources, pam_cfg_uid, *,
-                            rotation_throttle: Optional[RotationThrottle] = None) -> None:
+                            rotation_throttle: Optional[RotationThrottle] = None,
+                            errors_out: Optional[list] = None) -> None:
     """Re-send the rotation of every queued (user, machine) with serviceResources / updateServices.
 
     Done after the final graph flush so nothing written later on the same user->machine ACL edge can clear
@@ -515,9 +543,9 @@ def apply_service_rotations(params, prc, queue, resources, pam_cfg_uid, *,
         if not uids:
             continue
         rs.service_resource_uids = uids
-        _apply_rotation(params, prc, user, mach, get_admin_credential(mach, True), pam_cfg_uid,
-                        rotation_throttle=rotation_throttle,
-                        service_uids=uids, update_services=rs.update_services)
+        _apply_rotation_safely(params, prc, user, mach, get_admin_credential(mach, True), pam_cfg_uid, errors_out,
+                               rotation_throttle=rotation_throttle,
+                               service_uids=uids, update_services=rs.update_services)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -575,7 +603,8 @@ def resolve_saas_config_uid(params, ref, users) -> str:
 
 
 def run_step2_global_saas(params, prc, users, pam_cfg_uid, *,
-                          rotation_throttle: Optional[RotationThrottle] = None) -> None:
+                          rotation_throttle: Optional[RotationThrottle] = None,
+                          errors_out: Optional[list] = None) -> None:
     """Apply `rotation: saas` for new global users (the only users whose SaaS rotation the Gateway can find).
 
     Follows the Web Vault / router: set_record_rotation carries saasConfiguration (noop, belongs_to=false, SaaS list
@@ -606,13 +635,16 @@ def run_step2_global_saas(params, prc, users, pam_cfg_uid, *,
         args.update(_rotation_common_args(user))
         if rotation_throttle:
             rotation_throttle.before_call()
-        call_with_throttle_retry(
-            lambda: prc.execute(params, silent=True, **args),
-            max_retries=5,
-            label=f'saas rotation {user.uid}',
-            fail_on_throttle=rest_fail_on_throttle(params),
-            on_exhausted=IMPORT_ON_EXHAUSTED,
-        )
+        try:
+            call_with_throttle_retry(
+                lambda: _run_rotation_command(params, prc, **args),
+                max_retries=5,
+                label=f'saas rotation {user.uid}',
+                fail_on_throttle=rest_fail_on_throttle(params),
+                on_exhausted=IMPORT_ON_EXHAUSTED,
+            )
+        except Exception as err:   # pylint: disable=broad-except
+            _step2_rotation_error(errors_out, user, err)
 
 
 # rotation profiles of GLOBAL users that hang off the PAM configuration (no machine): `pam rotation set
@@ -622,7 +654,8 @@ GLOBAL_PROFILE_ROTATIONS = ('iam_user', 'scripts_only')
 
 
 def run_step2_global_profile_rotations(params, prc, users, pam_cfg_uid, *,
-                                       rotation_throttle: Optional[RotationThrottle] = None) -> None:
+                                       rotation_throttle: Optional[RotationThrottle] = None,
+                                       errors_out: Optional[list] = None) -> None:
     """Apply `rotation: iam_user` / `scripts_only` for new global users.
 
     Before this pass such rotations were parsed and resolved (resourceUid = PAM configuration) but never sent, so the
@@ -650,13 +683,16 @@ def run_step2_global_profile_rotations(params, prc, users, pam_cfg_uid, *,
         args.update(_rotation_common_args(user))
         if rotation_throttle:
             rotation_throttle.before_call()
-        call_with_throttle_retry(
-            lambda: prc.execute(params, silent=True, **args),
-            max_retries=5,
-            label=f'{profile} rotation {user.uid}',
-            fail_on_throttle=rest_fail_on_throttle(params),
-            on_exhausted=IMPORT_ON_EXHAUSTED,
-        )
+        try:
+            call_with_throttle_retry(
+                lambda: _run_rotation_command(params, prc, **args),
+                max_retries=5,
+                label=f'{profile} rotation {user.uid}',
+                fail_on_throttle=rest_fail_on_throttle(params),
+                on_exhausted=IMPORT_ON_EXHAUSTED,
+            )
+        except Exception as err:   # pylint: disable=broad-except
+            _step2_rotation_error(errors_out, user, err)
 
 
 

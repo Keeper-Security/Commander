@@ -231,7 +231,8 @@ def _default_add(params) -> Callable[[Dict[str, Any], str], Any]:
 
     def add(args, label):
         throttle.before_call()
-        return call_with_throttle_retry(lambda: command.execute(params, silent=True, **args), max_retries=5,
+        return call_with_throttle_retry(lambda: command.execute(params, silent=True, raise_router_errors=True, **args),
+                                        max_retries=5,
                                         label=f'rotation {label}', fail_on_throttle=rest_fail_on_throttle(params))
     return add
 

@@ -1288,6 +1288,7 @@ class BatchPamImportEngine:
                         self.params, tdag, mach, self.pam_cfg_uid, prc,
                         rotation_throttle=rotation_throttle,
                         service_queue=service_queue,
+                        errors_out=self.dag_errors,
                     )
                 except Exception as err:
                     _dag_error(f'configuration of {getattr(mach, "title", "") or mach.uid}', err)
@@ -1298,6 +1299,7 @@ class BatchPamImportEngine:
                 run_step2_global_saas(
                     self.params, prc, self.users, self.pam_cfg_uid,
                     rotation_throttle=rotation_throttle,
+                    errors_out=self.dag_errors,
                 )
             except Exception as err:
                 _dag_error('SaaS rotation', err)
@@ -1307,6 +1309,7 @@ class BatchPamImportEngine:
                 run_step2_global_profile_rotations(
                     self.params, prc, self.users, self.pam_cfg_uid,
                     rotation_throttle=rotation_throttle,
+                    errors_out=self.dag_errors,
                 )
             except Exception as err:
                 _dag_error('IAM / scripts-only rotation', err)
@@ -1328,6 +1331,7 @@ class BatchPamImportEngine:
                 apply_service_rotations(
                     self.params, prc, service_queue, self.resources, self.pam_cfg_uid,
                     rotation_throttle=rotation_throttle,
+                    errors_out=self.dag_errors,
                 )
             except Exception as err:
                 _dag_error('service accounts', err)
