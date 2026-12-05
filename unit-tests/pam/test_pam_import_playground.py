@@ -12,6 +12,7 @@ suffixes, seccomp skip-if-present, two-line output).
 import hashlib
 import io
 import os
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -341,6 +342,7 @@ class TestFileOutput(unittest.TestCase):
 
     def tearDown(self):
         os.chdir(self._cwd)
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _run(self, yaml_text="services: {}\n"):
         buf = io.StringIO()

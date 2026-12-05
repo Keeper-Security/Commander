@@ -123,6 +123,78 @@ class TestSkipInServiceMode(unittest.TestCase):
             self.assertEqual(sf.skip_files_in_service_mode(SimpleNamespace(service_mode=True), data), 0)
 
 
+class TestImportAndExtendDropTheFiles(unittest.TestCase):
+    """KC-1571 review item (tests): `skip_files_in_service_mode` is really called by `import` and `extend`, before the
+    JSON is used (a spy on the first pre-flight, which receives the pam_data the command works with)."""
+    DATA = {'project': 'P1', 'pam_data': {'resources': [
+        {'type': 'pamMachine', 'title': 'M1', 'host': 'h', 'attachments': [{'file': '/etc/passwd', 'title': 'p'}],
+         'scripts': ['/etc/shadow']}]}}
+
+    @staticmethod
+    def _spy(seen):
+        def preflight(pam_data, *_args, **_kwargs):
+            seen.append(json.dumps(pam_data))
+            return False                                          # stop the command right after the pre-flight
+        return preflight
+
+    def _write(self, tmp):
+        path = os.path.join(tmp, 'in.json')
+        with open(path, 'w', encoding='utf-8') as fh:
+            json.dump(self.DATA, fh)
+        return path
+
+    def _run_import(self, service_mode):
+        from keepercommander.commands.pam_import import edit
+        seen = []
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(edit, 'preflight_port_forward', side_effect=self._spy(seen)), \
+                mock.patch('builtins.print'), self.assertLogs(level='WARNING') as logs:
+            logging.warning('placeholder')                       # assertLogs needs at least one record
+            edit.PAMProjectImportCommand()._execute(SimpleNamespace(service_mode=service_mode),
+                                                    file_name=self._write(tmp), project_name='P1')
+        return seen, logs.output
+
+    def _run_extend(self, service_mode):
+        from keepercommander import vault
+        from keepercommander.commands.pam_import import extend
+        seen = []
+        cfg = vault.TypedRecord(version=6)
+        cfg.record_uid = 'cfguid'
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(extend.api, 'sync_down'), \
+                mock.patch.object(extend, 'find_pam_configuration', return_value=cfg), \
+                mock.patch.object(extend, 'preflight_port_forward', side_effect=self._spy(seen)), \
+                mock.patch('builtins.print'), self.assertLogs(level='WARNING') as logs:
+            logging.warning('placeholder')
+            extend.PAMProjectExtendCommand()._execute(SimpleNamespace(service_mode=service_mode),
+                                                      file_name=self._write(tmp), config='cfg')
+        return seen, logs.output
+
+    def test_import_drops_the_files_in_service_mode_and_warns_once(self):
+        seen, logs = self._run_import(True)
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn('/etc/passwd', seen[0])
+        self.assertNotIn('/etc/shadow', seen[0])
+        self.assertEqual(len([m for m in logs if 'disabled in Service Mode' in m]), 1)
+
+    def test_import_keeps_the_files_outside_service_mode(self):
+        seen, logs = self._run_import(False)
+        self.assertIn('/etc/passwd', seen[0])
+        self.assertFalse([m for m in logs if 'Service Mode' in m])
+
+    def test_extend_drops_the_files_in_service_mode_and_warns_once(self):
+        seen, logs = self._run_extend(True)
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn('/etc/passwd', seen[0])
+        self.assertNotIn('/etc/shadow', seen[0])
+        self.assertEqual(len([m for m in logs if 'disabled in Service Mode' in m]), 1)
+
+    def test_extend_keeps_the_files_outside_service_mode(self):
+        seen, logs = self._run_extend(False)
+        self.assertIn('/etc/passwd', seen[0])
+        self.assertFalse([m for m in logs if 'Service Mode' in m])
+
+
 class TestSampleDataInServiceMode(unittest.TestCase):
     """KC-1571 review item 2: sample data writes docker-compose.yaml / docker-seccomp.json to the host."""
 

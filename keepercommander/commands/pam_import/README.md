@@ -4,11 +4,16 @@ PAM Import command helps customers with thousands of managed companies to automa
 ### Command line options
 
 Initial Import.  
-`pam project import --name=project1 --filename=/path/to/import.json [--dry-run]`
+`pam project import --name=project1 --filename=/path/to/import.json [--dry-run [--verbose]] [--nsf] [--output=<format>]`
 
 - `--name`, `-n` → Project name _(overrides `"project":""` from JSON)_
 - `--filename`, `-f` → JSON file to load import data from.
-- `--dry-run`, `-d` → Test import without modifying vault.
+- `--dry-run`, `-d` → Test import without modifying vault. Prints the estimated run time and the pre-flight warnings; add `--verbose` to see the plan.
+- `--verbose`, `-v` → With `--dry-run`: also print the dry-run plan (creation tiers, Step 2 dispatch, deferred references, import tail). Without `--dry-run` it changes nothing.
+- `--nsf` → Create the project folders and records in Nested Share Folders (see "NSF" below).
+- `--output`, `-o` → What the command prints for the new Gateway: `base64` (default, the base64 gateway config), `json` (the config as JSON), `k8s` (Kubernetes format) or `token` (a one-time token). Ignored with `--sample-data` (the config is in the generated `docker-compose.yaml`).
+- `--show-template`, `-t` → Print the JSON template an import file starts from; it overrides every other option.
+- `--sample-data`, `-s` → see "Sample data" below.
 
 **Record titles must be unique.** `pam project extend` and `pam project update` match the records of the JSON with the vault by title, so two records (resources and users, nested users included) with the same title in the same scope - the same `folder_path`, or "global" without one - are an error in all three commands: the import stops before any change is made (also with `--dry-run`) and lists each duplicate. Titles are compared without surrounding spaces and without regard to case. Give the records distinct `"title"` values (or an explicit `"uid"`).
 
@@ -41,18 +46,19 @@ Notes:
 
 
 Adding new PAM resources and users to an existing PAM configuration from an import file. The command validates folders and records, then creates only new items (match by title, existing records are skipped). The import JSON format is the same.
-**Extend only adds - it never updates existing records.** A new resource is created with all of its settings, users and credentials (administrative and launch credentials, options, JIT, KeeperAI, workflow, ...). An **existing** resource found in the JSON is left exactly as it is: its entry only anchors the **new** users nested under it, and those users are added (linked to the machine, with their rotation and service accounts). Extend ignores all machine-level settings of an existing machine entry - its options, `administrative_credentials` and `launch_credentials` included - without a warning; changing existing records is left to a separate update command (or the Web Vault / `pam connection edit`).  
+**Extend only adds - it never updates existing records.** A new resource is created with all of its settings, users and credentials (administrative and launch credentials, options, JIT, KeeperAI, workflow, ...). An **existing** resource found in the JSON is left exactly as it is: its entry only anchors the **new** users nested under it, and those users are added (linked to the machine, with their rotation and service accounts). Extend ignores all machine-level settings of an existing machine entry - its options, `administrative_credentials` and `launch_credentials` included - without a warning; to change existing records use `pam project update` (or the Web Vault / `pam connection edit`).  
 `pam project extend --config=<uid_or_title> --filename=/path/to/import.json [--resources-folder=<uid_or_path>] [--users-folder=<uid_or_path>] [--dry-run]`
 
 - `--config`, `-c` → PAM Configuration record UID or title.
 - `--filename`, `-f` → JSON file to load import data from.
 - `--resources-folder` → Existing folder (UID or folder path) for new resources. Overrides `folder_path` of resources in the JSON (a warning is printed).
 - `--users-folder` → Existing folder (UID or folder path) for new users, incl. users nested in resources. Overrides `folder_path` of users in the JSON (a warning is printed).
-- `--dry-run`, `-d` → Test import without modifying vault.
+- `--dry-run`, `-d` → Test import without modifying vault. Prints the estimated run time and the pre-flight warnings; add `--verbose` to see the plan.
+- `--verbose`, `-v` → With `--dry-run`: also print the dry-run plan (creation tiers, Step 2 dispatch, deferred references).
 
 > **Notes:**
 - Folder for new records: 1) `--resources-folder`/`--users-folder`, 2) `folder_path` in the JSON, 3) autodetect — folders named `<project> - Resources`/`<project> - Users`, otherwise the folder where existing resources (pamMachine, pamDatabase, pamDirectory, pamRemoteBrowser, pamCloudResource) or users (pamUser, login) live. If autodetect is ambiguous or finds nothing the command fails; add `folder_path` or use the options above.
-- Use **`--dry-run`** to preview what would be created and to see detailed validation output without changing the vault. Import/extend dry-run prints the **batch plan** (creation tiers + Step 2 dispatch + `import_tail` on import) from `BatchPamImportEngine.simulate()` — no vault or DAG writes. It also runs **pre-flight checks** for problems the live run would only hit after the records exist, printed as `Dry-run preflight: ...` warnings and listed under `preflight_warnings` in the plan: an unresolved `saas_config` or `service_resources`, a `saas`, `iam_user` or `scripts_only` user nested under a machine, an `iam_user` rotation on a PAM configuration that is not AWS / Azure / GCP / Domain / Okta, a record type the tenant does not have (`pamCloudResource`, `saasConfiguration`), a `pamCloudResource` on a PAM configuration that cannot federate an IdP, KeeperAI requested on a new `pamRemoteBrowser` / `pamCloudResource` while the existing PAM configuration has `ai_threat_detection` off, and, for `extend`, an existing machine that is not linked to the configuration or has **no admin credential** while new users with a rotation are added (their rotation would fail). The extend checks read the PAM graph once (read-only). `extend` (and `update`, as a warning in its plan) also warns about every folder, and every directly shared record, that is shared **read-only** to the KSM application: the Gateway may not be able to write results (for example a rotated password) back to those records. The warning gives the `secrets-manager share update --app <app> --secret <uid> --editable` command that fixes it. `import` creates and shares its own folders as editable, so it has no such check.
+- Use **`--dry-run`** to preview what would be created and to see detailed validation output without changing the vault. Import/extend dry-run builds the **batch plan** (creation tiers + Step 2 dispatch + `import_tail` on import) with `BatchPamImportEngine.simulate()` — no vault or DAG writes. A plain `-d` prints the estimated run time, the pre-flight warnings and a hint; the plan itself is printed with **`-d -v`**. It also runs **pre-flight checks** for problems the live run would only hit after the records exist, printed as `Dry-run preflight: ...` warnings and listed under `preflight_warnings` in the plan: an unresolved `saas_config` or `service_resources`, a `saas`, `iam_user` or `scripts_only` user nested under a machine, an `iam_user` rotation on a PAM configuration that is not AWS / Azure / GCP / Domain / Okta, a record type the tenant does not have (`pamCloudResource`, `saasConfiguration`), a `pamCloudResource` on a PAM configuration that cannot federate an IdP, KeeperAI requested on a new `pamRemoteBrowser` / `pamCloudResource` while the existing PAM configuration has `ai_threat_detection` off, and, for `extend`, an existing machine that is not linked to the configuration or has **no admin credential** while new users with a rotation are added (their rotation would fail). The extend checks read the PAM graph once (read-only). `extend` (and `update`, as a warning in its plan) also warns about every folder, and every directly shared record, that is shared **read-only** to the KSM application: the Gateway may not be able to write results (for example a rotated password) back to those records. The warning gives the `secrets-manager share update --app <app> --secret <uid> --editable` command that fixes it. `import` creates and shares its own folders as editable, so it has no such check.
 - If the command reports errors, run it again with **`--dry-run`** for more detailed error messages.
 
 ### `pam project update` (writes record fields, graph settings, workflow, attachment / script files and rotations; a few cases are listed as `NOT WRITTEN YET`, see "What a write run does")
@@ -100,7 +106,7 @@ A `null` or an empty value (`""`) in the JSON counts as not given: it never chan
 
 **Settings saved in the Web Vault.** A save in the Web Vault can change values the JSON also sets: it rewrites the password complexity of a rotation to one of each character class, and the Cron Spec form does not keep a changed time zone (the Daily form does). `update` shows such a value as a difference and writes the JSON value back.
 
-**Service Mode** (the same rules for `pam project import`, `extend` and `update`):
+**Service Mode** (the same rules for `pam project import`, `extend` and `update`, except where an item names one command: `-y` and `--format json` are `update` options, `--sample-data` is an `import` option):
 - The JSON is sent in the request's `filedata` field and the command names it `FILEDATA` (for example `pam project update -c <config> -f FILEDATA -y --format json`); a host path in `-f` / `--filename`, or JSON text in `-f`, is refused.
 - **Attachment and script files are disabled.** A request must not make Commander read the host disk, and a script is run by the Gateway, so uploading one through the API would be remote code execution on the Gateway. A `filedata` that names a file in `attachments` or `scripts` is refused with HTTP 403; if such an entry reaches a command another way, the command drops it and warns once (`attachments and script files are disabled in Service Mode - skipped N file(s)`). Create or change such records without Service Mode.
 - **Sample data is not available.** `pam project import --sample-data` / `-s` and `"options": {"generate_sample_data": true}` write `docker-compose.yaml` and `docker-seccomp.json` to the host disk, so they are refused (the verifier rejects the flag; the command refuses the JSON option before anything is created). Run them without Service Mode.
@@ -120,7 +126,7 @@ Before `BatchPamImportEngine.run()`, import still runs sequentially:
 5. **Batch engine** — `process_data` / extend equivalent (`1a→1b→1c→Step 2`)
 6. **Import tail only** — [`import_tail.py`](import_tail.py): batched pamConfiguration cred scripts, then domain `pamDomainConfiguration` admin link (NSF-aware)
 
-Extend skips steps 1–4 (config already exists) and runs its own domain-admin update after the engine when needed.
+Extend skips steps 1–4 (config already exists). It does not change the domain administrator of the configuration: `extend` has no PAM configuration object (`project["pam_config"]["pam_config_object"]` is always `None`), so its domain-admin code after the engine does not run. Set it with `import` or in the Web Vault.
 
 ### Batch pipeline (import / extend)
 
@@ -130,7 +136,7 @@ Vault record creation uses **`BatchPamImportEngine`** ([`batch_pipeline.py`](bat
 2. **Step 1a** — tiered `vault/records_add` via `pam_object_to_typed_record` + `pb_only=True` (chunks of 999)
 3. **Step 1b** — deferred ref updates (`deferred_refs.py`): **Channel B** — strip/patch embedded `pamSettings` JSON refs via typed setters; **Channel A** — strip/patch typed `recordRef` / script `recordRef` + `record_links` via batch `records_update`
 4. **Step 1c** — global `files_add` (300/chunk) + parallel PUTs + batch `records_update` for `fileRef` / rotation scripts ([`batch_attachments.py`](batch_attachments.py))
-5. **Step 2** — shared deferred `TunnelDAG` + per-resource micro-order ([`batch_step2.py`](batch_step2.py)); tunnel validation via [`tunnel_setup.py`](tunnel_setup.py) helpers (**no** `PAMTunnelEditCommand.execute` on batch path); graph flush every 100 resources + final flush (`save_batch_count=50` chunked `add_data`, halves on HTTP 5xx down to 10)
+5. **Step 2** — shared deferred `TunnelDAG` + per-resource micro-order ([`batch_step2.py`](batch_step2.py)); tunnel validation via [`tunnel_setup.py`](tunnel_setup.py) helpers (**no** `PAMTunnelEditCommand.execute` on batch path); graph flush every 100 resources + final flush (`save_batch_count=50` chunked `add_data`, halves down to 10 when `add_data` fails with an HTTP 5xx, a timeout or a dropped connection)
 
 **Folder routing:** Explicit ``folder_path`` in import JSON wins (import via ``safe_folder_map`` / nested path materialization; extend via ``path_to_folder_uid``). When unspecified: machine-like types → Resources; ``pamUser`` / ``login`` → Users.
 
@@ -138,7 +144,7 @@ Vault record creation uses **`BatchPamImportEngine`** ([`batch_pipeline.py`](bat
 
 **Layer-B hygiene:** at `run()` start, `clear_layer_b_feature_cache()` runs and a warning is logged if `KEEPER_DAG_LB_FALLBACK` is set (does not override that env var).
 
-**Partial failure:** any `records_add` failure in a tier aborts before Step 1b/Step 2 and prints a per-record summary. A **Step 1b** or **Step 1c** `records_update` / upload failure also aborts before the next step.
+**Partial failure:** any `records_add` failure in a tier aborts before Step 1b/Step 2 and prints a per-record summary. A **Step 1b** (references) or **Step 1c** (files) `records_update` / upload failure does **not** abort: the records exist, the run goes on to Step 2, the failures are collected (`vault_update_errors`) and printed at the end with the `pam project update` command that finishes the job. Step 1b sends every record it can (a record that cannot be prepared, or a failed classic call, does not stop the others); Step 1c reports every parent whose upload or patch failed.
 
 **Import re-run after partial success:** manual only — use extend with explicit `"uid"` values or vault cleanup.
 
@@ -148,7 +154,7 @@ Vault record creation uses **`BatchPamImportEngine`** ([`batch_pipeline.py`](bat
 
 **Step 2 rotation:** `set_record_rotation` calls are throttled (10 per 10s pause) via [`rotation_throttle.py`](rotation_throttle.py). Schedule types are case-insensitive (`CRON` / `cron`). A user's `rotation_settings.schedule.cron` must have all 6 fields incl. seconds, with `?` in the day-of-month or day-of-week field (for example `0 30 18 * * ?` = every day at 18:30:00); a 5-field cron is rejected with an error and the schedule is skipped. `schedule.tz` (an IANA name such as `America/Chicago`) is applied: the cron is then evaluated in that time zone. Without `tz` (or with `UTC` / `Etc/UTC`) the schedule is stored in `Etc/UTC`. Extend/import skip rotation when `record_rotation_cache` already has the pamUser bound to the same resource.
 
-**Sample-data (`--sample-data` / `-s`):** [`playground.py`](playground.py) builds the same Pam* object graph as a JSON import (fresh credentials + discovery-playground services), then runs **`BatchPamImportEngine`** — same Step 1a/1b/1c/2 path as file import. Dry-run prints `simulate()` plus compose/seccomp target paths. Compose YAML generation is unchanged (post-engine).
+**Sample-data (`--sample-data` / `-s`):** [`playground.py`](playground.py) builds the same Pam* object graph as a JSON import (fresh credentials + discovery-playground services), then runs **`BatchPamImportEngine`** — same Step 1a/1b/1c/2 path as file import. Dry-run prints the target compose path and the seccomp URL (the `simulate()` plan only goes to the debug log, `-d -v` does not print it). Compose YAML generation is unchanged (post-engine).
 
 
 

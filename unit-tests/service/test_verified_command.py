@@ -484,6 +484,17 @@ class TestServiceModeCommandPolicy(TestCase):
         self.assertIsNone(check(_tokens('pam p x --project-uid UID')))
         self.assertIsNone(check(_tokens('generate --format json')))
 
+    def test_pam_project_subcommand_aliases_match_the_command_group(self):
+        """KC-1571 review item (tests): an alias the group registers but the verifier does not know is a way round the
+        host-path checks; a verifier alias the group does not have means the two drifted."""
+        from keepercommander.commands.pam_import.commands import PAMProjectCommand
+        group = PAMProjectCommand()
+        checked = {'import', 'export', 'extend', 'update'}          # the subcommands with host-path rules
+        registered = {alias: verb for alias, verb in group._aliases.items() if verb in checked}
+        self.assertEqual(Verifycommand._PAM_PROJECT_SUBCOMMAND_ALIASES, registered)
+        for verb in checked:                                       # every checked verb is really registered
+            self.assertIn(verb, group.subcommands)
+
     def test_command_aliases_do_not_bypass_host_path_checks(self):
         check = Verifycommand.validate_service_mode_restrictions
         ban = 'Local filesystem access'
