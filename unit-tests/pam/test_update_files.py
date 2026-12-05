@@ -38,6 +38,18 @@ class TestApplyFiles(unittest.TestCase):
                          [(tp.M1, 'bigger.txt', 30, 'attachment', 'OLD')])
         self.assertEqual((report.applied, report.errors), (['M1: files (1)'], []))
 
+    def test_a_record_that_was_not_patched_is_an_error_even_without_a_failure(self):
+        """KC-1571 review item 10: a chunk that was never attempted leaves no failure for the record; it is not a success."""
+        for patched, ok in (([], False), ([tp.M1], True)):
+            with tempfile.TemporaryDirectory() as tmp:
+                plan = self.plan(tmp, files=[{'record_uid': 'OLD', 'name': 'bigger.txt', 'size': 20}])
+                report = uf.apply_files(
+                    MagicMock(), plan, execute=lambda pending: BatchAttachmentSummary(
+                        uploaded_count=len(pending), patched_parents=list(patched)))
+            self.assertEqual(report.errors == [], ok, report.errors)
+            if not ok:
+                self.assertIn('the record was not updated', report.errors[0])
+
     def test_a_failure_of_one_record_is_an_error_for_that_record(self):
         with tempfile.TemporaryDirectory() as tmp:
             plan = self.plan(tmp)

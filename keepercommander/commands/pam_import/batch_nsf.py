@@ -13,9 +13,7 @@ from ...recordv3 import RecordV3
 from ...security_audit import get_security_data_key_type
 from .throttle_retry import (
     IMPORT_ON_EXHAUSTED,
-    call_with_throttle_retry,
     chunked_with_retry,
-    rest_fail_on_throttle,
 )
 
 
@@ -113,27 +111,21 @@ def execute_nsf_records_update_with_retry(
     status_type: str = 'record',
     on_exhausted=IMPORT_ON_EXHAUSTED,
 ):
-    """Chunked ``vault/records/v3/update`` with outer throttle retry."""
+    """Chunked ``vault/records/v3/update`` with per-chunk throttle retry (raises ``ChunkedAddError``).
+
+    A throttle on chunk N re-sends only chunk N (the records of the chunks before it were accepted and have a new
+    revision: sending them again would fail with "out of sync").
+    """
     from ...importer.imp_exp import record_status_to_str, report_statuses
 
-    def _run():
-        rs_record = []
-        remaining = list(records)
-        while remaining:
-            chunk = remaining[:999]
-            remaining = remaining[999:]
-            # The update protobufs carry `securityData` when the account has security audit / BreachWatch
-            # (`security_audit.attach_security_data`); the server then requires the key type, as the classic
-            # `api.get_records_update_request` sets it. Without it: "security data encryption key type is required".
-            rs = record_update_v3(params, chunk, security_data_key_type=get_security_data_key_type(params))
-            rs_record.extend(rs.records)
-        if status_type:
-            report_statuses(status_type, (record_status_to_str(x.status) for x in rs_record))
-        return rs_record
+    def _send(chunk):
+        # The update protobufs carry `securityData` when the account has security audit / BreachWatch
+        # (`security_audit.attach_security_data`); the server then requires the key type, as the classic
+        # `api.get_records_update_request` sets it. Without it: "security data encryption key type is required".
+        rs = record_update_v3(params, chunk, security_data_key_type=get_security_data_key_type(params))
+        return list(rs.records)
 
-    return call_with_throttle_retry(
-        _run,
-        label=label,
-        fail_on_throttle=rest_fail_on_throttle(params),
-        on_exhausted=on_exhausted,
-    )
+    rs_record = chunked_with_retry(params, records, _send, label=label, on_exhausted=on_exhausted)
+    if status_type:
+        report_statuses(status_type, (record_status_to_str(x.status) for x in rs_record))
+    return rs_record

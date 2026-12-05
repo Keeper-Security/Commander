@@ -215,12 +215,15 @@ def execute_records_update_with_retry(
     status_type: str = 'record',
     on_exhausted: OnExhausted = IMPORT_ON_EXHAUSTED,
 ):
-    """``imp_exp.execute_records_update`` with outer throttle retry."""
+    """Chunked ``imp_exp.execute_records_update`` with per-chunk throttle retry (raises ``ChunkedAddError``).
+
+    A throttle on chunk N re-sends only chunk N: the records of the chunks before it were accepted and got a new
+    revision, so sending them again with the old one would fail with "out of sync".
+    """
     from ...importer import imp_exp
 
-    return call_with_throttle_retry(
-        lambda: imp_exp.execute_records_update(params, records, status_type=status_type),
-        label=label,
-        fail_on_throttle=rest_fail_on_throttle(params),
-        on_exhausted=on_exhausted,
+    return chunked_with_retry(
+        params, records,
+        lambda chunk: list(imp_exp.execute_records_update(params, chunk, status_type=status_type)),
+        label=label, on_exhausted=on_exhausted,
     )

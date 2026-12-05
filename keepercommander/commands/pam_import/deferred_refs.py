@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from ... import api, crypto, utils, vault
 from ...importer import imp_exp
-from .throttle_retry import execute_records_update_with_retry
+from .throttle_retry import ChunkedAddError, execute_records_update_with_retry
 from ...proto import record_pb2
 from ...security_audit import attach_security_data
 from ... import vault_extensions
@@ -639,9 +639,8 @@ def apply_deferred_ref_updates(
             logging.error(f'Linking records: prepare failed for {record_uid}: {err}', exc_info=True)
             summary.failures.append((record_uid, str(err)))
 
-    if summary.failures:
-        return summary
-
+    # A record that could not be prepared is reported; the other records are still sent.
+    sent_any = False
     if update_pbs:
         classic_pbs: List[record_pb2.RecordUpdate] = []
         classic_uids: List[str] = []
@@ -655,23 +654,28 @@ def apply_deferred_ref_updates(
                 classic_pbs.append(pb)
                 classic_uids.append(uid)
 
-        if classic_pbs:
-            results = execute_records_update_with_retry(
-                params, classic_pbs, label='Linking records: deferred refs',
-            )
-            parse_summary = parse_deferred_update_results(params, classic_uids, results)
-            summary.failures.extend(parse_summary.failures)
-        if nsf_pbs and not summary.failures:
-            results = execute_nsf_records_update_with_retry(
-                params, nsf_pbs, label='Linking records: NSF deferred refs',
-            )
-            parse_summary = parse_deferred_update_results(params, nsf_uids, results)
-            summary.failures.extend(parse_summary.failures)
+        # The classic and the NSF records are independent: a failure of one call does not stop the other, and the
+        # records of the chunks the server accepted before a failed one are kept (their results are parsed).
+        for pbs, uids, send, label in (
+                (classic_pbs, classic_uids, execute_records_update_with_retry, 'Linking records: deferred refs'),
+                (nsf_pbs, nsf_uids, execute_nsf_records_update_with_retry, 'Linking records: NSF deferred refs')):
+            if not pbs:
+                continue
+            results: list = []
+            not_sent = ''
+            try:
+                results = send(params, pbs, label=label)
+            except ChunkedAddError as err:
+                results, not_sent = err.results, f'update was not sent: {err.cause}'
+            except Exception as err:    # pylint: disable=broad-except
+                not_sent = f'update was not sent: {err}'
+            if not_sent:
+                logging.error(f'{label}: {not_sent}')
+            sent_any = True
+            summary.failures.extend(parse_deferred_update_results(params, uids, results, missing=not_sent).failures)
 
-    if summary.failures:
-        return summary
-
-    sync_down_after_batch(params)
+    if sent_any or not summary.failures:     # nothing to read back only when every record failed to prepare
+        sync_down_after_batch(params)
     return summary
 
 
@@ -694,14 +698,15 @@ def parse_deferred_update_results(
     params,
     record_uids: List[str],
     results: List[record_pb2.RecordModifyStatus],
+    missing: str = '',
 ) -> DeferredRefApplySummary:
-    """Optional batch path — parse per-record update statuses."""
+    """Parse per-record update statuses; *missing* is the reason given for a record that has no status."""
     summary = DeferredRefApplySummary()
     by_uid = {utils.base64_url_encode(r.record_uid): r for r in results if r.record_uid}
     for uid in record_uids:
         rs = by_uid.get(uid)
         if rs is None:
-            summary.failures.append((uid, 'missing from update response'))
+            summary.failures.append((uid, missing or 'missing from update response'))
         elif rs.status != record_pb2.RS_SUCCESS:
             summary.failures.append((uid, imp_exp.record_status_to_str(rs.status)))
     return summary

@@ -5,7 +5,9 @@ import copy
 import json
 import logging
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Dict, List, Literal, Optional, Tuple
 
@@ -17,6 +19,7 @@ from ...importer.encryption_reader import EncryptionReader
 from ...importer import imp_exp
 from .throttle_retry import (
     IMPORT_ON_EXHAUSTED,
+    ChunkedAddError,
     call_with_throttle_retry,
     execute_records_update_with_retry,
     raise_if_http_throttled,
@@ -36,6 +39,11 @@ UPLOAD_MAX_WORKERS = 12
 IV_LEN = 12
 GCM_TAG_LEN = 16
 MAX_FILE_BYTES = 100 * 2 ** 20
+# (connect, read) seconds of the PUT to the storage URL: a stalled connection must not block the run for ever
+UPLOAD_TIMEOUT = (10, 300)
+# requests reads the whole encrypted stream into memory for a multipart upload: at most this many bytes of files are in
+# flight at once (12 workers x 100 MiB would be 1.2 GB); a single larger file goes through alone
+UPLOAD_MAX_INFLIGHT_BYTES = 256 * 2 ** 20
 
 UploadKind = Literal['attachment', 'script']
 
@@ -70,6 +78,31 @@ class BatchAttachmentSummary:
     failures: List[Tuple[str, str]] = field(default_factory=list)
     warnings: List[Tuple[str, str]] = field(default_factory=list)
     uploaded_count: int = 0
+    # parents whose record now references its uploaded files; None = not tracked (a caller's own summary)
+    patched_parents: Optional[List[str]] = None
+
+
+class _ByteBudget:
+    """Bounds the bytes of files being uploaded at the same time (see UPLOAD_MAX_INFLIGHT_BYTES)."""
+
+    def __init__(self, limit: int):
+        self.limit = max(1, limit)
+        self.used = 0
+        self._cond = threading.Condition()
+
+    @contextmanager
+    def hold(self, size: int):
+        size = min(max(0, size), self.limit)
+        with self._cond:
+            while self.used and self.used + size > self.limit:
+                self._cond.wait()
+            self.used += size
+        try:
+            yield
+        finally:
+            with self._cond:
+                self.used -= size
+                self._cond.notify_all()
 
 
 def _collect_script_uploads(parent_uid: str, script_list: List[PamScriptObject]) -> List[PendingUpload]:
@@ -159,6 +192,7 @@ def _put_encrypted_file(params, url: str, parameters: str, file_path: str, file_
                     files=form_files,
                     proxies=params.rest_context.proxies,
                     verify=params.rest_context.certificate_check,
+                    timeout=UPLOAD_TIMEOUT,
                 )
         raise_if_http_throttled(response)
         expected = form_params.get('success_action_status')
@@ -218,16 +252,18 @@ def _parallel_puts(
 ) -> Tuple[List[_UploadSuccess], List[Tuple[str, str]]]:
     successes: List[_UploadSuccess] = []
     failures: List[Tuple[str, str]] = []
+    budget = _ByteBudget(UPLOAD_MAX_INFLIGHT_BYTES)
 
     def _task(item: Tuple[_UploadSlot, record_pb2.FileAddStatus]) -> Tuple[str, Optional[_UploadSuccess], Optional[str]]:
         slot, fres = item
         if fres.status != record_pb2.FA_SUCCESS:
             return ('fail', None, f'files_add status {fres.status}')
         try:
-            _put_encrypted_file(
-                params, fres.url, fres.parameters,
-                slot.pending.file_path, slot.file_key, fres.success_status_code,
-            )
+            with budget.hold(slot.pending.size):
+                _put_encrypted_file(
+                    params, fres.url, fres.parameters,
+                    slot.pending.file_path, slot.file_key, fres.success_status_code,
+                )
         except Exception as err:
             return ('fail', None, str(err))
         return ('ok', _UploadSuccess(
@@ -310,10 +346,14 @@ def execute_batch_attachments(
 ) -> BatchAttachmentSummary:
     """Run global files_add (300/chunk), parallel PUTs, batch records_update.
 
-    *partial* (`pam project update`): a parent whose upload or patch failed is left out and reported in
-    ``summary.failures``; the other parents are patched anyway. Without it the first failure stops the whole run
-    before any record is patched (the import)."""
-    summary = BatchAttachmentSummary()
+    A parent whose upload or patch failed is left out and reported in ``summary.failures``; every other parent is
+    patched anyway (a file that was uploaded but not referenced stays orphaned, and the records that were not patched
+    cannot be told from the ones that were without a re-run). A ``files_add`` failure fails its chunk and every
+    later one, and the parents of the chunks before it are still patched. ``summary.patched_parents`` lists the
+    parents whose record now references its files.
+
+    *partial* is kept for the callers; the behaviour is the same with and without it."""
+    summary = BatchAttachmentSummary(patched_parents=[])
     if not pending:
         return summary
 
@@ -338,17 +378,24 @@ def execute_batch_attachments(
         try:
             files_add_rs = _files_add_chunk(params, slots)
         except Exception as err:
-            logging.error(f'Uploading files: files_add failed: {err}', exc_info=True)
-            for slot in slots:
-                summary.failures.append((slot.pending.parent_uid, str(err)))
-            return summary
+            logging.error(f'Uploading files: files_add failed: {err}')
+            logging.debug('files_add failed', exc_info=True)
+            # this chunk and every later one is not uploaded: report them all; the chunks before it still get patched
+            for item in filtered[chunk_start:]:
+                summary.failures.append((item.parent_uid, f'files_add failed: {err}'))
+            break
 
         uid_to_slot = {slot.file_uid: slot for slot in slots}
         work: List[Tuple[_UploadSlot, record_pb2.FileAddResult]] = []
+        answered = set()
         for fres in files_add_rs.files:
             slot = uid_to_slot.get(fres.record_uid)
             if slot:
                 work.append((slot, fres))
+                answered.add(fres.record_uid)
+        for slot in slots:
+            if slot.file_uid not in answered:
+                summary.failures.append((slot.pending.parent_uid, f'files_add gave no result for {slot.pending.name}'))
 
         chunk_successes, chunk_failures = _parallel_puts(params, work, max_workers=max_workers)
         summary.failures.extend(chunk_failures)
@@ -356,11 +403,8 @@ def execute_batch_attachments(
         for item in chunk_successes:
             successes_by_parent.setdefault(item.pending.parent_uid, []).append(item)
 
-    if summary.failures:
-        if not partial:
-            return summary
-        for parent_uid, _ in summary.failures:
-            successes_by_parent.pop(parent_uid, None)       # its files are uploaded but stay unreferenced
+    for parent_uid, _ in summary.failures:
+        successes_by_parent.pop(parent_uid, None)       # its files are uploaded but stay unreferenced
 
     if not successes_by_parent:
         return summary
@@ -415,28 +459,35 @@ def execute_batch_attachments(
             logging.error(f'Uploading files: patch prepare failed for {parent_uid}: {err}', exc_info=True)
             summary.failures.append((parent_uid, str(err)))
 
-    if summary.failures and not partial:
-        return summary
-
     if update_pbs:
         classic_pbs = [pb for pb, uid in zip(update_pbs, update_uids) if uid not in nsf_parents]
         nsf_pbs = [pb for pb, uid in zip(update_pbs, update_uids) if uid in nsf_parents]
         results = []
-        if classic_pbs:
-            results.extend(execute_records_update_with_retry(params, classic_pbs, label='Uploading files: fileRef patch'))
-        if nsf_pbs:
-            results.extend(execute_nsf_records_update_with_retry(
-                params, nsf_pbs, label='Uploading files: NSF fileRef patch', status_type=None))
+        not_sent = ''
+        for sender, pbs, kwargs in (
+                (execute_records_update_with_retry, classic_pbs, {'label': 'Uploading files: fileRef patch'}),
+                (execute_nsf_records_update_with_retry, nsf_pbs,
+                 {'label': 'Uploading files: NSF fileRef patch', 'status_type': None})):
+            if not pbs:
+                continue
+            try:
+                results.extend(sender(params, pbs, **kwargs))
+            except ChunkedAddError as err:          # the chunks before the failed one were accepted
+                results.extend(err.results)
+                not_sent = f'update was not sent: {err.cause}'
+                logging.error(f'Uploading files: {not_sent}')
+            except Exception as err:   # pylint: disable=broad-except
+                not_sent = f'update was not sent: {err}'
+                logging.error(f'Uploading files: {not_sent}')
         by_uid = {utils.base64_url_encode(r.record_uid): r for r in results if r.record_uid}
         for uid in update_uids:
             rs = by_uid.get(uid)
             if rs is None:
-                summary.failures.append((uid, 'missing from update response'))
+                summary.failures.append((uid, not_sent or 'missing from update response'))
             elif rs.status != record_pb2.RS_SUCCESS:
                 summary.failures.append((uid, imp_exp.record_status_to_str(rs.status)))
-
-    if summary.failures and not partial:
-        return summary
+            else:
+                summary.patched_parents.append(uid)
 
     if nsf_parents:
         sync_down_preserving_nsf_keys(params)

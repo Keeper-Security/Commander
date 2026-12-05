@@ -105,9 +105,13 @@ def apply_files(params, plan: UpdatePlan, *,
     failed: Dict[str, List[str]] = {}
     for uid, reason in list(summary.failures) + list(summary.warnings):
         failed.setdefault(uid, []).append(reason)
+    patched = getattr(summary, 'patched_parents', None)
     for uid, count in counts.items():
         if uid in failed:
             report.errors.append(f'{titles[uid]}: files were not written: {"; ".join(dict.fromkeys(failed[uid]))}')
+        elif patched is not None and uid not in patched:
+            # nothing says this record was patched (a chunk that was never attempted, for example): not a success
+            report.errors.append(f'{titles[uid]}: files were not written: the record was not updated')
         else:
             report.applied.append(f'{titles[uid]}: files ({count})')
     return report
