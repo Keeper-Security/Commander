@@ -393,6 +393,8 @@ def diff_record(raw: Dict[str, Any], record_type: str, obj: Any, current: Dict[s
 
     container = settings_container(obj, family) if family else None
     touches_container = False
+    null_paths: List[str] = []         # keys the JSON gives as null
+    blank_paths: List[str] = []        # keys the JSON gives empty while the vault has a value
     for path, target in sorted(classification.mapped.items()):
         if target.kind != us.KIND_RECORD:
             continue
@@ -407,6 +409,9 @@ def diff_record(raw: Dict[str, Any], record_type: str, obj: Any, current: Dict[s
         available, wanted = desired_value(obj, path, target, family, container)
         if not available:
             found, given = _dig(raw, path.split('.'))
+            if found and given is None:
+                null_paths.append(path)             # JSON null = "not given", never the text "None"
+                continue
             if found and isinstance(given, str) and given.strip().lower() == 'default':
                 # a valid value: the parser reads "default" as "unset" (no value), and merge never removes a value
                 result.warnings.append(f'"{result.title}": "{path}" is "default" = unset; update (merge) leaves the '
@@ -422,7 +427,17 @@ def diff_record(raw: Dict[str, Any], record_type: str, obj: Any, current: Dict[s
                                    '- skipped')
             continue
         exists, old = current_value(current, target)
+        if mode != MODE_OVERWRITE and is_blank(wanted) and exists and not is_blank(old):
+            blank_paths.append(path)                # merge never removes a value: an empty one does not blank it
+            continue
         _compare(result, target, _display(target), exists, old, wanted, include_passwords, rotating)
+
+    if null_paths:
+        result.warnings.append(f'"{result.title}": null in the JSON is treated as not given (skipped): '
+                               f'{", ".join(null_paths)}')
+    if blank_paths:
+        result.warnings.append(f'"{result.title}": an empty value in the JSON does not blank the vault value (update '
+                               f'merges and never removes a value; skipped): {", ".join(blank_paths)}')
 
     if mode == MODE_OVERWRITE:
         _overwrite_record(result, classification, family, record_type, obj, current, container, touches_container,

@@ -81,6 +81,8 @@ HOW IT MERGES
   where both set a value the JSON wins; AI tags, custom fields and workflow approvers are added to the existing
   ones (union); the workflow allowed_days and time_ranges are replaced by the JSON as a whole. Nothing that the
   JSON does not write is removed or reset (a workflow approver that is only in the vault is kept and reported).
+  A null or an empty value in the JSON is "not given": it never changes or blanks a vault value (one warning per
+  record names the keys).
   Never touched: record uid / type / folder, locked, service_names.
 
 WHAT IS WRITTEN (in this order)

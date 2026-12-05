@@ -1086,6 +1086,15 @@ SAAS_ACTIVE_LABEL = "Active"     # "TRUE" / "FALSE" - the Gateway skips a plugin
 SAAS_CONFIG_RECORD_TYPES = ("saasconfiguration", "login")
 
 
+def _opt_str(data: dict, key: str) -> Optional[str]:
+    """``str(data[key])`` when the JSON gives a value; None when the key is missing or its value is JSON ``null``.
+
+    A bare ``str(None)`` would store the text "None" (a login, a host, the notes ...) in the vault.
+    """
+    value = data.get(key)
+    return None if value is None else str(value)
+
+
 def load_custom_text_fields(data) -> list:
     """Load import JSON custom text fields for record-add field syntax."""
     if not isinstance(data, list):
@@ -1162,16 +1171,16 @@ class PamUserObject():
             logging.warning(f"""PAM User data using wrong type "pamUser" != "{dtype[:80]}" """)
 
         obj.type = "pamUser"
-        obj.title = str(data["title"]) if "title" in data else None
-        obj.notes = str(data["notes"]) if "notes" in data else None
+        obj.title = _opt_str(data, "title")
+        obj.notes = _opt_str(data, "notes")
 
-        obj.login = str(data["login"]) if "login" in data else None
-        obj.password = str(data["password"]) if "password" in data else None
-        obj.privatePEMKey = str(data["private_pem_key"]) if "private_pem_key" in data else None
-        obj.distinguishedName = str(data["distinguished_name"]) if "distinguished_name" in data else None
-        obj.connectDatabase = str(data["connect_database"]) if "connect_database" in data else None
+        obj.login = _opt_str(data, "login")
+        obj.password = _opt_str(data, "password")
+        obj.privatePEMKey = _opt_str(data, "private_pem_key")
+        obj.distinguishedName = _opt_str(data, "distinguished_name")
+        obj.connectDatabase = _opt_str(data, "connect_database")
         obj.managed = utils.value_to_boolean(data["managed"]) if "managed" in data else None
-        obj.oneTimeCode = str(data["otp"]) if "otp" in data else None
+        obj.oneTimeCode = _opt_str(data, "otp")
         obj.custom = load_custom_text_fields(data.get("custom"))
 
         obj.attachments = PamAttachmentsObject.load(data.get("attachments", None))
@@ -1180,8 +1189,8 @@ class PamUserObject():
         if not is_blank_instance(rso):
             obj.rotation_settings = rso
 
-        obj.folder_path = str(data["folder_path"]) if "folder_path" in data else None
-        obj.uid_imported = str(data["uid"]) if "uid" in data else None
+        obj.folder_path = _opt_str(data, "folder_path")
+        obj.uid_imported = _opt_str(data, "uid")
 
         if (obj.title is None or not obj.title.strip()) and obj.login and obj.login.strip():
             obj.title = f"PAM User - {str(obj.login).strip()}"
@@ -1287,18 +1296,18 @@ class LoginUserObject():
 
         obj.uid = ""
         obj.type = "login"
-        obj.title = str(data["title"]) if "title" in data else None
-        obj.notes = str(data["notes"]) if "notes" in data else None
+        obj.title = _opt_str(data, "title")
+        obj.notes = _opt_str(data, "notes")
 
-        obj.login = str(data["login"]) if "login" in data else None
-        obj.password = str(data["password"]) if "password" in data else None
-        obj.url = str(data["url"]) if "url" in data else None
-        obj.oneTimeCode = str(data["otp"]) if "otp" in data else None
+        obj.login = _opt_str(data, "login")
+        obj.password = _opt_str(data, "password")
+        obj.url = _opt_str(data, "url")
+        obj.oneTimeCode = _opt_str(data, "otp")
         obj.attachments = PamAttachmentsObject.load(data.get("attachments", None))
         obj.custom = load_custom_text_fields(data.get("custom"))
 
-        obj.folder_path = str(data["folder_path"]) if "folder_path" in data else None
-        obj.uid_imported = str(data["uid"]) if "uid" in data else None
+        obj.folder_path = _opt_str(data, "folder_path")
+        obj.uid_imported = _opt_str(data, "uid")
 
         obj.validate_record()
 
@@ -1375,10 +1384,10 @@ class SaasConfigurationObject(LoginUserObject):
         if not isinstance(data, dict): return obj
 
         obj.uid = ""
-        obj.title = str(data["title"]) if "title" in data else None
-        obj.notes = str(data["notes"]) if "notes" in data else None
-        obj.folder_path = str(data["folder_path"]) if "folder_path" in data else None
-        obj.uid_imported = str(data["uid"]) if "uid" in data else None
+        obj.title = _opt_str(data, "title")
+        obj.notes = _opt_str(data, "notes")
+        obj.folder_path = _opt_str(data, "folder_path")
+        obj.uid_imported = _opt_str(data, "uid")
 
         saas_type = data.get("saas_type", None)
         obj.saas_type = str(saas_type).strip() if saas_type is not None and str(saas_type).strip() else None
@@ -1484,14 +1493,14 @@ class PamBaseMachineParser():
             logging.error(f"""{msg} Expected record types "{pam_machine_types}" """)
 
         obj.type = rec_type or data_type or "pamMachine"
-        obj.title = str(data["title"]) if "title" in data else None
-        obj.notes = str(data["notes"]) if "notes" in data else None
-        obj.host = str(data["host"]) if "host" in data else None
-        obj.port = str(data["port"]) if "port" in data else None
+        obj.title = _opt_str(data, "title")
+        obj.notes = _opt_str(data, "notes")
+        obj.host = _opt_str(data, "host")
+        obj.port = _opt_str(data, "port")
         obj.sslVerification = utils.value_to_boolean(data["ssl_verification"]) if "ssl_verification" in data else None
-        obj.providerGroup = str(data["provider_group"]) if "provider_group" in data else None
-        obj.providerRegion = str(data["provider_region"]) if "provider_region" in data else None
-        obj.oneTimeCode = str(data["otp"]) if "otp" in data else None
+        obj.providerGroup = _opt_str(data, "provider_group")
+        obj.providerRegion = _opt_str(data, "provider_region")
+        obj.oneTimeCode = _opt_str(data, "otp")
         obj.attachments = PamAttachmentsObject.load(data.get("attachments", None))
         obj.scripts = PamScriptsObject.load(data.get("scripts", None))
 
@@ -1502,19 +1511,19 @@ class PamBaseMachineParser():
                 logging.error(f"""{obj.type}: failed to load PAM Settings from "{str(data)[:80]}" """)
 
         # pamMachine
-        obj.operatingSystem = str(data["operating_system"]) if "operating_system" in data else None
-        obj.instanceName = str(data["instance_name"]) if "instance_name" in data else None
-        obj.instanceId = str(data["instance_id"]) if "instance_id" in data else None
+        obj.operatingSystem = _opt_str(data, "operating_system")
+        obj.instanceName = _opt_str(data, "instance_name")
+        obj.instanceId = _opt_str(data, "instance_id")
         # Warning! Unused, split into linked pamUser record
-        obj.login = str(data["login"]) if "login" in data else None
-        obj.password = str(data["password"]) if "password" in data else None
-        obj.privatePEMKey = str(data["private_pem_key"]) if "private_pem_key" in data else None
+        obj.login = _opt_str(data, "login")
+        obj.password = _opt_str(data, "password")
+        obj.privatePEMKey = _opt_str(data, "private_pem_key")
 
         # pamDatabase
         obj.useSSL = utils.value_to_boolean(data["use_ssl"]) if "use_ssl" in data else None
-        obj.databaseId = str(data["database_id"]) if "database_id" in data else None
+        obj.databaseId = _opt_str(data, "database_id")
 
-        dbtype = str(data["database_type"]) if "database_type" in data else None
+        dbtype = _opt_str(data, "database_type")
         pamdbt = next((s for s in pam_db_types if s.lower() == str(dbtype).lower()), None)
         if dbtype and not pamdbt:
             # NB! The Web Vault "Database Type" dropdown has only pam_db_types. redis, elasticsearch, clickhouse and dynamodb
@@ -1539,12 +1548,12 @@ class PamBaseMachineParser():
         obj.databaseType = pamdbt
 
         # pamDirectory
-        obj.domainName = str(data["domain_name"]) if "domain_name" in data else None
+        obj.domainName = _opt_str(data, "domain_name")
         obj.alternativeIPs = multiline_to_str(parse_multiline(data, "alternative_ips", "Error parsing alternative_ips"))
-        obj.directoryId = str(data["directory_id"]) if "directory_id" in data else None
-        obj.userMatch = str(data["user_match"]) if "user_match" in data else None
+        obj.directoryId = _opt_str(data, "directory_id")
+        obj.userMatch = _opt_str(data, "user_match")
 
-        dt = str(data["directory_type"]) if "directory_type" in data else None
+        dt = _opt_str(data, "directory_type")
         pamdt = next((s for s in pam_dir_types if s.lower() == str(dt).lower()), None)
         if dt and not pamdt:
             logging.error(f"""Unexpected Directory type "{dt}" - should be one of "{pam_dir_types}" """)
@@ -1553,8 +1562,8 @@ class PamBaseMachineParser():
             logging.debug(f"""pamDirectory - unable to determine Directory type: directory_type should be one of "{pam_dir_types}" """)
         obj.directoryType = pamdt  # active_directory|openldap
 
-        obj.folder_path = str(data["folder_path"]) if "folder_path" in data else None
-        obj.uid_imported = str(data["uid"]) if "uid" in data else None
+        obj.folder_path = _opt_str(data, "folder_path")
+        obj.uid_imported = _opt_str(data, "uid")
 
         return obj
 
@@ -2135,10 +2144,10 @@ class PamRemoteBrowserObject():
             logging.warning(f"""PAM RBI data using wrong type "{cls.RECORD_TYPE}" != "{dtype}" """)
 
         obj.type = cls.RECORD_TYPE
-        obj.title = str(data["title"]) if "title" in data else None
-        obj.notes = str(data["notes"]) if "notes" in data else None
-        obj.rbiUrl = str(data["url"]) if "url" in data else None
-        obj.oneTimeCode = str(data["otp"]) if "otp" in data else None
+        obj.title = _opt_str(data, "title")
+        obj.notes = _opt_str(data, "notes")
+        obj.rbiUrl = _opt_str(data, "url")
+        obj.oneTimeCode = _opt_str(data, "otp")
         obj.attachments = PamAttachmentsObject.load(data.get("attachments", None))
 
         psd = data.get("pam_settings", None)
@@ -2154,8 +2163,8 @@ class PamRemoteBrowserObject():
             if hostname:
                 obj.title = f"{cls.TITLE_PREFIX} - {hostname}"
 
-        obj.folder_path = str(data["folder_path"]) if "folder_path" in data else None
-        obj.uid_imported = str(data["uid"]) if "uid" in data else None
+        obj.folder_path = _opt_str(data, "folder_path")
+        obj.uid_imported = _opt_str(data, "uid")
 
         obj.validate_record()
 

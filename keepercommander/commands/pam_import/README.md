@@ -80,7 +80,7 @@ Brings **existing** PAM records in line with the same import JSON that `import` 
 
 **Graph settings** (`options` flags, `jit_settings`, `ai_settings`, links, rotation, workflow): written keys are compared and updated, nothing is removed from the graph. A workflow approver that is in the vault but not in the JSON (for example one added in the Web Vault) is kept (update never removes an approver) and is reported as a warning (`the vault workflow has approver(s) the JSON does not list`); it is not a difference, so the record still counts as identical. Remove such an approver in the Web Vault.
 
-Never touched: the record UID, type, folder and (when the match was made by title) the title; `locked`; `service_names`; attachments are only added or replaced, never removed.
+A `null` or an empty value (`""`) in the JSON counts as not given: it never changes or blanks a vault value, and one warning per record names the keys (import and extend also read `null` as not given, never as the text "None"). Never touched: the record UID, type, folder and (when the match was made by title) the title; `locked`; `service_names`; attachments are only added or replaced, never removed.
 
 **Passwords** (password, private key, one-time-code seed, custom fields of a secret type such as `password`, `secret`, `oneTimeCode`, `pinCode`, and the connection keys `client_key` and `preconnection_blob`) are replaced only with `--include-passwords`; by default a differing password is only counted in a warning. Omitting a password from the JSON never removes it. Passwords, secrets and notes are never printed (`<hidden>`).
 
