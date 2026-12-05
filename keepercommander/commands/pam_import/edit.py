@@ -1469,6 +1469,7 @@ class PAMProjectImportCommand(Command):
         dry_run = project.get("options", {}).get("dry_run", False) is True
         use_nsf = project.get("options", {}).get("use_nsf", False) is True
         created = 0
+        new_nsf_uids = []        # NSF subfolders created here: process_ksm_app ran before and could not grant them
 
         for path in paths:
             if path in path_map:
@@ -1503,6 +1504,8 @@ class PAMProjectImportCommand(Command):
                     new_uid = self.create_subfolder(
                         params, part, parent_uid, use_nsf=use_nsf,
                     )
+                    if is_nested_share_folder(params, new_uid):
+                        new_nsf_uids.append(new_uid)
                 path_map[cumulative] = new_uid
                 parent_uid = new_uid
                 created += 1
@@ -1510,9 +1513,32 @@ class PAMProjectImportCommand(Command):
         if created and not dry_run:
             # Plain sync_down drops NSF folder keys; batch helper preserves them when NSF is in play.
             sync_down_after_batch(params, project)
+            if new_nsf_uids:
+                self._grant_new_nsf_folders(params, project, new_nsf_uids)
 
         folders["path_to_folder_uid"] = path_map
         return path_map
+
+    def _grant_new_nsf_folders(self, params, project: dict, folder_uids: list) -> list:
+        """Register NSF subfolders created after the KSM application (``folder_path``) on that application.
+
+        NSF shares are not recursive: records in a folder that has no direct application grant are invisible to the
+        Gateway and to KSM. ``process_ksm_app`` granted only the folders that existed when it ran; ``extend`` does the
+        same for the folders it creates. Returns the UIDs that were granted.
+        """
+        from .nsf_helpers import grant_nsf_folders_to_ksm_app
+        app_uid = ((project.get("ksm_app") or {}).get("app_uid") or "").strip()
+        if not app_uid:
+            logging.warning("KSM Application UID unavailable - new Nested Share Folders "
+                            "were not registered on the application")
+            return []
+        granted = grant_nsf_folders_to_ksm_app(params, app_uid, folder_uids, editable=True)
+        if len(granted) != len(folder_uids):
+            logging.warning("%d of %d new Nested Share Folder(s) could not be registered on KSM Application %s; "
+                            "records in them will not be visible to the Gateway - add them with "
+                            "`secrets-manager share add --app %s --secret <folder uid>`",
+                            len(folder_uids) - len(granted), len(folder_uids), app_uid, app_uid)
+        return granted
 
     def create_ksm_app(self, params, app_name) -> str:
         app_record_data = {
