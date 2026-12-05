@@ -210,27 +210,55 @@ def missing_hint(missing: List[str], limit: int = 5) -> str:
 # references
 # --------------------------------------------------------------------------------------------------------------
 
-def build_ref_resolver(items: List[ImportItem], index: RecordIndex) -> Callable[[str], Optional[str]]:
-    """Title / login of a record named in the JSON -> UID: a matched JSON user first, then a unique vault title."""
-    by_name: Dict[str, str] = {}
-    for item in items:
-        if item.uid and item.kind != KIND_RESOURCE:
-            for name in (item.title, item.login):
-                if name:
-                    by_name.setdefault(name.lower(), item.uid)
+class RefResolver:
+    """Title / login of a record named in the JSON -> UID: a matched JSON user first, then a unique vault title.
 
-    def resolve(ref: Any) -> Optional[str]:
+    ``resolver(ref, record_type)`` with a record type looks for a record of THAT type only (a matched JSON item first,
+    then the vault records the KSM app can see), by exact title or by UID; ``title_of(uid)`` is the title of a vault record
+    the index knows (for messages)."""
+
+    def __init__(self, items: List[ImportItem], index: RecordIndex):
+        self.items = items
+        self.index = index
+        self.by_name: Dict[str, str] = {}
+        for item in items:
+            if item.uid and item.kind != KIND_RESOURCE:
+                for name in (item.title, item.login):
+                    if name:
+                        self.by_name.setdefault(name.lower(), item.uid)
+
+    def __call__(self, ref: Any, record_type: str = '') -> Optional[str]:
         text = str(ref or '').strip()
         if not text:
             return None
-        found = by_name.get(text.lower())
+        if record_type:
+            return self._typed(text, record_type.lower())
+        found = self.by_name.get(text.lower())
         if found:
             return found
-        if index.has_uid(text):
+        if self.index.has_uid(text):
             return text
-        candidates = index.by_title(text)
+        candidates = self.index.by_title(text)
         return candidates[0].uid if len(candidates) == 1 else None
-    return resolve
+
+    def _typed(self, text: str, record_type: str) -> Optional[str]:
+        matched = {i.uid for i in self.items
+                   if i.uid and (i.record_type or '').lower() == record_type and i.title == text}
+        if len(matched) == 1:
+            return matched.pop()
+        known = self.index.get(text)
+        if known is not None and (known.record_type or '').lower() == record_type:
+            return known.uid
+        candidates = [r for r in self.index.by_title(text) if (r.record_type or '').lower() == record_type]
+        return candidates[0].uid if len(candidates) == 1 else None
+
+    def title_of(self, uid: str) -> str:
+        known = self.index.get(uid)
+        return (known.title if known is not None else '') or ''
+
+
+def build_ref_resolver(items: List[ImportItem], index: RecordIndex) -> RefResolver:
+    return RefResolver(items, index)
 
 
 def _first_ref(value: Any) -> str:
@@ -286,6 +314,16 @@ def _resource_graph_changes(item: ImportItem, result: ItemResult, state, config_
             result.new_jit_blob = blob
         result.changes.extend(changes)
         result.warnings.extend(f'{item.ident}: {w}' for w in warnings)
+
+    jit_raw = options.get('jit_settings')
+    if jit is not None and isinstance(jit_raw, dict) and getattr(jit, 'pam_directory_record', None):
+        # READ-ONLY: update does not write the domain directory link, so a difference is a warning, never a Change.
+        # Writer NOT built (decision pending, review item 14): see the WRITER NOT BUILT note of
+        # update_compare.diff_domain_directory for what it needs (set_resource_domain_dir already replaces the link).
+        ref = jit_raw.get('pam_directory_record')
+        result.warnings.extend(uc.diff_domain_directory(
+            ref, resolve(ref, 'pamDirectory'), graph.edges_of_type(uid, 'link'), uid, title=item.title,
+            title_of=getattr(resolve, 'title_of', None)))
 
     if isinstance(options.get('ai_settings'), dict):
         blob, changes, warnings = uc.plan_ai(options['ai_settings'], graph.data(uid, 'ai_settings'), mode=mode,
@@ -530,7 +568,7 @@ def diff_items(items: List[ImportItem], state, *, config_uid: str, mode: str = u
     """Compare every matched item with the state ``vault_reader`` read. Unmatched items are skipped (they are
     plan errors already). Plan errors found while comparing (a resource that is not linked to the configuration)
     are appended to *errors_out*."""
-    resolve = resolve or (lambda ref: None)
+    resolve = resolve or (lambda ref, record_type='': None)
     errors_out = errors_out if errors_out is not None else []
     results: List[ItemResult] = []
     for item in items:

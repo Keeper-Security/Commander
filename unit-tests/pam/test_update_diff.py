@@ -570,10 +570,47 @@ class TestJit(unittest.TestCase):
         self.assertEqual(warnings, [])
 
     def test_unknown_key_warns_and_other_homes_do_not(self):
-        raw = {'elevate': True, 'bogus': 1, 'pam_directory_record': 'D', 'default_elevation_time': '1h'}
+        raw = {'elevate': True, 'bogus': 1, 'default_elevation_time': '1h'}
         _, warnings = ud.diff_jit(raw, {'elevate': True}, {'elevate': True})
         self.assertEqual(len(warnings), 1)
         self.assertIn('bogus', warnings[0])
+
+    def test_pam_directory_record_is_not_a_blob_key(self):
+        """KC-1571 review item 14: the domain link is a LINK edge, compared read-only by the plan (diff_domain_directory)."""
+        raw = {'elevate': True, 'ephemeral_account_type': 'domain', 'pam_directory_record': 'Dir1'}
+        changes, warnings = ud.diff_jit(raw, {'elevate': True, 'ephemeralAccountType': 'domain'},
+                                        {'elevate': True, 'ephemeralAccountType': 'domain'})
+        self.assertEqual((changes, warnings), ([], []))
+        self.assertIn('pam_directory_record', ud.JIT_COMPARED_ELSEWHERE)
+
+    def test_an_unclassified_jit_key_is_never_silent(self):
+        """JIT_NOT_COMPARED is the place for a key without a comparator: it warns when the JSON gives a value."""
+        with unittest.mock.patch.dict(ud.JIT_NOT_COMPARED, {'future_key': 'is not compared yet'}):
+            for value, expect in (('x', 1), (None, 0), ('  ', 0)):
+                _, warnings = ud.diff_jit({'future_key': value}, {}, {})
+                self.assertEqual(len(warnings), expect, repr(value))
+            _, warnings = ud.diff_jit({'future_key': 'x'}, {}, {})
+            self.assertEqual(warnings, ['jit_settings.future_key: is not compared yet'])
+
+    def test_every_jit_key_the_loader_reads_is_classified(self):
+        """A new key in DagJitSettingsObject.load must be compared (JIT_RAW_TO_DAG), compared elsewhere, or reported."""
+        import inspect
+        import re
+        read = set(re.findall(r'data\.get\("(\w+)"', inspect.getsource(DagJitSettingsObject.load)))
+        self.assertTrue(read)
+        classified = set(ud.JIT_RAW_TO_DAG) | set(ud.JIT_COMPARED_ELSEWHERE) | set(ud.JIT_NOT_COMPARED)
+        self.assertEqual(read - classified, set(), 'unclassified jit key: decide how update treats it')
+        self.assertEqual(classified - read, set(), 'classified key the loader no longer reads')
+        self.assertFalse(set(ud.JIT_RAW_TO_DAG) & set(ud.JIT_COMPARED_ELSEWHERE))
+        self.assertFalse(set(ud.JIT_NOT_COMPARED) & (set(ud.JIT_RAW_TO_DAG) | set(ud.JIT_COMPARED_ELSEWHERE)))
+
+    def test_every_key_compared_elsewhere_really_is(self):
+        """default_elevation_time is not in the jit blob: diff_meta must produce its change."""
+        # a new entry needs its own check here (pam_directory_record: TestJitKeysInThePlan in test_update_plan.py)
+        self.assertEqual(set(ud.JIT_COMPARED_ELSEWHERE), {'default_elevation_time', 'pam_directory_record'})
+        changes, _ = ud.diff_meta({'jit_settings': {'elevate': True, 'default_elevation_time': '2h'}}, None,
+                                  {'version': 1})
+        self.assertEqual([(c.path, c.new) for c in changes], [('meta.defaultElevationTime', 7_200_000)])
 
     def test_nothing_without_a_jit_section(self):
         self.assertEqual(ud.diff_jit(None, {}, {}), ([], []))

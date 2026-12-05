@@ -651,10 +651,18 @@ JIT_RAW_TO_DAG: Dict[str, str] = {
     'ephemeral_account_type': 'ephemeralAccountType',
     'use_idp_elevation': 'useIDPElevation',
 }
-# jit keys that live elsewhere: `pam_directory_record` is a link to a directory record (reference comparator),
+# jit keys that are NOT in the `jit_settings` blob. Every key the loader (`DagJitSettingsObject.load`) reads is in exactly
+# one of JIT_RAW_TO_DAG, JIT_COMPARED_ELSEWHERE or JIT_NOT_COMPARED (a test enforces it), so a new jit key cannot be added
+# without deciding how `update` treats it.
 # `default_elevation_time` is stored in the resource meta (defaultElevationTime, milliseconds): compared and written by
 # diff_meta / desired_elevation_time, not by diff_jit
-JIT_OTHER = frozenset({'pam_directory_record', 'default_elevation_time'})
+# `pam_directory_record` is the LINK edge machine -> pamDirectory (path "domain"), not a key of the blob: compared READ-ONLY
+# by update_plan / update_compare.diff_domain_directory (it reports a difference, update does not write the link yet:
+# "WRITER NOT BUILT" note there lists what a writer needs; keeper_ai_settings.set_resource_domain_dir does the write)
+JIT_COMPARED_ELSEWHERE = frozenset({'default_elevation_time', 'pam_directory_record'})
+# keys `update` does not compare at all: reported (when the JSON gives a value), never dropped silently. Remove an entry
+# when its comparator exists. Empty today; kept so that a new key has a place to go (see the test that classifies them).
+JIT_NOT_COMPARED: Dict[str, str] = {}
 
 
 def diff_jit(raw_jit: Any, wanted_dag: Optional[Dict[str, Any]], current_jit: Optional[Dict[str, Any]], *,
@@ -668,7 +676,10 @@ def diff_jit(raw_jit: Any, wanted_dag: Optional[Dict[str, Any]], current_jit: Op
     for raw_key in raw_jit:
         if raw_key in JIT_RAW_TO_DAG:
             explicit.append(JIT_RAW_TO_DAG[raw_key])
-        elif raw_key not in JIT_OTHER:
+        elif raw_key in JIT_NOT_COMPARED:
+            if str(raw_jit[raw_key] if raw_jit[raw_key] is not None else '').strip():
+                warnings.append(f'jit_settings.{raw_key}: {JIT_NOT_COMPARED[raw_key]}')
+        elif raw_key not in JIT_COMPARED_ELSEWHERE:
             warnings.append(f'key "pam_settings.options.jit_settings.{raw_key}" is not handled by update (ignored)')
     changes = diff_flat('jit_settings', wanted_dag or {}, current_jit,
                         explicit_only=None if (mode == MODE_OVERWRITE and graph_overwrite) else explicit,

@@ -558,6 +558,51 @@ def _edge_attr(edge: Any, name: str) -> Any:
     return edge.get(name) if isinstance(edge, dict) else getattr(edge, name, None)
 
 
+DOMAIN_LINK_HINT = 'update does not write the domain directory link (set it with `pam connection jit --pam-directory-record`)'
+
+
+def diff_domain_directory(ref: Any, directory_uid: Optional[str], link_edges: Iterable[Any], resource_uid: str, *,
+                          title: str = '', title_of: Any = None) -> List[str]:
+    """READ-ONLY comparison of ``jit_settings.pam_directory_record`` (the LINK edge machine -> pamDirectory, path
+    "domain"). Returns warnings only: there is no writer in `update` yet, so a difference is reported, never planned.
+
+    *ref* is the title the JSON gave, *directory_uid* what the matcher resolved it to (None = no pamDirectory of that
+    title is visible to the KSM app), *link_edges* the machine's LINK edges of the PAM graph.
+
+    WRITER NOT BUILT (KC-1571 review item 14, decision pending: should `update` repoint a JIT directory?). What a writer needs:
+      * `keeper_ai_settings.set_resource_domain_dir(params, resource_uid, directory_uid, config_uid)` exists and does the
+        write: Layer B `configure_resource` with `domainUid` ADDS or REPLACES the link server-side (the legacy fallback
+        disconnects the old edge first), so no delete logic is needed here.
+      * a Change (op ADD / CHANGE, path e.g. `jit_settings.pam_directory_record`, `data` = the directory UID) emitted by
+        the caller instead of only a warning, and a step in `update_apply` that calls the function above once per machine;
+      * KRouter refuses a domain link when the directory has no administrative credential (RRC_BAD_STATE): warn about it
+        in the plan, as import does (`batch_step2`, "JIT domain directory ... has no administrative_credentials");
+      * tests for the plan Change and for the apply step (a fake `set_resource_domain_dir`).
+    Until then the difference is reported here as a warning and nothing is written."""
+    text = str(ref if ref is not None else '').strip()
+    if not text:
+        return []
+    who = f'"{title}": ' if title else ''
+    label = f'jit_settings.pam_directory_record "{text}"'
+    if not directory_uid:
+        return [f'{who}{label} is not a pamDirectory update can find (it must be shared to the KSM app); '
+                'the domain directory link is not compared']
+    current = [e.head for e in link_edges
+               if getattr(e, 'edge_type', '') == 'link' and getattr(e, 'path', None) == 'domain'
+               and getattr(e, 'tail', '') == resource_uid]
+
+    def named(uid: str) -> str:
+        found = title_of(uid) if callable(title_of) else ''
+        return f'"{found}" ({uid})' if found else uid
+
+    if current == [directory_uid]:
+        return []
+    if not current:
+        return [f'{who}{label} ({directory_uid}) is not linked to the machine in the vault; {DOMAIN_LINK_HINT}']
+    return [f'{who}{label} ({directory_uid}) differs from the vault, which links {", ".join(named(u) for u in current)}; '
+            f'{DOMAIN_LINK_HINT}']
+
+
 def acl_holders(edges: Iterable[Any], resource_uid: str) -> Dict[str, List[str]]:
     """{'admin': [user uids], 'launch': [user uids]} from the ACL edges that point at *resource_uid*."""
     holders: Dict[str, List[str]] = {'admin': [], 'launch': []}

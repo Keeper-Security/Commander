@@ -426,6 +426,55 @@ class TestWorkflow(unittest.TestCase):
         self.assertEqual(uc.diff_workflow(None, None, STORED_WF), ([], []))
 
 
+class TestDomainDirectory(unittest.TestCase):
+    """KC-1571 review item 14: jit_settings.pam_directory_record, compared READ-ONLY (warnings, never changes)."""
+    M, D1, D2 = 'M' * 22, 'D' * 22, 'E' * 22
+
+    @staticmethod
+    def link(tail, head, path='domain', edge_type='link'):
+        from keepercommander.commands.pam_import.vault_reader import CurrentEdge
+        return CurrentEdge(tail=tail, head=head, edge_type=edge_type, path=path, contents=None)
+
+    def diff(self, ref, uid, edges, **kw):
+        return uc.diff_domain_directory(ref, uid, edges, self.M, title='M1', **kw)
+
+    def test_the_same_directory_is_silent(self):
+        self.assertEqual(self.diff('Dir1', self.D1, [self.link(self.M, self.D1)]), [])
+
+    def test_no_link_in_the_vault(self):
+        warnings = self.diff('Dir1', self.D1, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('"Dir1"', warnings[0])
+        self.assertIn('is not linked to the machine in the vault', warnings[0])
+        self.assertIn('update does not write the domain directory link', warnings[0])
+
+    def test_a_different_directory_names_both(self):
+        warnings = self.diff('Dir1', self.D1, [self.link(self.M, self.D2)], title_of=lambda uid: 'Old Dir')
+        self.assertEqual(len(warnings), 1)
+        self.assertIn(f'({self.D1}) differs from the vault', warnings[0])
+        self.assertIn(f'"Old Dir" ({self.D2})', warnings[0])
+
+    def test_two_links_are_a_difference_even_with_the_right_one_among_them(self):
+        warnings = self.diff('Dir1', self.D1, [self.link(self.M, self.D1), self.link(self.M, self.D2)])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('differs', warnings[0])
+
+    def test_an_unresolved_directory(self):
+        warnings = self.diff('Nope', None, [self.link(self.M, self.D1)])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('is not a pamDirectory update can find', warnings[0])
+
+    def test_blank_gives_nothing(self):
+        for blank in (None, '', '   '):
+            self.assertEqual(self.diff(blank, None, []), [], repr(blank))
+
+    def test_only_the_domain_link_of_this_machine_counts(self):
+        edges = [self.link(self.M, self.D2, path=None), self.link('X' * 22, self.D2),
+                 self.link(self.M, self.D2, edge_type='acl'), self.link(self.D2, self.M)]
+        warnings = self.diff('Dir1', self.D1, edges)
+        self.assertIn('is not linked to the machine in the vault', warnings[0])
+
+
 class TestCredentialRefs(unittest.TestCase):
     RES = 'MACH'
 

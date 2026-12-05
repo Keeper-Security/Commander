@@ -56,8 +56,9 @@ def index():
 
 
 def state(user=None, meta=META, rotation=IDLE_ROTATION, acl_admin=U1, linked=True, files=(), user_acl=None,
-          user_machine_acl=None):
+          user_machine_acl=None, extra_edges=()):
     edges = [CurrentEdge(M1, CFG, 'link', None, None)] if linked else []
+    edges.extend(extra_edges)
     if meta is not None:
         edges.append(CurrentEdge(M1, M1, 'data', 'meta', meta))
     if acl_admin:
@@ -318,6 +319,69 @@ class TestRotationProfileByName(Quiet):
     def test_a_name_without_any_profiles_is_a_warning_too(self):
         plan, _ = self.build('daily')
         self.assertTrue(any('is not a profile' in w for w in plan.results[1].warnings))
+
+
+class TestJitKeysInThePlan(Quiet):
+    """KC-1571 review item 14: `pam_directory_record` is reported, `default_elevation_time` is compared (meta)."""
+
+    D1, D2 = 'DIR1AAAAAAAAAAAAAAAAAA', 'DIR2AAAAAAAAAAAAAAAAAA'
+
+    def plan_for(self, jit, directories=(), link=None, json_directories=()):
+        raw = machine_json(users=[])
+        raw['pam_settings'] = {'options': {'jit_settings': jit}}
+        pam_data = {'resources': [raw] + list(json_directories)}
+        items, _ = load_items(pam_data, CFG)
+        idx = RecordIndex(list(index().records()) + [MatchRecord(uid=d[0], title=d[1], record_type=d[2] if len(d) > 2 else 'pamDirectory')
+                                                     for d in directories])
+        extra = [CurrentEdge(M1, link, 'link', 'domain', {})] if link else []
+        return up.build_plan(items, idx, state(extra_edges=extra), config_uid=CFG, scope_records=[])
+
+    def domain_warnings(self, plan):
+        return [w for w in plan.results[0].warnings if 'pam_directory_record' in w]
+
+    def test_default_elevation_time_is_a_planned_meta_change(self):
+        plan = self.plan_for({'elevate': True, 'default_elevation_time': '2h'})
+        changes = {c.path: (c.old, c.new) for c in plan.results[0].changes}
+        self.assertEqual(changes['meta.defaultElevationTime'], (None, 7_200_000))
+        self.assertFalse([w for w in plan.results[0].warnings if 'elevation' in w])
+
+    JIT = {'elevate': True, 'ephemeral_account_type': 'domain', 'pam_directory_record': 'Dir1'}
+
+    def test_the_same_directory_gives_no_warning(self):
+        plan = self.plan_for(self.JIT, directories=[(self.D1, 'Dir1')], link=self.D1)
+        self.assertEqual(self.domain_warnings(plan), [])
+
+    def test_no_link_in_the_vault_is_reported_not_planned(self):
+        plan = self.plan_for(self.JIT, directories=[(self.D1, 'Dir1')])
+        warnings = self.domain_warnings(plan)
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn('is not linked to the machine in the vault', warnings[0])
+        self.assertFalse([c for c in plan.results[0].changes if 'directory' in c.path.lower() or 'domain' in c.path.lower()])
+
+    def test_a_different_directory_is_reported_with_both_titles(self):
+        plan = self.plan_for(self.JIT, directories=[(self.D1, 'Dir1'), (self.D2, 'Old Dir')], link=self.D2)
+        warnings = self.domain_warnings(plan)
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn(f'differs from the vault, which links "Old Dir" ({self.D2})', warnings[0])
+        self.assertFalse([c for c in plan.results[0].changes if 'directory' in c.path.lower() or 'domain' in c.path.lower()])
+
+    def test_an_unknown_title_is_reported(self):
+        plan = self.plan_for(self.JIT)
+        self.assertIn('is not a pamDirectory update can find', ' '.join(self.domain_warnings(plan)))
+
+    def test_only_a_pamdirectory_counts(self):
+        # a record of another type with the title is not the directory
+        plan = self.plan_for(self.JIT, directories=[(self.D1, 'Dir1', 'pamMachine')], link=self.D1)
+        self.assertIn('is not a pamDirectory update can find', ' '.join(self.domain_warnings(plan)))
+
+    def test_a_directory_in_the_same_json_is_found_by_title(self):
+        directory = {'type': 'pamDirectory', 'title': 'Dir1', 'host': 'd', 'directory_type': 'active_directory'}
+        plan = self.plan_for(self.JIT, directories=[(self.D1, 'Dir1')], link=self.D1, json_directories=[directory])
+        self.assertEqual(self.domain_warnings(plan), [])
+
+    def test_no_pam_directory_record_in_the_json_compares_nothing(self):
+        plan = self.plan_for({'elevate': True}, directories=[(self.D1, 'Dir1')], link=self.D1)
+        self.assertEqual(self.domain_warnings(plan), [])
 
 
 class TestLinkAndFiles(Quiet):
