@@ -343,6 +343,11 @@ def _user_rotation_changes(item: ImportItem, result: ItemResult, state, config_u
                            resolve: Callable[[str], Optional[str]]) -> None:
     rotation = getattr(item.obj, 'rotation_settings', None)
     raw_rotation = item.raw.get('rotation_settings')
+    if isinstance(raw_rotation, str):
+        # load_items resolves a profile name (pam_data.rotation_profiles) and JSON text; this one is neither
+        result.warnings.append(f'{item.ident}: rotation_settings "{raw_rotation[:40]}" is not a profile of '
+                               'pam_data.rotation_profiles (nor a JSON object); the rotation is not compared')
+        return
     if rotation is None or not isinstance(raw_rotation, dict):
         return
     record = state.records.get(result.uid)

@@ -19,6 +19,7 @@ in step by ``unit-tests/pam/test_import_items.py``); this module does no I/O and
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -84,6 +85,30 @@ def user_type_of(user: Any) -> str:
     return next((x for x in _USER_TYPES if x.lower() == rt.lower()), 'login')
 
 
+def resolve_rotation_profile(raw: Dict[str, Any], profiles: Dict[str, Any]) -> Dict[str, Any]:
+    """The raw item with ``rotation_settings`` given as a profile NAME (``"rotation_settings": "daily"``, defined in
+    ``pam_data.rotation_profiles``) or as JSON text replaced by that object, as the loader reads it.
+
+    ``update`` compares only the keys the user wrote; a bare name has no keys of its own, so the profile's keys are the
+    written ones. Returns *raw* itself when there is nothing to resolve (a copy otherwise: the JSON is not changed).
+    A name that is not a profile (and not JSON) is left as it is; the plan warns about it.
+    """
+    value = raw.get('rotation_settings')
+    if not isinstance(value, str):
+        return raw
+    profile = profiles.get(value) if isinstance(profiles, dict) else None
+    if not isinstance(profile, dict):
+        try:
+            profile = json.loads(value)
+        except ValueError:
+            return raw
+    if not isinstance(profile, dict):
+        return raw
+    resolved = dict(raw)
+    resolved['rotation_settings'] = dict(profile)
+    return resolved
+
+
 def _load_user(raw: Dict[str, Any], rotation_params: PamRotationParams) -> Any:
     rt = user_type_of(raw)
     if rt == 'login':
@@ -118,6 +143,7 @@ def load_items(pam_data: Dict[str, Any], pam_cfg_uid: str = '') -> tuple:
             continue
         obj = _load_user(raw, rotation_params)
         if obj:
+            raw = resolve_rotation_profile(raw, profiles)
             items.append(ImportItem(raw, obj, KIND_USER, record_type=getattr(obj, 'type', '') or user_type_of(raw)))
     for raw in (pam_data.get('saas_configurations') if isinstance(pam_data.get('saas_configurations'), list) else []):
         if isinstance(raw, dict):
@@ -147,7 +173,8 @@ def load_items(pam_data: Dict[str, Any], pam_cfg_uid: str = '') -> tuple:
                 continue
             if not nested_objs:
                 break
-            child = ImportItem(nested_raw, nested_objs.pop(0), KIND_NESTED_USER, parent=resource,
+            child = ImportItem(resolve_rotation_profile(nested_raw, profiles), nested_objs.pop(0), KIND_NESTED_USER,
+                               parent=resource,
                                record_type='pamUser')
             resource.children.append(child)
             items.append(child)

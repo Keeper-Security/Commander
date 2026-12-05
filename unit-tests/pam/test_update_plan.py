@@ -252,6 +252,74 @@ class TestPlan(Quiet):
         self.assertTrue(any('PAM graph could not be read' in w for w in plan.warnings))
 
 
+class TestRotationProfileByName(Quiet):
+    """KC-1571 review item 7: `"rotation_settings": "daily"` (a name from pam_data.rotation_profiles) is compared."""
+    SCOPE = TestPlan.SCOPE
+    PROFILE = {'rotation': 'general', 'enabled': 'off', 'schedule': {'type': 'on-demand'}}
+
+    def build(self, rotation, profiles=None, st=None, extra=None):
+        raw = machine_json()
+        raw['users'][0]['rotation_settings'] = rotation
+        pam_data = {'resources': [raw]}
+        if profiles is not None:
+            pam_data['rotation_profiles'] = profiles
+        pam_data.update(extra or {})
+        items, _ = load_items(pam_data, CFG)
+        plan = up.build_plan(items, index(), st or state(), config_uid=CFG, scope_records=self.SCOPE)
+        return plan, pam_data
+
+    def user_changes(self, plan):
+        return sorted(c.path for c in plan.results[1].changes)
+
+    def test_a_profile_name_is_compared_like_the_inline_settings(self):
+        by_name, _ = self.build('daily', {'daily': self.PROFILE})
+        inline, _ = self.build(dict(self.PROFILE))
+        self.assertTrue(self.user_changes(inline))                      # the profile differs from the vault (enabled)
+        self.assertEqual(self.user_changes(by_name), self.user_changes(inline))
+        self.assertEqual(by_name.results[1].graph_changes, inline.results[1].graph_changes)
+        self.assertFalse([w for w in by_name.results[1].warnings if 'profile' in w])
+
+    def test_an_identical_profile_is_reported_identical(self):
+        same = {'rotation': 'general', 'enabled': 'on', 'schedule': {'type': 'on-demand'}}
+        plan, _ = self.build('daily', {'daily': same})
+        self.assertEqual(self.user_changes(plan), [])
+
+    def test_the_profile_names_the_keys_the_user_wrote(self):
+        # only `enabled` is in the profile: the schedule of the vault must not be touched
+        plan, _ = self.build('daily', {'daily': {'rotation': 'general', 'enabled': 'off'}},
+                             st=state(rotation=dict(IDLE_ROTATION, schedule='{"type":"CRON"}')))
+        self.assertEqual(self.user_changes(plan), self.user_changes(
+            self.build({'rotation': 'general', 'enabled': 'off'},
+                       st=state(rotation=dict(IDLE_ROTATION, schedule='{"type":"CRON"}')))[0]))
+
+    def test_the_json_is_not_changed(self):
+        _, pam_data = self.build('daily', {'daily': self.PROFILE})
+        self.assertEqual(pam_data['resources'][0]['users'][0]['rotation_settings'], 'daily')
+
+    def test_a_top_level_user_with_a_profile_name_is_resolved_too(self):
+        pam_data = {'users': [{'type': 'pamUser', 'title': 'admin1', 'login': 'root', 'rotation_settings': 'daily'}],
+                    'rotation_profiles': {'daily': self.PROFILE}}
+        items, _ = load_items(pam_data, CFG)
+        self.assertEqual(items[0].raw['rotation_settings'], self.PROFILE)
+        self.assertEqual(pam_data['users'][0]['rotation_settings'], 'daily')
+
+    def test_json_text_is_resolved(self):
+        text = '{"rotation": "general", "enabled": "off"}'
+        by_text, _ = self.build(text)
+        inline, _ = self.build({'rotation': 'general', 'enabled': 'off'})
+        self.assertEqual(self.user_changes(by_text), self.user_changes(inline))
+
+    def test_an_unknown_name_is_a_warning_not_silence(self):
+        plan, _ = self.build('nightly', {'daily': self.PROFILE})
+        warnings = plan.results[1].warnings
+        self.assertTrue(any('rotation_settings "nightly" is not a profile' in w for w in warnings), warnings)
+        self.assertEqual(plan.results[1].graph_changes, 0)
+
+    def test_a_name_without_any_profiles_is_a_warning_too(self):
+        plan, _ = self.build('daily')
+        self.assertTrue(any('is not a profile' in w for w in plan.results[1].warnings))
+
+
 class TestLinkAndFiles(Quiet):
     SCOPE = TestPlan.SCOPE
 
