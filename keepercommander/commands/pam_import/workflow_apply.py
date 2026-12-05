@@ -179,11 +179,13 @@ def _reconcile_approvers(
     to_add = [a for k, a in new_keys.items() if k not in existing_keys]
     # an approver that is on both sides but with another escalation is replaced (delete + add): the API has no
     # "update approver" call, and leaving it alone kept the old escalation (found by `pam project update`, QA 2026-11-19)
+    replaced = []
     for key, new in new_keys.items():
         old_approver = existing_keys.get(key)
         if old_approver is not None and not _same_escalation(old_approver, new):
             to_delete.append(old_approver)
             to_add.append(new)
+            replaced.append(old_approver)
 
     if to_delete:
         config = workflow_pb2.WorkflowConfig()
@@ -197,7 +199,29 @@ def _reconcile_approvers(
         config.parameters.resource.CopyFrom(ref)
         for a in to_add:
             config.approvers.append(_build_approver_proto(a))
+        try:
+            _post_with_throttle_retry(params, 'add_workflow_approvers', rq_proto=config)
+        except Exception as err:   # pylint: disable=broad-except
+            # The delete above already happened and the API has no in-place update, so a failed add would leave the
+            # approvers whose escalation changed WITHOUT an approver until a re-run: put them back (best effort).
+            if replaced:
+                raise RuntimeError(f'{err} ({_restore_approvers(params, ref, replaced)})') from err
+            raise
+
+
+def _restore_approvers(params: KeeperParams, ref, approvers: List[workflow_pb2.WorkflowApprover]) -> str:
+    """Add *approvers* (as they were read) again after a failed replace; returns a sentence for the error message."""
+    try:
+        config = workflow_pb2.WorkflowConfig()
+        config.parameters.resource.CopyFrom(ref)
+        for a in approvers:
+            config.approvers.append(a)
         _post_with_throttle_retry(params, 'add_workflow_approvers', rq_proto=config)
+        return f'the {len(approvers)} approver(s) whose escalation was being changed were put back unchanged'
+    except Exception as err:   # pylint: disable=broad-except
+        logging.error('Workflow approvers could not be put back: %s', err)
+        return (f'the {len(approvers)} approver(s) whose escalation was being changed were removed and could NOT be put '
+                'back: run update again to add them')
 
 
 def read_workflow_config(params: KeeperParams, record_uid: str, record_title: str = '') -> Optional[dict]:
@@ -224,8 +248,15 @@ def apply_workflow(
     record_uid: str,
     record_title: str,
     opts: PamWorkflowOptions,
+    *,
+    reconcile_approvers: bool = False,
 ) -> None:
-    """Create or update workflow config via Krouter. Raises CommandError on failure."""
+    """Create or update workflow config via Krouter. Raises CommandError on failure.
+
+    *reconcile_approvers* (`pam project update`): the approvers of *opts* are the list that must exist AFTER the call
+    (the stored ones plus the JSON's, or exactly the JSON's in a graph overwrite - the plan shows every removal), so
+    they are reconciled whatever ``approvals_needed`` says. Without it (import / extend) ``approvals_needed == 0`` on an
+    existing workflow deletes ALL its approvers, which `update` must never do silently."""
     ensure_can_configure_workflow_settings(params, refresh=True, action='apply')
 
     record_uid_bytes = utils.base64_url_decode(record_uid)
@@ -244,7 +275,7 @@ def apply_workflow(
     try:
         if existing:
             _post_with_throttle_retry(params, 'update_workflow_config', rq_proto=parameters)
-            if opts.approvals_needed > 0:
+            if opts.approvals_needed > 0 or reconcile_approvers:
                 _reconcile_approvers(
                     params, record_uid_bytes, record_title,
                     list(existing.approvers), opts.approvers,
@@ -258,7 +289,7 @@ def apply_workflow(
                 _post_with_throttle_retry(params, 'delete_workflow_approvers', rq_proto=config)
         else:
             _post_with_throttle_retry(params, 'create_workflow_config', rq_proto=parameters)
-            if opts.approvals_needed > 0 and opts.approvers:
+            if (opts.approvals_needed > 0 or reconcile_approvers) and opts.approvers:
                 config = workflow_pb2.WorkflowConfig()
                 config.parameters.resource.CopyFrom(ref)
                 for a in opts.approvers:

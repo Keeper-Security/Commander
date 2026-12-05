@@ -159,7 +159,8 @@ def _default_workflow(params) -> Callable[..., Any]:
     from .workflow_apply import apply_workflow
 
     def apply(uid, title, opts):
-        return apply_workflow(params, uid, title, opts)
+        # update never deletes approvers on its own: they are reconciled to the planned list (KC-1571 review item 15)
+        return apply_workflow(params, uid, title, opts, reconcile_approvers=True)
     return apply
 
 
