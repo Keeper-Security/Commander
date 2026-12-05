@@ -295,8 +295,13 @@ class PAMProjectImportCommand(Command):
             # + seccomp URL), already printed above - or the dry-run preview.
             # Skip the usual JSON result / docs note.
             return
-        else:
-            self.process_data(params, project)
+        elif self.process_data(params, project) is False:
+            # the project (folders, KSM app, gateway, PAM configuration) exists: no success output, no access token
+            cfg_uid = (project.get("pam_config") or {}).get("pam_config_uid", "")
+            print(f"{bcolors.FAIL}Import aborted - the records were not (completely) imported.{bcolors.ENDC}"
+                  + (f" The project itself was created (PAM Configuration {cfg_uid}); after fixing the cause, add the "
+                     f"missing records with `pam project extend --config={cfg_uid} --filename=<file>`." if cfg_uid else ""))
+            return
 
         if project["options"].get("dry_run", False) is True:
             print("[DRY RUN COMPLETE] No changes were made. All actions were validated but not executed.")
@@ -1621,8 +1626,8 @@ class PAMProjectImportCommand(Command):
                     logging.debug(f"Matches from team/user lookup: {msg}")
 
 
-    def process_data(self, params, project):
-        """Process project data (JSON)"""
+    def process_data(self, params, project) -> bool:
+        """Process project data (JSON). Returns False when the import was aborted (nothing is reported as a success)."""
         # users section is mostly RBI login users, but occasional "disconnected"
         # PAM User (ex. NOOP rotation) requires explicit record type to be set
         # also for shared users b/n ssh, vnc, rdp on same host (one pamMachine each)
@@ -1733,7 +1738,7 @@ class PAMProjectImportCommand(Command):
                 f"{', '.join(sorted(set(_duplicate_uids)))}. "
                 f"Each resource and user must have a unique uid. Import aborted.{bcolors.ENDC}"
             )
-            return
+            return False
 
         # resolve linked object UIDs (machines and users)
         # pam_settings.connection.administrative_credentials must reference
@@ -1914,7 +1919,7 @@ class PAMProjectImportCommand(Command):
             self._print_dry_run_records(project, resources, users)
             print_dry_run_plan(plan, bool(project["options"].get("verbose")))
             # "[DRY RUN COMPLETE]" is printed once by execute()
-            return
+            return True
 
         print("Started importing data...")
 
@@ -1927,7 +1932,7 @@ class PAMProjectImportCommand(Command):
         )
         if not engine.run():
             print(f"{bcolors.FAIL}Import aborted due to batch vault/DAG failure.{bcolors.ENDC}")
-            return
+            return False
 
         encrypted_session_token, encrypted_transmission_key, transmission_key = get_keeper_tokens(params)
         tdag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, pam_cfg_uid, True,
@@ -1941,3 +1946,4 @@ class PAMProjectImportCommand(Command):
         )
 
         logging.debug("Done processing project data.")
+        return True
