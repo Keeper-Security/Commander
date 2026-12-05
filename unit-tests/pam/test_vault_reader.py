@@ -285,6 +285,27 @@ class TestReadVaultState:
         assert any('workflow of M1 could not be read: router down' in e for e in state.errors)
         assert state.records['M1'].title == 't'
 
+    def test_only_the_pam_graph_is_read_by_default(self):
+        """KC-1571 review item 16: a graph nothing compares must not be read (its failure was a plan error)."""
+        from keepercommander.keeper_dag.types import PamGraphId
+        assert vault_reader.DEFAULT_GRAPH_IDS == (PamGraphId.PAM.value,)
+        asked = []
+
+        def loader(graph_id):
+            asked.append(graph_id)
+            if graph_id != PamGraphId.PAM.value:
+                raise RuntimeError('the service links graph is down')
+            with tempfile.TemporaryDirectory() as tmp:
+                g = Graph(tmp)
+                g.save()
+                return self._loader(g)(graph_id)
+
+        with patch.object(vault_reader, 'record_json', return_value=({'title': 't'}, [])):
+            state = read_vault_state(_params(), 'CFG', ['M1'], dag_loader=loader)
+        assert asked == [PamGraphId.PAM.value]
+        assert state.errors == []
+        assert list(state.graphs) == [PamGraphId.PAM.value]
+
     def test_missing_configuration_record_is_an_error(self):
         with patch.object(vault_reader, 'load_pam_record', return_value=None), \
                 patch.object(vault_reader, 'record_json', return_value=({}, [])):

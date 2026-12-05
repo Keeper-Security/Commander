@@ -49,8 +49,11 @@ from .nsf_helpers import fetch_file_record_infos
 from .record_loader import load_pam_record
 from .workflow_apply import read_workflow_config
 
-# The graphs `update` needs: the PAM graph (links, ACLs, meta, jit / ai settings) and the service links.
-DEFAULT_GRAPH_IDS = (PamGraphId.PAM.value, PamGraphId.SERVICE_LINKS.value)
+# The graphs `update` reads: the PAM graph only (links, ACLs, meta, jit / ai settings). Every graph read that fails is a
+# PLAN error (VaultState.errors), so a graph that nothing compares must not be listed: the service links graph
+# (PamGraphId.SERVICE_LINKS) was, and an unreadable one blocked every run for nothing (KC-1571 review item 16; the service
+# accounts of a rotation are written by update_rotation without reading it). Add a graph here together with its comparator.
+DEFAULT_GRAPH_IDS = (PamGraphId.PAM.value,)
 
 
 @dataclass(frozen=True)
