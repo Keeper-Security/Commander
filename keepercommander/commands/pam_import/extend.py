@@ -587,6 +587,14 @@ class PAMProjectExtendCommand(Command):
             print("Nothing to update")
             return
 
+        # pre-flight: validate workflow team UIDs for new resources (runs in dry-run too; before anything is created)
+        new_rscs = [r for r in project.get('mapped_resources', []) if getattr(r, '_extend_tag', None) == 'new']
+        validate_workflow_principals(params, new_rscs)
+
+        # Everything validated: only now are the new folders created (an aborted run changes nothing).
+        if not dry_run:
+            self.create_new_folders(params, project)
+
         path_to_folder_uid = (project.get("folders") or {}).get("path_to_folder_uid") or {}
         res_folder_uid = (project.get("folders") or {}).get("resources_folder_uid", "")
         usr_folder_uid = (project.get("folders") or {}).get("users_folder_uid", "")
@@ -605,10 +613,6 @@ class PAMProjectExtendCommand(Command):
                         continue
                     fp = (getattr(u, "folder_path", None) or "").strip()
                     u.resolved_folder_uid = path_to_folder_uid.get(fp) or usr_folder_uid
-
-        # pre-flight: validate workflow team UIDs for new resources (runs in dry-run too)
-        new_rscs = [r for r in project.get('mapped_resources', []) if getattr(r, '_extend_tag', None) == 'new']
-        validate_workflow_principals(params, new_rscs)
 
         if dry_run:
             engine = BatchPamImportEngine(
@@ -685,7 +689,8 @@ class PAMProjectExtendCommand(Command):
         return result
 
     def process_folders(self, params, project: dict) -> dict:
-        """Step 1: Parse folder_paths from pam_data, build tree, process paths, optionally create new folders.
+        """Step 1: Parse folder_paths from pam_data, build tree, process paths and plan the new folders (their UIDs are
+        generated here; nothing is created - see create_new_folders, called once the whole input has validated).
         Fills project['folders'] with path_to_folder_uid, good_paths, bad_paths; updates project['error_count']."""
         data = project.get("data") or {}
         pam_data = data.get("pam_data") or {}
@@ -764,7 +769,44 @@ class PAMProjectExtendCommand(Command):
             if step1_errors:
                 print(f"Total: {len(step1_errors)} errors")
 
-        if not dry_run and not step1_errors and new_nodes_list:
+        existing_msg = f"{x_count} existing folders (skipped)" if x_count else "0 existing folders"
+        if dry_run:
+            print(f"[DRY RUN] {existing_msg}, {y_count} new folders to be created")
+
+        if dry_run and not step1_errors and new_nodes_list:
+            nsf_paths = self._nsf_paths_to_be_created(params, new_nodes_list,
+                                                      path_to_folder_uid, ksm_shared_folders)
+            if nsf_paths:
+                app_uid = project.get("ksm_app_uid") or "?"
+                print(f"[DRY RUN] {len(nsf_paths)} new Nested Share Folder(s) would be registered "
+                      f"on KSM Application {app_uid}")
+                for path in nsf_paths:
+                    print(f"[DRY RUN]   • {path}")
+
+        if logging.getLogger().getEffectiveLevel() <= logging.DEBUG:
+            for path, _ in good_paths:
+                tag = "existing" if path in existing_paths_set else "new"
+                logging.debug(f"  [DEBUG] [{tag}] {path}")
+
+        folders_out["path_to_folder_uid"] = path_to_folder_uid
+        folders_out["good_paths"] = good_paths
+        folders_out["bad_paths"] = bad_paths
+        folders_out["folder_stats_x"] = x_count
+        folders_out["folder_stats_y"] = y_count
+        folders_out["new_nodes"] = new_nodes_list
+        return folders_out
+
+    def create_new_folders(self, params, project: dict) -> None:
+        """Step 1b: create the folders planned by process_folders (and register new Nested Share Folders on the KSM
+        application). Called only after the whole input validated: a run that aborts creates nothing."""
+        folders_out = project.get("folders") or {}
+        new_nodes_list = folders_out.get("new_nodes") or []
+        path_to_folder_uid = folders_out.get("path_to_folder_uid") or {}
+        x_count = folders_out.get("folder_stats_x", 0)
+        y_count = folders_out.get("folder_stats_y", 0)
+        ksm_shared_folders = project.get("ksm_shared_folders") or []
+
+        if new_nodes_list:
             sf_name_map = {shf["name"]: shf for shf in ksm_shared_folders}
             new_nsf_uids = []
             for full_path, parent_path, name, node in new_nodes_list:
@@ -776,6 +818,7 @@ class PAMProjectExtendCommand(Command):
                 path_to_folder_uid[full_path] = new_uid
                 if is_nested_share_folder(params, new_uid):
                     new_nsf_uids.append(new_uid)
+            folders_out["new_nodes"] = []
 
             if new_nsf_uids:
                 # Plain sync_down drops the NSF folder keys the grant below needs.
@@ -799,32 +842,7 @@ class PAMProjectExtendCommand(Command):
                 api.sync_down(params)
 
         existing_msg = f"{x_count} existing folders (skipped)" if x_count else "0 existing folders"
-        if dry_run:
-            print(f"[DRY RUN] {existing_msg}, {y_count} new folders to be created")
-        else:
-            print(f"{existing_msg}, {y_count} new folders created")
-
-        if dry_run and not step1_errors and new_nodes_list:
-            nsf_paths = self._nsf_paths_to_be_created(params, new_nodes_list,
-                                                      path_to_folder_uid, ksm_shared_folders)
-            if nsf_paths:
-                app_uid = project.get("ksm_app_uid") or "?"
-                print(f"[DRY RUN] {len(nsf_paths)} new Nested Share Folder(s) would be registered "
-                      f"on KSM Application {app_uid}")
-                for path in nsf_paths:
-                    print(f"[DRY RUN]   • {path}")
-
-        if logging.getLogger().getEffectiveLevel() <= logging.DEBUG:
-            for path, _ in good_paths:
-                tag = "existing" if path in existing_paths_set else "new"
-                logging.debug(f"  [DEBUG] [{tag}] {path}")
-
-        folders_out["path_to_folder_uid"] = path_to_folder_uid
-        folders_out["good_paths"] = good_paths
-        folders_out["bad_paths"] = bad_paths
-        folders_out["folder_stats_x"] = x_count
-        folders_out["folder_stats_y"] = y_count
-        return folders_out
+        print(f"{existing_msg}, {y_count} new folders created")
 
     @staticmethod
     def _nsf_paths_to_be_created(params, new_nodes_list, path_to_folder_uid, ksm_shared_folders) -> list:
