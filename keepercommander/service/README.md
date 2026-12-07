@@ -570,9 +570,7 @@ the default config cannot be loaded accidentally.
 4. **Deploy:**
    ```bash
    My Vault> quit
-   # Run the local-file cleanup command printed by setup.
-   # Then run the absolute-path Docker Compose command printed by setup.
-   $ docker compose -f /absolute/path/to/docker-compose.yml up -d
+   # Run the exact environment and Docker Compose command printed by setup.
    ```
 
 **Example Output:**
@@ -584,9 +582,11 @@ Resources Created:
   • KSM Bootstrap Config: ✓ Generated
 ```
 
-The generated `docker-compose.yml` includes all your configuration, including
-the base64-encoded KSM bootstrap credential. Setup writes it with private file
-permissions; protect it and any copies you create.
+The generated `docker-compose.yml` does not contain the KSM bootstrap
+credential. Setup writes the credential to a private local file and prints the
+exact command to load it into `KSM_CONFIG` before starting Compose. Keep the
+generated `.commander-setup-secrets-*` directory out of source control and
+remove it after the deployment starts.
 
 For federated OIDC setup, the command can also optionally generate
 `commander-k8s.yaml`. All setup commands use this filename, overwriting it on
@@ -594,14 +594,15 @@ each run. Copy or rename it before running another setup if you need to keep
 multiple manifests. It infers the namespace and ServiceAccount from a
 Kubernetes JWT subject (`system:serviceaccount:<namespace>:<name>`) and
 projects a short-lived token for Keeper's audience into the pod. The namespace
-and ServiceAccount must already exist. The generated multi-resource manifest
-includes the Kubernetes Secret for KSM bootstrap credentials, along with the
-workloads that use it. Apply it with the single `kubectl apply -f` command
-printed by setup. The local manifest is created with owner-only permissions and
-contains sensitive Secret data (base64-encoded, not encrypted); protect it and
-do not commit it. The provider JWT is not included: Kubernetes projects it into
-the pod. Remove the local manifest after applying if you do not need it for
-future updates. The generated manifest uses
+and ServiceAccount must already exist. The manifest references a Kubernetes
+Secret but does not contain its values. Setup prints a `kubectl create secret`
+command that reads the private local files, followed by the manifest apply
+command. Keep the generated `.commander-setup-secrets-*` directory out of
+source control and remove it after the Secret is created and deployment
+starts. The provider JWT is not included: Kubernetes projects it into the pod.
+Generated workloads set non-root security contexts, drop Linux capabilities,
+use the runtime-default seccomp profile, and include editable CPU and memory
+requests and limits. The generated manifest uses
 `keeper/commander:latest`; update the image if deploying a custom build.
 The generated Service is cluster-internal (`ClusterIP`); configure an Ingress,
 load balancer, or tunnel if external access is needed. Tailscale sidecar
@@ -675,7 +676,7 @@ The command generates a complete `docker-compose.yml` with both Commander servic
 
 | Env var | Value |
 |---------|-------|
-| `KSM_CONFIG` | Base64 KSM config |
+| `KSM_CONFIG` | Base64 KSM config supplied from the local environment at startup |
 | `COMMANDER_RECORD` | Commander Docker config record UID |
 | `SLACK_RECORD` | Slack config record UID |
 
@@ -698,8 +699,8 @@ The command follows the standard two-phase integration setup flow:
   including polling intervals.
 - Generates or updates `docker-compose.yml` with Commander and the Zoom app
   service (`keeper/zoom-app:latest`). The Compose file references the config
-  record through `ZOOM_RECORD` and contains `KSM_CONFIG` and record UIDs, so
-  treat it as sensitive.
+  record through `ZOOM_RECORD` and contains record UIDs. Setup loads the KSM
+  bootstrap credential from a private local file when starting Compose.
 
 EPM and SSO Cloud Device Approval are disabled by default.
 
@@ -714,7 +715,7 @@ public URL and callback path configured for the Zoom bot image.
 Use the absolute Compose path printed by setup:
 
 ```bash
-docker compose -f /absolute/path/to/docker-compose.yml up -d
+# Run the exact KSM_CONFIG and Docker Compose command printed by setup.
 docker compose -f /absolute/path/to/docker-compose.yml logs -f zoom-app
 ```
 
@@ -767,7 +768,7 @@ The command generates a complete `docker-compose.yml` with both Commander servic
 
 | Env var | Value |
 |---------|-------|
-| `KSM_CONFIG` | Base64 KSM config |
+| `KSM_CONFIG` | Base64 KSM config supplied from the local environment at startup |
 | `COMMANDER_RECORD` | Commander Docker config record UID |
 | `GCHAT_RECORD` | Google Chat config record UID |
 

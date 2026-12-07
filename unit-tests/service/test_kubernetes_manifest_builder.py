@@ -98,19 +98,22 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
 
         manifest = builder.build()
         resources = list(yaml.safe_load_all(manifest))
-        secret = next(resource for resource in resources if resource['kind'] == 'Secret')
+        self.assertFalse(any(resource['kind'] == 'Secret' for resource in resources))
         deployment = next(
             resource for resource in resources if resource['kind'] == 'Deployment'
         )
         service = next(resource for resource in resources if resource['kind'] == 'Service')
         container = deployment['spec']['template']['spec']['containers'][0]
         pod_spec = deployment['spec']['template']['spec']
+        expected_security_context = {
+            'runAsNonRoot': True,
+            'allowPrivilegeEscalation': False,
+            'capabilities': {'drop': ['ALL']},
+            'seccompProfile': {'type': 'RuntimeDefault'},
+            'runAsUser': 1000,
+            'runAsGroup': 1000,
+        }
 
-        self.assertEqual(secret['metadata']['name'], 'commander-ksm-bootstrap')
-        self.assertEqual(
-            base64.b64decode(secret['data']['ksm-config']).decode('utf-8'),
-            '{"clientId":"demo"}',
-        )
         self.assertEqual(deployment['metadata']['namespace'], 'keeper-oidc')
         self.assertEqual(pod_spec['serviceAccountName'], 'oidc-rotation-test')
         self.assertFalse(pod_spec['automountServiceAccountToken'])
@@ -123,6 +126,11 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
             },
         )
         self.assertEqual(container['imagePullPolicy'], 'IfNotPresent')
+        self.assertEqual(container['securityContext'], expected_security_context)
+        self.assertEqual(container['resources'], {
+            'requests': {'cpu': '100m', 'memory': '256Mi'},
+            'limits': {'cpu': '1', 'memory': '1Gi'},
+        })
         self.assertIn('-q=y', container['args'])
         self.assertTrue(all(isinstance(argument, str) for argument in container['args']))
         self.assertEqual(
@@ -159,6 +167,7 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
         )
         self.assertEqual(builder.secret_values, {'ksm-config': '{"clientId":"demo"}'})
         self.assertNotIn('{"clientId":"demo"}', manifest)
+        self.assertNotIn(builder.setup_result.b64_config, manifest)
         self.assertEqual(service['kind'], 'Service')
         self.assertEqual(service['spec']['type'], 'ClusterIP')
 
@@ -181,20 +190,13 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
             'ngrok-auth-token': 'ngrok-secret-value',
             'encryption-key': 'encryption-secret-value',
         })
-        secret = next(
-            resource for resource in yaml.safe_load_all(manifest)
-            if resource['kind'] == 'Secret'
-        )
+        resources = list(yaml.safe_load_all(manifest))
+        self.assertFalse(any(resource['kind'] == 'Secret' for resource in resources))
         self.assertNotIn('ngrok-secret-value', manifest)
         self.assertNotIn('encryption-secret-value', manifest)
-        self.assertEqual(
-            base64.b64decode(secret['data']['ngrok-auth-token']).decode('utf-8'),
-            'ngrok-secret-value',
-        )
-        self.assertEqual(
-            base64.b64decode(secret['data']['encryption-key']).decode('utf-8'),
-            'encryption-secret-value',
-        )
+        self.assertNotIn(builder.setup_result.b64_config, manifest)
+        self.assertEqual(builder.secret_values['ngrok-auth-token'], 'ngrok-secret-value')
+        self.assertEqual(builder.secret_values['encryption-key'], 'encryption-secret-value')
         self.assertIn('$(NGROK_AUTH_TOKEN)', manifest)
         self.assertIn('$(ENCRYPTION_KEY)', manifest)
 
@@ -247,11 +249,7 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
         self.assertIn(('Service', 'commander-slack'), kinds_and_names)
         self.assertIn(('Deployment', 'slack-app'), kinds_and_names)
         self.assertEqual(builder.secret_name, 'slack-app-ksm-bootstrap')
-        secret = next(resource for resource in resources if resource['kind'] == 'Secret')
-        self.assertEqual(
-            base64.b64decode(secret['data']['ksm-config-base64']).decode('utf-8'),
-            setup_result.b64_config,
-        )
+        self.assertFalse(any(resource['kind'] == 'Secret' for resource in resources))
 
         slack_deployment = next(
             resource for resource in resources
@@ -260,6 +258,31 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
         )
         slack_pod = slack_deployment['spec']['template']['spec']
         slack_container = slack_pod['containers'][0]
+        expected_security_context = {
+            'runAsNonRoot': True,
+            'allowPrivilegeEscalation': False,
+            'capabilities': {'drop': ['ALL']},
+            'seccompProfile': {'type': 'RuntimeDefault'},
+        }
+        self.assertEqual(
+            slack_container['securityContext'], expected_security_context
+        )
+        self.assertEqual(
+            slack_pod['initContainers'][0]['securityContext'],
+            {
+                **expected_security_context,
+                'runAsUser': 1000,
+                'runAsGroup': 1000,
+            },
+        )
+        self.assertEqual(slack_container['resources'], {
+            'requests': {'cpu': '100m', 'memory': '256Mi'},
+            'limits': {'cpu': '1', 'memory': '1Gi'},
+        })
+        self.assertEqual(slack_pod['initContainers'][0]['resources'], {
+            'requests': {'cpu': '25m', 'memory': '32Mi'},
+            'limits': {'cpu': '100m', 'memory': '128Mi'},
+        })
         self.assertEqual(
             slack_pod['initContainers'][0]['name'],
             'wait-for-commander',
@@ -308,6 +331,8 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
                         oidc_token_source=OidcTokenSource.RUNTIME_MOUNT,
                         oidc_token_mount_source='/tmp/oidc-token',
                         kubernetes_setup=result,
+                        ksm_config_base64_path=setup_result.ksm_config_base64_path,
+                        ksm_secret_directory=setup_result.ksm_secret_directory,
                     )
             finally:
                 os.chdir(previous_directory)
@@ -328,6 +353,12 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
             self.assertNotIn('stale manifest', manifest)
             self.assertEqual(output.getvalue().count('kubectl apply -f '), 1)
             self.assertIn('kubectl apply -f ', output.getvalue())
+            self.assertIn('kubectl create secret generic commander-ksm-bootstrap', output.getvalue())
+            self.assertIn('--from-file=ksm-config=', output.getvalue())
+            self.assertLess(
+                output.getvalue().index('kubectl create secret generic'),
+                output.getvalue().index('kubectl apply -f '),
+            )
             self.assertIn(f'cat {compose_path}', output.getvalue())
             self.assertIn(
                 f"cat {shlex.quote(result['manifest_path'])}",
@@ -336,9 +367,23 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
             self.assertIn(f'docker compose -f {compose_path} up -d', output.getvalue())
             self.assertIn('kubectl get pods -n keeper-oidc', output.getvalue())
             self.assertIn('kubectl logs deployment/commander', output.getvalue())
-            self.assertNotIn('kubectl create secret', output.getvalue())
             self.assertIn("Namespace 'keeper-oidc' and ServiceAccount", output.getvalue())
-            self.assertIn('kind: Secret', manifest)
+            self.assertNotIn('kind: Secret', manifest)
+            self.assertIn('export KSM_CONFIG="$(cat ', output.getvalue())
+            self.assertIn('rm -r ', output.getvalue())
+            self.assertEqual(
+                set(result['secret_file_paths']),
+                {'ksm-config'},
+            )
+            for path in result['secret_file_paths'].values():
+                self.assertTrue(os.path.isfile(path))
+                if os.name == 'posix':
+                    self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            if os.name == 'posix':
+                self.assertEqual(
+                    stat.S_IMODE(os.stat(setup_result.ksm_secret_directory).st_mode),
+                    0o700,
+                )
 
     def test_integration_setup_overwrites_shared_manifest_filename(self):
         command = ServiceDockerSetupCommand()
@@ -393,6 +438,8 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
             self.assertNotIn('stale manifest', manifest)
             self.assertIn('name: commander-slack', manifest)
             self.assertIn('name: slack-app', manifest)
+            self.assertIn('ksm-config', result['secret_file_paths'])
+            self.assertIn('ksm-config-base64', result['secret_file_paths'])
 
     def test_deployment_steps_include_integration_status_commands(self):
         output = StringIO()

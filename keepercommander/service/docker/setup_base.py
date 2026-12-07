@@ -77,6 +77,27 @@ class DockerSetupBase:
                 except OSError:
                     pass
 
+    def _write_ksm_secret_files(self, setup_result, secret_values=None) -> Dict[str, str]:
+        """Write bootstrap values to private local files for Compose or Kubernetes."""
+        if not setup_result.ksm_secret_directory:
+            setup_result.ksm_secret_directory = tempfile.mkdtemp(
+                prefix='.commander-setup-secrets-',
+                dir=os.getcwd(),
+            )
+
+        values = {
+            'ksm-config-base64': setup_result.b64_config,
+        }
+        values.update(secret_values or {})
+        paths = {}
+        for key, value in values.items():
+            path = os.path.join(setup_result.ksm_secret_directory, key)
+            self._write_private_file(path, str(value))
+            paths[key] = path
+
+        setup_result.ksm_config_base64_path = paths['ksm-config-base64']
+        return paths
+
     @staticmethod
     def add_login_flow_arguments(parser) -> None:
         """Add the common login-flow arguments to a Docker setup parser."""

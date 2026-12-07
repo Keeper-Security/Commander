@@ -189,6 +189,7 @@ class SailPointAppSetupCommand(IntegrationSetupCommand):
             )
 
         try:
+            self._write_ksm_secret_files(setup_result)
             cfg = asdict(service_config)
             cfg['commands'] = self.sanitize_service_commands(cfg.get('commands') or '')
             builder = DockerComposeBuilder(
@@ -201,8 +202,7 @@ class SailPointAppSetupCommand(IntegrationSetupCommand):
                     self.get_record_env_key(): record_uid,
                 },
             )
-            with open(compose_file, 'w') as f:
-                f.write(builder.build())
+            self._write_private_file(compose_file, builder.build())
             DockerSetupPrinter.print_success(
                 'docker-compose.yml regenerated successfully'
                 if compose_exists else 'docker-compose.yml created successfully'

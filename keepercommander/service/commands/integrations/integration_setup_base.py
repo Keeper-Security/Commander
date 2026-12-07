@@ -521,6 +521,7 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
                 )
 
         try:
+            self._write_ksm_secret_files(setup_result)
             builder = self._build_docker_compose_builder(
                 setup_result, service_config, record_uid, config
             )
@@ -579,6 +580,8 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
             cleanup_paths=setup_result.cleanup_paths,
             kubernetes_setup=kubernetes_setup,
             integration_container_name=self.get_docker_container_name(),
+            ksm_config_base64_path=setup_result.ksm_config_base64_path,
+            ksm_secret_directory=setup_result.ksm_secret_directory,
         )
 
         if setup_result.login_mode is not DockerLoginMode.OIDC:
