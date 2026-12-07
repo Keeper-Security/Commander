@@ -113,8 +113,15 @@ PAM_DEFAULT_SPECIAL_CHAR = '''!@#$%^?();',.=+[]<>{}-_/\\*&:"`~|'''
 
 
 def validate_cron_field(field, min_val, max_val):
-    # Accept *, single number, range, step, list, and L suffix for last day/week
-    pattern = r'^(\*|\d+L?|L[W]?|\d+-\d+|\*/\d+|\d+(,\d+)*|\d+-\d+/\d+)$'
+    # Accept Quartz nth-weekday (DOW#1..5) for day-of-week fields.
+    nth_weekday_match = re.fullmatch(r'(\d+)#([1-5])', field)
+    if nth_weekday_match:
+        if max_val != 7:
+            return False
+        return 1 <= int(nth_weekday_match.group(1)) <= 7
+
+    # Accept *, single number, range, step (*, start, or range), list, and L/LW suffix.
+    pattern = r'^(\*|\d+L?|L[W]?|\d+-\d+|\*/\d+|\d+/\d+|\d+(,\d+)*|\d+-\d+/\d+)$'
     if not re.match(pattern, field):
         return False
 
@@ -123,7 +130,13 @@ def validate_cron_field(field, min_val, max_val):
         n_stripped = n.rstrip('LW')
         return n_stripped and n_stripped.isdigit() and min_val <= int(n_stripped) <= max_val
 
-    parts = re.split(r'[,\-/]', field)
+    if '/' in field:
+        base, step = field.split('/', 1)
+        if not step.isdigit() or int(step) <= 0 or not is_valid_number(step):
+            return False
+        field = base
+
+    parts = re.split(r'[,\-]', field)
     return all(part == '*' or part in ('L', 'LW') or is_valid_number(part) for part in parts if part != '*')
 
 

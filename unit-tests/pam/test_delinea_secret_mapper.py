@@ -4,7 +4,12 @@ import os
 import sys
 import unittest
 
-from keepercommander.importer.thycotic.pam import Crosswalk, FindingLog, LauncherMapper, RotationMapper
+from keepercommander.importer.thycotic.pam import (
+    Crosswalk,
+    FindingCollector,
+    LauncherMapper,
+    RotationMapper,
+)
 from keepercommander.importer.thycotic.pam.policy import SecretPolicyResolver
 from keepercommander.importer.thycotic.pam.secret_mapper import SecretMapper
 
@@ -13,58 +18,55 @@ from _delinea_fixtures import items, secret  # noqa: E402
 
 
 class _Client:
-    """Minimal DelineaPamClient double keyed by secret id → password type name."""
+    """Minimal SecretServerClient double keyed by secret id -> password type name."""
 
     def __init__(self, secrets, password_types=None):
         self.secrets = secrets
         self.password_types = password_types or {}
 
-    def secret(self, secret_id):
+    def get_secret(self, secret_id):
         return self.secrets.get(secret_id)
 
-    def secret_settings(self, _secret_id):
+    def get_secret_settings(self, _secret_id):
         return None
 
-    def secret_rpc(self, secret_id):
+    def get_secret_rpc(self, secret_id):
         name = self.password_types.get(secret_id)
         if not name:
             return None
         return {'passwordTypeId': secret_id, 'passwordTypeName': name}
 
-    def password_type(self, type_id):
+    def get_password_type(self, type_id):
         name = self.password_types.get(type_id)
         return {'passwordTypeId': type_id, 'name': name} if name else None
 
-    def secret_template(self, _template_id):
+    def get_secret_template(self, _template_id):
         return None
 
-    def sites(self):
+    def list_sites(self):
         return {}
 
-    def rpc_script_secrets(self, _secret_id):
-        return None
-
-    def secret_policy(self, _policy_id):
+    def get_secret_policy(self, _policy_id):
         return None
 
 
 def _mapper(secrets, password_types):
     client = _Client(secrets, password_types)
-    findings = FindingLog()
+    findings = FindingCollector()
     resolver = SecretPolicyResolver(client)
     crosswalk = Crosswalk()
     rotation = RotationMapper(client, resolver, crosswalk, findings)
     return SecretMapper(client, resolver, crosswalk, rotation, LauncherMapper(findings), findings), findings
 
 
-class TestNormalizeDomainLogin(unittest.TestCase):
+class TestNormalizeDomainUsername(unittest.TestCase):
     def test_splits_domain_backslash_user(self):
-        domain, login = SecretMapper.normalize_domain_login(
+        domain, login = SecretMapper.normalize_domain_username(
             r'DELINEALAB\connect.user', r'DELINEALAB\connect.user')
         self.assertEqual((domain, login), ('DELINEALAB', 'connect.user'))
 
     def test_splits_username_only_domain_user(self):
-        domain, login = SecretMapper.normalize_domain_login('', r'CORP\jdoe')
+        domain, login = SecretMapper.normalize_domain_username('', r'CORP\jdoe')
         self.assertEqual((domain, login), ('CORP', 'jdoe'))
 
 
@@ -125,18 +127,18 @@ class TestSecretMapperParity(unittest.TestCase):
     def test_login_path_includes_url(self):
         row = secret(39, 'web', items=items(
             username='u', password='p', url='https://example.com'))
-        mapper, findings = _mapper({39: row}, {39: 'Azure AD'})
+        mapper, _ = _mapper({39: row}, {39: 'Azure AD'})
         mapped = mapper.map_secret(row, 'F')
         self.assertIsNone(mapped.resource)
-        self.assertEqual(mapped.login['url'], 'https://example.com')
-        self.assertEqual(mapped.login['type'], 'login')
+        self.assertEqual(mapped.login_record['url'], 'https://example.com')
+        self.assertEqual(mapped.login_record['type'], 'login')
 
-    def test_map_reference_enriches_managed_and_dn(self):
+    def test_map_reference_user_enriches_managed_and_dn(self):
         row = secret(9, 'admin', items=items(
             username='admin', password='secret',
             distinguished_name='CN=Admin,DC=corp,DC=local'))
         mapper, _ = _mapper({9: row}, {})
-        record = mapper.map_reference(row)
+        record = mapper.map_reference_user(row)
         self.assertTrue(record['managed'])
         self.assertEqual(record['distinguished_name'], 'CN=Admin,DC=corp,DC=local')
 
@@ -174,11 +176,14 @@ class TestSecretMapperParity(unittest.TestCase):
         merged = mapper.merge_resources([off, on])
         self.assertEqual(len(merged), 1)
         self.assertEqual(merged[0]['pam_settings']['options']['rotation'], 'on')
-        self.assertEqual(
-            [u['title'] for u in merged[0]['users']], ['a', 'b'])
+        self.assertEqual([u['title'] for u in merged[0]['users']], ['a', 'b'])
         self.assertEqual(
             merged[0]['pam_settings']['connection']['administrative_credentials'],
             'AdminA')
         self.assertTrue(any(
             f.category == 'Administrative credentials' and 'AdminB' in f.action
             for f in findings))
+
+
+if __name__ == '__main__':
+    unittest.main()

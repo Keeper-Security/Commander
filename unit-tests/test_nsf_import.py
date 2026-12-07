@@ -296,20 +296,36 @@ class TestNsfImport(TestCase):
             self.assertEqual(roles, ['content-manager', 'viewer', 'full-manager', 'content-manager'])
             self.assertEqual(grant.call_args_list[0].args[2], 'user@example.com')
 
-    def test_break_inheritance_failure_is_logged_loudly(self):
-        """Failed break-inheritance must not be a quiet warning (M-7)."""
-        params = _params({'f1': {'name': 'Restricted', 'parent_uid': ''}})
-        sf = SharedFolder()
-        sf.uid = 'f1'
-        sf.path = 'Restricted'
-        sf.break_inheritance = True
-        sf.permissions = [_perm(name='user@example.com', manage_records=True)]
+    def test_break_inheritance_failure_skips_grants_and_logs_loudly(self):
+        """Failed break-inheritance must log loudly and skip grants on that folder (P0-5)."""
+        params = _params({
+            'f1': {'name': 'Restricted', 'parent_uid': ''},
+            'f2': {'name': 'Allowed', 'parent_uid': ''},
+        })
+        sf_fail = SharedFolder()
+        sf_fail.uid = 'f1'
+        sf_fail.path = 'Restricted'
+        sf_fail.break_inheritance = True
+        sf_fail.permissions = [_perm(name='user@example.com', manage_records=True)]
+
+        sf_ok = SharedFolder()
+        sf_ok.uid = 'f2'
+        sf_ok.path = 'Allowed'
+        sf_ok.break_inheritance = True
+        sf_ok.permissions = [_perm(name='user@example.com', manage_records=True)]
+
+        def _update(_params, uid, **_kwargs):
+            if uid == 'f1':
+                raise KeeperApiError('denied', 'nope')
+            return {'success': True}
+
         update = 'keepercommander.nested_share_folder.folder_api.update_folder_v3'
-        with mock.patch(update, side_effect=KeeperApiError('denied', 'nope')), \
+        with mock.patch(update, side_effect=_update), \
                 mock.patch(GRANT, return_value={'success': True}) as grant, \
                 self.assertLogs(level='ERROR') as logs:
-            nsf_import.apply_nsf_folder_permissions(params, [sf])
-        self.assertTrue(grant.called)
+            nsf_import.apply_nsf_folder_permissions(params, [sf_fail, sf_ok])
+        self.assertEqual(grant.call_count, 1)
+        self.assertEqual(grant.call_args.args[1], 'f2')
         joined = '\n'.join(logs.output)
         self.assertIn('Failed to break inheritance on NSF folder "Restricted"', joined)
         self.assertIn('still inherit access from their parent', joined)
@@ -320,9 +336,7 @@ class TestNsfImport(TestCase):
         rec = Record()
         rec.uid = 'rec1'
         rec.title = 'lonely'
-        share = NsfRecordShare()
-        share.uid = 'user@example.com'
-        share.role = 'viewer'
+        share = NsfRecordShare(recipient_email='user@example.com', role='viewer')
         rec.nsf_record_shares = [share]
 
         class FakeImporter:
@@ -658,16 +672,15 @@ class TestApplyNsfRecordPermissions(TestCase):
         rec = Record()
         rec.uid = 'rec-uid'
         rec.title = 'Secret'
-        share = NsfRecordShare()
-        share.uid = 'alice@example.com'
-        share.role = 'viewer'
+        share = NsfRecordShare(recipient_email='alice@example.com', role='viewer')
         rec.nsf_record_shares = [share]
         params = _params()
         params.user = 'importer@example.com'
 
         with mock.patch('keepercommander.importer.nsf_import.logging') as log:
-            nsf_import.apply_nsf_record_permissions(params, [rec], dry_run=True)
+            res = nsf_import.apply_nsf_record_permissions(params, [rec], dry_run=True)
 
+        self.assertEqual((res.granted, res.skipped, res.failed), (1, 0, 0))
         log.info.assert_any_call(
             'NSF record permissions: granted=%d skipped=%d failed=%d (of %d prepared)',
             1, 0, 0, 1)
@@ -676,9 +689,7 @@ class TestApplyNsfRecordPermissions(TestCase):
         rec = Record()
         rec.uid = 'rec-uid'
         rec.title = 'Secret'
-        share = NsfRecordShare()
-        share.uid = 'alice@example.com'
-        share.role = 'viewer'
+        share = NsfRecordShare(recipient_email='alice@example.com', role='viewer')
         rec.nsf_record_shares = [share]
         params = _params()
         params.user = 'importer@example.com'
@@ -692,10 +703,38 @@ class TestApplyNsfRecordPermissions(TestCase):
             'keepercommander.nested_share_folder.record_api.batch_create_record_shares_v3',
             return_value=[(created[0], created[1])],
         ) as batch:
-            nsf_import.apply_nsf_record_permissions(params, [rec], dry_run=False)
+            res = nsf_import.apply_nsf_record_permissions(params, [rec], dry_run=False)
 
+        self.assertEqual((res.granted, res.skipped, res.failed), (1, 0, 0))
         batch.assert_called_once()
         shares = batch.call_args.args[1]
         self.assertEqual(len(shares), 1)
         self.assertEqual(shares[0]['record_uid'], 'rec-uid')
         self.assertEqual(shares[0]['email'], 'alice@example.com')
+
+    def test_idempotency_skips_already_granted_shares(self):
+        rec = Record()
+        rec.uid = 'rec-uid'
+        rec.title = 'Secret'
+        rec.nsf_record_shares = [
+            NsfRecordShare(recipient_email='alice@example.com', role='viewer'),
+        ]
+        params = _params()
+        params.user = 'importer@example.com'
+        params.nested_share_record_share_cache = {
+            'rec-uid': [{'email': 'alice@example.com', 'role': 'viewer', 'is_inherited': False}],
+        }
+        with mock.patch('keepercommander.nested_share_folder.record_api.batch_create_record_shares_v3') as batch:
+            res = nsf_import.apply_nsf_record_permissions(params, [rec], dry_run=False)
+        batch.assert_not_called()
+        self.assertEqual((res.granted, res.skipped, res.failed), (0, 1, 0))
+
+    def test_record_validate_checks_nsf_record_shares(self):
+        from keepercommander.error import CommandError
+        rec = Record()
+        rec.title = 'Secret'
+        rec.nsf_record_shares = [NsfRecordShare(recipient_email='alice@example.com', role='viewer')]
+        rec.validate()
+        rec.nsf_record_shares = [NsfRecordShare(recipient_email=None, role='viewer')]
+        with self.assertRaises(CommandError):
+            rec.validate()

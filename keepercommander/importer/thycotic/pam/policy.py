@@ -4,81 +4,166 @@
 # |_|\_\___\___| .__/\___|_|
 #              |_|
 #
-# Keeper Commander — Delinea PAM import
+# Keeper Commander
+# Copyright 2026 Keeper Security Inc.
+# Contact: ops@keepersecurity.com
+#
+"""Delinea Secret Policy lookup and precedence resolution."""
 
-from typing import Any, Dict, Optional, Tuple
+from __future__ import annotations
 
-from .client import DelineaPamClient
-from .models import PolicySource
+from typing import Any, Dict, Optional, Protocol, Tuple
+
+from .constants import PolicyApplyType, PolicySource
+from .parsers import parse_positive_int
+
+
+class PolicyClient(Protocol):
+    """Minimal client contract required by ``SecretPolicyResolver``."""
+
+    def get_folder(self, folder_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch folder metadata by ID."""
+
+    def get_secret_policy(self, policy_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch a normalized secret policy detail payload by ID."""
 
 
 class SecretPolicyResolver:
-    """Finds the secret policy that governs a secret and resolves effective item values.
+    """Resolves the governing Secret Policy and effective item values.
 
-    Precedence, highest first:
-      1. policy item with ``policyApplyType == 'Enforced'``
-      2. the secret's own value
-      3. policy item with ``policyApplyType == 'Default'``
-      4. the caller's template fallback
+    Precedence order (highest to lowest):
+      1. Policy item with ``policyApplyType == 'Enforced'``.
+      2. Explicit value configured on the secret.
+      3. Policy item with ``policyApplyType == 'Default'``.
+      4. Caller-supplied template fallback.
     """
 
-    def __init__(self, client: DelineaPamClient):
-        self.client = client
-        self._folder_policy: Dict[int, Optional[int]] = {}
+    def __init__(self, client: PolicyClient) -> None:
+        self._client = client
+        self._folder_policy_cache: Dict[int, Optional[int]] = {}
 
-    def policy_for(self, secret: dict) -> Optional[dict]:
-        """SecretPolicyDetailModelV2 governing *secret*, or ``None``.
+    def resolve_policy_for_secret(
+        self,
+        secret: Any,
+    ) -> Optional[Dict[str, Any]]:
+        """Return the normalized secret policy governing ``secret``.
 
-        Uses ``secret['secretPolicyId']`` unless ``enableInheritSecretPolicy`` is
-        true; then walks ``parentFolderId`` while each folder's
-        ``inheritSecretPolicy`` is true and takes the first ``secretPolicyId``.
+        Args:
+            secret: Delinea secret detail dictionary.
+
+        Returns:
+            Policy payload dictionary, or None if no policy applies.
         """
         if not isinstance(secret, dict):
             return None
         if secret.get('enableInheritSecretPolicy'):
-            folder_id = secret.get('folderId')
-            policy_id = self.folder_policy_id(folder_id) if isinstance(folder_id, int) else None
+            folder_id = parse_positive_int(secret.get('folderId'))
+            policy_id = (
+                self.resolve_folder_policy_id(folder_id)
+                if folder_id is not None
+                else None
+            )
         else:
-            policy_id = secret.get('secretPolicyId')
-        if not isinstance(policy_id, int) or policy_id <= 0:
-            return None
-        return self.client.secret_policy(policy_id)
+            policy_id = parse_positive_int(secret.get('secretPolicyId'))
 
-    def folder_policy_id(self, folder_id: int) -> Optional[int]:
-        """Effective policy id of a folder (memoised in ``_folder_policy``)."""
-        if folder_id in self._folder_policy:
-            return self._folder_policy[folder_id]
-        seen = set()
+        if policy_id is None:
+            return None
+        return self._client.get_secret_policy(policy_id)
+
+    def resolve_folder_policy_id(self, folder_id: int) -> Optional[int]:
+        """Walk parent folders to find the effective policy ID for a folder.
+
+        Results are memoized for every visited folder along the walk.
+
+        Args:
+            folder_id: Starting Delinea folder ID.
+
+        Returns:
+            Effective policy ID, or None if none is assigned.
+        """
+        if folder_id in self._folder_policy_cache:
+            return self._folder_policy_cache[folder_id]
+
+        visited: list[int] = []
+        seen: set[int] = set()
         current: Optional[int] = folder_id
-        result: Optional[int] = None
-        while isinstance(current, int) and current > 0 and current not in seen:
+        resolved: Optional[int] = None
+
+        while current is not None and current not in seen:
+            if current in self._folder_policy_cache:
+                resolved = self._folder_policy_cache[current]
+                break
             seen.add(current)
-            folder = self.client.folder(current)
+            visited.append(current)
+            folder = self._client.get_folder(current)
             if not isinstance(folder, dict):
                 break
             if folder.get('inheritSecretPolicy'):
-                parent = folder.get('parentFolderId')
-                current = parent if isinstance(parent, int) else None
+                current = parse_positive_int(folder.get('parentFolderId'))
                 continue
-            policy_id = folder.get('secretPolicyId')
-            result = policy_id if isinstance(policy_id, int) and policy_id > 0 else None
+            resolved = parse_positive_int(folder.get('secretPolicyId'))
             break
-        self._folder_policy[folder_id] = result
-        return result
+
+        for visited_id in visited:
+            self._folder_policy_cache[visited_id] = resolved
+        return resolved
 
     @staticmethod
-    def effective(secret_value: Any, policy_item: Optional[dict],
-                  template_value: Any = None) -> Tuple[Any, PolicySource]:
-        """Apply the precedence above to one item.
+    def resolve_effective_value(
+        secret_value: Any,
+        policy_item: Any,
+        template_value: Any = None,
+    ) -> Tuple[Any, PolicySource]:
+        """Apply Delinea policy precedence to a single setting.
 
-        *policy_item* is a ``SecretPolicyItemOf*`` dict
-        (``{'policyApplyType': 'NotSet'|'Default'|'Enforced', 'value': ...}``).
+        Args:
+            secret_value: Setting value on the secret itself (or None).
+            policy_item: ``SecretPolicyItemOf*`` dict from the policy payload.
+            template_value: Optional fallback value from the secret template.
+
+        Returns:
+            Tuple of ``(effective_value, source)``.
         """
-        apply_type = (policy_item or {}).get('policyApplyType') or 'NotSet'
-        if apply_type == 'Enforced':
-            return policy_item.get('value'), PolicySource.POLICY_ENFORCED
+        apply_type = PolicyApplyType.NOT_SET.value
+        policy_value = None
+        if isinstance(policy_item, dict):
+            apply_type = (
+                policy_item.get('policyApplyType')
+                or PolicyApplyType.NOT_SET.value
+            )
+            policy_value = policy_item.get('value')
+
+        if apply_type == PolicyApplyType.ENFORCED.value:
+            return policy_value, PolicySource.POLICY_ENFORCED
         if secret_value is not None:
             return secret_value, PolicySource.SECRET
-        if apply_type == 'Default':
-            return policy_item.get('value'), PolicySource.POLICY_DEFAULT
+        if apply_type == PolicyApplyType.DEFAULT.value:
+            return policy_value, PolicySource.POLICY_DEFAULT
         return template_value, PolicySource.TEMPLATE
+
+    @classmethod
+    def resolve_policy_group_item(
+        cls,
+        secret_value: Any,
+        policy: Optional[Dict[str, Any]],
+        group_name: str,
+        item_name: str,
+        template_value: Any = None,
+    ) -> Tuple[Any, PolicySource]:
+        """Resolve ``policy[group_name][item_name]`` against ``secret_value``.
+
+        Args:
+            secret_value: Value from the secret itself.
+            policy: Normalized secret policy detail dict or None.
+            group_name: Policy section key (e.g. ``rpcItems``).
+            item_name: Setting key inside the section.
+            template_value: Optional template fallback.
+
+        Returns:
+            Tuple of ``(effective_value, source)``.
+        """
+        group = policy.get(group_name) if isinstance(policy, dict) else None
+        policy_item = group.get(item_name) if isinstance(group, dict) else None
+        return cls.resolve_effective_value(
+            secret_value, policy_item, template_value
+        )

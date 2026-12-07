@@ -17,6 +17,7 @@ import logging
 import os.path
 import zipfile
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import List, Optional, Union, Dict, Iterable, Type, Any
 
 from .. import vault, record_types
@@ -264,10 +265,12 @@ class RecordReferences:
         self.uids = []      # type: List[Any]
 
 
+@dataclass(frozen=True)
 class NsfRecordShare:
-    def __init__(self):
-        self.uid = None          # type: Optional[str]
-        self.role = None         # type: Optional[str]
+    """Direct NSF record-level share entry queued during import."""
+
+    recipient_email: Optional[str] = None
+    role: Optional[str] = None
 
 
 class Record:
@@ -297,6 +300,13 @@ class Record:
                     if hasattr(f, attr):
                         if not check_if_bool(getattr(f, attr)):
                             raise CommandError('import', f'Record \'{self.title}\': folder property \'{attr}\' should be boolean')
+        if self.nsf_record_shares:
+            for share in self.nsf_record_shares:
+                if not isinstance(share, NsfRecordShare) or not share.recipient_email or not share.role:
+                    raise CommandError(
+                        'import',
+                        f"Record '{self.title}': nsf_record_shares entries must specify recipient_email and role",
+                    )
 
 
 class RecordSchemaField:

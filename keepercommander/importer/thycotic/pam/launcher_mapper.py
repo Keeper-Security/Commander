@@ -4,116 +4,211 @@
 # |_|\_\___\___| .__/\___|_|
 #              |_|
 #
-# Keeper Commander — Delinea PAM import
+# Keeper Commander
+# Copyright 2026 Keeper Security Inc.
+# Contact: ops@keepersecurity.com
+#
+"""Maps Delinea launcher and session recording settings to Keeper pam_settings."""
 
-from typing import Any, Optional, Tuple
+from __future__ import annotations
 
-from .models import ChangerMapping, FindingLog, PolicySource, _positive
+from typing import Any, Dict, Optional
+
+from .constants import (
+    CONNECT_AS_LAUNCHER_TYPES,
+    FeatureMode,
+    FindingCategory,
+    PAM_RESOURCE_TYPES,
+)
+from .models import ChangerMapping, FindingCollector
+from .parsers import parse_positive_int, parse_yes_no_preference
 from .policy import SecretPolicyResolver
+
+_UNSUPPORTED_RDP_OPTIONS = (
+    ('allowDrives', 'drive redirection'),
+    ('allowPrinters', 'printer redirection'),
+    ('allowSmartCards', 'smart card redirection'),
+)
 
 
 class LauncherMapper:
-    """Maps Delinea launcher and session settings onto ``pam_settings``."""
+    """Translates Delinea launcher and session settings into ``pam_settings``."""
 
-    def __init__(self, findings: FindingLog):
-        self.findings = findings
+    def __init__(self, findings: FindingCollector) -> None:
+        self._findings = findings
 
-    def pam_settings(self, secret: dict, settings: Optional[dict], policy: Optional[dict],
-                     mapping: ChangerMapping, rotation_enabled: bool,
-                     launch_title: str, admin_title: str) -> Optional[dict]:
-        """``pam_settings`` for a resource; ``None`` for ``login`` and other non-PAM types."""
-        if mapping.record_type not in ('pamMachine', 'pamDatabase', 'pamDirectory'):
+    def build_pam_settings(
+        self,
+        secret: Dict[str, Any],
+        settings: Optional[Dict[str, Any]],
+        policy: Optional[Dict[str, Any]],
+        mapping: ChangerMapping,
+        rotation_enabled: bool,
+        launch_title: str,
+        admin_title: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Build the ``pam_settings`` payload for a PAM resource record.
+
+        Args:
+            secret: Delinea secret detail dict.
+            settings: Payload from ``/v1/secrets/{id}/settings`` or None.
+            policy: Governing normalized secret policy dict or None.
+            mapping: Resolved crosswalk mapping for connection details.
+            rotation_enabled: Whether password rotation is enabled.
+            launch_title: Keeper ``pamUser`` title for connection launch.
+            admin_title: Keeper ``pamUser`` title for administrative rotation.
+
+        Returns:
+            ``pam_settings`` dictionary, or None for non-PAM record types.
+        """
+        if mapping.record_type not in PAM_RESOURCE_TYPES:
             return None
-        recording = self.session_recording(secret, policy)
+
+        recording = self.is_session_recording_enabled(secret, policy)
+        on = FeatureMode.ON.value
+        off = FeatureMode.OFF.value
         options = {
-            'rotation': 'on' if rotation_enabled else 'off',
-            'connections': 'on' if mapping.protocol else 'off',
-            'tunneling': 'off',
-            'graphical_session_recording': 'on' if recording else 'off',
-            'text_session_recording': 'on' if recording and mapping.protocol != 'rdp' else 'off',
+            'rotation': on if rotation_enabled else off,
+            'connections': on if mapping.protocol else off,
+            'tunneling': off,
+            'graphical_session_recording': on if recording else off,
+            'text_session_recording': (
+                on if recording and mapping.protocol != 'rdp' else off
+            ),
         }
-        result: dict = {'options': options}
-        connection = {}
-        if mapping.protocol:
-            connection['protocol'] = mapping.protocol
-            # connection_port is the session port (RDP 3389). port is the
-            # management port (WinRM 5986) when the two differ.
-            connection['port'] = mapping.connection_port or mapping.port
-            if mapping.protocol == 'rdp':
-                connection.update(self.rdp_options(settings, policy))
-        if launch_title:
-            connection['launch_credentials'] = launch_title
-        if admin_title:
-            connection['administrative_credentials'] = admin_title
+
+        connection = self._build_connection_block(
+            settings, policy, mapping, launch_title, admin_title
+        )
+        result: Dict[str, Any] = {'options': options}
         if connection:
             result['connection'] = connection
         return result
 
-    def connect_as_secret_id(self, secret: dict, settings: Optional[dict], policy: Optional[dict]) -> Optional[int]:
-        """Secret the launcher connects as (becomes ``launch_credentials``), or ``None``.
+    def _build_connection_block(
+        self,
+        settings: Optional[Dict[str, Any]],
+        policy: Optional[Dict[str, Any]],
+        mapping: ChangerMapping,
+        launch_title: str,
+        admin_title: str,
+    ) -> Dict[str, Any]:
+        connection: Dict[str, Any] = {}
+        if mapping.protocol:
+            connection['protocol'] = mapping.protocol
+            connection['port'] = mapping.connection_port or mapping.port
+            if mapping.protocol == 'rdp':
+                connection.update(self.build_rdp_options(settings, policy))
+        if launch_title:
+            connection['launch_credentials'] = launch_title
+        if admin_title:
+            connection['administrative_credentials'] = admin_title
+        return connection
 
-        ``settings.sshLauncherSettings`` with ``launcherType == 'ConnectAsSecret'``
-        gives ``secretId``; otherwise ``secret.launcherConnectAsSecretId``;
-        ``securityItems.runLauncherUsingSSHKeySecretId`` applies via ``effective``.
+    def resolve_connect_as_secret_id(
+        self,
+        secret: Optional[Dict[str, Any]],
+        settings: Optional[Dict[str, Any]],
+        policy: Optional[Dict[str, Any]],
+    ) -> Optional[int]:
+        """Resolve the secret ID used by the launcher to authenticate.
+
+        Checks ``sshLauncherSettings`` for both ``ConnectAsSecret`` and
+        ``ConnectAsDifferentSecret``, then ``secret.launcherConnectAsSecretId``,
+        and applies policy precedence via ``runLauncherUsingSSHKeySecretId``.
         """
-        secret = secret or {}
-        settings = settings or {}
-        ssh = settings.get('sshLauncherSettings') if isinstance(settings.get('sshLauncherSettings'), dict) else {}
-        chosen = None
-        if str(ssh.get('launcherType') or '') == 'ConnectAsSecret':
-            chosen = _positive(ssh.get('secretId'))
-        if chosen is None:
-            chosen = _positive(secret.get('launcherConnectAsSecretId'))
-        value, _source = LauncherMapper.effective(
-            chosen, policy, 'securityItems', 'runLauncherUsingSSHKeySecretId')
-        return _positive(value)
+        secret_dict = secret or {}
+        settings_dict = settings or {}
+        ssh_settings = settings_dict.get('sshLauncherSettings')
+        chosen_id: Optional[int] = None
+        if isinstance(ssh_settings, dict):
+            launcher_type = str(ssh_settings.get('launcherType') or '')
+            if launcher_type in CONNECT_AS_LAUNCHER_TYPES:
+                chosen_id = parse_positive_int(ssh_settings.get('secretId'))
+        if chosen_id is None:
+            chosen_id = parse_positive_int(
+                secret_dict.get('launcherConnectAsSecretId')
+            )
+        effective_id, _ = SecretPolicyResolver.resolve_policy_group_item(
+            chosen_id,
+            policy,
+            'securityItems',
+            'runLauncherUsingSSHKeySecretId',
+        )
+        return parse_positive_int(effective_id)
 
-    def session_recording(self, secret: dict, policy: Optional[dict]) -> bool:
-        """``secret.sessionRecordingEnabled`` vs ``securityItems.isSessionRecordingEnabled``.
+    def is_session_recording_enabled(
+        self,
+        secret: Optional[Dict[str, Any]],
+        policy: Optional[Dict[str, Any]],
+    ) -> bool:
+        """Determine whether session recording is effectively enabled.
 
-        An effective ``securityItems.enableSshCommandRestrictions`` has no Keeper
-        equivalent and is recorded as a Finding.
+        Also surfaces a Finding when SSH command restrictions are active
+        (``restrictSshCommands`` on ``SecretModelV2`` or policy
+        ``enableSshCommandRestrictions``).
         """
-        secret = secret or {}
-        enabled, _source = LauncherMapper.effective(
-            secret.get('sessionRecordingEnabled'), policy, 'securityItems', 'isSessionRecordingEnabled')
-        restricted, _source = LauncherMapper.effective(
-            secret.get('enableSshCommandRestrictions'), policy,
-            'securityItems', 'enableSshCommandRestrictions')
+        secret_dict = secret or {}
+        enabled, _ = SecretPolicyResolver.resolve_policy_group_item(
+            secret_dict.get('sessionRecordingEnabled'),
+            policy,
+            'securityItems',
+            'isSessionRecordingEnabled',
+        )
+        secret_ssh_restrict = secret_dict.get('restrictSshCommands')
+        if secret_ssh_restrict is None:
+            secret_ssh_restrict = secret_dict.get(
+                'enableSshCommandRestrictions'
+            )
+        restricted, _ = SecretPolicyResolver.resolve_policy_group_item(
+            secret_ssh_restrict,
+            policy,
+            'securityItems',
+            'enableSshCommandRestrictions',
+        )
         if restricted:
-            self.findings.add(
-                'Session recording', 'SSH command restrictions',
-                'Delinea SSH command restrictions have no Keeper equivalent')
+            self._findings.add(
+                FindingCategory.SESSION_RECORDING.value,
+                'SSH command restrictions',
+                'Delinea SSH command restrictions have no Keeper equivalent',
+            )
         return bool(enabled)
 
-    def rdp_options(self, settings: Optional[dict], policy: Optional[dict]) -> dict:
-        """RDP connection keys from ``settings.rdpLauncherSettings`` vs ``launcherItems.launcherSettings``.
+    def build_rdp_options(
+        self,
+        settings: Optional[Dict[str, Any]],
+        policy: Optional[Dict[str, Any]],
+    ) -> Dict[str, bool]:
+        """Extract Keeper RDP connection options from launcher settings.
 
-        ``allowClipboard`` false sets ``disable_copy`` and ``disable_paste``.
-        ``allowDrives`` / ``allowPrinters`` / ``allowSmartCards`` true have no
-        Keeper equivalent and are recorded as Findings.
+        Normalizes both ``YesNoPreferenceOption`` enum strings from
+        ``/v1/secrets/{id}/settings`` and JSON booleans from
+        ``/v2/secret-policy/{id}``.
         """
-        settings_value = (settings or {}).get('rdpLauncherSettings') if isinstance(settings, dict) else None
-        value, _source = LauncherMapper.effective(
-            settings_value, policy, 'launcherItems', 'launcherSettings')
-        if not isinstance(value, dict):
-            return {}
-        result = {}
-        if value.get('allowClipboard') is False:
-            result['disable_copy'] = True
-            result['disable_paste'] = True
-        unsupported = (
-            ('allowDrives', 'drive redirection'),
-            ('allowPrinters', 'printer redirection'),
-            ('allowSmartCards', 'smart card redirection'),
+        secret_rdp = (
+            settings.get('rdpLauncherSettings')
+            if isinstance(settings, dict)
+            else None
         )
-        for key, label in unsupported:
-            if value.get(key) is True:
-                self.findings.add('RDP launcher', label, 'No Keeper equivalent')
-        return result
+        effective_rdp, _ = SecretPolicyResolver.resolve_policy_group_item(
+            secret_rdp,
+            policy,
+            'launcherItems',
+            'launcherSettings',
+        )
+        if not isinstance(effective_rdp, dict):
+            return {}
 
-    @staticmethod
-    def effective(secret_value: Any, policy: Optional[dict], group: str, item: str) -> Tuple[Any, PolicySource]:
-        """``SecretPolicyResolver.effective`` for ``policy[group][item]``."""
-        policy_item = ((policy or {}).get(group) or {}).get(item)
-        return SecretPolicyResolver.effective(secret_value, policy_item)
+        options: Dict[str, bool] = {}
+        if parse_yes_no_preference(effective_rdp.get('allowClipboard')) is False:
+            options['disable_copy'] = True
+            options['disable_paste'] = True
+
+        for field_name, label in _UNSUPPORTED_RDP_OPTIONS:
+            if parse_yes_no_preference(effective_rdp.get(field_name)) is True:
+                self._findings.add(
+                    FindingCategory.RDP_LAUNCHER.value,
+                    label,
+                    'No Keeper equivalent',
+                )
+        return options

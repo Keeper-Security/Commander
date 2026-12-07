@@ -4,6 +4,7 @@ from ..folder import FolderMoveCommand
 from ... import api, record_management, vault, vault_extensions
 from ...error import CommandError
 from ...nested_share_folder.folder_record_api import move_record_v3
+from ...nested_share_folder.permissions import ROLE_NAME_MAP
 from ...subfolder import BaseFolderNode, get_folder_path, try_resolve_path
 from .config_facades import PamConfigurationRecordFacade
 
@@ -690,6 +691,17 @@ def execute_record_v3_add_in_folder(params, args, folder_uid, command='pam',
     return RecordAddCommand().execute(params, **record_args)
 
 
+def _role_from_flags(manage_users: bool, manage_records: bool) -> str:
+    """Derive an NSF role name from legacy manage_users / manage_records flags."""
+    if manage_users and manage_records:
+        return 'full-manager'
+    if manage_records:
+        return 'content-manager'
+    if manage_users:
+        return 'share-manager'
+    return 'viewer'
+
+
 def grant_pam_folder_permissions(params, folder_uid, permissions, command='pam'):
     if not permissions:
         return
@@ -698,7 +710,6 @@ def grant_pam_folder_permissions(params, folder_uid, permissions, command='pam')
 
     from ..nested_share_folder.helpers import classify_share_recipient
     from ...nested_share_folder.folder_api import grant_folder_access_v3
-    from ...nested_share_folder.permissions import ROLE_NAME_MAP
 
     for perm in permissions:
         if not any(map(lambda x: x is not None, perm.values())):
@@ -712,19 +723,25 @@ def grant_pam_folder_permissions(params, folder_uid, permissions, command='pam')
             continue
 
         kind, identifier = classified
-        role = (perm.get('role') or '').strip().lower()
+        requested_role = (perm.get('role') or '').strip().lower()
         manage_users = bool(perm.get('manage_users'))
         manage_records = bool(perm.get('manage_records'))
-        if role in ROLE_NAME_MAP:
-            pass
-        elif manage_users and manage_records:
-            role = 'full-manager'
-        elif manage_records:
-            role = 'content-manager'
-        elif manage_users:
-            role = 'share-manager'
+        if requested_role:
+            if requested_role in ROLE_NAME_MAP:
+                role = requested_role
+                if manage_users or manage_records:
+                    logging.warning(
+                        'Explicit role %r overrides manage_users/manage_records for %s',
+                        role, identifier,
+                    )
+            else:
+                logging.warning(
+                    'Unknown role %r for %s; deriving from legacy flags',
+                    requested_role, identifier,
+                )
+                role = _role_from_flags(manage_users, manage_records)
         else:
-            role = 'viewer'
+            role = _role_from_flags(manage_users, manage_records)
 
         result = grant_folder_access_v3(
             params,

@@ -4,590 +4,543 @@
 # |_|\_\___\___| .__/\___|_|
 #              |_|
 #
-# Keeper Commander — Delinea PAM import
+# Keeper Commander
+# Copyright 2026 Keeper Security Inc.
+# Contact: ops@keepersecurity.com
+#
+"""Delinea password changer crosswalk lookup, CSV codec, and tenant auditor."""
+
+from __future__ import annotations
 
 import csv
 from dataclasses import replace
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .client import DelineaPamClient
+from .builtin_changers import DEFAULT_CROSSWALK, FALLBACK_MAPPING
+from .client import SecretServerClient
+from .constants import (
+    CROSSWALK_CSV_COLUMNS,
+    CROSSWALK_MAPPING_FIELDS,
+    CROSSWALK_RECORD_TYPES,
+    CSV_FORMULA_PREFIXES,
+    DELINEA_UNSET_PORT_SENTINEL,
+    DOMAIN_SLUGS,
+    HOST_SLUGS,
+    LOGIN_SLUGS,
+    PASSWORD_SLUGS,
+    PORT_SLUGS,
+    RecordType,
+    VALID_DATABASE_TYPES,
+    VALID_DIRECTORY_TYPES,
+    VALID_OPERATING_SYSTEMS,
+    VALID_PROTOCOLS,
+    VALID_ROTATION_MODES,
+)
 from .models import ChangerMapping, CrosswalkCheck, CrosswalkRow
+from .parsers import parse_int, parse_port, parse_positive_int
 
-# Field slugs shared with SecretMapper. Kept here so this module does not import it.
-_HOST_SLUGS = frozenset(('machine', 'server', 'host', 'ip-address---host-name'))
-_DOMAIN_SLUGS = frozenset(('domain',))
-_LOGIN_SLUGS = frozenset(('username',))
-_PASSWORD_SLUGS = frozenset(('password',))
-_PORT_SLUGS = frozenset(('port',))
-
-_CSV_FORMULA_PREFIXES = ('=', '+', '-', '@')
-
-# Record types SecretMapper can build from a crosswalk row.
-RECORD_TYPES = frozenset(('pamMachine', 'pamDatabase', 'pamDirectory', 'login'))
-
-# Kept local so importer/ does not depend on commands/ (same values as ROTATION_TYPES /
-# ConnectionProtocol in pam_import.base).
-_ROTATION_TYPES = frozenset(('general', 'iam_user', 'scripts_only'))
-_PROTOCOLS = frozenset((
-    'rdp', 'vnc', 'telnet', 'ssh', 'kubernetes',
-    'sql-server', 'postgresql', 'mysql', 'mariadb', 'oracle',
-    'mongodb', 'redis', 'elasticsearch', 'clickhouse', 'dynamodb', 'http',
-))
-_DATABASE_TYPES = frozenset(('mssql', 'mysql', 'postgresql', 'oracle'))
-_DIRECTORY_TYPES = frozenset(('active_directory', 'openldap'))
-_OPERATING_SYSTEMS = frozenset(('windows', 'linux'))
+_REQUIRED_CSV_COLUMNS = ('changer_name', 'record_type')
 
 
-def _check_choice(value: str, allowed: frozenset, field: str, line: int
-                  ) -> None:
-  """Validate that a value is in the allowed set.
-
-  Args:
-    value: The value to check (empty string is valid, skips validation).
-    allowed: Set of allowed values.
-    field: Field name for error messages.
-    line: CSV line number for error messages.
-
-  Raises:
-    ValueError: If value is not empty and not in allowed set.
-  """
-  if value and value not in allowed:
-    raise ValueError(
-        f'Crosswalk line {line}: {field} "{value}" must be one of '
-        f'{", ".join(sorted(allowed))}')
+def _validate_choice(
+    value: str,
+    allowed: frozenset[str],
+    field_name: str,
+    line_num: int,
+) -> None:
+    """Validate that a non-empty CSV cell belongs to ``allowed``."""
+    if value and value not in allowed:
+        choices = ', '.join(sorted(allowed))
+        raise ValueError(
+            f'Crosswalk line {line_num}: {field_name} "{value}" '
+            f'must be one of {choices}'
+        )
 
 
-def _check_port(value: str, field: str, line: int) -> None:
-  """Validate that a value is numeric.
-
-  Args:
-    value: The port value to check (empty string is valid).
-    field: Field name for error messages.
-    line: CSV line number for error messages.
-
-  Raises:
-    ValueError: If value is not empty and not numeric.
-  """
-  if value and not value.isdigit():
-    raise ValueError(
-        f'Crosswalk line {line}: {field} "{value}" must be numeric')
-
-# Field names from Delinea API responses
-FIELD_CUSTOM_PORT = 'customPort'
-FIELD_PASSWORD_TYPE_ID = 'passwordTypeId'
-FIELD_PASSWORD_TYPE_IDS = 'passwordTypeIds'
-FIELD_SECRET_TEMPLATE_PASSWORD_TYPES = 'secretTemplatePasswordTypes'
-FIELD_PASSWORD_TYPES = 'passwordTypes'
-FIELD_NAME = 'name'
-FIELD_PASSWORD_TYPE_NAME = 'passwordTypeName'
-FIELD_ITEMS = 'items'
-FIELD_SLUG = 'slug'
-FIELD_ITEM_VALUE = 'itemValue'
-FIELD_ID = 'id'
+def _validate_port(value: str, field_name: str, line_num: int) -> None:
+    """Validate that a non-empty CSV port cell is an integer in 1..65535."""
+    if value and parse_port(value) is None:
+        raise ValueError(
+            f'Crosswalk line {line_num}: {field_name} "{value}" '
+            'must be a valid TCP/UDP port (1-65535)'
+        )
 
 
-def _row(name: str, record_type: str, rotation: Optional[str], protocol: Optional[str], port: str,
-         **extra: str) -> ChangerMapping:
-    return ChangerMapping(changer_name=name, record_type=record_type, rotation=rotation,
-                          protocol=protocol, port=port, **extra)
-
-
-def _ssh(name: str, rotation: Optional[str] = None, operating_system: str = '') -> ChangerMapping:
-    return _row(name, 'pamMachine', rotation, 'ssh', '22', operating_system=operating_system)
-
-
-def _telnet(name: str, operating_system: str = '') -> ChangerMapping:
-    return _row(name, 'pamMachine', None, 'telnet', '23', operating_system=operating_system)
-
-
-def _directory(name: str, directory_type: str) -> ChangerMapping:
-    # 636 is LDAPS. A non-zero customPort on the password type replaces it.
-    return _row(name, 'pamDirectory', 'general', None, '636', directory_type=directory_type)
-
-
-def _database(name: str, protocol: str, port: str, database_type: str) -> ChangerMapping:
-    return _row(name, 'pamDatabase', 'general', protocol, port, database_type=database_type)
-
-
-def _login(name: str, port: str = '') -> ChangerMapping:
-    return _row(name, 'login', None, None, port)
-
-
-def _index(mappings: Iterable[ChangerMapping]) -> Dict[str, ChangerMapping]:
-    indexed: Dict[str, ChangerMapping] = {}
-    for mapping in mappings:
-        key = mapping.changer_name.casefold()
-        if key in indexed:
-            raise ValueError(f'Duplicate password changer name: {mapping.changer_name}')
-        indexed[key] = mapping
-    return indexed
-
-
-# Built-in Secret Server password changers (Admin > RPC > Configure RPC).
-# protocol is a pam_settings.connection protocol. None means Keeper has no
-# connection for that changer, so the secret is stored as a login when
-# record_type is login, or as a resource without a connection block.
-# rotation None means Keeper has no built-in rotation (UNSUPPORTED).
-# SSH defaults to 22 and Telnet to 23; both are the changer setting and can
-# be overridden by customPort. Windows management is WinRM over TLS (5986).
-# The RDP connection stays on connection_port 3389: Delinea changes the
-# password over Windows RPC, which is not the connection port.
-_BUILTIN_CHANGERS: Tuple[ChangerMapping, ...] = (
-    _row('Windows Account', 'pamMachine', 'general', 'rdp', '5986', connection_port='3389', operating_system='windows'),
-    _row('Windows Account (Powershell)', 'pamMachine', 'general', 'rdp', '5986', connection_port='3389',
-         operating_system='windows'),
-    _directory('Microsoft AD Secret Template for RPC', 'active_directory'),
-    _directory('Active Directory Account', 'active_directory'),
-    _directory('Active Directory LDS', 'active_directory'),
-    _directory('AD LDS', 'active_directory'),
-    _directory('LDAP (Active Directory)', 'active_directory'),
-    _directory('LDAP (OpenLDAP)', 'openldap'),
-    _directory('OpenLDAP Account', 'openldap'),
-    _directory('LDAP (DSEE)', 'openldap'),
-
-    _ssh('Unix Account (SSH)', rotation='general', operating_system='linux'),
-    _ssh('Unix Account Custom (SSH)', rotation='general', operating_system='linux'),
-    _ssh('Unix Account SU Takeover (SSH)', rotation='general', operating_system='linux'),
-    _ssh('Unix Account SUDO Takeover (SSH)', rotation='general', operating_system='linux'),
-    _ssh('Unix Root Account Custom (SSH)', rotation='general', operating_system='linux'),
-    _ssh('Unix Account (SSH Key Rotation)', rotation='general', operating_system='linux'),
-    _ssh('SSH Key Rotation', rotation='general', operating_system='linux'),
-    _ssh('SSH Key Rotation (No Password)', rotation='general', operating_system='linux'),
-    _ssh('SSH Key Rotation Privileged Account', rotation='general', operating_system='linux'),
-    _ssh('SSH Key Rotation Privileged Account (No Password)', rotation='general', operating_system='linux'),
-    _ssh('Nutanix CVM Account', rotation='general', operating_system='linux'),
-    _telnet('Unix Account (Telnet)', operating_system='linux'),
-    _telnet('Unix Account Custom (Telnet)', operating_system='linux'),
-
-    _ssh('Cisco Account Custom (SSH)'),
-    _ssh('Cisco Account (SSH)'),
-    _ssh('Cisco Enable Secret Custom (SSH)'),
-    _ssh('New Cisco PW Changer'),
-    _telnet('Cisco Account Custom (Telnet)'),
-    _telnet('Cisco Enable Secret Custom (Telnet)'),
-    _ssh('Blue Coat Account Custom (SSH)'),
-    _ssh('Blue Coat Enable Password Custom (SSH)'),
-    _ssh('F5 BIG-IP Root Account (SSH)'),
-    _ssh('HP iLO Account Custom (SSH)'),
-    _ssh('Juniper Account Custom (SSH)'),
-    _ssh('WatchGuard Custom (SSH)'),
-    _ssh('Check Point'),
-    _ssh('Enterasys'),
-    _ssh('Dell DRAC'),
-    _telnet('AS/400 IBM iSystem'),
-    _telnet('IBM iSeries Mainframe'),
-
-    _database('SQL Server Account', 'sql-server', '1433', 'mssql'),
-    _database('Generic ODBC (SQL DataSource)', 'sql-server', '1433', 'mssql'),
-    _database('MySQL Account', 'mysql', '3306', 'mysql'),
-    _database('PostgreSQL Account', 'postgresql', '5432', 'postgresql'),
-    _database('PostgreSQL Account (x64)', 'postgresql', '5432', 'postgresql'),
-    _database('Generic ODBC (PostgreSQL DataSource)', 'postgresql', '5432', 'postgresql'),
-    _database('Oracle Account', 'oracle', '1521', 'oracle'),
-    _database('Oracle Account (AS SYS)', 'oracle', '1521', 'oracle'),
-    _database('Oracle Account (DataSource)', 'oracle', '1521', 'oracle'),
-    _database('Oracle Account (Template Ver 2)', 'oracle', '1521', 'oracle'),
-    _database('Oracle Account (TCPS)', 'oracle', '2484', 'oracle'),
-
-    # No Keeper connection protocol. Port is recorded so the CSV lists it.
-    _login('AliCloud RAM Access Key', '443'),
-    _login('AliCloud RAM Console Password Privileged Account', '443'),
-    _login('Amazon IAM Console Password Privileged Account', '443'),
-    _login('Amazon IAM Key', '443'),
-    _login('Azure AD', '443'),
-    _login('Entra ID', '443'),
-    _login('Entra ID Password', '443'),
-    _login('Azure Application Registrations (Account Client Secret Rotation)', '443'),
-    _login('Azure Application Registrations (Privileged Account Client Secret Rotation)', '443'),
-    _login('GCP Console User', '443'),
-    _login('Google IAM Service Account Key', '443'),
-    _login('Web User Account', '443'),
-    _login('Web Password', '443'),
-    _login('Okta Account', '443'),
-    _login('Okta Secret Template for RPC', '443'),
-    _login('ServiceNow Account', '443'),
-    _login('ServiceNow Template for RPC', '443'),
-    _login('Workday', '443'),
-    _login('Workday ISU/Implementer Account', '443'),
-    _login('SailpointIIQ Account', '443'),
-    _login('SailPoint IIQ Secret Template for RPC', '443'),
-    _login('Salesforce Account', '443'),
-    _login('Snowflake account', '443'),
-    _login('Snowflake Secret Template for RPC', '443'),
-    _login('Snowflake Key Pair Auth', '443'),
-    _login('Snowflake Key Pair Auth Secret Template for RPC', '443'),
-    _login('Jamf Account', '443'),
-    _login('Jamf Privileged Account', '443'),
-    _login('Jamf Pro Secret Template for RPC', '443'),
-    _login('SonicWall NSA Web Admin Account', '443'),
-    _login('SonicWall NSA Web Local User Account', '443'),
-    _login('ESX/ESXi (API)', '443'),
-    _login('Nutanix CVM AHV', '9440'),
-    _login('Nutanix Prism Central Account', '9440'),
-    _login('Nutanix Prism Central Template for RPC', '9440'),
-    _login('Nutanix Service Account API Key', '9440'),
-    _login('Splunk account', '8089'),
-    _login('Splunk Enterprise Secret Template for RPC', '8089'),
-    _login('Oracle Cloud Infrastructure Account', '443'),
-    _login('Oracle Cloud Infrastructure API Key', '443'),
-    _login('Oracle Fusion Cloud (IDCS) Account', '443'),
-    _login('Oracle Fusion Cloud (IDCS) Application', '443'),
-    _login('SAP Cloud Identity Account', '443'),
-    _login('SAP SNC Account'),
-    _login('Sybase Account', '5000'),
-    _login('Teradata', '1025'),
-    _login('TeraDataDB account', '1025'),
-    _login('Generic ODBC (DataSource)'),
-    _login('z/OS Mainframe', '23'),
-    _login('z/OS Mainframe (Priv Account)', '23'),
-    _login('SAP Account'),
-    _login('Websphere Account'),
-    _login('Powershell Secret Template for RPC'),
-    _login('PowerShell Script'),
-    _login('Dummy PowerShell Changer'),
-    _login('Generic Discovery-Only Credentials'),
-    _login('New PW Changer'),
-)
-
-# Single source of truth for built-in changers, keyed by casefolded Delinea password type name.
-DEFAULT_CROSSWALK: Dict[str, ChangerMapping] = _index(_BUILTIN_CHANGERS)
-
-FALLBACK_MAPPING = ChangerMapping(
-    changer_name='', record_type='login', rotation=None, protocol=None)
-
-TEMPLATE_COLUMNS = (
-    'changer_id', 'changer_name', 'templates', 'secret_count',
-    'record_type', 'rotation', 'protocol', 'port', 'connection_port',
-    'database_type', 'directory_type', 'operating_system',
-)
-
-
-def _csv_cell(value) -> str:
+def _escape_csv_formula(value: Any) -> str:
+    """Guard against spreadsheet formula injection on CSV export."""
     text = '' if value is None else str(value)
-    if text[:1] in _CSV_FORMULA_PREFIXES:
+    stripped = text.lstrip(' ')
+    if stripped[:1] in CSV_FORMULA_PREFIXES:
         return "'" + text
     return text
 
 
-def _uncsv_cell(value: str) -> str:
+def _unescape_csv_formula(value: Optional[str]) -> str:
+    """Reverse ``_escape_csv_formula`` prefixing on CSV import."""
     text = (value or '').strip()
-    if len(text) > 1 and text[0] == "'" and text[1] in _CSV_FORMULA_PREFIXES:
+    if len(text) > 1 and text[0] == "'" and text[1] in CSV_FORMULA_PREFIXES:
         return text[1:]
     return text
 
 
-def _custom_port(password_type: Optional[dict]) -> str:
-    """Non-zero ``customPort`` from a password type detail, or ''."""
+def _extract_custom_port(password_type: Optional[Dict[str, Any]]) -> str:
+    """Return validated custom port from a Delinea password type, or ''."""
     if not isinstance(password_type, dict):
         return ''
-    raw = password_type.get(FIELD_CUSTOM_PORT)
-    if raw in (None, '', 0, '0'):
-        return ''
-    text = str(raw).strip()
-    if not text or text == '0':
-        return ''
-    return text
+    port = parse_port(password_type.get('customPort'))
+    return str(port) if port is not None else ''
 
 
-def _password_type_ids(template: dict) -> List[int]:
-    """Password changer ids attached to a secret template."""
-    found: List[int] = []
+def _extract_changer_name(password_type: Dict[str, Any]) -> str:
+    for key in ('friendlyName', 'displayName', 'passwordTypeName', 'name'):
+        raw = password_type.get(key)
+        if raw and not str(raw).strip().startswith('Thycotic.'):
+            return str(raw).strip()
+    raw = password_type.get('name') or password_type.get('passwordTypeName')
+    return str(raw or '').strip()
 
-    def add(value) -> None:
-        if isinstance(value, bool):
-            return
-        if isinstance(value, int):
-            found.append(value)
-            return
-        if isinstance(value, str) and value.strip().isdigit():
-            found.append(int(value.strip()))
 
-    add(template.get(FIELD_PASSWORD_TYPE_ID))
-    for key in (FIELD_PASSWORD_TYPE_IDS, FIELD_SECRET_TEMPLATE_PASSWORD_TYPES, FIELD_PASSWORD_TYPES):
-        value = template.get(key)
-        if not isinstance(value, list):
+def _extract_template_password_type_ids(template: Dict[str, Any]) -> List[int]:
+    """Return unique password changer IDs attached to a secret template."""
+    candidates: List[Any] = [template.get('passwordTypeId')]
+    for key in (
+        'passwordTypeIds',
+        'secretTemplatePasswordTypes',
+        'passwordTypes',
+    ):
+        entries = template.get(key)
+        if not isinstance(entries, list):
             continue
-        for item in value:
-            if isinstance(item, dict):
-                add(item.get(FIELD_PASSWORD_TYPE_ID, item.get(FIELD_ID)))
+        for entry in entries:
+            if isinstance(entry, dict):
+                candidates.append(entry.get('passwordTypeId', entry.get('id')))
             else:
-                add(item)
-    unique: List[int] = []
-    seen = set()
-    for type_id in found:
-        if type_id not in seen:
+                candidates.append(entry)
+
+    unique_ids: List[int] = []
+    seen: set[int] = set()
+    for candidate in candidates:
+        type_id = parse_positive_int(candidate)
+        if type_id is not None and type_id not in seen:
             seen.add(type_id)
-            unique.append(type_id)
-    return unique
+            unique_ids.append(type_id)
+    return unique_ids
 
 
-def _changer_name(password_type: dict) -> str:
-    return str(password_type.get(FIELD_NAME) or password_type.get(FIELD_PASSWORD_TYPE_NAME) or '').strip()
-
-
-def _has_slug(secret: dict, slugs: frozenset) -> bool:
-    for item in secret.get(FIELD_ITEMS) or []:
+def _has_nonempty_slug(
+    secret: Dict[str, Any],
+    slugs: frozenset[str],
+) -> bool:
+    for item in secret.get('items') or []:
         if not isinstance(item, dict):
             continue
-        if item.get(FIELD_SLUG) in slugs and str(item.get(FIELD_ITEM_VALUE) or '').strip():
+        if (
+            item.get('slug') in slugs
+            and str(item.get('itemValue') or '').strip()
+        ):
             return True
     return False
 
 
-def _secret_port(secret: dict, mapping: Optional[ChangerMapping]) -> str:
-    for item in secret.get(FIELD_ITEMS) or []:
-        if not isinstance(item, dict) or item.get(FIELD_SLUG) not in _PORT_SLUGS:
+def _resolve_secret_port(
+    secret: Dict[str, Any],
+    mapping: Optional[ChangerMapping],
+) -> str:
+    for item in secret.get('items') or []:
+        if not isinstance(item, dict) or item.get('slug') not in PORT_SLUGS:
             continue
-        text = str(item.get(FIELD_ITEM_VALUE) or '').strip()
-        if text:
-            return text
+        value = str(item.get('itemValue') or '').strip()
+        if value:
+            return value
     if mapping and mapping.port:
         return str(mapping.port)
     return ''
 
 
-class Crosswalk:
-    """Delinea password changer to Keeper PAM type map.
-
-    ``DEFAULT_CROSSWALK`` overlaid with rows loaded from an admin-edited CSV
-    (``TEMPLATE_COLUMNS``; ``changer_id``, ``templates`` and ``secret_count``
-    are informational and ignored on load).
-    """
-
-    def __init__(self, overrides: Optional[Dict[str, ChangerMapping]] = None):
-        self.mappings: Dict[str, ChangerMapping] = {
-            **DEFAULT_CROSSWALK, **(overrides or {})}
+class CrosswalkCsvCodec:
+    """Reads and writes admin-editable crosswalk CSV files."""
 
     @classmethod
-    def load(cls, path: str) -> 'Crosswalk':
-        """Read a CSV produced by ``write_template``; rows with empty ``record_type`` are skipped.
+    def load_overrides(cls, path: str) -> Dict[str, ChangerMapping]:
+        """Parse and validate CSV rows into changer-name overrides.
 
-        Empty cells and Delinea's port sentinel ``-1`` keep the matching built-in
-        defaults so a discover dump does not wipe known ports / connection_port.
+        Args:
+            path: Filesystem path to the crosswalk CSV file.
+
+        Returns:
+            Dictionary mapping casefolded changer names to ``ChangerMapping``.
+
+        Raises:
+            FileNotFoundError: If the CSV file does not exist.
+            OSError: If the CSV file cannot be opened or read.
+            ValueError: If required columns are missing or any cell is invalid.
         """
         overrides: Dict[str, ChangerMapping] = {}
-        try:
-            handle = open(path, newline='', encoding='utf-8-sig')
-        except OSError as e:
-            raise OSError(f'Crosswalk file not found: {path}') from e
-        with handle:
-            reader = csv.DictReader(handle)
-            missing = [col for col in ('changer_name', 'record_type') if col not in (reader.fieldnames or [])]
-            if missing:
-                raise ValueError(
-                    f'Crosswalk file is missing columns: {", ".join(missing)}')
-            for rec in reader:
-                record_type = _uncsv_cell(rec.get('record_type') or '')
-                name = _uncsv_cell(rec.get('changer_name') or '')
-                if not record_type or not name:
-                    continue
-                if record_type not in RECORD_TYPES:
-                    raise ValueError(
-                        f'Crosswalk line {reader.line_num}: record_type "{record_type}" must be one of '
-                        f'{", ".join(sorted(RECORD_TYPES))}')
-                base = DEFAULT_CROSSWALK.get(name.casefold())
-                rotation_raw = _uncsv_cell(rec.get('rotation') or '')
-                protocol_raw = _uncsv_cell(rec.get('protocol') or '')
-                # Validate the CSV cells (before inheriting builtins) so typos fail loudly.
-                _check_choice(rotation_raw, _ROTATION_TYPES, 'rotation', reader.line_num)
-                _check_choice(protocol_raw, _PROTOCOLS, 'protocol', reader.line_num)
-                port = _uncsv_cell(rec.get('port') or '')
-                if port not in ('', '-1'):
-                    _check_port(port, 'port', reader.line_num)
-                connection_port_raw = _uncsv_cell(rec.get('connection_port') or '')
-                if connection_port_raw:
-                    _check_port(connection_port_raw, 'connection_port', reader.line_num)
-                database_type_raw = _uncsv_cell(rec.get('database_type') or '')
-                directory_type_raw = _uncsv_cell(rec.get('directory_type') or '')
-                operating_system_raw = _uncsv_cell(rec.get('operating_system') or '')
-                _check_choice(database_type_raw, _DATABASE_TYPES, 'database_type', reader.line_num)
-                _check_choice(directory_type_raw, _DIRECTORY_TYPES, 'directory_type', reader.line_num)
-                _check_choice(
-                    operating_system_raw.casefold() if operating_system_raw else '',
-                    _OPERATING_SYSTEMS, 'operating_system', reader.line_num)
-
-                rotation = rotation_raw or (base.rotation if base else None)
-                protocol = protocol_raw or (base.protocol if base else None)
-                if port in ('', '-1'):
-                    port = base.port if base else ''
-                connection_port = connection_port_raw or (
-                    base.connection_port if base else '')
-                database_type = database_type_raw or (
-                    base.database_type if base else '')
-                directory_type = directory_type_raw or (
-                    base.directory_type if base else '')
-                operating_system = operating_system_raw or (
-                    base.operating_system if base else '')
-                overrides[name.casefold()] = ChangerMapping(
-                    changer_name=name,
-                    record_type=record_type,
-                    rotation=rotation,
-                    protocol=protocol,
-                    port=port,
-                    connection_port=connection_port,
-                    database_type=database_type,
-                    directory_type=directory_type,
-                    operating_system=operating_system,
-                )
-        return cls(overrides)
-
-    def resolve(self, changer_name: str, password_type: Optional[dict] = None) -> Optional[ChangerMapping]:
-        """Mapping for a changer, or ``None`` when unmapped.
-
-        A non-zero ``customPort`` on the password type detail overrides the default port.
-        """
-        mapping = self.mappings.get((changer_name or '').casefold())
-        custom_port = _custom_port(password_type)
-        if mapping and custom_port:
-            mapping = replace(mapping, port=custom_port)
-        return mapping
-
-    def discover(self, client: DelineaPamClient) -> List[CrosswalkRow]:
-        """List every password changer on the tenant with protocol, port and usage.
-
-        Changers come from ``client.password_types()``; templates and secret
-        counts from ``client.secret_templates()`` joined on each template's
-        ``passwordTypeId`` (``client.secret_template``). ``mapping`` is
-        ``self.resolve(name, client.password_type(id))``.
-        """
-        usage: Dict[int, dict] = {}
-        for summary in client.secret_templates() or []:
-            if not isinstance(summary, dict):
-                continue
-            template_id = summary.get('id')
-            detail = client.secret_template(template_id) if isinstance(template_id, int) else None
-            source = detail if isinstance(detail, dict) else summary
-            try:
-                secret_count = int(summary.get('secretCount') or source.get('secretCount') or 0)
-            except (TypeError, ValueError):
-                secret_count = 0
-            template_name = str(source.get('name') or summary.get('name') or '').strip()
-            for type_id in _password_type_ids(source):
-                bucket = usage.setdefault(type_id, {'templates': [], 'count': 0})
-                if template_name and template_name not in bucket['templates']:
-                    bucket['templates'].append(template_name)
-                bucket['count'] += secret_count
-
-        rows: List[CrosswalkRow] = []
-        for type_id, summary in (client.password_types() or {}).items():
-            if not isinstance(summary, dict):
-                continue
-            detail = client.password_type(type_id)
-            source = detail if isinstance(detail, dict) else summary
-            name = _changer_name(source) or _changer_name(summary)
-            info = usage.get(type_id, {'templates': [], 'count': 0})
-            rows.append(CrosswalkRow(
-                changer_id=int(type_id),
-                changer_name=name,
-                templates=list(info['templates']),
-                secret_count=info['count'],
-                mapping=self.resolve(name, source),
-            ))
-        rows.sort(key=lambda row: (row.changer_name.casefold(), row.changer_id))
-        return rows
+        with open(path, newline='', encoding='utf-8-sig') as file_handle:
+            reader = csv.DictReader(file_handle)
+            cls._validate_headers(reader.fieldnames)
+            for csv_row in reader:
+                parsed = cls._parse_row(csv_row, reader.line_num)
+                if parsed is not None:
+                    overrides[parsed.changer_name.casefold()] = parsed
+        return overrides
 
     @staticmethod
-    def write_template(rows: Sequence[CrosswalkRow], path: str) -> None:
-        """Write *rows* as CSV with ``TEMPLATE_COLUMNS``; unmapped rows leave mapping columns empty.
+    def write_csv(rows: Sequence[CrosswalkRow], path: str) -> None:
+        """Write discovered crosswalk rows to a CSV file.
 
-        Cells beginning with ``= + - @`` are prefixed with ``'`` (CSV injection).
+        Args:
+            rows: Discovered password changer rows.
+            path: Destination CSV path.
         """
-        with open(path, 'w', newline='', encoding='utf-8') as handle:
-            writer = csv.DictWriter(handle, fieldnames=TEMPLATE_COLUMNS, lineterminator='\n')
+        with open(path, 'w', newline='', encoding='utf-8') as file_handle:
+            writer = csv.DictWriter(
+                file_handle,
+                fieldnames=CROSSWALK_CSV_COLUMNS,
+                lineterminator='\n',
+            )
             writer.writeheader()
             for row in rows:
                 mapping = row.mapping
                 writer.writerow({
                     'changer_id': row.changer_id,
-                    'changer_name': _csv_cell(row.changer_name),
-                    'templates': _csv_cell('; '.join(row.templates)),
+                    'changer_name': _escape_csv_formula(row.changer_name),
+                    'templates': _escape_csv_formula('; '.join(row.templates)),
                     'secret_count': row.secret_count,
-                    'record_type': _csv_cell(mapping.record_type if mapping else ''),
-                    'rotation': _csv_cell(mapping.rotation if mapping and mapping.rotation else ''),
-                    'protocol': _csv_cell(mapping.protocol if mapping and mapping.protocol else ''),
-                    'port': _csv_cell(mapping.port if mapping else ''),
-                    'connection_port': _csv_cell(mapping.connection_port if mapping else ''),
-                    'database_type': _csv_cell(mapping.database_type if mapping else ''),
-                    'directory_type': _csv_cell(mapping.directory_type if mapping else ''),
-                    'operating_system': _csv_cell(mapping.operating_system if mapping else ''),
+                    'record_type': _escape_csv_formula(
+                        mapping.record_type if mapping else ''
+                    ),
+                    'rotation': _escape_csv_formula(
+                        mapping.rotation if mapping and mapping.rotation else ''
+                    ),
+                    'protocol': _escape_csv_formula(
+                        mapping.protocol if mapping and mapping.protocol else ''
+                    ),
+                    'port': _escape_csv_formula(
+                        mapping.port if mapping else ''
+                    ),
+                    'connection_port': _escape_csv_formula(
+                        mapping.connection_port if mapping else ''
+                    ),
+                    'database_type': _escape_csv_formula(
+                        mapping.database_type if mapping else ''
+                    ),
+                    'directory_type': _escape_csv_formula(
+                        mapping.directory_type if mapping else ''
+                    ),
+                    'operating_system': _escape_csv_formula(
+                        mapping.operating_system if mapping else ''
+                    ),
                 })
 
-    def check(self, client: DelineaPamClient, rows: Sequence[CrosswalkRow],
-              sample_size: int) -> List[CrosswalkCheck]:
-        """Validate the map against up to *sample_size* real secrets per changer.
+    @staticmethod
+    def _validate_headers(fieldnames: Optional[Sequence[str]]) -> None:
+        present = set(fieldnames or ())
+        missing = [col for col in _REQUIRED_CSV_COLUMNS if col not in present]
+        if missing:
+            raise ValueError(
+                f'Crosswalk file is missing columns: {", ".join(missing)}'
+            )
 
-        Problems reported per sample: changer unmapped; no host field for a
-        non-``login`` type (a directory may use a domain field instead); no
-        username / password; non-numeric port;
-        ``database_type`` / ``directory_type`` missing for pamDatabase / pamDirectory.
-        Secret values are read only to test presence and never logged.
+    @staticmethod
+    def _parse_row(
+        csv_row: Dict[str, Optional[str]],
+        line_num: int,
+    ) -> Optional[ChangerMapping]:
+        record_type = _unescape_csv_formula(csv_row.get('record_type'))
+        changer_name = _unescape_csv_formula(csv_row.get('changer_name'))
+        if not record_type or not changer_name:
+            return None
+
+        _validate_choice(
+            record_type, CROSSWALK_RECORD_TYPES, 'record_type', line_num
+        )
+        raw_fields = {
+            key: _unescape_csv_formula(csv_row.get(key))
+            for key in CROSSWALK_MAPPING_FIELDS
+        }
+        _validate_choice(
+            raw_fields['rotation'], VALID_ROTATION_MODES, 'rotation', line_num
+        )
+        _validate_choice(
+            raw_fields['protocol'], VALID_PROTOCOLS, 'protocol', line_num
+        )
+        if raw_fields['port'] not in ('', DELINEA_UNSET_PORT_SENTINEL):
+            _validate_port(raw_fields['port'], 'port', line_num)
+        _validate_port(
+            raw_fields['connection_port'], 'connection_port', line_num
+        )
+        _validate_choice(
+            raw_fields['database_type'],
+            VALID_DATABASE_TYPES,
+            'database_type',
+            line_num,
+        )
+        _validate_choice(
+            raw_fields['directory_type'],
+            VALID_DIRECTORY_TYPES,
+            'directory_type',
+            line_num,
+        )
+        _validate_choice(
+            raw_fields['operating_system'].casefold(),
+            VALID_OPERATING_SYSTEMS,
+            'operating_system',
+            line_num,
+        )
+
+        base = DEFAULT_CROSSWALK.get(changer_name.casefold())
+        port = (
+            (base.port if base else '')
+            if raw_fields['port'] in ('', DELINEA_UNSET_PORT_SENTINEL)
+            else raw_fields['port']
+        )
+        return ChangerMapping(
+            changer_name=changer_name,
+            record_type=record_type,
+            rotation=raw_fields['rotation'] or (base.rotation if base else None),
+            protocol=raw_fields['protocol'] or (base.protocol if base else None),
+            port=port,
+            connection_port=(
+                raw_fields['connection_port']
+                or (base.connection_port if base else '')
+            ),
+            database_type=(
+                raw_fields['database_type']
+                or (base.database_type if base else '')
+            ),
+            directory_type=(
+                raw_fields['directory_type']
+                or (base.directory_type if base else '')
+            ),
+            operating_system=(
+                raw_fields['operating_system'].casefold()
+                or (base.operating_system if base else '')
+            ),
+        )
+
+
+class Crosswalk:
+    """In-memory lookup of Delinea password changers to Keeper PAM types."""
+
+    def __init__(
+        self,
+        overrides: Optional[Dict[str, ChangerMapping]] = None,
+    ) -> None:
+        self._mappings: Dict[str, ChangerMapping] = {
+            **DEFAULT_CROSSWALK,
+            **(overrides or {}),
+        }
+
+    @classmethod
+    def load(cls, path: str) -> 'Crosswalk':
+        """Load a crosswalk CSV overlaid onto ``DEFAULT_CROSSWALK``."""
+        return cls(CrosswalkCsvCodec.load_overrides(path))
+
+    @staticmethod
+    def write_crosswalk_csv(rows: Sequence[CrosswalkRow], path: str) -> None:
+        """Write discovered crosswalk rows to ``path``."""
+        CrosswalkCsvCodec.write_csv(rows, path)
+
+    def resolve(
+        self,
+        changer_name: str,
+        password_type: Optional[Dict[str, Any]] = None,
+    ) -> Optional[ChangerMapping]:
+        """Resolve a changer name, applying any valid tenant ``customPort``.
+
+        Args:
+            changer_name: Delinea password changer name.
+            password_type: Optional ``PasswordTypeModel`` dict.
+
+        Returns:
+            Matching ``ChangerMapping``, or None when unmapped.
         """
+        mapping = self._mappings.get((changer_name or '').casefold())
+        if mapping is None:
+            return None
+        custom_port = _extract_custom_port(password_type)
+        if custom_port:
+            return replace(mapping, port=custom_port)
+        return mapping
+
+
+class CrosswalkAuditor:
+    """Discovers tenant password changers and validates mappings on samples."""
+
+    def __init__(self, client: SecretServerClient, crosswalk: Crosswalk) -> None:
+        self._client = client
+        self._crosswalk = crosswalk
+
+    def discover_changers(self) -> List[CrosswalkRow]:
+        """List every password changer on the tenant with usage statistics."""
+        usage = self._collect_template_usage()
+        rows: List[CrosswalkRow] = []
+        for type_id, summary in (self._client.list_password_types() or {}).items():
+            if not isinstance(summary, dict):
+                continue
+            detail = self._client.get_password_type(type_id)
+            source = detail if isinstance(detail, dict) else summary
+            summary_name = _extract_changer_name(summary)
+            detail_name = _extract_changer_name(source)
+            changer_name = summary_name or detail_name
+            changer_mapping = self._crosswalk.resolve(changer_name, source)
+            if changer_mapping is None and detail_name and detail_name != changer_name:
+                alt_mapping = self._crosswalk.resolve(detail_name, source)
+                if alt_mapping is not None:
+                    changer_name = detail_name
+                    changer_mapping = alt_mapping
+            templates, secret_count = usage.get(type_id, ([], 0))
+            rows.append(CrosswalkRow(
+                changer_id=int(type_id),
+                changer_name=changer_name,
+                templates=list(templates),
+                secret_count=secret_count,
+                mapping=changer_mapping,
+            ))
+        rows.sort(key=lambda row: (row.changer_name.casefold(), row.changer_id))
+        return rows
+
+    def validate_samples(
+        self,
+        rows: Sequence[CrosswalkRow],
+        sample_size: int,
+    ) -> List[CrosswalkCheck]:
+        """Validate crosswalk mappings against up to ``sample_size`` secrets."""
         if sample_size <= 0:
             return []
-        templates_by_name: Dict[str, List[dict]] = {}
-        for summary in client.secret_templates() or []:
-            if isinstance(summary, dict):
-                templates_by_name.setdefault(str(summary.get('name') or ''), []).append(summary)
-
+        templates_by_name = self._index_templates_by_name()
         checks: List[CrosswalkCheck] = []
         for row in rows:
-            for summary in self._sample_secrets(client, row, templates_by_name, sample_size):
-                secret_id = summary.get('id')
-                secret_id = secret_id if isinstance(secret_id, int) else 0
-                secret_name = str(summary.get('name') or summary.get('secretName') or secret_id)
-                secret = summary if isinstance(summary.get('items'), list) else None
-                if secret is None and secret_id:
-                    secret = client.secret(secret_id)
-                problems: List[str] = []
-                if not isinstance(secret, dict):
-                    problems.append('secret could not be read')
-                else:
-                    problems.extend(self._problems(row.mapping, secret))
-                checks.append(CrosswalkCheck(
-                    changer_name=row.changer_name,
-                    secret_id=secret_id,
-                    secret_name=secret_name,
-                    problems=tuple(problems),
-                ))
+            samples = self._sample_secrets(row, templates_by_name, sample_size)
+            for summary in samples:
+                checks.append(self._check_sample(row, summary))
         return checks
 
-    @staticmethod
-    def _sample_secrets(client: DelineaPamClient, row: CrosswalkRow,
-                        templates_by_name: Dict[str, List[dict]], sample_size: int) -> List[dict]:
-        found: List[dict] = []
+    def _collect_template_usage(self) -> Dict[int, Tuple[List[str], int]]:
+        usage: Dict[int, List[Any]] = {}
+        for summary in self._client.list_secret_templates() or []:
+            if not isinstance(summary, dict):
+                continue
+            template_id = parse_positive_int(summary.get('id'))
+            detail = (
+                self._client.get_secret_template(template_id)
+                if template_id is not None
+                else None
+            )
+            source = detail if isinstance(detail, dict) else summary
+            raw_secret_count = (
+                summary.get('secretCount')
+                if summary.get('secretCount') is not None
+                else source.get('secretCount')
+            )
+            secret_count = parse_int(raw_secret_count) or 0
+            template_name = str(
+                source.get('name') or summary.get('name') or ''
+            ).strip()
+            for type_id in _extract_template_password_type_ids(source):
+                entry = usage.setdefault(type_id, [[], 0])
+                if template_name and template_name not in entry[0]:
+                    entry[0].append(template_name)
+                entry[1] += secret_count
+        return {key: (val[0], val[1]) for key, val in usage.items()}
+
+    def _index_templates_by_name(self) -> Dict[str, List[Dict[str, Any]]]:
+        indexed: Dict[str, List[Dict[str, Any]]] = {}
+        for summary in self._client.list_secret_templates() or []:
+            if isinstance(summary, dict):
+                name = str(summary.get('name') or '')
+                indexed.setdefault(name, []).append(summary)
+        return indexed
+
+    def _sample_secrets(
+        self,
+        row: CrosswalkRow,
+        templates_by_name: Dict[str, List[Dict[str, Any]]],
+        sample_size: int,
+    ) -> List[Dict[str, Any]]:
+        samples: List[Dict[str, Any]] = []
         for template_name in row.templates:
             for template in templates_by_name.get(template_name, []):
-                template_id = template.get('id')
-                if not isinstance(template_id, int):
+                template_id = parse_positive_int(template.get('id'))
+                if template_id is None:
                     continue
-                remaining = sample_size - len(found)
+                remaining = sample_size - len(samples)
                 if remaining <= 0:
-                    return found
-                found.extend(client.secrets_for_template(template_id, remaining) or [])
-                if len(found) >= sample_size:
-                    return found[:sample_size]
-        return found[:sample_size]
+                    return samples
+                batch = self._client.list_secrets_by_template(
+                    template_id, remaining
+                )
+                samples.extend(batch or [])
+                if len(samples) >= sample_size:
+                    return samples[:sample_size]
+        return samples[:sample_size]
+
+    def _check_sample(
+        self,
+        row: CrosswalkRow,
+        summary: Dict[str, Any],
+    ) -> CrosswalkCheck:
+        secret_id = parse_positive_int(summary.get('id')) or 0
+        secret_name = str(
+            summary.get('name') or summary.get('secretName') or secret_id
+        )
+        secret = (
+            summary if isinstance(summary.get('items'), list) else None
+        )
+        if secret is None and secret_id > 0:
+            secret = self._client.get_secret(secret_id)
+        problems = (
+            ['secret could not be read']
+            if not isinstance(secret, dict)
+            else self._find_mapping_problems(row.mapping, secret)
+        )
+        return CrosswalkCheck(
+            changer_name=row.changer_name,
+            secret_id=secret_id,
+            secret_name=secret_name,
+            problems=tuple(problems),
+        )
 
     @staticmethod
-    def _problems(mapping: Optional[ChangerMapping], secret: dict) -> List[str]:
+    def _find_mapping_problems(
+        mapping: Optional[ChangerMapping],
+        secret: Dict[str, Any],
+    ) -> List[str]:
         problems: List[str] = []
         if mapping is None:
             problems.append('changer is not mapped')
-        else:
-            host_ok = _has_slug(secret, _HOST_SLUGS) or (
-                mapping.record_type == 'pamDirectory' and _has_slug(secret, _DOMAIN_SLUGS))
-            if mapping.record_type != 'login' and not host_ok:
+        elif mapping.record_type != RecordType.LOGIN.value:
+            has_host = _has_nonempty_slug(secret, HOST_SLUGS) or (
+                mapping.record_type == RecordType.PAM_DIRECTORY.value
+                and _has_nonempty_slug(secret, DOMAIN_SLUGS)
+            )
+            if not has_host:
                 problems.append('no host')
-            if mapping.record_type != 'login':
-                port = _secret_port(secret, mapping)
-                if not port.isdigit():
-                    problems.append('port is not numeric')
-            if mapping.record_type == 'pamDatabase' and not mapping.database_type:
+            if parse_port(_resolve_secret_port(secret, mapping)) is None:
+                problems.append('port is not a valid port (1-65535)')
+            if (
+                mapping.record_type == RecordType.PAM_DATABASE.value
+                and not mapping.database_type
+            ):
                 problems.append('database_type is missing')
-            if mapping.record_type == 'pamDirectory' and not mapping.directory_type:
+            if (
+                mapping.record_type == RecordType.PAM_DIRECTORY.value
+                and not mapping.directory_type
+            ):
                 problems.append('directory_type is missing')
-        if not _has_slug(secret, _LOGIN_SLUGS):
+
+        if not _has_nonempty_slug(secret, LOGIN_SLUGS):
             problems.append('no username')
-        if not _has_slug(secret, _PASSWORD_SLUGS):
+        if not _has_nonempty_slug(secret, PASSWORD_SLUGS):
             problems.append('no password')
         return problems
+
+
+__all__ = [
+    'Crosswalk',
+    'CrosswalkAuditor',
+    'CrosswalkCsvCodec',
+    'DEFAULT_CROSSWALK',
+    'FALLBACK_MAPPING',
+]

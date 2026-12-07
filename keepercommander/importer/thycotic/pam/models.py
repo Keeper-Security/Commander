@@ -4,48 +4,29 @@
 # |_|\_\___\___| .__/\___|_|
 #              |_|
 #
-# Keeper Commander — Delinea PAM import
+# Keeper Commander
+# Copyright 2026 Keeper Security Inc.
+# Contact: ops@keepersecurity.com
+#
+"""Domain models for Delinea Secret Server PAM import."""
+
+from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
-from typing import Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
-def _positive(value) -> Optional[int]:
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, int):
-        return value if value > 0 else None
-    if isinstance(value, str) and value.strip().isdigit():
-        number = int(value.strip())
-        return number if number > 0 else None
-    return None
-
-class PrincipalKind(str, Enum):
-    USER = 'user'
-    TEAM = 'team'
-
-
-class RotationState(str, Enum):
-    ENABLED = 'enabled'
-    DISABLED = 'disabled'
-    UNSUPPORTED = 'unsupported'
-
-
-class PolicySource(str, Enum):
-    """Where an effective RPC / launcher value came from."""
-    SECRET = 'secret'
-    POLICY_ENFORCED = 'policy-enforced'
-    POLICY_DEFAULT = 'policy-default'
-    TEMPLATE = 'template'
-
-    @property
-    def inherited(self) -> bool:
-        return self is not PolicySource.SECRET
+from .constants import (
+    PolicySource,
+    PrincipalKind,
+    RotationState,
+    ScheduleType,
+)
 
 
 @dataclass(frozen=True)
 class Principal:
-    """A Delinea user or group, resolved to the identity used for Keeper matching."""
+    """A Delinea user or group mapped to a Keeper matching identity."""
+
     kind: PrincipalKind
     source_id: int
     name: str
@@ -54,26 +35,34 @@ class Principal:
 
 @dataclass(frozen=True)
 class AccessGrant:
-    """One principal's access, expressed as an NSF role name (``ROLE_NAME_MAP`` key)."""
+    """Single principal access grant expressed as a Keeper NSF role name."""
+
     principal: Principal
     role: str
 
 
 @dataclass(frozen=True)
 class PasswordComplexity:
+    """Keeper password complexity rules derived from a Delinea requirement."""
+
     length: int
     upper: int = 0
     lower: int = 0
     digits: int = 0
     symbols: int = 0
 
-    def to_keeper(self) -> str:
-        return f'{self.length},{self.upper},{self.lower},{self.digits},{self.symbols}'
+    def to_keeper_string(self) -> str:
+        """Format complexity as Keeper's 5-integer CSV string."""
+        return (
+            f'{self.length},{self.upper},{self.lower},'
+            f'{self.digits},{self.symbols}'
+        )
 
 
 @dataclass(frozen=True)
 class ChangerMapping:
-    """Crosswalk row: a Delinea password changer mapped to a Keeper PAM type."""
+    """Crosswalk row mapping a Delinea password changer to a Keeper PAM type."""
+
     changer_name: str
     record_type: str
     rotation: Optional[str]
@@ -87,7 +76,8 @@ class ChangerMapping:
 
 @dataclass
 class CrosswalkRow:
-    """A password changer discovered on the tenant, with its current mapping."""
+    """Password changer discovered on a tenant along with its mapping."""
+
     changer_id: int
     changer_name: str
     templates: List[str] = field(default_factory=list)
@@ -97,25 +87,32 @@ class CrosswalkRow:
 
 @dataclass(frozen=True)
 class CrosswalkCheck:
+    """Validation result for one sampled secret against a crosswalk row."""
+
     changer_name: str
     secret_id: int
     secret_name: str
     problems: Tuple[str, ...] = ()
 
     @property
-    def ok(self) -> bool:
+    def is_valid(self) -> bool:
+        """Whether the sampled secret passed all crosswalk checks."""
         return not self.problems
 
 
 @dataclass
 class RotationPolicy:
-    """Effective Delinea RPC policy of one secret."""
+    """Effective Delinea RPC policy resolved for a single secret."""
+
     secret_id: int
     state: RotationState
     source: PolicySource
     changer_id: Optional[int] = None
     changer_name: str = ''
-    schedule: dict = field(default_factory=lambda: {'type': 'on-demand'})
+    mapping: Optional[ChangerMapping] = None
+    schedule: Dict[str, Any] = field(
+        default_factory=lambda: {'type': ScheduleType.ON_DEMAND.value}
+    )
     complexity: Optional[PasswordComplexity] = None
     site_id: Optional[int] = None
     site_name: str = ''
@@ -123,47 +120,95 @@ class RotationPolicy:
     reason: str = ''
 
     @property
-    def inherited(self) -> bool:
-        return self.source.inherited
+    def is_inherited(self) -> bool:
+        """Whether the auto-change setting came from a policy or template."""
+        return self.source.is_inherited
 
 
 @dataclass
 class SecretGrantTarget:
-    """Secret-level grants applied to the imported record after ``pam project import``."""
+    """Post-import secret-level permission overrides for an imported record."""
+
     secret_id: int
     record_title: str
     folder_name: str
     grants: List[AccessGrant] = field(default_factory=list)
     resource_title: str = ''
+    folder_uid: str = ''
+    record_uid: str = ''
+    resource_uid: str = ''
 
 
 @dataclass(frozen=True)
 class Finding:
-    """Manual-action item surfaced in the dry-run and final report."""
+    """Manual-action item surfaced in dry-run output and the final report."""
+
     category: str
     item: str
     action: str
 
-    def to_dict(self) -> dict:
-        return {'category': self.category, 'item': self.item, 'action': self.action}
+    def to_dict(self) -> Dict[str, str]:
+        """Serialize to the dictionary shape expected by report formatters."""
+        return {
+            'category': self.category,
+            'item': self.item,
+            'action': self.action,
+        }
 
 
-class FindingLog:
-    """Ordered, de-duplicated Findings."""
+class FindingCollector:
+    """Insertion-ordered, deduplicated collection of migration findings."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._items: Dict[Tuple[str, str], Finding] = {}
 
     def add(self, category: str, item: str, action: str) -> None:
-        self._items.setdefault(
-            (category, item), Finding(category, item, action))
+        """Record a finding if (category, item) has not been recorded yet."""
+        self._items.setdefault((category, item), Finding(category, item, action))
 
     def extend(self, findings: Iterable[Finding]) -> None:
-        for f in findings:
-            self._items.setdefault((f.category, f.item), f)
+        """Add multiple findings, preserving first-seen deduplication."""
+        for finding in findings:
+            self._items.setdefault((finding.category, finding.item), finding)
 
     def __iter__(self) -> Iterator[Finding]:
         return iter(self._items.values())
 
     def __len__(self) -> int:
         return len(self._items)
+
+
+FindingLog = FindingCollector
+
+
+@dataclass
+class MappedSecret:
+    """Result of mapping a single Delinea secret into Keeper PAM structures."""
+
+    secret_id: int
+    title: str
+    rotation: RotationPolicy
+    mapping: Optional[ChangerMapping]
+    resource: Optional[Dict[str, Any]] = None
+    login_record: Optional[Dict[str, Any]] = None
+    reference_secret_ids: Set[int] = field(default_factory=set)
+
+
+@dataclass
+class DelineaImportPlan:
+    """Complete read-only migration plan produced before any vault writes."""
+
+    resources: List[Dict[str, Any]] = field(default_factory=list)
+    users: List[Dict[str, Any]] = field(default_factory=list)
+    folder_grants: Dict[str, List[AccessGrant]] = field(default_factory=dict)
+    secret_grants: List[SecretGrantTarget] = field(default_factory=list)
+    rotations: List[RotationPolicy] = field(default_factory=list)
+
+    def all_users(self) -> List[Dict[str, Any]]:
+        """Return top-level users plus users nested under every resource."""
+        nested = [
+            user
+            for resource in self.resources
+            for user in resource.get('users') or []
+        ]
+        return list(self.users) + nested

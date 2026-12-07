@@ -556,7 +556,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         self.importer._nsf_team_granted = lambda group, p: False
 
         record = self._apply(secret, 10, folders, secret_rows, params=params)
-        shares = {(s.uid, s.role) for s in (record.nsf_record_shares or [])}
+        shares = {(s.recipient_email, s.role) for s in (record.nsf_record_shares or [])}
         # secret_rows used (Owner share for priya); group_filter=None so david from
         # secret user row is shared even though team is missing from folder baseline.
         self.assertIn(('priya@example.com', 'full-manager'), shares)
@@ -599,7 +599,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
             {'userId': 3, 'secretAccessRoleName': 'Edit'},
         ]
         record_off = self._apply(inherit_off, 2, folders, secret_rows, params=params)
-        shares = {(s.uid, s.role) for s in (record_off.nsf_record_shares or [])}
+        shares = {(s.recipient_email, s.role) for s in (record_off.nsf_record_shares or [])}
         # david has folder role only via missing team → baseline lacks david → direct share.
         self.assertIn(('david@example.com', 'content-manager'), shares)
         self.assertEqual(self.importer._nsf_revoked_access, [])
@@ -623,7 +623,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         # Secret inherits; folder_rows empty (no custom-ACL ancestor) → uses secret_rows.
         secret_rows = [{'userId': 2, 'secretAccessRoleName': 'Owner'}]
         record = self._apply(secret, 1, folders, secret_rows)
-        shares = {(s.uid, s.role) for s in (record.nsf_record_shares or [])}
+        shares = {(s.recipient_email, s.role) for s in (record.nsf_record_shares or [])}
         # No folder baseline (matches yield) → every secret principal gets a direct share.
         self.assertEqual(shares, {('priya@example.com', 'full-manager')})
         self.assertEqual(self.importer._nsf_revoked_access, [])
@@ -678,7 +678,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         groups.assert_not_called()
         self.auth.thycotic_search.assert_called_once()
         self.assertIn('secretId=5', self.auth.thycotic_search.call_args[0][0])
-        shares = {(s.uid, s.role) for s in (record.nsf_record_shares or [])}
+        shares = {(s.recipient_email, s.role) for s in (record.nsf_record_shares or [])}
         self.assertEqual(shares, {('priya@example.com', 'viewer')})
 
     def test_folder_yield_keeps_group_grant_and_highest_role(self):
@@ -707,17 +707,17 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
 
 class TestPamRevokedOverride(unittest.TestCase):
     def test_record_revoked_override_finding(self):
-        from keepercommander.importer.thycotic.pam.models import FindingLog
+        from keepercommander.importer.thycotic.pam.models import FindingCollector
         from keepercommander.importer.thycotic.pam.permission_mapper import PermissionMapper
 
-        findings = FindingLog()
+        findings = FindingCollector()
         mapper = PermissionMapper(USERS, GROUPS, findings)
         folder_rows = [
             {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
             {'userId': 3, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
         ]
         secret_rows = [{'userId': 3, 'secretAccessRoleName': 'Edit'}]
-        mapper.record_revoked_override(folder_rows, secret_rows, 'Executive Comp')
+        mapper.record_revoked_overrides(folder_rows, secret_rows, 'Executive Comp')
         items = list(findings)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0].category, 'Secret permission')

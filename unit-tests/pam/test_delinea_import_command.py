@@ -11,18 +11,23 @@ import unittest
 from unittest import mock
 
 from keepercommander.error import CommandError
-from keepercommander.importer.thycotic.pam import Crosswalk
-from keepercommander.importer.thycotic.pam.models import AccessGrant, FindingLog, Principal, PrincipalKind
+from keepercommander.importer.thycotic.pam import (
+    Crosswalk,
+    DelineaImportPlan,
+    FindingCollector,
+    FindingLog,
+)
+from keepercommander.importer.thycotic.pam.models import AccessGrant, Principal, PrincipalKind
+from keepercommander.importer.thycotic.pam.parsers import normalize_folder_path
 from keepercommander.importer.thycotic.pam.permission_mapper import PermissionMapper
 from keepercommander.importer.thycotic.pam.role_mapper import RoleResolver
 from keepercommander.commands.pam_import.delinea_import import (
     DEFAULT_IMPORT_JSON,
     DelineaImportOptions,
     DelineaImportOrchestrator,
-    DelineaMappedImport,
     DelineaPAMImportCommand,
+    DelineaRedactor,
     _folder_matches,
-    _normalize_folder_path,
 )
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -34,7 +39,7 @@ SSH = {'passwordTypeId': 9, 'passwordTypeName': 'Unix Account (SSH)'}
 
 
 class FakeClient:
-    """``DelineaPamClient`` double: two top-level folders, one SSH secret in each."""
+    """``SecretServerClient`` double: two top-level folders, one SSH secret in each."""
 
     def __init__(self):
         self.folders_by_id = {
@@ -49,36 +54,69 @@ class FakeClient:
         }
         self.folder_permission_rows = {}
         self.secret_permission_rows = {}
-        self.unreadable = []
-        self.folder_permissions = mock.Mock(side_effect=lambda fid: self.folder_permission_rows.get(fid, []))
+        self.unreadable_entities = []
+        self.list_folder_permissions = mock.Mock(
+            side_effect=lambda fid: self.folder_permission_rows.get(fid, [])
+        )
 
-    def folders(self):
+    def list_folders(self):
         return self.folders_by_id
 
-    def users(self):
+    def list_users(self):
         return {10: {'userName': 'alice', 'emailAddress': 'alice@example.com'}}
 
-    def groups(self):
+    def list_groups(self):
         return {}
 
-    def secret_ids(self, folder_ids):
+    def list_secret_ids(self, folder_ids):
         return [sid for sid, row in self.secrets.items() if row['folderId'] in folder_ids]
 
-    def secret(self, secret_id):
+    def get_secret(self, secret_id):
         return self.secrets.get(secret_id)
 
-    def secret_permissions(self, secret_id):
+    def list_secret_permissions(self, secret_id):
         return self.secret_permission_rows.get(secret_id, [])
 
-    def secret_rpc(self, _secret_id):
+    def get_secret_rpc(self, _secret_id):
         return dict(SSH)
 
-    def sites(self):
+    def list_sites(self):
         return {}
 
-    def __getattr__(self, _name):
-        # secret_settings, secret_policy, folder, secret_template, password_type, password_requirement
-        return lambda *_args: None
+    def get_secret_settings(self, _secret_id):
+        return None
+
+    def get_secret_policy(self, _policy_id):
+        return None
+
+    def get_folder(self, _folder_id):
+        return None
+
+    def get_secret_template(self, _template_id):
+        return None
+
+    def get_password_type(self, _type_id):
+        return None
+
+    def get_password_requirement(self, _req_id):
+        return None
+
+    def list_secret_templates(self):
+        return []
+
+    def list_secrets_by_template(self, _template_id, _limit):
+        return []
+
+    def list_password_types(self):
+        return {}
+
+
+class TestImportSmoke(unittest.TestCase):
+    def test_commands_module_imports_and_finding_log_alias_is_exported(self):
+        from keepercommander.commands.pam_import import commands
+        self.assertIs(FindingLog, FindingCollector)
+        cmd = commands.PAMProjectCommand()
+        self.assertIn('delinea-import', cmd.subcommands)
 
 
 class TestFolderMatches(unittest.TestCase):
@@ -91,16 +129,16 @@ class TestFolderMatches(unittest.TestCase):
     ]
 
     def _names(self, prefixes):
-        wanted = [_normalize_folder_path(prefix) for prefix in prefixes if prefix.strip()]
+        wanted = [normalize_folder_path(prefix) for prefix in prefixes if prefix.strip()]
         return [folder['folderName'] for folder in self.FOLDERS if _folder_matches(folder, wanted)]
 
     def test_prefixes(self):
         cases = [
-            (['Servers'], ['Servers', 'Linux']),          # subfolders, not siblings
+            (['Servers'], ['Servers', 'Linux']),
             (['Servers\\Linux'], ['Linux']),
-            (['/servers/linux/'], ['Linux']),             # forward slashes, case, trailing separator
+            (['/servers/linux/'], ['Linux']),
             (['\\SERVERS'], ['Servers', 'Linux']),
-            (['linux'], ['Linux']),                       # bare folder name
+            (['linux'], []),                              # does not over-match by bare name when folderPath exists
             (['Databases'], ['Databases']),               # path missing, name used
             (['Databases', 'ServersOld'], ['ServersOld', 'Databases']),
             (['Nope'], []),
@@ -109,11 +147,39 @@ class TestFolderMatches(unittest.TestCase):
             with self.subTest(prefixes=prefixes):
                 self.assertEqual(self._names(prefixes), expected)
 
+    def test_same_named_folders_under_different_parents_not_overselected(self):
+        tree = [
+            {'folderName': 'Prod', 'folderPath': '\\TeamA\\Prod'},
+            {'folderName': 'Prod', 'folderPath': '\\TeamB\\Prod'},
+        ]
+        self.assertEqual(
+            [f['folderPath'] for f in tree if _folder_matches(f, [normalize_folder_path('TeamA\\Prod')])],
+            ['\\TeamA\\Prod'],
+        )
+        self.assertEqual(
+            [f['folderPath'] for f in tree if _folder_matches(f, [normalize_folder_path('Prod')])],
+            [],
+        )
+
     def test_malformed_folder_entries_are_skipped(self):
-        wanted = [_normalize_folder_path('Servers')]
+        wanted = [normalize_folder_path('Servers')]
         self.assertFalse(_folder_matches(None, wanted))
         self.assertFalse(_folder_matches('Servers', wanted))
         self.assertTrue(_folder_matches(self.FOLDERS[0], wanted))
+
+
+class TestOptionsParsing(unittest.TestCase):
+    def test_rejects_invalid_crosswalk_check_and_supports_list_folders(self):
+        with self.assertRaises(CommandError):
+            DelineaImportOptions.from_kwargs({'server': '   '})
+        with self.assertRaises(CommandError):
+            DelineaImportOptions.from_kwargs({'server': 'ss', 'crosswalk_check': 'abc'})
+        with self.assertRaises(CommandError):
+            DelineaImportOptions.from_kwargs({'server': 'ss', 'crosswalk_check': True})
+        with self.assertRaises(CommandError):
+            DelineaImportOptions.from_kwargs({'server': 'ss', 'folders': 123})
+        opts = DelineaImportOptions.from_kwargs({'server': 'ss', 'folders': ['Servers', '  ']})
+        self.assertEqual(opts.folders, ['Servers'])
 
 
 class TestDelineaImportOrchestrator(unittest.TestCase):
@@ -147,15 +213,15 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.client.secrets[20] = secret(
             20, 'AdminUserRPC', 6007, folderId=99,
             items=items(machine='admin-host', username='domadm', password='admin-pw'))
-        original = self.client.secret_rpc
+        original = self.client.get_secret_rpc
 
-        def secret_rpc(secret_id):
+        def get_secret_rpc(secret_id):
             rpc = dict(original(secret_id))
             if secret_id in (1, 3):
                 rpc['privilegedAccountSecretId'] = 20
             return rpc
 
-        self.client.secret_rpc = secret_rpc
+        self.client.get_secret_rpc = get_secret_rpc
         mapped = self.orchestrator(folders=['Servers']).map(Crosswalk())
         by_host = {resource['title']: resource for resource in mapped.resources}
         self.assertEqual(set(by_host), {'web01', 'monthlyRPC'})
@@ -180,7 +246,6 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         document = orchestrator.build_import_json(mapped, False)
         self.assertEqual(document['project'], 'Proj')
         self.assertEqual(document['pam_configuration']['gateway_name'], 'GW1')
-        # Same content, but a copy: build_import_json() is called once per import attempt.
         self.assertEqual(document['pam_data']['resources'], mapped.resources)
         self.assertIsNot(document['pam_data']['resources'], mapped.resources)
         document['pam_data']['resources'][0]['users'][0]['password'] = 'changed'
@@ -193,7 +258,7 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
 
     def _map_changer(self, changer_name, secrets):
         self.client.secrets = secrets
-        self.client.secret_rpc = lambda _secret_id: {
+        self.client.get_secret_rpc = lambda _secret_id: {
             'passwordTypeId': 1, 'passwordTypeName': changer_name}
         orchestrator = self.orchestrator(folders=['Servers'])
         return orchestrator, orchestrator.map(Crosswalk())
@@ -223,8 +288,6 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
             2: secret(2, 'ldap', folderId=5, autoChangeEnabled=False,
                       items=items(domain='corp.local', username='svc', password='pw', port='389')),
         })
-        # AD template stores Domain + bare Username; SecretMapper qualifies
-        # pamUser.login as user@domain for Keeper (same idea as CyberArk).
         by_login = {resource['users'][0]['login']: resource for resource in mapped.resources}
         directory = by_login['jdoe@corp.local']
         self.assertEqual((directory['type'], directory['title'], directory['host'],
@@ -261,7 +324,7 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
             1: secret(1, 'root', folderId=5, autoChangeEnabled=True,
                       items=items(machine='web01', username='root', password='pw')),
         }
-        self.client.secret_rpc = lambda _secret_id: {
+        self.client.get_secret_rpc = lambda _secret_id: {
             'passwordTypeId': 9,
             'passwordTypeName': 'Unix Account (SSH)',
             'autoChangeEnabled': True,
@@ -273,7 +336,7 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.assertEqual(settings['schedule'], {'type': 'cron', 'cron': '0 15 3 ? * MON'})
         self.assertEqual(mapped.resources[0]['pam_settings']['options']['rotation'], 'on')
 
-        self.client.secret_rpc = lambda _secret_id: {
+        self.client.get_secret_rpc = lambda _secret_id: {
             'passwordTypeId': 9,
             'passwordTypeName': 'Unix Account (SSH)',
             'autoChangeEnabled': False,
@@ -292,17 +355,27 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
 
     def test_map_records_finding_when_secret_cannot_be_read(self):
         """None/403-style secret reads must not be silent (M-5)."""
-        # Keep the lookup entry so the id is discovered; secret() returns None (403/404).
-        self.client.secret = lambda secret_id: None if secret_id == 1 else self.client.secrets.get(secret_id)
+        self.client.get_secret = lambda secret_id: None if secret_id == 1 else self.client.secrets.get(secret_id)
         orchestrator = self.orchestrator(folders=['Servers'])
         mapped = orchestrator.map(Crosswalk())
         self.assertEqual(mapped.resources, [])
         findings = {(f.category, f.item, f.action) for f in orchestrator.findings}
         self.assertIn(('Secret', '1', 'Could not be read'), findings)
 
+    def test_map_records_finding_when_folder_id_is_invalid(self):
+        self.client.secrets[1]['folderId'] = 'bad-id'
+        self.client.list_secret_ids = lambda _fids: [1]
+        orchestrator = self.orchestrator(folders=['Servers'])
+        mapped = orchestrator.map(Crosswalk())
+        self.assertEqual(mapped.resources, [])
+        self.assertTrue(any(
+            f.category == 'Secret' and f.item == '1' and 'folderId' in f.action
+            for f in orchestrator.findings
+        ))
+
     def test_map_continues_when_folder_permissions_fail(self):
         """One folder ACL failure must not abort mapping; grants fail closed (M-5)."""
-        self.client.folder_permissions = mock.Mock(side_effect=RuntimeError('denied'))
+        self.client.list_folder_permissions = mock.Mock(side_effect=RuntimeError('denied'))
         orchestrator = self.orchestrator(folders=['Servers'])
         mapped = orchestrator.map(Crosswalk())
         self.assertEqual([r['title'] for r in mapped.resources], ['web01'])
@@ -321,10 +394,10 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         orchestrator = self.orchestrator(folders=['Servers'])
         real = sm.SecretMapper.map_secret
 
-        def map_secret(self, secret, folder_name):
-            if secret.get('id') == 1:
+        def map_secret(self, secret_obj, folder_name):
+            if secret_obj.get('id') == 1:
                 raise RuntimeError('boom')
-            return real(self, secret, folder_name)
+            return real(self, secret_obj, folder_name)
 
         with mock.patch.object(sm.SecretMapper, 'map_secret', map_secret):
             mapped = orchestrator.map(Crosswalk())
@@ -366,7 +439,7 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
             'Level5/Level5 - Users',
         ])
         self.assertEqual(sorted(mapped.folder_grants), ['Level3', 'Level5'])
-        self.assertEqual(sorted(c.args[0] for c in self.client.folder_permissions.call_args_list), [3, 5])
+        self.assertEqual(sorted(c.args[0] for c in self.client.list_folder_permissions.call_args_list), [3, 5])
 
     def test_same_name_folders_with_different_ids_stay_separate(self):
         """Two folders named alike under different parents get distinct shared folders and grants."""
@@ -388,7 +461,7 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.assertEqual(paths['res3'], 'Prod/Prod - Resources')
         self.assertEqual(paths['res2'], 'Prod #2/Prod #2 - Resources')
         self.assertEqual(sorted(mapped.folder_grants), ['Prod', 'Prod #2'])
-        self.assertEqual(sorted(c.args[0] for c in self.client.folder_permissions.call_args_list), [1, 2])
+        self.assertEqual(sorted(c.args[0] for c in self.client.list_folder_permissions.call_args_list), [1, 2])
 
     def test_folder_permissions_read_once_per_folder(self):
         self.client.secrets[3] = secret(3, 'root2', 6007, folderId=5, autoChangeEnabled=False,
@@ -397,21 +470,20 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.client.folder_permission_rows = {5: [row]}
         self.client.secret_permission_rows = {1: [dict(row, secretAccessRoleName='Owner')], 3: [row]}
         mapped = self.orchestrator().map(Crosswalk())
-        self.assertEqual(sorted(c.args[0] for c in self.client.folder_permissions.call_args_list), [5, 6])
+        self.assertEqual(sorted(c.args[0] for c in self.client.list_folder_permissions.call_args_list), [5, 6])
         self.assertEqual([t.secret_id for t in mapped.secret_grants], [1])
         self.assertEqual(len(mapped.folder_grants['Servers']), 1)
 
     def test_skip_permissions_reads_no_permissions(self):
         mapped = self.orchestrator(skip_permissions=True).map(Crosswalk())
-        self.client.folder_permissions.assert_not_called()
+        self.client.list_folder_permissions.assert_not_called()
         self.assertEqual(mapped.folder_grants, {'Servers': [], 'Other': []})
 
     def test_unreadable_entities_are_reported(self):
-        self.client.unreadable.append(('secret_policy', 12))
+        self.client.unreadable_entities.append(('secret_policy', 12))
         orchestrator = self.orchestrator(folders=['Servers'])
         orchestrator.map(Crosswalk())
-        found = [f for f in orchestrator.findings
-                 if f.category == 'Secret Server read']
+        found = [f for f in orchestrator.findings if f.category == 'Secret Server read']
         self.assertEqual(found[0].item, 'secret_policy 12')
         self.assertIn('imported with defaults', found[0].action)
 
@@ -455,9 +527,21 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.assertEqual(by_title(redacted, 'web01')['users'][0]['password'], '***')
         self.assertEqual(by_title(document, 'web01')['users'][0]['password'], 'secret-pw')
         self.assertEqual(orchestrator.redacted_document({}), {})
-        sparse = {'pam_data': {'users': [{'private_pem_key': 'k', 'password': 'p'}], 'resources': [{}]}}
-        self.assertEqual(orchestrator.redacted_document(sparse)['pam_data']['users'][0],
-                         {'private_pem_key': '***', 'password': '***'})
+        sparse = {
+            'pam_data': {
+                'users': [{'private_pem_key': 'k', 'password': 'p', 'api_token': 'tok'}],
+                'resources': [{'items': [{'slug': 'password', 'itemValue': 'raw-pw'}]}],
+            },
+        }
+        redacted_sparse = DelineaRedactor.redact(sparse)
+        self.assertEqual(
+            redacted_sparse['pam_data']['users'][0],
+            {'private_pem_key': '***', 'password': '***', 'api_token': '***'},
+        )
+        self.assertEqual(
+            redacted_sparse['pam_data']['resources'][0]['items'][0]['itemValue'],
+            '***',
+        )
 
     def test_declined_prompt_does_not_import(self):
         with mock.patch(f'{DELINEA_IMPORT}.user_choice', return_value='n') as prompt, \
@@ -465,7 +549,6 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
             self.run_quiet(self.orchestrator())
         self.assertIn('2 resources and 2 users', prompt.call_args[0][0])
         fallback.assert_not_called()
-        # File is not written when user declines (no --dry-run or --output-file flag)
         self.assertFalse(os.path.exists(DEFAULT_IMPORT_JSON))
 
     def test_declined_prompt_does_not_create_users_or_teams(self):
@@ -476,15 +559,15 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
             self.run_quiet(self.orchestrator(add_users=True, add_teams=True))
         self.assertIn('create Keeper users and Keeper teams', prompt.call_args[0][0])
         fallback.assert_not_called()
-        importer_cls.return_value._migrate_thycotic_users.assert_not_called()
-        importer_cls.return_value._migrate_thycotic_teams.assert_not_called()
+        importer_cls.return_value.migrate_users.assert_not_called()
+        importer_cls.return_value.migrate_teams.assert_not_called()
 
     def test_import_uses_unredacted_document(self):
         orchestrator = self.orchestrator(yes=True, use_nsf=True)
         with mock.patch(f'{DELINEA_IMPORT}.choose_nsf', return_value=True), \
                 mock.patch(f'{DELINEA_IMPORT}.run_with_classic_fallback',
                            side_effect=lambda params, project, nsf, run, findings: run(nsf) or nsf), \
-                mock.patch.object(orchestrator, 'import_project') as import_project:
+                mock.patch.object(orchestrator, 'import_project', return_value={}) as import_project:
             output = self.run_quiet(orchestrator)
         document, nsf = import_project.call_args[0]
         self.assertTrue(nsf)
@@ -501,13 +584,12 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
                 self.run_quiet(self.orchestrator(yes=True))
         grants.assert_not_called()
 
-    def test_crosswalk_options(self):
+    def test_crosswalk_options_and_run_crosswalk(self):
         with open('cw.csv', 'w', encoding='utf-8') as fh:
             fh.write('changer_name,record_type,protocol,port\nUnix Account (SSH),login,,\n')
         mapped = []
         orchestrator = self.orchestrator(dry_run=True, crosswalk_file='cw.csv')
-        with mock.patch.object(orchestrator, 'map', side_effect=lambda cw: mapped.append(cw) or
-                               DelineaMappedImport()):
+        with mock.patch.object(orchestrator, 'map', side_effect=lambda cw: mapped.append(cw) or DelineaImportPlan()):
             self.run_quiet(orchestrator)
         self.assertEqual(mapped[0].resolve('unix account (ssh)').record_type, 'login')
 
@@ -515,22 +597,24 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
             self.orchestrator(crosswalk_file='missing.csv').run()
 
         os.remove(DEFAULT_IMPORT_JSON)
-        orchestrator = self.orchestrator(crosswalk_out='cw.csv')
-        with mock.patch.object(orchestrator, 'run_crosswalk') as run_crosswalk, \
-                mock.patch.object(orchestrator, 'map') as map_:
-            orchestrator.run()
-        run_crosswalk.assert_called_once()
-        map_.assert_not_called()
+        self.client.list_password_types = lambda: {9: {'passwordTypeId': 9, 'name': 'Unix Account (SSH)'}}
+        self.client.list_secret_templates = lambda: [{'id': 6007, 'name': 'Unix Account (SSH)', 'secretCount': 1}]
+        self.client.get_secret_template = lambda tid: {'id': tid, 'name': 'Unix Account (SSH)', 'passwordTypeId': 9}
+        self.client.get_password_type = lambda _tid: {'name': 'Unix Account (SSH)', 'customPort': 22}
+        self.client.list_secrets_by_template = lambda _tid, _lim: [{'id': 1, 'name': 'root'}]
+        orchestrator = self.orchestrator(crosswalk_out='out.csv', crosswalk_check=1)
+        orchestrator.run()
+        self.assertTrue(os.path.exists('out.csv'))
         self.assertFalse(os.path.exists(DEFAULT_IMPORT_JSON))
 
     def test_add_users_and_teams_use_thycotic_importer(self):
         auth = mock.Mock()
         self.client.auth = auth
         cases = (
-            ({'add_users': True, 'dry_run': True}, '_preview_thycotic_users', (auth,)),
-            ({'add_users': True, 'yes': True}, '_migrate_thycotic_users', (auth, self.params)),
-            ({'add_teams': True, 'dry_run': True}, '_preview_thycotic_teams', (auth,)),
-            ({'add_teams': True, 'yes': True}, '_migrate_thycotic_teams', (auth, self.params)),
+            ({'add_users': True, 'dry_run': True}, 'preview_users', (auth,)),
+            ({'add_users': True, 'yes': True}, 'migrate_users', (auth, self.params)),
+            ({'add_teams': True, 'dry_run': True}, 'preview_teams', (auth,)),
+            ({'add_teams': True, 'yes': True}, 'migrate_teams', (auth, self.params)),
         )
         for options, called, args in cases:
             with self.subTest(options=options):
@@ -538,10 +622,7 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
                         mock.patch(f'{DELINEA_IMPORT}.run_with_classic_fallback', return_value=False):
                     self.run_quiet(self.orchestrator(**options))
                 getattr(importer_cls.return_value, called).assert_called_once_with(*args)
-                for name in (
-                    '_preview_thycotic_users', '_migrate_thycotic_users',
-                    '_preview_thycotic_teams', '_migrate_thycotic_teams',
-                ):
+                for name in ('preview_users', 'migrate_users', 'preview_teams', 'migrate_teams'):
                     if name != called:
                         getattr(importer_cls.return_value, name).assert_not_called()
 
@@ -561,9 +642,14 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.assertTrue(parsed.add_teams)
 
     def test_report_counts_rotation_from_users(self):
-        mapped = DelineaMappedImport(resources=[{'users': [
-            {'rotation_settings': {'enabled': 'on'}}, {'rotation_settings': {'enabled': 'off'}}, {}]}],
-            users=[{'title': 'standalone'}])
+        mapped = DelineaImportPlan(
+            resources=[{'users': [
+                {'rotation_settings': {'enabled': 'on'}},
+                {'rotation_settings': {'enabled': 'off'}},
+                {},
+            ]}],
+            users=[{'title': 'standalone'}],
+        )
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.orchestrator().report(mapped, used_nsf=False)
@@ -573,9 +659,9 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
 
 class TestPermissionMapperPrincipals(unittest.TestCase):
     def test_none_user_and_group_maps_fall_back_to_ids(self):
-        mapper = PermissionMapper(None, None, FindingLog())
-        user = mapper.principal({'userId': 7})
-        team = mapper.principal({'groupId': 9})
+        mapper = PermissionMapper(None, None, FindingCollector())
+        user = mapper.parse_principal({'userId': 7})
+        team = mapper.parse_principal({'groupId': 9})
         self.assertEqual((user.kind, user.name), (PrincipalKind.USER, '7'))
         self.assertEqual((team.kind, team.name), (PrincipalKind.TEAM, '9'))
 
@@ -585,14 +671,12 @@ class TestFolderGrantFindings(unittest.TestCase):
         """M-9: folder grants that cannot match Keeper must not vanish silently."""
         params = mock.Mock(enterprise={'users': []}, available_team_cache=[])
         client = FakeClient()
-        orchestrator = DelineaImportOrchestrator(
-            params, client, DelineaImportOptions(server='ss'))
+        orchestrator = DelineaImportOrchestrator(params, client, DelineaImportOptions(server='ss'))
         orchestrator.matcher = orchestrator.build_matcher()
         grant = AccessGrant(
             Principal(PrincipalKind.USER, 99, 'nobody', 'nobody@example.com'),
             'viewer')
-        mapped = DelineaMappedImport(
-            resources=[], users=[], folder_grants={'Servers': [grant]})
+        mapped = DelineaImportPlan(resources=[], users=[], folder_grants={'Servers': [grant]})
         document = orchestrator.build_import_json(mapped, use_nsf=True)
         self.assertEqual(document['safe_folders'][0]['permissions'], [])
         self.assertTrue(any(
@@ -606,11 +690,36 @@ class TestRoleMapperOwnerEdit(unittest.TestCase):
     def test_folder_owner_plus_secret_edit_is_not_full_manager(self):
         """M-10: Folder Owner + secret Edit must not over-grant full-manager."""
         self.assertEqual(
-            RoleResolver.delinea_folder_to_nsf('Owner', 'Edit'),
+            RoleResolver.map_folder_to_nsf('Owner', 'Edit'),
             'content-share-manager')
         self.assertEqual(
-            RoleResolver.nsf_to_classic_folder_flags('content-share-manager'),
+            RoleResolver.to_classic_folder_flags('content-share-manager'),
             (True, True))
+
+
+class TestNsfVsClassicFindings(unittest.TestCase):
+    def test_build_import_json_in_nsf_mode_does_not_emit_classic_downgrade_finding(self):
+        params = mock.Mock(enterprise={'users': [
+            {'username': 'a@example.com'},
+            {'username': 'b@example.com'},
+        ]}, available_team_cache=[])
+        orchestrator = DelineaImportOrchestrator(params, FakeClient(), DelineaImportOptions(server='ss'))
+        orchestrator.matcher = orchestrator.build_matcher()
+        grants = [
+            AccessGrant(Principal(PrincipalKind.USER, 1, 'a', 'a@example.com'), 'full-manager'),
+            AccessGrant(Principal(PrincipalKind.USER, 2, 'b', 'b@example.com'), 'viewer'),
+        ]
+        plan = DelineaImportPlan(resources=[], users=[], folder_grants={'Servers': grants})
+        orchestrator.build_import_json(plan, use_nsf=True)
+        self.assertFalse(any(f.category == 'Folder permissions' for f in orchestrator.findings))
+
+        orchestrator.build_import_json(plan, use_nsf=False)
+        self.assertTrue(any(f.category == 'Folder permissions' for f in orchestrator.findings))
+
+    def test_inheriting_secret_with_empty_secret_rows_is_not_override(self):
+        inheriting = {'id': 1, 'enableInheritPermissions': True}
+        folder_rows = [{'userId': 10, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'View'}]
+        self.assertFalse(PermissionMapper.is_permission_override(inheriting, [], folder_rows))
 
 
 if __name__ == '__main__':

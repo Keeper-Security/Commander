@@ -1,15 +1,28 @@
-"""Crosswalk CSV round-trip, discovery and checks; NSF config lookup; unmapped rotation schedules."""
+"""Crosswalk CSV round-trip, discovery and checks; NSF config lookup; secret grants."""
 
+import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
 from keepercommander import vault
 from keepercommander.commands.pam_import import delinea_access
+from keepercommander.error import CommandError, KeeperApiError
 from keepercommander.importer.thycotic.pam import (
-    Crosswalk, CrosswalkRow, DelineaPamClient, FindingLog, RotationMapper, SecretPolicyResolver,
+    AccessGrant,
+    Crosswalk,
+    CrosswalkAuditor,
+    CrosswalkRow,
+    DelineaPamClient,
+    FindingCollector,
+    Principal,
+    PrincipalKind,
+    RotationMapper,
+    SecretGrantTarget,
+    SecretPolicyResolver,
 )
 from keepercommander.importer.thycotic.pam.crosswalk import DEFAULT_CROSSWALK
 
@@ -27,24 +40,26 @@ class _Client:
         }
         self.sample_calls = []
 
-    def secret_templates(self):
+    def list_secret_templates(self):
         return [{'id': 6007, 'name': 'Unix Account (SSH)', 'secretCount': 2}]
 
-    def secret_template(self, template_id):
+    def get_secret_template(self, template_id):
         return {'id': template_id, 'name': 'Unix Account (SSH)', 'passwordTypeId': 9}
 
-    def password_types(self):
-        return {9: {'passwordTypeId': 9, 'name': 'Unix Account (SSH)'},
-                12: {'passwordTypeId': 12, 'name': '=Custom Changer'}}
+    def list_password_types(self):
+        return {
+            9: {'passwordTypeId': 9, 'name': 'Unix Account (SSH)'},
+            12: {'passwordTypeId': 12, 'name': '=Custom Changer'},
+        }
 
-    def password_type(self, type_id):
-        return {'name': self.password_types()[type_id]['name'], 'customPort': 2222 if type_id == 9 else 0}
+    def get_password_type(self, type_id):
+        return {'name': self.list_password_types()[type_id]['name'], 'customPort': 2222 if type_id == 9 else 0}
 
-    def secrets_for_template(self, template_id, limit):
+    def list_secrets_by_template(self, template_id, limit):
         self.sample_calls.append((template_id, limit))
         return [{'id': sid, 'name': row['name']} for sid, row in self.secrets.items()][:limit]
 
-    def secret(self, secret_id):
+    def get_secret(self, secret_id):
         return self.secrets.get(secret_id)
 
 
@@ -59,20 +74,20 @@ class TestCrosswalk(unittest.TestCase):
             fh.write(text)
 
     def test_discover_uses_custom_port_and_template_usage(self):
-        rows = Crosswalk().discover(_Client())
+        rows = CrosswalkAuditor(_Client(), Crosswalk()).discover_changers()
         self.assertEqual([r.changer_name for r in rows], ['=Custom Changer', 'Unix Account (SSH)'])
         ssh = rows[1]
         self.assertEqual((ssh.templates, ssh.secret_count, ssh.mapping.port), (['Unix Account (SSH)'], 2, '2222'))
         self.assertIsNone(rows[0].mapping)
 
     def test_template_round_trip_escapes_formulas(self):
-        rows = Crosswalk().discover(_Client())
-        Crosswalk.write_template(rows, self.path)
+        rows = CrosswalkAuditor(_Client(), Crosswalk()).discover_changers()
+        Crosswalk.write_crosswalk_csv(rows, self.path)
         with open(self.path, encoding='utf-8') as fh:
             text = fh.read()
         self.assertIn("'=Custom Changer", text)
         loaded = Crosswalk.load(self.path)
-        self.assertNotIn('=custom changer', loaded.mappings)          # unmapped row has no record_type
+        self.assertNotIn('=custom changer', loaded._mappings)
         self.assertEqual(loaded.resolve('Unix Account (SSH)').port, '2222')
 
         self.write("changer_name,record_type,protocol\n'=Custom Changer,login,\n")
@@ -113,8 +128,6 @@ class TestCrosswalk(unittest.TestCase):
         self.assertEqual(crosswalk.resolve('Splunk account').port, '8089')
 
     def test_load_keeps_builtin_defaults_for_sentinel_port(self):
-        # Discover CSVs use Delinea's -1 "no custom port" sentinel and often omit
-        # connection_port; loading must not wipe built-in management/RDP ports.
         self.write(
             'changer_name,record_type,rotation,protocol,port,operating_system\n'
             "Windows Account,pamMachine,general,rdp,'-1,windows\n"
@@ -140,15 +153,18 @@ class TestCrosswalk(unittest.TestCase):
 
     def test_check_samples_secrets_and_reports_problems(self):
         client = _Client()
-        crosswalk = Crosswalk()
-        rows = crosswalk.discover(client)
-        checks = crosswalk.check(client, rows, 5)
+        auditor = CrosswalkAuditor(client, Crosswalk())
+        rows = auditor.discover_changers()
+        checks = auditor.validate_samples(rows, 5)
         self.assertEqual(client.sample_calls, [(6007, 5)])
         by_name = {c.secret_name: c for c in checks}
-        self.assertTrue(by_name['ok'].ok)
-        self.assertEqual(set(by_name['bad'].problems), {'no host', 'port is not numeric', 'no password'})
-        self.assertEqual(crosswalk.check(client, rows, 0), [])
-        self.assertEqual(crosswalk.check(client, [CrosswalkRow(1, 'unused')], 3), [])
+        self.assertTrue(by_name['ok'].is_valid)
+        self.assertEqual(
+            set(by_name['bad'].problems),
+            {'no host', 'port is not a valid port (1-65535)', 'no password'},
+        )
+        self.assertEqual(auditor.validate_samples(rows, 0), [])
+        self.assertEqual(auditor.validate_samples([CrosswalkRow(1, 'unused')], 3), [])
 
     def test_windows_port_is_management_and_connection(self):
         windows = DEFAULT_CROSSWALK['windows account']
@@ -159,7 +175,7 @@ class TestCrosswalk(unittest.TestCase):
     def test_connection_port_round_trip(self):
         row = CrosswalkRow(3, 'Windows Account', templates=['Windows Account'], secret_count=1,
                            mapping=DEFAULT_CROSSWALK['windows account'])
-        Crosswalk.write_template([row], self.path)
+        Crosswalk.write_crosswalk_csv([row], self.path)
         with open(self.path, encoding='utf-8') as fh:
             header = fh.readline()
         self.assertIn('connection_port', header)
@@ -170,8 +186,8 @@ class TestCrosswalk(unittest.TestCase):
         mapping = DEFAULT_CROSSWALK['active directory account']
         present = secret(1, 'ad', items=items(domain='corp.local', username='u', password='p'))
         missing = secret(2, 'ad', items=items(username='u', password='p'))
-        self.assertNotIn('no host', Crosswalk._problems(mapping, present))
-        self.assertIn('no host', Crosswalk._problems(mapping, missing))
+        self.assertNotIn('no host', CrosswalkAuditor._find_mapping_problems(mapping, present))
+        self.assertIn('no host', CrosswalkAuditor._find_mapping_problems(mapping, missing))
 
 
 class TestSecretsForTemplate(unittest.TestCase):
@@ -179,12 +195,12 @@ class TestSecretsForTemplate(unittest.TestCase):
         auth = mock.Mock()
         auth.thycotic_entity.return_value = {'records': [{'id': 1}, 'junk', {'id': 2}, {'id': 3}]}
         client = DelineaPamClient(auth)
-        self.assertEqual(client.secrets_for_template(6007, 2), [{'id': 1}, {'id': 2}])
-        self.assertIn('filter.secretTemplateId=6007', auth.thycotic_entity.call_args[0][0])
+        self.assertEqual(client.list_secrets_by_template(6007, 2), [{'id': 1}, {'id': 2}])
+        self.assertIn('filter.secretTemplateIds=6007', auth.thycotic_entity.call_args[0][0])
         self.assertIn('take=2', auth.thycotic_entity.call_args[0][0])
-        self.assertEqual(client.secrets_for_template(6007, 0), [])
+        self.assertEqual(client.list_secrets_by_template(6007, 0), [])
         auth.thycotic_entity.return_value = None
-        self.assertEqual(client.secrets_for_template(6007, 2), [])
+        self.assertEqual(client.list_secrets_by_template(6007, 2), [])
 
 
 class TestProjectConfigUids(unittest.TestCase):
@@ -201,47 +217,178 @@ class TestProjectConfigUids(unittest.TestCase):
             'c': self.typed(6, 'Proj Configuration Old'),
             'd': self.typed(3, 'Proj Configuration'),
             'e': None,
-            'f': mock.Mock(version=6, title='Proj Configuration'),  # not a TypedRecord
+            'f': mock.Mock(version=6, title='Proj Configuration'),
         }
         with mock.patch.object(delinea_access, 'iter_accessible_record_uids', return_value=iter(records)), \
                 mock.patch.object(delinea_access, 'load_pam_record', side_effect=lambda _p, uid: records[uid]):
             self.assertEqual(delinea_access.project_config_uids(mock.Mock(), 'Proj'), {'a', 'b'})
 
+    def test_skips_non_v6_cached_records_without_decrypting(self):
+        params = mock.Mock(
+            record_cache={
+                'non_pam': {'version': 3, 'data_unencrypted': json.dumps({'title': 'Proj Configuration'})},
+                'pam_cfg': {'version': 6, 'data_unencrypted': json.dumps({'title': 'Proj Configuration'})},
+            },
+            nested_share_records={},
+            nested_share_record_data={},
+        )
+        cfg = self.typed(6, 'Proj Configuration')
+        with mock.patch.object(delinea_access, 'load_pam_record', return_value=cfg) as loader:
+            found = delinea_access.project_config_uids(params, 'Proj')
+        self.assertEqual(found, {'pam_cfg'})
+        loader.assert_called_once_with(params, 'pam_cfg')
+
+
+class TestDelineaAccessGrantsAndFallback(unittest.TestCase):
+    def test_locate_record_uid_rejects_ambiguous_titles(self):
+        params = mock.Mock(
+            folder_cache={'f1': types.SimpleNamespace(name='Servers - Users', parent_uid='p1')},
+            nested_share_folders={},
+            record_cache={
+                'r1': {'data_unencrypted': json.dumps({'title': 'root'})},
+                'r2': {'data_unencrypted': json.dumps({'title': 'root'})},
+            },
+        )
+        with mock.patch.object(delinea_access, 'get_folder_record_uids', return_value=['r1', 'r2']):
+            self.assertIsNone(delinea_access.locate_record_uid(params, 'Servers', 'root'))
+        with mock.patch.object(delinea_access, 'get_folder_record_uids', return_value=['r1']):
+            self.assertEqual(delinea_access.locate_record_uid(params, 'Servers', 'root'), 'r1')
+
+    def test_grant_classic_checks_share_response_status(self):
+        findings = FindingCollector()
+        rejected_rs = types.SimpleNamespace(
+            addSharedRecordStatus=[types.SimpleNamespace(status='error', message='denied')],
+            updateSharedRecordStatus=[],
+        )
+        with mock.patch('keepercommander.commands.register.ShareRecordCommand.prep_request', return_value=object()), \
+                mock.patch.object(delinea_access.api, 'communicate_rest', return_value=rejected_rs):
+            ok = delinea_access._grant_classic(mock.Mock(), 'rec1', 'alice@example.com', 'viewer', findings, 'root/alice')
+        self.assertFalse(ok)
+        self.assertEqual(len(findings), 1)
+
+        findings_empty = FindingCollector()
+        empty_rs = types.SimpleNamespace(addSharedRecordStatus=[], updateSharedRecordStatus=[])
+        with mock.patch('keepercommander.commands.register.ShareRecordCommand.prep_request', return_value=object()), \
+                mock.patch.object(delinea_access.api, 'communicate_rest', return_value=empty_rs):
+            ok = delinea_access._grant_classic(
+                mock.Mock(), 'rec1', 'alice@example.com', 'viewer', findings_empty, 'root/alice'
+            )
+        self.assertFalse(ok)
+        self.assertEqual(len(findings_empty), 1)
+
+        findings_ok = FindingCollector()
+        ok_rs = types.SimpleNamespace(
+            addSharedRecordStatus=[types.SimpleNamespace(status='success', message='')],
+            updateSharedRecordStatus=[],
+        )
+        with mock.patch('keepercommander.commands.register.ShareRecordCommand.prep_request', return_value=object()), \
+                mock.patch.object(delinea_access.api, 'communicate_rest', return_value=ok_rs):
+            ok = delinea_access._grant_classic(
+                mock.Mock(), 'rec1', 'alice@example.com', 'viewer', findings_ok, 'root/alice'
+            )
+        self.assertTrue(ok)
+        self.assertEqual(len(findings_ok), 0)
+
+    def test_apply_secret_grants_batches_nsf_and_reports_classic_teams(self):
+        findings = FindingCollector()
+        target = SecretGrantTarget(
+            secret_id=1,
+            record_title='root',
+            folder_name='Servers',
+            record_uid='rec1',
+            grants=[
+                AccessGrant(Principal(PrincipalKind.USER, 10, 'alice', 'alice@example.com'), 'viewer'),
+                AccessGrant(Principal(PrincipalKind.TEAM, 20, 'Ops'), 'content-manager'),
+            ],
+        )
+        params = mock.Mock(user='owner@example.com')
+
+        with mock.patch.object(delinea_access.api, 'sync_down'), \
+                mock.patch.object(delinea_access, 'batch_create_record_shares_v3',
+                                  side_effect=lambda _p, items: [(item, {'success': True}) for item in items]) as batch, \
+                mock.patch.object(delinea_access, 'resolve_team_identifier', return_value=('team_uid', b'team')), \
+                mock.patch.object(delinea_access, 'batch_upsert_record_accesses_v3',
+                                  side_effect=lambda _p, items: [(item, {'success': True}) for item in items]) as team_batch:
+            applied = delinea_access.apply_secret_grants(
+                params, [target], True,
+                lambda p: ('alice@example.com' if p.kind is PrincipalKind.USER else 'Ops'),
+                findings,
+            )
+        self.assertEqual(applied, 2)
+        batch.assert_called_once()
+        team_batch.assert_called_once()
+
+        classic_findings = FindingCollector()
+        with mock.patch.object(delinea_access.api, 'sync_down'):
+            applied_classic = delinea_access.apply_secret_grants(
+                params,
+                [SecretGrantTarget(
+                    secret_id=1, record_title='root', folder_name='Servers', record_uid='rec1',
+                    grants=[AccessGrant(Principal(PrincipalKind.TEAM, 20, 'Ops'), 'viewer')],
+                )],
+                False,
+                lambda _p: 'Ops',
+                classic_findings,
+            )
+        self.assertEqual(applied_classic, 0)
+        self.assertTrue(any('classic mode' in f.action for f in classic_findings))
+
+    def test_run_with_classic_fallback_narrows_exceptions(self):
+        params = mock.Mock(record_cache={}, nested_share_records={}, nested_share_record_data={})
+        findings = FindingCollector()
+        with self.assertRaises(RuntimeError):
+            delinea_access.run_with_classic_fallback(
+                params, 'Proj', True,
+                mock.Mock(side_effect=RuntimeError('bug')),
+                findings,
+            )
+        with self.assertRaises(KeeperApiError):
+            delinea_access.run_with_classic_fallback(
+                params, 'Proj', True,
+                mock.Mock(side_effect=KeeperApiError('session_expired', 'expired')),
+                findings,
+            )
+        with mock.patch.object(delinea_access.api, 'sync_down'):
+            used_nsf = delinea_access.run_with_classic_fallback(
+                params, 'Proj', True,
+                mock.Mock(side_effect=[CommandError('nsf', 'disabled'), None]),
+                findings,
+            )
+        self.assertFalse(used_nsf)
+
 
 class TestPrivilegedAccount(unittest.TestCase):
-    def resolve(self, rpc, script=None, policy=None):
+    def resolve(self, rpc, policy=None):
         client = mock.Mock()
-        client.secret_rpc.return_value = rpc
-        client.rpc_script_secrets.return_value = script
-        client.secret_template.return_value = None
-        client.password_type.return_value = None
-        client.sites.return_value = {}
+        client.get_secret_rpc.return_value = rpc
+        client.get_secret_template.return_value = None
+        client.get_password_type.return_value = None
+        client.list_sites.return_value = {}
         resolver = mock.Mock(spec=SecretPolicyResolver)
-        resolver.policy_for.return_value = policy
-        found = RotationMapper(client, resolver, Crosswalk(), FindingLog()).resolve(
+        resolver.resolve_policy_for_secret.return_value = policy
+        found = RotationMapper(client, resolver, Crosswalk(), FindingCollector()).resolve_policy(
             secret(4, 'acct', folderId=5), None)
         return found, client
 
-    def test_admin_id_comes_from_rpc_script_secrets(self):
-        rpc = {'passwordTypeId': 9, 'passwordTypeName': 'Unix Account (SSH)', 'autoChangeEnabled': True}
-        found, client = self.resolve(rpc, {'privilegedAccountSecretId': 20})
-        self.assertEqual(found.admin_secret_id, 20)
-        client.rpc_script_secrets.assert_called_once_with(4)
-
     def test_admin_id_is_read_from_rpc_when_a_policy_does_not_set_one(self):
-        rpc = {'passwordTypeId': 9, 'passwordTypeName': 'Unix Account (SSH)', 'autoChangeEnabled': True,
-               'privilegedAccountSecretId': '20'}
+        rpc = {
+            'passwordTypeId': 9,
+            'passwordTypeName': 'Unix Account (SSH)',
+            'autoChangeEnabled': True,
+            'privilegedAccountSecretId': '20',
+        }
         policy = {'rpcItems': {'privilegedSecretId': {'policyApplyType': 'NotSet', 'value': None}}}
-        # rpc-script-secrets is always fetched; secret_rpc wins when script has no
-        # privileged id / NotSet policy leaves the secret value.
-        found, client = self.resolve(rpc, {}, policy)
+        found, _client = self.resolve(rpc, policy)
         self.assertEqual(found.admin_secret_id, 20)
-        client.rpc_script_secrets.assert_called_once_with(4)
 
     def test_enforced_policy_privileged_id_wins(self):
-        rpc = {'passwordTypeId': 9, 'passwordTypeName': 'Unix Account (SSH)'}
+        rpc = {
+            'passwordTypeId': 9,
+            'passwordTypeName': 'Unix Account (SSH)',
+            'privilegedAccountSecretId': 20,
+        }
         policy = {'rpcItems': {'privilegedSecretId': {'policyApplyType': 'Enforced', 'value': 30}}}
-        found, _client = self.resolve(rpc, {'privilegedAccountSecretId': 20}, policy)
+        found, _client = self.resolve(rpc, policy)
         self.assertEqual(found.admin_secret_id, 30)
 
     def test_default_policy_schedule_is_unwrapped(self):
@@ -249,50 +396,54 @@ class TestPrivilegedAccount(unittest.TestCase):
         rpc = {'passwordTypeId': 9, 'passwordTypeName': 'Unix Account (SSH)', 'autoChangeEnabled': True}
         policy = {'rpcItems': {'autoChangeSchedule': {'policyApplyType': 'Default', 'value': weekly}}}
         found, _client = self.resolve(rpc, policy=policy)
-        self.assertEqual(found.schedule['cron'], RotationMapper.schedule_to_cron(weekly))
+        self.assertEqual(found.schedule['cron'], RotationMapper.convert_schedule_to_cron(weekly))
 
     def test_enforced_policy_schedule_overrides_the_secret(self):
         weekly = {'scheduleType': 'Weekly', 'friday': True}
         daily = {'scheduleType': 'Days', 'days': 1}
-        rpc = {'passwordTypeId': 9, 'passwordTypeName': 'Unix Account (SSH)', 'autoChangeEnabled': True,
-               'autoChangeSchedule': daily}
+        rpc = {
+            'passwordTypeId': 9,
+            'passwordTypeName': 'Unix Account (SSH)',
+            'autoChangeEnabled': True,
+            'autoChangeSchedule': daily,
+        }
         policy = {'rpcItems': {'autoChangeSchedule': {'policyApplyType': 'Enforced', 'value': weekly}}}
         found, _client = self.resolve(rpc, policy=policy)
-        self.assertEqual(found.schedule['cron'], RotationMapper.schedule_to_cron(weekly))
-        self.assertNotEqual(found.schedule['cron'], RotationMapper.schedule_to_cron(daily))
+        self.assertEqual(found.schedule['cron'], RotationMapper.convert_schedule_to_cron(weekly))
+        self.assertNotEqual(found.schedule['cron'], RotationMapper.convert_schedule_to_cron(daily))
 
 
 class TestReadFailures(unittest.TestCase):
-    def test_unreadable_template_and_sites_are_findings(self):
+    def test_unreadable_sites_is_a_finding(self):
         client = mock.Mock()
-        client.secret_rpc.return_value = {}
-        client.rpc_script_secrets.return_value = None
-        client.secret_template.side_effect = OSError('reset')
-        client.password_type.return_value = None
-        client.sites.side_effect = OSError('reset')
-        findings = FindingLog()
+        client.get_secret_rpc.return_value = {}
+        client.get_secret_template.return_value = None
+        client.get_password_type.return_value = None
+        client.list_sites.side_effect = OSError('reset')
+        findings = FindingCollector()
         resolver = mock.Mock(spec=SecretPolicyResolver)
-        resolver.policy_for.return_value = None
-        RotationMapper(client, resolver, Crosswalk(), findings).resolve(
+        resolver.resolve_policy_for_secret.return_value = None
+        RotationMapper(client, resolver, Crosswalk(), findings).resolve_policy(
             secret(4, 'acct', 6007, folderId=5, siteId=2), None)
-        self.assertEqual(
-            [finding.item for finding in findings],
-            ['secret_template 6007', 'sites'])
+        self.assertEqual([finding.item for finding in findings], ['sites'])
 
 
 class TestUnmappedSchedule(unittest.TestCase):
     def test_schedule_type_without_cron_is_a_finding(self):
         client = mock.Mock()
-        client.secret_rpc.return_value = {'passwordTypeId': 9, 'passwordTypeName': 'Unix Account (SSH)',
-                                          'autoChangeEnabled': True,
-                                          'autoChangeSchedule': {'scheduleType': 'Hourly'}}
-        client.secret_template.return_value = None
-        client.password_type.return_value = None
-        client.sites.return_value = {}
-        findings = FindingLog()
+        client.get_secret_rpc.return_value = {
+            'passwordTypeId': 9,
+            'passwordTypeName': 'Unix Account (SSH)',
+            'autoChangeEnabled': True,
+            'autoChangeSchedule': {'scheduleType': 'Hourly'},
+        }
+        client.get_secret_template.return_value = None
+        client.get_password_type.return_value = None
+        client.list_sites.return_value = {}
+        findings = FindingCollector()
         resolver = mock.Mock(spec=SecretPolicyResolver)
-        resolver.policy_for.return_value = None
-        policy = RotationMapper(client, resolver, Crosswalk(), findings).resolve(
+        resolver.resolve_policy_for_secret.return_value = None
+        policy = RotationMapper(client, resolver, Crosswalk(), findings).resolve_policy(
             secret(4, 'acct', folderId=5), {'expirationDayInterval': 0})
         self.assertEqual(policy.schedule, {'type': 'on-demand'})
         self.assertEqual([f.category for f in findings], ['Rotation schedule'])

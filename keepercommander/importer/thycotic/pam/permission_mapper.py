@@ -4,105 +4,107 @@
 # |_|\_\___\___| .__/\___|_|
 #              |_|
 #
-# Keeper Commander — Delinea PAM import
+# Keeper Commander
+# Copyright 2026 Keeper Security Inc.
+# Contact: ops@keepersecurity.com
+#
+"""Maps Delinea folder and secret ACL rows to Keeper access grants."""
 
-from typing import Dict, Iterable, List, Optional, Tuple
+from __future__ import annotations
 
-from ....nested_share_folder.permissions import resolve_role_name
-from ..nsf_acl import REVOKED_ACCESS_ACTION, parse_secret_inherit_permissions
-from .models import AccessGrant, FindingLog, Principal, PrincipalKind, _positive
-from .role_mapper import (
-    CLASSIC_FOLDER_FLAGS, CLASSIC_RECORD_FLAGS, RoleResolver
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+
+from ..nsf_acl import (
+    REVOKED_ACCESS_ACTION,
+    parse_secret_inherit_permissions,
+    secret_acl_differs_from_folder_rows,
 )
+from .constants import FindingCategory, PrincipalKind
+from .models import AccessGrant, FindingCollector, Principal
+from .parsers import parse_positive_int
+from .role_mapper import RoleResolver
+
+_RoleExtractor = Callable[[Dict[str, Any]], Optional[str]]
 
 
 class PermissionMapper:
-    """Converts Delinea folder / secret permission rows to ``AccessGrant`` lists."""
+    """Converts Delinea folder and secret ACL rows into ``AccessGrant`` lists."""
 
-    def __init__(self, users: Optional[Dict[int, dict]], groups: Optional[Dict[int, dict]],
-                 findings: FindingLog):
-        # Normalise None so principal() lookups never hit NoneType.get.
-        self.users = users or {}
-        self.groups = groups or {}
-        self.findings = findings
+    def __init__(
+        self,
+        users: Optional[Dict[int, Dict[str, Any]]],
+        groups: Optional[Dict[int, Dict[str, Any]]],
+        findings: FindingCollector,
+    ) -> None:
+        self._users = users or {}
+        self._groups = groups or {}
+        self._findings = findings
 
-    def principal(self, row: dict) -> Optional[Principal]:
-        """Principal for a permission row (``userId`` > 0 is a user, else ``groupId``)."""
-        user_id = _positive(row.get('userId'))
-        if user_id:
-            user = self.users.get(user_id) or {}
-            email = str(user.get('emailAddress') or '')
-            name = str(user.get('userName') or email or user_id)
-            return Principal(PrincipalKind.USER, user_id, name, email)
-        group_id = _positive(row.get('groupId'))
-        if group_id:
-            group = self.groups.get(group_id) or {}
+    def parse_principal(self, row: Dict[str, Any]) -> Optional[Principal]:
+        """Resolve a permission row into a user or team ``Principal``."""
+        user_id = parse_positive_int(row.get('userId'))
+        if user_id is not None:
+            return self._build_user_principal(user_id)
+        group_id = parse_positive_int(row.get('groupId'))
+        if group_id is not None:
+            group = self._groups.get(group_id) or {}
             name = str(group.get('name') or group_id)
             return Principal(PrincipalKind.TEAM, group_id, name)
         return None
 
-    def _process_permission_rows(self, rows: Iterable[dict], role_extractor,
-                                 expand_principals=False) -> List[AccessGrant]:
-        """Generic permission row processor."""
-        best: Dict[Tuple[PrincipalKind, int], AccessGrant] = {}
-        for row in rows or []:
-            if not isinstance(row, dict):
-                continue
-            principal = self.principal(row)
-            if principal is None:
-                continue
-            role = role_extractor(row)
-            if not role:
-                self.findings.add(
-                    'Permission',
-                    f"{principal.name or principal.source_id}",
-                    'No Keeper role for this Delinea permission')
-                continue
-            principals = self._expand(principal) if expand_principals else [principal]
-            for person in principals:
-                self._keep_highest(best, AccessGrant(person, role))
-        return list(best.values())
+    def map_folder_grants(
+        self,
+        rows: Iterable[Dict[str, Any]],
+    ) -> List[AccessGrant]:
+        """Map Delinea folder ACL rows to folder-level ``AccessGrant`` items."""
+        return self._collect_grants(
+            rows,
+            lambda row: RoleResolver.map_folder_to_nsf(
+                row.get('folderAccessRoleName'),
+                row.get('secretAccessRoleName'),
+            ),
+            expand_teams=False,
+        )
 
-    def folder_grants(self, rows: Iterable[dict]) -> List[AccessGrant]:
-        def extract_role(row):
-            return RoleResolver.delinea_folder_to_nsf(
-                row.get('folderAccessRoleName'), row.get('secretAccessRoleName'))
-        return self._process_permission_rows(rows, extract_role, expand_principals=False)
-
-    def secret_grants(self, rows: Iterable[dict]) -> List[AccessGrant]:
-        def extract_role(row):
-            return RoleResolver.delinea_secret_to_nsf(row.get('secretAccessRoleName'))
-        return self._process_permission_rows(rows, extract_role, expand_principals=True)
+    def map_secret_grants(
+        self,
+        rows: Iterable[Dict[str, Any]],
+    ) -> List[AccessGrant]:
+        """Map Delinea secret ACL rows to user-level ``AccessGrant`` items."""
+        return self._collect_grants(
+            rows,
+            lambda row: RoleResolver.map_secret_to_nsf(
+                row.get('secretAccessRoleName')
+            ),
+            expand_teams=True,
+        )
 
     @staticmethod
-    def is_override(secret: dict, secret_rows: List[dict], folder_rows: List[dict]) -> bool:
-        """True when the secret's grants differ from its folder's.
-
-        Prefer ``enableInheritPermissions`` from the secret detail API; also
-        compare the (principal, secretAccessRoleName) sets when the flag is
-        missing or unreliable.
-        """
-        if isinstance(secret, dict) and not parse_secret_inherit_permissions(secret):
+    def is_permission_override(
+        secret: Any,
+        secret_rows: List[Dict[str, Any]],
+        folder_rows: List[Dict[str, Any]],
+    ) -> bool:
+        """Return True when a secret's ACL overrides its folder's ACL."""
+        if isinstance(secret, dict) and not parse_secret_inherit_permissions(
+            secret
+        ):
             return True
-        return _role_pairs(secret_rows) != _role_pairs(folder_rows)
+        return secret_acl_differs_from_folder_rows(secret_rows, folder_rows)
 
-    def revoked_from_override(self, folder_rows: List[dict], secret_rows: List[dict]) -> List[Principal]:
-        """Folder principals omitted from a secret that uses its own ACL (no Keeper deny)."""
-        secret_keys = set()
-        for row in secret_rows or []:
-            if not isinstance(row, dict):
-                continue
-            principal = self.principal(row)
-            if principal is not None:
-                secret_keys.add((principal.kind, principal.source_id))
+    def find_revoked_principals(
+        self,
+        folder_rows: List[Dict[str, Any]],
+        secret_rows: List[Dict[str, Any]],
+    ) -> List[Principal]:
+        """Return folder principals removed from a non-inheriting secret ACL."""
+        secret_keys = {
+            (principal.kind, principal.source_id)
+            for principal in self._iter_principals(secret_rows)
+        }
         revoked: List[Principal] = []
-        seen = set()
-        for row in folder_rows or []:
-            if not isinstance(row, dict):
-                continue
-            principal = self.principal(row)
-            if principal is None:
-                continue
+        seen: Set[Tuple[PrincipalKind, int]] = set()
+        for principal in self._iter_principals(folder_rows):
             key = (principal.kind, principal.source_id)
             if key in secret_keys or key in seen:
                 continue
@@ -110,97 +112,171 @@ class PermissionMapper:
             revoked.append(principal)
         return revoked
 
-    def record_revoked_override(self, folder_rows: List[dict], secret_rows: List[dict],
-                                secret_label: str) -> None:
-        """Add Findings for folder principals removed from an override secret."""
-        for principal in self.revoked_from_override(folder_rows, secret_rows):
+    def record_revoked_overrides(
+        self,
+        folder_rows: List[Dict[str, Any]],
+        secret_rows: List[Dict[str, Any]],
+        secret_label: str,
+    ) -> None:
+        """Record findings for folder principals omitted from an override ACL."""
+        for principal in self.find_revoked_principals(folder_rows, secret_rows):
             label = f'{secret_label}/{principal.name or principal.source_id}'
-            self.findings.add('Secret permission', label, REVOKED_ACCESS_ACTION)
+            self._findings.add(
+                FindingCategory.SECRET_PERMISSION.value,
+                label,
+                REVOKED_ACCESS_ACTION,
+            )
 
     @staticmethod
-    def to_permission_entry(grant: AccessGrant, keeper_name: str, use_nsf: bool) -> Optional[dict]:
-        """``safe_folders[].permissions[]`` entry consumed by ``pam project import``.
+    def build_folder_permission_entry(
+        grant: AccessGrant,
+        keeper_name: str,
+        use_nsf: bool,
+    ) -> Optional[Dict[str, Any]]:
+        """Build a ``safe_folders[].permissions[]`` entry for import JSON.
 
-        Returns ``None`` in classic mode when the role has no classic equivalent.
+        Returns None in classic mode when the role has no classic equivalent.
         """
-        flags = RoleResolver.nsf_to_classic_folder_flags(grant.role)
+        flags = RoleResolver.to_classic_folder_flags(grant.role)
         if flags is None and not use_nsf:
             return None
         manage_users, manage_records = flags or (False, False)
-        return {'name': keeper_name, 'role': grant.role,
-                'manage_users': manage_users, 'manage_records': manage_records}
+        return {
+            'name': keeper_name,
+            'role': grant.role,
+            'manage_users': manage_users,
+            'manage_records': manage_records,
+        }
 
-    def classic_folder_defaults(self, folder_name: str, grants: List[AccessGrant]) -> dict:
-        """``safe_folders[]`` defaults (``manage_users``, ``manage_records``, ``can_edit``, ``can_share``).
+    def build_classic_folder_defaults(
+        self,
+        folder_name: str,
+        grants: List[AccessGrant],
+    ) -> Dict[str, bool]:
+        """Compute classic shared-folder default flags (fail-safe lowest).
 
-        Classic record permissions apply to every member, so ``can_edit`` /
-        ``can_share`` are true only when every grant's ``CLASSIC_RECORD_FLAGS``
-        allows it; a Finding names folders where members were downgraded.
-        ``manage_*`` defaults are false (explicit entries carry them).
+        Records a Finding when heterogeneous member roles are downgraded.
+        Must only be called in classic shared-folder mode.
         """
-        edit_votes = []
-        share_votes = []
-        downgraded = False
+        edit_votes: List[bool] = []
+        share_votes: List[bool] = []
+        has_unmapped = False
         for grant in grants:
-            flags = RoleResolver.nsf_to_classic_record_flags(grant.role)
+            flags = RoleResolver.to_classic_record_flags(grant.role)
             if flags is None:
-                downgraded = True
+                has_unmapped = True
                 continue
             edit_votes.append(flags[0])
             share_votes.append(flags[1])
+
         can_edit = bool(edit_votes) and all(edit_votes)
         can_share = bool(share_votes) and all(share_votes)
-        if downgraded or any(vote and not can_edit for vote in edit_votes) or any(
-                vote and not can_share for vote in share_votes):
-            self.findings.add(
-                'Folder permissions', folder_name,
-                'Classic shared folders apply one record permission to every member; some members were downgraded')
-        return {'manage_users': False, 'manage_records': False,
-                'can_edit': can_edit, 'can_share': can_share}
+        was_downgraded = (
+            has_unmapped
+            or any(vote and not can_edit for vote in edit_votes)
+            or any(vote and not can_share for vote in share_votes)
+        )
+        if was_downgraded:
+            self._findings.add(
+                FindingCategory.FOLDER_PERMISSIONS.value,
+                folder_name,
+                'Classic shared folders apply one record permission to every '
+                'member; some members were downgraded',
+            )
+        return {
+            'manage_users': False,
+            'manage_records': False,
+            'can_edit': can_edit,
+            'can_share': can_share,
+        }
 
-    def _keep_highest(self, best: Dict[Tuple[PrincipalKind, int], AccessGrant], grant: AccessGrant) -> None:
-        key = (grant.principal.kind, grant.principal.source_id)
-        current = best.get(key)
-        if current is None or self.rank(grant.role) > self.rank(current.role):
-            best[key] = grant
+    def _collect_grants(
+        self,
+        rows: Iterable[Dict[str, Any]],
+        role_extractor: _RoleExtractor,
+        expand_teams: bool,
+    ) -> List[AccessGrant]:
+        best_by_principal: Dict[Tuple[PrincipalKind, int], AccessGrant] = {}
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            principal = self.parse_principal(row)
+            if principal is None:
+                continue
+            role = role_extractor(row)
+            if not role:
+                self._findings.add(
+                    FindingCategory.PERMISSION.value,
+                    str(principal.name or principal.source_id),
+                    'No Keeper role for this Delinea permission',
+                )
+                continue
+            targets = (
+                self._expand_team_members(principal)
+                if expand_teams
+                else [principal]
+            )
+            for target in targets:
+                _keep_highest_grant(best_by_principal, AccessGrant(target, role))
+        return list(best_by_principal.values())
 
-    def _expand(self, principal: Principal) -> List[Principal]:
+    def _iter_principals(
+        self,
+        rows: Iterable[Dict[str, Any]],
+    ) -> Iterable[Principal]:
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            principal = self.parse_principal(row)
+            if principal is not None:
+                yield principal
+
+    def _build_user_principal(self, user_id: int) -> Principal:
+        user = self._users.get(user_id) or {}
+        email = str(user.get('emailAddress') or '')
+        name = str(user.get('userName') or email or user_id)
+        return Principal(PrincipalKind.USER, user_id, name, email)
+
+    def _expand_team_members(self, principal: Principal) -> List[Principal]:
         if principal.kind is not PrincipalKind.TEAM:
             return [principal]
-        people = []
-        seen = set()
-        for user_id in self._group_user_ids(principal.source_id, seen):
-            user = self.users.get(user_id) or {}
-            email = str(user.get('emailAddress') or '')
-            name = str(user.get('userName') or email or user_id)
-            people.append(Principal(PrincipalKind.USER, user_id, name, email))
-        return people
+        visited_groups: Set[int] = set()
+        user_ids = self._collect_group_user_ids(
+            principal.source_id, visited_groups
+        )
+        return [self._build_user_principal(uid) for uid in user_ids]
 
-    def _group_user_ids(self, group_id: int, seen: set) -> List[int]:
-        if group_id in seen:
+    def _collect_group_user_ids(
+        self,
+        group_id: int,
+        visited_groups: Set[int],
+    ) -> List[int]:
+        if group_id in visited_groups:
             return []
-        seen.add(group_id)
-        group = self.groups.get(group_id) or {}
-        ids = [user_id for user_id in (_positive(x) for x in (group.get('users') or [])) if user_id]
-        for child in group.get('groups') or []:
-            child_id = _positive(child)
-            if child_id:
-                ids.extend(self._group_user_ids(child_id, seen))
-        return ids
+        visited_groups.add(group_id)
+        group = self._groups.get(group_id) or {}
+        user_ids = [
+            uid
+            for raw_id in group.get('users') or []
+            if (uid := parse_positive_int(raw_id)) is not None
+        ]
+        for child_raw in group.get('groups') or []:
+            child_id = parse_positive_int(child_raw)
+            if child_id is not None:
+                user_ids.extend(
+                    self._collect_group_user_ids(child_id, visited_groups)
+                )
+        return user_ids
 
-    @staticmethod
-    def rank(role: str) -> int:
-        return resolve_role_name(role)
 
-
-def _role_pairs(rows: List[dict]) -> set:
-    pairs = set()
-    for row in rows or []:
-        if not isinstance(row, dict):
-            continue
-        pairs.add((
-            _positive(row.get('userId')) or 0,
-            _positive(row.get('groupId')) or 0,
-            str(row.get('secretAccessRoleName') or '').strip().lower(),
-        ))
-    return pairs
+def _keep_highest_grant(
+    best_by_principal: Dict[Tuple[PrincipalKind, int], AccessGrant],
+    candidate: AccessGrant,
+) -> None:
+    key = (candidate.principal.kind, candidate.principal.source_id)
+    existing = best_by_principal.get(key)
+    if existing is None or (
+        RoleResolver.role_weight(candidate.role)
+        > RoleResolver.role_weight(existing.role)
+    ):
+        best_by_principal[key] = candidate

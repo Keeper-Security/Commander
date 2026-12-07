@@ -12,9 +12,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 import time
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from .importer import (
     Folder as ImportFolder,
@@ -480,9 +481,14 @@ def execute_nsf_record_links(params, folder_record_links):
         logging.info('Linked %d existing record(s) into Nested Share Folder(s)', linked)
 
 
-def apply_nsf_folder_permissions(params, folders, manage_users=False, manage_records=False,
-                                 can_edit=False, can_share=False):
-    # type: (KeeperParams, List[ImportSharedFolder], bool, bool, bool, bool) -> None
+def apply_nsf_folder_permissions(
+    params: KeeperParams,
+    folders: List[ImportSharedFolder],
+    manage_users: bool = False,
+    manage_records: bool = False,
+    can_edit: bool = False,
+    can_share: bool = False,
+) -> None:
     """Grant NSF folder access from ImportSharedFolder.permissions.
 
     Each permission may specify an NSF ``role`` (viewer, content-manager,
@@ -512,7 +518,8 @@ def apply_nsf_folder_permissions(params, folders, manage_users=False, manage_rec
 
     # Keeper keeps parent grants that already flowed into a subfolder when its
     # inheritance is turned off later, so every break must land before any grant.
-    inheritance_failures = []
+    failed_inheritance_uids: Set[str] = set()
+    inheritance_failures: List[str] = []
     for fol in nsf_folders:
         if getattr(fol, 'break_inheritance', False) is True:
             label = fol.path or fol.uid
@@ -525,18 +532,21 @@ def apply_nsf_folder_permissions(params, folders, manage_users=False, manage_rec
                     inherit_permissions=False,
                 )
             except Exception as exc:
+                failed_inheritance_uids.add(fol.uid)
                 inheritance_failures.append(label)
                 logging.error(
                     'Failed to break inheritance on NSF folder "%s": %s',
                     label, exc)
     if inheritance_failures:
         logging.error(
-            'These folders still inherit access from their parent and need '
-            'manual review: %s',
+            'These folders still inherit access from their parent and were '
+            'skipped for permission grants — manual review required: %s',
             '; '.join(str(label) for label in inheritance_failures))
 
     granted = 0
     for fol in nsf_folders:
+        if fol.uid in failed_inheritance_uids:
+            continue
         folder_role = classic_perms_to_nsf_role(
             fol.manage_users if fol.manage_users is not None else manage_users,
             fol.manage_records if fol.manage_records is not None else manage_records,
@@ -544,7 +554,8 @@ def apply_nsf_folder_permissions(params, folders, manage_users=False, manage_rec
             fol.can_share if fol.can_share is not None else can_share,
         )
 
-        for perm in fol.permissions or []:  # type: ImportPermission
+        for perm in fol.permissions or []:
+            perm: ImportPermission = perm
             explicit_role = (getattr(perm, 'role', None) or '').strip()
             if explicit_role:
                 try:
@@ -613,20 +624,52 @@ def apply_nsf_folder_permissions(params, folders, manage_users=False, manage_rec
         logging.info('Granted %d Nested Share Folder permission(s)', granted)
 
 
-def apply_nsf_record_permissions(params, records, dry_run=False):
-    # type: (KeeperParams, List[ImportRecord], bool) -> None
-    """Apply NSF record-level permissions from nsf_record_shares.
+@dataclass(frozen=True)
+class GrantResult:
+    """Outcome counts from applying direct NSF record permissions."""
 
-    Uses batch_create_record_shares_v3 for per-user overrides.
+    granted: int = 0
+    skipped: int = 0
+    failed: int = 0
+
+
+def _existing_record_shares(params: KeeperParams, record_uid: str) -> Set[Tuple[str, Any]]:
+    """Return already-cached direct ``(email_lower, access_role_type)`` pairs for *record_uid*."""
+    share_cache = getattr(params, 'nested_share_record_share_cache', None)
+    if not isinstance(share_cache, dict):
+        return set()
+    existing: Set[Tuple[str, Any]] = set()
+    for accessor in share_cache.get(record_uid) or []:
+        if not isinstance(accessor, dict):
+            continue
+        if accessor.get('is_inherited'):
+            continue
+        email = (accessor.get('email') or accessor.get('name') or '').strip().lower()
+        role_val = accessor.get('access_role_type', accessor.get('role'))
+        if email and role_val is not None:
+            existing.add((email, role_val))
+    return existing
+
+
+def apply_nsf_record_permissions(
+    params: KeeperParams,
+    records: List[ImportRecord],
+    dry_run: bool = False,
+) -> GrantResult:
+    """Apply NSF record-level permissions from ``nsf_record_shares``.
+
+    Uses ``batch_create_record_shares_v3`` for per-user overrides and skips
+    grants already present in the session share cache for idempotency.
     """
     from ..nested_share_folder.record_api import batch_create_record_shares_v3
     from ..nested_share_folder.permissions import resolve_role_name
 
     if not records:
-        return
+        return GrantResult()
 
-    all_record_shares = []  # type: List[Dict]
+    all_record_shares: List[Dict[str, Any]] = []
     records_with_shares = 0
+    already_granted = 0
     for record in records:
         if not record.nsf_record_shares:
             continue
@@ -639,9 +682,10 @@ def apply_nsf_record_permissions(params, records, dry_run=False):
                 record.title)
             continue
 
-        for nsr in record.nsf_record_shares:
-            recipient = nsr.uid
-            role = nsr.role
+        existing_shares = _existing_record_shares(params, record_uid)
+        for record_share in record.nsf_record_shares:
+            recipient = record_share.recipient_email
+            role = record_share.role
             if not recipient or not role:
                 continue
             if params.user and recipient.lower() == params.user.lower():
@@ -653,6 +697,12 @@ def apply_nsf_record_permissions(params, records, dry_run=False):
                 logging.warning('Invalid NSF role for record "%s": "%s"', record_uid, role)
                 continue
 
+            if (recipient.strip().lower(), role_pb) in existing_shares or (
+                recipient.strip().lower(), role.strip().lower()
+            ) in existing_shares:
+                already_granted += 1
+                continue
+
             all_record_shares.append({
                 'record_uid': record_uid,
                 'email': recipient,
@@ -662,9 +712,9 @@ def apply_nsf_record_permissions(params, records, dry_run=False):
 
     if not all_record_shares:
         logging.debug(
-            'apply_nsf_record_permissions: %d record(s) had shares in import, 0 actionable grants',
-            records_with_shares)
-        return
+            'apply_nsf_record_permissions: %d record(s) had shares in import, 0 actionable grants (%d already present)',
+            records_with_shares, already_granted)
+        return GrantResult(skipped=already_granted)
 
     logging.debug(
         'apply_nsf_record_permissions: applying %d grant(s) across import batch: %s',
@@ -674,7 +724,7 @@ def apply_nsf_record_permissions(params, records, dry_run=False):
             for s in all_record_shares))
 
     granted = 0
-    skipped = 0
+    skipped = already_granted
     failed = 0
     # batch_create_record_shares_v3 already splits the request at its own
     # chunk size and returns one result per share.
@@ -692,7 +742,18 @@ def apply_nsf_record_permissions(params, records, dry_run=False):
                 params,
                 all_record_shares,
             )
-            for item, result in results or []:
+            if not isinstance(results, list):
+                raise TypeError(
+                    f'batch_create_record_shares_v3 returned {type(results).__name__}, expected list of (item, result)'
+                )
+            for entry in results:
+                if not isinstance(entry, tuple) or len(entry) != 2:
+                    raise TypeError(
+                        f'batch_create_record_shares_v3 entry {entry!r} must be a (item, result) 2-tuple'
+                    )
+                item, result = entry
+                if not isinstance(item, dict) or not isinstance(result, dict):
+                    raise TypeError('batch_create_record_shares_v3 entry must contain dict item and result')
                 if result.get('success'):
                     granted += 1
                     logging.debug(
@@ -719,3 +780,4 @@ def apply_nsf_record_permissions(params, records, dry_run=False):
     logging.info(
         'NSF record permissions: granted=%d skipped=%d failed=%d (of %d prepared)',
         granted, skipped, failed, len(all_record_shares))
+    return GrantResult(granted=granted, skipped=skipped, failed=failed)

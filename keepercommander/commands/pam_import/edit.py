@@ -46,8 +46,10 @@ from .base import (
     set_launch_record_uid,
     set_sftp_uid,
     set_user_record_uid,
-    quartz_cron_to_keeper_schedule,
-    quartz_named_dow_to_numbers,
+    quartz_cron_to_keeper_schedules,
+    normalize_quartz_step_fields,
+    normalize_quartz_weekday_names,
+    UnsupportedCronError,
 )
 from ..base import Command
 from ..ksm import KSMCommand
@@ -73,10 +75,12 @@ from ...importer import imp_exp
 from ...importer.importer import SharedFolder, Permission
 from ...keeper_dag import EdgeType
 from ...keeper_dag.types import RefType
+from ...nested_share_folder.permissions import ROLE_NAME_MAP
 from ...params import LAST_FOLDER_UID, LAST_SHARED_FOLDER_UID
 from ...proto import record_pb2, APIRequest_pb2, enterprise_pb2
 from ...recordv3 import RecordV3
 from ...subfolder import BaseFolderNode, NestedShareFolderNode
+
 
 
 class PAMProjectImportCommand(Command):
@@ -115,6 +119,9 @@ class PAMProjectImportCommand(Command):
         return extras
 
     def execute(self, params, **kwargs):
+        self.run_import(params, **kwargs)
+
+    def run_import(self, params, **kwargs) -> Optional[Dict[str, Any]]:
         # Create objects in following order:
         # Shared Folder, KSM Application, Gateway/Controller,
         # PAM Configuration, Records or Examples (if needed).
@@ -264,6 +271,7 @@ class PAMProjectImportCommand(Command):
         print("Follow the official Keeper documentation on how to use "
               "the access_token during a Gateway install or reconfiguration: "
               "https://docs.keeper.io/en/keeperpam/privileged-access-manager/getting-started/gateways")
+        return project.get("import_result")
 
     PAM_ROOT_FOLDER_NAME = "PAM Environments"
 
@@ -439,12 +447,26 @@ class PAMProjectImportCommand(Command):
                         folder_name,
                     )
                     continue
+                role = item.get("role", None)
+                if role is not None:
+                    if not isinstance(role, str) or not role.strip():
+                        raise CommandError(
+                            "pam project import",
+                            f"Invalid role {role!r} in folder '{folder_name}'",
+                        )
+                    role_norm = role.strip().lower()
+                    if role_norm not in ROLE_NAME_MAP:
+                        raise CommandError(
+                            "pam project import",
+                            f"Unknown role {role!r}; expected one of {sorted(ROLE_NAME_MAP)}",
+                        )
+                    role = role_norm
                 uperm.append({
                     "uid": uid_,
                     "name": name_,
-                    "manage_users": True if str(item.get("manage_users", False)).upper() == "TRUE" else False,
-                    "manage_records": True if str(item.get("manage_records", False)).upper() == "TRUE" else False,
-                    "role": item.get("role", None),
+                    "manage_users": utils.value_to_boolean(item.get("manage_users", False)) is True,
+                    "manage_records": utils.value_to_boolean(item.get("manage_records", False)) is True,
+                    "role": role,
                 })
             all_user_perms.extend(uperm)
             safe_folder_records.append({
@@ -1080,10 +1102,10 @@ class PAMProjectImportCommand(Command):
             changes = any(map(lambda x: x is not None, perm.values()))
             if changes:
                 fperm = {
-                    "manage_users": True if str(perm.get("manage_users", "")).upper() == "TRUE" else False,
-                    "manage_records": True if str(perm.get("manage_records", "")).upper() == "TRUE" else False,
-                    "can_edit": True if str(perm.get("can_edit", "")).upper() == "TRUE" else False,
-                    "can_share": True if str(perm.get("can_share", "")).upper() == "TRUE" else False
+                    "manage_users": utils.value_to_boolean(perm.get("manage_users", False)) is True,
+                    "manage_records": utils.value_to_boolean(perm.get("manage_records", False)) is True,
+                    "can_edit": utils.value_to_boolean(perm.get("can_edit", False)) is True,
+                    "can_share": utils.value_to_boolean(perm.get("can_share", False)) is True,
                 }
 
             perms = sfu.get("permissions", [])
@@ -1355,6 +1377,70 @@ class PAMProjectImportCommand(Command):
                         msg += "\n" + (f"team_uid: {x.team_uid}, name: {x.name}" if isinstance(x, api.Team) else str(x))
                     logging.debug(f"Matches from team/user lookup: {msg}")
 
+
+    @staticmethod
+    def _apply_machine_launch_credentials(tdag, mach, launch_uid: str, admin_uid: str) -> None:
+        """Link launch and administrative credentials onto *mach* and re-assert admin edge."""
+        if not (launch_uid or admin_uid) or isinstance(mach, PamRemoteBrowserObject):
+            return
+        tdag.set_launch_credentials(mach.uid, launch_uid=(launch_uid or None), admin_uid=(admin_uid or None))
+        if not admin_uid:
+            return
+        resource_vertex = tdag.linking_dag.get_vertex(mach.uid)
+        if resource_vertex is not None:
+            tdag.link_user(admin_uid, resource_vertex, is_admin=True, belongs_to=True)
+
+    @staticmethod
+    def _build_user_rotation_args(pam_cfg_uid: str, mach_uid: str, user: PamUserObject, admin_uid: str) -> dict:
+        """Build argument dict for ``PAMCreateRecordRotationCommand.execute``."""
+        args = {"force": True, "config": pam_cfg_uid, "record_name": user.uid, "admin": admin_uid, "resource": mach_uid}
+        enabled = user.rotation_settings.enabled  # on|off|default
+        key = {"on": "enable", "off": "disable"}.get(enabled, "")
+        if key:
+            args[key] = True
+        # Schedule type is case-insensitive; CyberArk emits "CRON", older paths use "cron".
+        schedule = user.rotation_settings.schedule
+        schedule_type = schedule.type if schedule and schedule.type else ""
+        schedule_type_lc = (schedule_type or "").lower().replace("_", "-")
+        if schedule_type_lc == "on-demand":
+            args["on_demand"] = True
+        elif schedule_type_lc == "cron":
+            raw_cron = schedule.cron
+            who = getattr(user, 'title', None) or user.uid
+            try:
+                keeper_schedules = quartz_cron_to_keeper_schedules(
+                    raw_cron, raise_on_unsupported=True,
+                )
+                week_interval = getattr(schedule, 'interval_count', None)
+                if isinstance(week_interval, int) and week_interval > 1:
+                    for item in keeper_schedules:
+                        if item.get('type') == 'WEEKLY':
+                            item['intervalCount'] = week_interval
+                args["schedule_json_data"] = [json.dumps(item) for item in keeper_schedules]
+            except UnsupportedCronError as unsupported_exc:
+                cron_expr = normalize_quartz_step_fields(
+                    normalize_quartz_weekday_names(raw_cron)
+                )
+                if cron_expr:
+                    from ..discoveryrotation import validate_cron_expression
+                    valid, err = validate_cron_expression(cron_expr, for_rotation=True)
+                    if valid:
+                        logging.warning(
+                            'Rotation schedule for %s could not be converted to a Keeper '
+                            'schedule (%s: %s); sending the cron as-is',
+                            who, cron_expr, unsupported_exc)
+                        args["schedule_cron_data"] = [cron_expr]
+                    else:
+                        logging.warning(
+                            'Rotation schedule for %s was not applied (%s): %s',
+                            who, cron_expr, err)
+                else:
+                    logging.warning(
+                        '%sschedule.type=cron but schedule.cron is empty (skipped)%s',
+                        bcolors.WARNING, bcolors.ENDC)
+        if user.rotation_settings.password_complexity:
+            args["pwd_complexity"] = user.rotation_settings.password_complexity
+        return args
 
     def process_data(self, params, project):
         """Process project data (JSON)"""
@@ -1643,11 +1729,15 @@ class PAMProjectImportCommand(Command):
         msg += " - This could take a while..." if len(resources) + len(users) > 0 else ""
         logging.warning(msg)
 
+        created_records: Dict[tuple, str] = {}
         # Create records
         if users:
             logging.warning(f"Processing external users: {len(users)}")
             for n, user in enumerate(users):  # standalone users
-                user.create_record(params, _resolve_folder_uid(user, shfusr))
+                user_folder_uid = _resolve_folder_uid(user, shfusr)
+                user.create_record(params, user_folder_uid)
+                if user.uid and getattr(user, "title", None):
+                    created_records[(user_folder_uid, str(user.title).strip().casefold())] = user.uid
                 if user.uid and user.uid not in (getattr(params, 'record_cache', None) or {}):
                     from .nsf_helpers import sync_down_preserving_nsf_keys
                     sync_down_preserving_nsf_keys(params)
@@ -1664,6 +1754,8 @@ class PAMProjectImportCommand(Command):
             admin_uid = get_admin_credential(mach, True)
             mach_folder_uid = _resolve_folder_uid(mach, shfres)
             mach.create_record(params, mach_folder_uid)
+            if mach.uid and getattr(mach, "title", None):
+                created_records[(mach_folder_uid, str(mach.title).strip().casefold())] = mach.uid
             # NSF creates with sync_after=False; pam tunnel edit resolves from
             # record_cache, so sync once when the new UID is not loaded yet.
             if mach.uid and mach.uid not in (getattr(params, 'record_cache', None) or {}):
@@ -1746,6 +1838,8 @@ class PAMProjectImportCommand(Command):
                 # to every record originating from that CyberArk safe.
                 user_folder_uid = _resolve_folder_uid(user, mach_folder_uid)
                 user.create_record(params, user_folder_uid)
+                if user.uid and getattr(user, "title", None):
+                    created_records[(user_folder_uid, str(user.title).strip().casefold())] = user.uid
                 if user.uid and user.uid not in (getattr(params, 'record_cache', None) or {}):
                     from .nsf_helpers import sync_down_preserving_nsf_keys
                     sync_down_preserving_nsf_keys(params)
@@ -1757,70 +1851,27 @@ class PAMProjectImportCommand(Command):
             launch_uid = get_launch_credential(mach, True)
             if not admin_uid:
                 admin_uid = get_admin_credential(mach, True)
-
-            def _apply_launch_credentials():
-                if not (launch_uid or admin_uid) or isinstance(mach, PamRemoteBrowserObject):
-                    return
-                tdag.set_launch_credentials(mach.uid, launch_uid=(launch_uid or None), admin_uid=(admin_uid or None))
-                if not admin_uid:
-                    return
-                resource_vertex = tdag.linking_dag.get_vertex(mach.uid)
-                if resource_vertex is not None:
-                    tdag.link_user(admin_uid, resource_vertex, is_admin=True, belongs_to=True)
-
-            _apply_launch_credentials()
+            self._apply_machine_launch_credentials(tdag, mach, launch_uid, admin_uid)
+            rotation_failures: List[tuple] = []
             for user in pam_users:
                 if user.rotation_settings:
-                    args = {"force": True, "config": pam_cfg_uid, "record_name": user.uid, "admin": admin_uid, "resource": mach.uid}
-                    enabled = user.rotation_settings.enabled # on|off|default
-                    key = {"on": "enable", "off": "disable"}.get(enabled, "")
-                    if key: args[key] = True
-                    # args["schedule_config"] = True  # Schedule from Configuration
-                    # Schedule type is case-insensitive; CyberArk
-                    # importer emits "CRON" (uppercase) per Keeper's
-                    # on-the-wire convention, while older import paths
-                    # use "cron" (lowercase). Compare in lowercase so
-                    # both shapes are honored.
-                    schedule_type = user.rotation_settings.schedule.type if user.rotation_settings.schedule and user.rotation_settings.schedule.type else ""
-                    schedule_type_lc = (schedule_type or "").lower().replace("_", "-")
-                    if schedule_type_lc == "on-demand":
-                        args["on_demand"] = True
-                    elif schedule_type_lc == "cron":
-                        cron_expr = quartz_named_dow_to_numbers(user.rotation_settings.schedule.cron)
-                        keeper_schedule = quartz_cron_to_keeper_schedule(cron_expr)
-                        if keeper_schedule:
-                            schedules = keeper_schedule if isinstance(keeper_schedule, list) else [keeper_schedule]
-                            args["schedule_json_data"] = [json.dumps(item) for item in schedules]
-                        elif cron_expr:
-                            # A Quartz expression Keeper cannot store as DAILY/WEEKLY/MONTHLY
-                            # is sent only when the rotation API accepts it. Anything else is
-                            # dropped inside parse_schedule_data and the vault schedule stays
-                            # empty, so warn for that user and do not send it.
-                            from ..discoveryrotation import validate_cron_expression
-                            valid, err = validate_cron_expression(cron_expr, for_rotation=True)
-                            who = getattr(user, 'title', None) or user.uid
-                            if valid:
-                                logging.warning(
-                                    'Rotation schedule for %s could not be converted to a Keeper '
-                                    'schedule (%s); sending the cron as-is',
-                                    who, cron_expr)
-                                args["schedule_cron_data"] = [cron_expr]
-                            else:
-                                logging.warning(
-                                    'Rotation schedule for %s was not applied (%s): %s',
-                                    who, cron_expr, err)
-                        else:
-                            logging.warning(f"{bcolors.WARNING}schedule.type=cron but schedule.cron is empty (skipped){bcolors.ENDC} ")
-                    if user.rotation_settings.password_complexity:
-                        args["pwd_complexity"]=user.rotation_settings.password_complexity
+                    args = self._build_user_rotation_args(pam_cfg_uid, mach.uid, user, admin_uid)
                     try:
                         prc.execute(params, silent=True, **args)
                     except CommandError as exc:
-                        logging.warning(
-                            'Rotation was not applied to %s: %s',
-                            getattr(user, 'title', None) or user.uid, exc)
+                        who = getattr(user, 'title', None) or user.uid
+                        rotation_failures.append((who, str(exc)))
+                        logging.error('Rotation was not applied to %s: %s', who, exc)
             # Re-assert last so later meta writes cannot drop is_admin.
-            _apply_launch_credentials()
+            self._apply_machine_launch_credentials(tdag, mach, launch_uid, admin_uid)
+            if rotation_failures:
+                raise CommandError(
+                    'pam project import',
+                    'Rotation setup failed for %d user(s): %s' % (
+                        len(rotation_failures),
+                        '; '.join(f'{who}: {err}' for who, err in rotation_failures),
+                    ),
+                )
         if resources: print(f"{len(resources)}/{len(resources)}\n")
 
         # link machine -> pamDirectory (LINK, path=domain) for jit_settings.pam_directory_uid
@@ -1888,4 +1939,8 @@ class PAMProjectImportCommand(Command):
             from .nsf_helpers import sync_down_preserving_nsf_keys
             sync_down_preserving_nsf_keys(params)
 
+        project["import_result"] = {
+            "folder_map": dict(safe_folder_map),
+            "record_uids": created_records,
+        }
         logging.debug("Done processing project data.")

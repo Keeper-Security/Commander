@@ -11,212 +11,569 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Callable, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
+from ..register import ShareRecordCommand
 from ... import api, vault
 from ...constants import EMAIL_PATTERN
-from ...error import CommandError
-from ...importer.thycotic.pam.models import FindingLog, Principal, SecretGrantTarget
+from ...error import CommandError, KeeperApiError
+from ...importer.nsf_import import _call_with_throttle_retry
+from ...importer.thycotic.pam.constants import (
+    FindingCategory,
+    PAM_CONFIG_RECORD_VERSION,
+    PrincipalKind,
+    USERS_SUBFOLDER_SUFFIX,
+)
+from ...importer.thycotic.pam.models import FindingCollector, Principal, SecretGrantTarget
 from ...importer.thycotic.pam.role_mapper import RoleResolver
+from ...importer.thycotic.pam.secret_mapper import (
+    build_resources_subfolder_name,
+    build_users_subfolder_name,
+)
+from ...nested_share_folder.common import resolve_team_identifier
 from ...nested_share_folder.permissions import resolve_role_name
-from ...nested_share_folder.record_api import share_record_v3
+from ...nested_share_folder.record_api import (
+    batch_create_record_shares_v3,
+    batch_upsert_record_accesses_v3,
+)
+from ...proto import folder_pb2, record_pb2
 from .cyberark_import import is_matching_title
 from .nsf_helpers import get_folder_record_uids
 from .record_loader import iter_accessible_record_uids, load_pam_record
 
 COMMAND = 'pam project delinea-import'
 
+_EMAIL_RE = re.compile(EMAIL_PATTERN)
+_AUTH_ERROR_CODES = frozenset(('session_expired', 'bad_token', 'invalid_session', 'auth_failed'))
+_KEEPER_DRIVE_FEATURE = 'keeper_drive'
+_PAM_CONFIG_TITLE_SUFFIX = ' Configuration'
+_NSF_ACCESS_ACTION_CREATE = 'create'
+_CLASSIC_SHARE_ACTION_GRANT = 'grant'
+_SHARE_UPDATE_ENDPOINT = 'vault/records_share_update'
+_SHARE_SUCCESS_STATUS = 'success'
+_SECRET_PERMISSION_CATEGORY = FindingCategory.SECRET_PERMISSION.value
+
+PrincipalResolution = Union[Optional[str], Tuple[Optional[str], PrincipalKind]]
+
+
+class NSFUnavailableError(CommandError):
+    """Raised when Nested Share Folders cannot be used and classic fallback is permitted."""
+
 
 def nsf_available(params) -> bool:
-    return not params.is_feature_disallowed('keeper_drive')
+    """Return True when the Nested Share Folder feature is enabled for the account."""
+    return not params.is_feature_disallowed(_KEEPER_DRIVE_FEATURE)
 
 
-def choose_nsf(params, requested: bool, findings: FindingLog) -> bool:
+def choose_nsf(params, requested: bool, findings: FindingCollector) -> bool:
     """Preflight half of the classic failsafe."""
     if requested and not nsf_available(params):
-        findings.add('Nested Share Folders', 'keeper_drive is disabled for this account',
-                     'Imported in classic shared-folder mode')
+        findings.add(
+            FindingCategory.NESTED_SHARE_FOLDERS.value,
+            f'{_KEEPER_DRIVE_FEATURE} is disabled for this account',
+            'Imported in classic shared-folder mode',
+        )
         return False
     return requested
 
 
+def _cached_record_version(params, uid: str) -> Optional[int]:
+    """Return cached record version if available in a real dict cache, else None."""
+    for attr in ('record_cache', 'nested_share_records'):
+        cache = getattr(params, attr, None)
+        if isinstance(cache, dict) and uid in cache:
+            entry = cache[uid]
+            if isinstance(entry, dict) and 'version' in entry:
+                return entry.get('version')
+    return None
+
+
+def _cached_record_title(params, record_uid: str) -> str:
+    """Return cached record title without triggering vault decryption."""
+    record_cache = getattr(params, 'record_cache', None)
+    if isinstance(record_cache, dict):
+        cached = record_cache.get(record_uid)
+        if isinstance(cached, dict):
+            raw = cached.get('data_unencrypted') or ''
+            if isinstance(raw, bytes):
+                raw = raw.decode('utf-8', errors='replace')
+            if isinstance(raw, str) and raw:
+                try:
+                    return str(json.loads(raw).get('title') or '')
+                except (TypeError, ValueError):
+                    pass
+
+    nsf_record_data = getattr(params, 'nested_share_record_data', None)
+    if isinstance(nsf_record_data, dict):
+        nsf = nsf_record_data.get(record_uid)
+        data = nsf.get('data_json') if isinstance(nsf, dict) else None
+        if isinstance(data, dict):
+            return str(data.get('title') or '')
+    return ''
+
+
+def _record_title(params, record_uid: str) -> str:
+    """Return the title of *record_uid* from cache or loaded vault record."""
+    title = _cached_record_title(params, record_uid)
+    if title:
+        return title
+    loaded = load_pam_record(params, record_uid)
+    return str(getattr(loaded, 'title', None) or '') if loaded else ''
+
+
 def project_config_uids(params, project_name: str) -> Set[str]:
-    """UIDs of PAM configurations titled ``{project_name} Configuration`` or ``... #N``,
-    in classic and NSF caches (see ``is_matching_title`` and ``find_pam_configuration``)."""
-    base = f'{project_name} Configuration'.casefold()
-    uids = set()
+    """UIDs of PAM configurations titled ``{project_name} Configuration`` or ``... #N``.
+
+    Inspects cached version/title metadata before decrypting records so large
+    vaults do not decrypt every non-PAM record during preflight checks.
+    """
+    base = f'{project_name}{_PAM_CONFIG_TITLE_SUFFIX}'.casefold()
+    uids: Set[str] = set()
     for uid in iter_accessible_record_uids(params):
+        version = _cached_record_version(params, uid)
+        if version is not None and version != PAM_CONFIG_RECORD_VERSION:
+            continue
+        cached_title = _cached_record_title(params, uid)
+        if cached_title and not is_matching_title(cached_title, base):
+            continue
         record = load_pam_record(params, uid)
-        # PAM configurations are v6 TypedRecords. ``version`` is always an int here:
-        # load_pam_record only builds TypedRecord(version=...) after an int check.
-        if isinstance(record, vault.TypedRecord) and record.version == 6 and \
-                is_matching_title(record.title or '', base):
+        if (
+            isinstance(record, vault.TypedRecord)
+            and record.version == PAM_CONFIG_RECORD_VERSION
+            and is_matching_title(record.title or '', base)
+        ):
             uids.add(uid)
     return uids
 
 
-def run_with_classic_fallback(params, project_name: str, use_nsf: bool,
-                              run: Callable[[bool], None], findings: FindingLog) -> bool:
-    """Runtime half of the classic failsafe. Returns the mode that was used.
+def _is_auth_or_network_error(exc: BaseException) -> bool:
+    if isinstance(exc, KeeperApiError):
+        code = str(getattr(exc, 'result_code', '') or '').strip().lower()
+        return code in _AUTH_ERROR_CODES
+    return isinstance(exc, OSError)
 
-    An NSF failure is retried once in classic mode only if it happened before
-    a new PAM configuration was created; otherwise the partial project is
-    left for the admin to remove.
+
+def run_with_classic_fallback(
+    params,
+    project_name: str,
+    use_nsf: bool,
+    run: Callable[[bool], None],
+    findings: FindingCollector,
+) -> bool:
+    """Execute *run* with NSF, falling back once to classic mode if NSF fails safely.
+
+    An NSF failure is retried once in classic mode only if it is an NSF/command
+    failure (not an authentication error or programming bug) and happened before
+    any new PAM configuration or record was created in the vault.
+
+    Args:
+        params: Active Keeper session parameters.
+        project_name: Target PAM project name.
+        use_nsf: Whether Nested Share Folder mode was requested/selected.
+        run: Import callback accepting ``use_nsf: bool``.
+        findings: Collector for surfaced fallback findings.
+
+    Returns:
+        Boolean indicating whether NSF mode was used (True) or classic (False).
+
+    Raises:
+        CommandError: If NSF failed after creating partial vault objects or if
+            sync verification failed.
     """
-    before = project_config_uids(params, project_name) if use_nsf else set()
+    before_configs = project_config_uids(params, project_name) if use_nsf else set()
+    before_records = set(iter_accessible_record_uids(params)) if use_nsf else set()
     try:
         run(use_nsf)
         return use_nsf
-    except Exception as e:
-        if not use_nsf:
+    except (NSFUnavailableError, CommandError, KeeperApiError) as exc:
+        if not use_nsf or _is_auth_or_network_error(exc):
             raise
-        api.sync_down(params)
-        if project_config_uids(params, project_name) - before:
-            raise CommandError(COMMAND, f'Nested Share Folder import failed after the PAM configuration was '
-                               f'created: {e}. Remove the partial project and re-run without --nsf.')
-        logging.warning(
-            'Nested Share Folder import failed (%s); retrying in classic mode', e)
-        findings.add('Nested Share Folders', f'NSF import failed: {e}',
-                     'Imported in classic mode; delete any empty NSF folders left from the first attempt')
+        try:
+            api.sync_down(params)
+        except Exception as sync_exc:
+            raise CommandError(
+                COMMAND,
+                f'Nested Share Folder import failed ({exc}) and vault sync failed ({sync_exc}).',
+            ) from exc
+        new_configs = project_config_uids(params, project_name) - before_configs
+        new_records = set(iter_accessible_record_uids(params)) - before_records
+        if new_configs or new_records:
+            raise CommandError(
+                COMMAND,
+                f'Nested Share Folder import failed after partial vault writes were created: {exc}. '
+                'Remove the partial project and re-run without --nsf.',
+            ) from exc
+        logging.warning('Nested Share Folder import failed (%s); retrying in classic mode', exc)
+        findings.add(
+            FindingCategory.NESTED_SHARE_FOLDERS.value,
+            f'NSF import failed: {exc}',
+            'Imported in classic mode; delete any empty NSF folders left from the first attempt',
+        )
     run(False)
     return False
 
 
-def locate_record_uid(params, folder_name: str, title: str) -> Optional[str]:
-    """UID of the record titled *title* in ``{folder_name} - Resources`` or ``- Users``
-    under the project folder (``get_folder_record_uids`` covers classic and NSF)."""
+def locate_record_uid(
+    params,
+    folder_name: str,
+    title: str,
+    folder_uid: Optional[str] = None,
+) -> Optional[str]:
+    """Return the unique UID of the record titled *title* under *folder_name* or *folder_uid*.
+
+    Args:
+        params: Active Keeper session parameters.
+        folder_name: Delinea/Keeper shared folder name.
+        title: Expected record title.
+        folder_uid: Optional subfolder UID (or parent folder UID) to scope lookup.
+
+    Returns:
+        Matching record UID when exactly one match exists, else None.
+    """
     wanted = (title or '').strip().casefold()
-    if not wanted or not folder_name:
+    if not wanted or (not folder_name and not folder_uid):
         return None
     names = (
-        f'{folder_name} - Users'.casefold(),
-        f'{folder_name} - Resources'.casefold(),
+        build_users_subfolder_name(folder_name).casefold(),
+        build_resources_subfolder_name(folder_name).casefold(),
     )
-    for folder_uid in _folder_uids_named(params, names):
-        for record_uid in get_folder_record_uids(params, folder_uid):
+    candidate_folders = (
+        _scoped_folder_uids(params, folder_uid, names)
+        if folder_uid
+        else _folder_uids_named(params, names)
+    )
+    matches: List[str] = []
+    for candidate_uid in candidate_folders:
+        for record_uid in get_folder_record_uids(params, candidate_uid):
             if _record_title(params, record_uid).strip().casefold() == wanted:
-                return record_uid
-    return None
+                if record_uid not in matches:
+                    matches.append(record_uid)
+    if len(matches) != 1:
+        return None
+    return matches[0]
 
 
-def apply_secret_grants(params, targets: List[SecretGrantTarget], use_nsf: bool,
-                        resolve_email: Callable[[Principal], Optional[str]], findings: FindingLog) -> int:
+def _iter_cached_folders(params):
+    """Yield ``(uid, name, parent_uid)`` across classic and NSF folder caches."""
+    for uid, folder in (getattr(params, 'folder_cache', None) or {}).items():
+        name = getattr(folder, 'name', None)
+        if isinstance(name, str):
+            yield uid, name, getattr(folder, 'parent_uid', None)
+    for uid, folder in (getattr(params, 'nested_share_folders', None) or {}).items():
+        if not isinstance(folder, dict):
+            continue
+        name = folder.get('name')
+        if isinstance(name, str):
+            yield uid, name, folder.get('parent_uid')
+
+
+def _scoped_folder_uids(
+    params,
+    folder_uid: str,
+    names: Tuple[str, ...],
+) -> List[str]:
+    """Return *folder_uid* plus any matching Users/Resources subfolders under it."""
+    scoped: List[str] = [folder_uid]
+    for uid, name, parent_uid in _iter_cached_folders(params):
+        if parent_uid == folder_uid and name.casefold() in names and uid not in scoped:
+            scoped.append(uid)
+    return scoped
+
+
+def _resolve_principal_identity(
+    resolve_principal: Callable[[Principal], PrincipalResolution],
+    principal: Principal,
+) -> Tuple[Optional[str], PrincipalKind]:
+    resolved = resolve_principal(principal)
+    if isinstance(resolved, tuple) and len(resolved) == 2:
+        return resolved[0], resolved[1]
+    return resolved, principal.kind
+
+
+def _queue_team_grant(
+    params,
+    record_uids: List[str],
+    team_name: str,
+    role: str,
+    *,
+    use_nsf: bool,
+    label: str,
+    nsf_team_batch: List[Tuple[Dict[str, Any], str]],
+    findings: FindingCollector,
+) -> None:
+    if not team_name:
+        findings.add(_SECRET_PERMISSION_CATEGORY, label, 'No Keeper team for this principal')
+        return
+    if not use_nsf:
+        findings.add(
+            _SECRET_PERMISSION_CATEGORY,
+            label,
+            'Secret-level team grants are not supported in classic mode',
+        )
+        return
+    resolved_team = resolve_team_identifier(params, team_name)
+    if not resolved_team:
+        findings.add(_SECRET_PERMISSION_CATEGORY, label, 'No Keeper team for this principal')
+        return
+    try:
+        role_pb = resolve_role_name(role)
+    except ValueError as exc:
+        findings.add(_SECRET_PERMISSION_CATEGORY, label, str(exc))
+        return
+    team_uid_b64, _ = resolved_team
+    for record_uid in record_uids:
+        nsf_team_batch.append((
+            {
+                'record_uid': record_uid,
+                'accessor_uid': team_uid_b64,
+                'access_type': folder_pb2.AT_TEAM,
+                'access_role_type': role_pb,
+                'action': _NSF_ACCESS_ACTION_CREATE,
+            },
+            label,
+        ))
+
+
+def _queue_or_apply_user_grant(
+    params,
+    record_uids: List[str],
+    record_title: str,
+    email: str,
+    role: str,
+    *,
+    owner: str,
+    use_nsf: bool,
+    label: str,
+    nsf_user_batch: List[Tuple[Dict[str, Any], str]],
+    findings: FindingCollector,
+) -> int:
+    if not _EMAIL_RE.fullmatch(email):
+        findings.add(_SECRET_PERMISSION_CATEGORY, label, 'No Keeper user for this principal')
+        return 0
+    if owner and email.casefold() == owner:
+        return 0
+    if use_nsf:
+        try:
+            role_pb = resolve_role_name(role)
+        except ValueError as exc:
+            findings.add(_SECRET_PERMISSION_CATEGORY, label, str(exc))
+            return 0
+        for record_uid in record_uids:
+            nsf_user_batch.append((
+                {
+                    'record_uid': record_uid,
+                    'email': email,
+                    'access_role_type': role_pb,
+                    'record_title': record_title,
+                },
+                label,
+            ))
+        return 0
+
+    applied = 0
+    for record_uid in record_uids:
+        try:
+            if _grant_classic(params, record_uid, email, role, findings=findings, label=label):
+                applied += 1
+        except Exception as exc:
+            findings.add(_SECRET_PERMISSION_CATEGORY, label, str(getattr(exc, 'message', exc)))
+    return applied
+
+
+def apply_secret_grants(
+    params,
+    targets: List[SecretGrantTarget],
+    use_nsf: bool,
+    resolve_principal: Callable[[Principal], PrincipalResolution],
+    findings: FindingCollector,
+) -> int:
     """Apply secret-level grants to imported records; returns the number applied.
 
-    NSF: ``share_record_v3(params, record_uid, email, resolve_role_name(role))``.
-    Classic: ``CLASSIC_RECORD_FLAGS[role]`` through ``ShareRecordCommand``
-    (``can_edit`` / ``can_share``); roles mapped to ``None`` become Findings.
-    Unresolved principals and records become Findings; one failure does not
-    stop the rest.
+    NSF mode batches user shares via ``batch_create_record_shares_v3`` and team
+    shares via ``batch_upsert_record_accesses_v3`` with throttle retries.
+    Classic mode applies user shares through ``ShareRecordCommand`` and surfaces
+    explicit findings for unsupported team record shares.
+
+    Args:
+        params: Active Keeper session parameters.
+        targets: Secret grant targets produced during mapping/import.
+        use_nsf: True when imported into Nested Share Folders.
+        resolve_principal: Callback returning Keeper email/team name (or
+            ``(identifier, PrincipalKind)``).
+        findings: Collector for unresolved principals, missing records, or errors.
+
+    Returns:
+        Total number of record grants confirmed applied.
     """
     if not targets:
         return 0
     api.sync_down(params)
     owner = (getattr(params, 'user', None) or '').strip().casefold()
     applied = 0
+    nsf_user_batch: List[Tuple[Dict[str, Any], str]] = []
+    nsf_team_batch: List[Tuple[Dict[str, Any], str]] = []
+
     for target in targets:
         record_uids = _target_record_uids(params, target)
         if not record_uids:
-            findings.add('Secret permission', target.record_title,
-                         'Imported record was not found')
+            findings.add(
+                _SECRET_PERMISSION_CATEGORY,
+                target.record_title,
+                'Imported record was not found or title was ambiguous',
+            )
             continue
         for grant in target.grants:
-            email = (resolve_email(grant.principal) or '').strip()
-            label = f'{target.record_title}/{grant.principal.name or email or grant.role}'
-            if not re.match(EMAIL_PATTERN, email):
-                findings.add('Secret permission', label, 'No Keeper user for this principal')
-                continue
-            if owner and email.casefold() == owner:
-                continue
-            for record_uid in record_uids:
-                try:
-                    if use_nsf:
-                        if _grant_nsf(params, record_uid, email, grant.role):
-                            applied += 1
-                        else:
-                            findings.add('Secret permission', label, 'Keeper did not apply the share')
-                    else:
-                        if _grant_classic(params, record_uid, email, grant.role, findings, label):
-                            applied += 1
-                except Exception as exc:
-                    findings.add('Secret permission', label, str(getattr(exc, 'message', exc)))
+            identifier, kind = _resolve_principal_identity(resolve_principal, grant.principal)
+            clean_id = (identifier or '').strip()
+            label = f'{target.record_title}/{grant.principal.name or clean_id or grant.role}'
+            if kind is PrincipalKind.TEAM:
+                _queue_team_grant(
+                    params,
+                    record_uids,
+                    clean_id,
+                    grant.role,
+                    use_nsf=use_nsf,
+                    label=label,
+                    nsf_team_batch=nsf_team_batch,
+                    findings=findings,
+                )
+            else:
+                applied += _queue_or_apply_user_grant(
+                    params,
+                    record_uids,
+                    target.record_title,
+                    clean_id,
+                    grant.role,
+                    owner=owner,
+                    use_nsf=use_nsf,
+                    label=label,
+                    nsf_user_batch=nsf_user_batch,
+                    findings=findings,
+                )
+
+    if nsf_user_batch:
+        applied += _execute_nsf_share_batch(
+            'NSF record permission batch',
+            batch_create_record_shares_v3,
+            params,
+            nsf_user_batch,
+            findings,
+        )
+    if nsf_team_batch:
+        applied += _execute_nsf_share_batch(
+            'NSF team record permission batch',
+            batch_upsert_record_accesses_v3,
+            params,
+            nsf_team_batch,
+            findings,
+        )
+    return applied
+
+
+def _execute_nsf_share_batch(
+    description: str,
+    batch_fn: Callable[..., List[Tuple[Dict[str, Any], Dict[str, Any]]]],
+    params,
+    entries: List[Tuple[Dict[str, Any], str]],
+    findings: FindingCollector,
+) -> int:
+    """Execute a batched NSF share call and tally successful grants."""
+    payloads = [item for item, _label in entries]
+    labels = [label for _item, label in entries]
+    try:
+        outcomes = _call_with_throttle_retry(
+            f'{description} ({len(payloads)} items)',
+            batch_fn,
+            params,
+            payloads,
+        )
+    except Exception as exc:
+        for label in labels:
+            findings.add(_SECRET_PERMISSION_CATEGORY, label, str(getattr(exc, 'message', exc)))
+        return 0
+
+    applied = 0
+    for idx, entry in enumerate(outcomes or []):
+        label = labels[idx] if idx < len(labels) else 'unknown'
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            findings.add(_SECRET_PERMISSION_CATEGORY, label, 'Unexpected share response shape')
+            continue
+        _item, result = entry
+        if isinstance(result, dict) and result.get('success'):
+            applied += 1
+        else:
+            msg = (result.get('message') if isinstance(result, dict) else None) or 'Keeper did not apply the share'
+            findings.add(_SECRET_PERMISSION_CATEGORY, label, str(msg))
     return applied
 
 
 def _target_record_uids(params, target: SecretGrantTarget) -> List[str]:
-    """User record and, when the secret became a PAM resource, that resource too."""
-    found = []
+    """Return target user/login and resource record UIDs, preferring resolved UIDs."""
+    found: List[str] = []
+    for direct_uid in (target.record_uid, target.resource_uid):
+        if direct_uid and direct_uid not in found:
+            found.append(direct_uid)
+    if found:
+        return found
+
+    folder_uid = target.folder_uid or None
     for title in (target.record_title, target.resource_title):
         if not title:
             continue
-        record_uid = locate_record_uid(params, target.folder_name, title)
+        record_uid = locate_record_uid(params, target.folder_name, title, folder_uid=folder_uid)
         if record_uid and record_uid not in found:
             found.append(record_uid)
     return found
 
 
-def _folder_uids_named(params, names: tuple) -> List[str]:
-    found = []
-    for uid, folder in (getattr(params, 'folder_cache', None) or {}).items():
-        name = getattr(folder, 'name', None)
-        if isinstance(name, str) and name.casefold() in names:
-            found.append(uid)
-    for uid, folder in (getattr(params, 'nested_share_folders', None) or {}).items():
-        name = folder.get('name') if isinstance(folder, dict) else None
-        if isinstance(name, str) and name.casefold() in names:
-            found.append(uid)
-    found.sort(key=lambda uid: 0 if _folder_name(params, uid).casefold().endswith(' - users') else 1)
-    return found
+def _folder_uids_named(params, names: Tuple[str, ...]) -> List[str]:
+    users_suffix = USERS_SUBFOLDER_SUFFIX.casefold()
+    matched = [
+        (0 if name.casefold().endswith(users_suffix) else 1, uid)
+        for uid, name, _parent_uid in _iter_cached_folders(params)
+        if name.casefold() in names
+    ]
+    matched.sort(key=lambda item: item[0])
+    return [uid for _priority, uid in matched]
 
 
-def _folder_name(params, folder_uid: str) -> str:
-    folder = (getattr(params, 'folder_cache', None) or {}).get(folder_uid)
-    name = getattr(folder, 'name', None)
-    if isinstance(name, str):
-        return name
-    nsf = (getattr(params, 'nested_share_folders', None) or {}).get(folder_uid) or {}
-    return str(nsf.get('name') or '')
-
-
-def _record_title(params, record_uid: str) -> str:
-    cached = (getattr(params, 'record_cache', None) or {}).get(record_uid)
-    if isinstance(cached, dict):
-        raw = cached.get('data_unencrypted') or ''
-        if isinstance(raw, bytes):
-            raw = raw.decode('utf-8', errors='replace')
-        if isinstance(raw, str) and raw:
-            try:
-                return str(json.loads(raw).get('title') or '')
-            except (TypeError, ValueError):
-                pass
-    nsf = (getattr(params, 'nested_share_record_data', None) or {}).get(record_uid) or {}
-    data = nsf.get('data_json') if isinstance(nsf, dict) else None
-    if isinstance(data, dict):
-        return str(data.get('title') or '')
-    return ''
-
-
-def _grant_classic(params, record_uid: str, email: str, role: str, findings: FindingLog, label: str) -> bool:
-    flags = RoleResolver.nsf_to_classic_record_flags(role)
+def _grant_classic(
+    params,
+    record_uid: str,
+    email: str,
+    role: str,
+    findings: FindingCollector,
+    label: str,
+) -> bool:
+    flags = RoleResolver.to_classic_record_flags(role)
     if flags is None:
-        findings.add('Secret permission', label, 'No classic record permission for this role')
+        findings.add(_SECRET_PERMISSION_CATEGORY, label, 'No classic record permission for this role')
         return False
-    from ..register import ShareRecordCommand
     can_edit, can_share = flags
     request = ShareRecordCommand.prep_request(params, {
         'record': record_uid,
         'email': [email],
-        'action': 'grant',
+        'action': _CLASSIC_SHARE_ACTION_GRANT,
         'can_edit': can_edit,
         'can_share': can_share,
     })
     if request is None:
-        findings.add('Secret permission', label, 'Keeper could not prepare the share')
+        findings.add(_SECRET_PERMISSION_CATEGORY, label, 'Keeper could not prepare the share')
         return False
-    ShareRecordCommand.send_requests(params, [request])
+    rs = api.communicate_rest(
+        params, request, _SHARE_UPDATE_ENDPOINT, rs_type=record_pb2.RecordShareUpdateResponse
+    )
+    statuses: List[Any] = []
+    for attr in ('addSharedRecordStatus', 'updateSharedRecordStatus'):
+        entries = getattr(rs, attr, None)
+        if entries:
+            statuses.extend(entries)
+    if not statuses:
+        findings.add(_SECRET_PERMISSION_CATEGORY, label, 'Keeper returned no share status')
+        return False
+    for status_rs in statuses:
+        if getattr(status_rs, 'status', None) != _SHARE_SUCCESS_STATUS:
+            msg = getattr(status_rs, 'message', None) or 'Keeper rejected the record share'
+            findings.add(_SECRET_PERMISSION_CATEGORY, label, str(msg))
+            return False
     return True
-
-
-def _grant_nsf(params, record_uid: str, email: str, role: str) -> bool:
-    result = share_record_v3(params, record_uid, email, resolve_role_name(role))
-    return bool(result and result.get('success'))

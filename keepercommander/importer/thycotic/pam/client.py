@@ -4,63 +4,170 @@
 # |_|\_\___\___| .__/\___|_|
 #              |_|
 #
-# Keeper Commander — Delinea PAM import
+# Keeper Commander
+# Copyright 2026 Keeper Security Inc.
+# Contact: ops@keepersecurity.com
+#
+"""Read-only Delinea Secret Server REST client for PAM migration."""
+
+from __future__ import annotations
 
 import logging
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Protocol, Set, Tuple
 
-from ..thycotic import ThycoticAuth, ThycoticMixin, normalize_checkout_comment
+from ..constants import (
+    DELINEA_API_ROUTES,
+    HTTP_FORBIDDEN,
+    HTTP_METHOD_NOT_ALLOWED,
+    HTTP_NOT_FOUND,
+    HTTP_OK,
+    PERMANENT_MISS_HTTP_STATUSES,
+)
+from ..thycotic import (
+    ThycoticAuth,
+    ThycoticMixin,
+    normalize_checkout_comment,
+)
+from .constants import (
+    DELINEA_UNVIEWABLE_FILE_PLACEHOLDER,
+    KEY_FILE_SLUGS,
+    PERSONAL_FOLDERS_ROOT_ID,
+)
+from .parsers import normalize_secret_policy, parse_positive_int, unwrap_view_model
 
 
-ENDPOINTS = {
-    'folder': '/v1/folders/{id}',
-    'folder_permissions': '/v1/folder-permissions?filter.folderId={id}',
-    # includeRestricted so checkout/comment/approval-restricted secrets appear
-    # (same as vault import --format=thycotic). No includeSubFolders: callers
-    # walk each folder themselves. The API user still needs View Restricted Secret.
-    'secrets_lookup': '/v1/secrets/lookup?filter.folderId={id}&filter.includeRestricted=true',
-    'secret': '/v1/secrets/{id}',
-    'secret_settings': '/v1/secrets/{id}/settings',
-    'secret_rpc': '/v1/secrets/secret-detail/{id}/general',
-    'rpc_script_secrets': '/v3/secrets/{id}/rpc-script-secrets',
-    'secret_permissions': '/v1/secret-permissions?filter.secretId={id}',
-    'secret_policy': '/v2/secret-policy/{id}',
-    'secret_templates': '/v1/secret-templates?filter.includeSecretCount=true',
-    'secret_template': '/v1/secret-templates/{id}',
-    'secrets_for_template': '/v1/secrets?filter.secretTemplateId={id}&filter.includeRestricted=true&take={take}',
-    'password_types': '/v1/remote-password-changing/password-types',
-    'password_type': '/v1/remote-password-changing/password-types/{id}',
-    'password_requirement': '/v1/password-requirements/{id}',
-    'sites': '/v1/distributed-engine/sites',
-}
+class SecretServerClient(Protocol):
+    """Protocol defining the Secret Server read operations needed by mappers."""
 
-# Cache only inaccessible replies. Retry network errors, throttling, and 5xx.
-_CACHED_MISS = (403, 404)
+    @property
+    def unreadable_entities(self) -> Tuple[Tuple[str, int], ...]:
+        """Entity (resource_key, entity_id) pairs that failed to load."""
+
+    def list_folders(self) -> Dict[int, Dict[str, Any]]:
+        """Return shared folders keyed by folder ID (excluding personal)."""
+
+    def get_folder(self, folder_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch a single folder's metadata by ID."""
+
+    def list_users(self) -> Dict[int, Dict[str, Any]]:
+        """Return Secret Server users keyed by user ID."""
+
+    def list_groups(self) -> Dict[int, Dict[str, Any]]:
+        """Return Secret Server groups keyed by group ID."""
+
+    def list_folder_permissions(self, folder_id: int) -> List[Dict[str, Any]]:
+        """Return permission rows attached to a folder."""
+
+    def list_folder_secrets(self, folder_id: int) -> List[Dict[str, Any]]:
+        """Return ``{'id', 'name'}`` entries for secrets directly in folder."""
+
+    def list_secret_ids(self, folder_ids: Iterable[int]) -> List[int]:
+        """Collect secret IDs directly under each folder in ``folder_ids``."""
+
+    def get_secret(self, secret_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch a secret payload (checkout-aware), hydrating key files."""
+
+    def get_secret_settings(self, secret_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch launcher and expiration settings for a secret."""
+
+    def get_secret_rpc(self, secret_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch unwrapped RPC settings and schedule for a secret."""
+
+    def get_secret_detail_general(self, secret_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch the secret-detail general tab, which can carry the auto-change schedule."""
+
+    def list_secret_permissions(self, secret_id: int) -> List[Dict[str, Any]]:
+        """Return permission rows attached directly to a secret."""
+
+    def get_secret_policy(self, policy_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch a normalized secret policy detail payload by ID."""
+
+    def list_secret_templates(self) -> List[Dict[str, Any]]:
+        """Return secret template summaries including secret counts."""
+
+    def get_secret_template(self, template_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch template metadata, password type IDs, and fields."""
+
+    def list_secrets_by_template(
+        self,
+        template_id: int,
+        limit: int,
+    ) -> List[Dict[str, Any]]:
+        """Return up to ``limit`` secret summaries for a template."""
+
+    def list_password_types(self) -> Dict[int, Dict[str, Any]]:
+        """Return password changers keyed by ``passwordTypeId``."""
+
+    def get_password_type(
+        self,
+        password_type_id: int,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch detailed configuration for one password changer."""
+
+    def get_password_requirement(
+        self,
+        requirement_id: int,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch password complexity requirement rules by ID."""
+
+    def list_sites(self) -> Dict[int, Dict[str, Any]]:
+        """Return distributed engine sites keyed by ``siteId``."""
 
 
 class DelineaPamClient:
-    """Read-only Secret Server REST access for the PAM import.
+    """Read-only Secret Server REST client with memoization and miss tracking.
 
-    Composes ``ThycoticAuth`` (OAuth2, paging, retries) and ``ThycoticMixin``
-    (folders, users, groups). Lookups that are shared across secrets are cached.
+    Error contract:
+      * Single-entity getters return ``None`` on HTTP/network failure and
+        record ``(resource_key, entity_id)`` in ``unreadable_entities``.
+      * Only permanent 404 responses are cached as ``None``; 403 (which may
+        indicate checkout-restricted or transient permissions) and transient
+        errors (5xx, throttling, network failures) are not negative-cached.
+      * Collection endpoints return lists/dicts and raise on transport error
+        only when invoked directly (list helpers normalize non-list payloads).
     """
 
-    def __init__(self, auth: ThycoticAuth):
-        self.auth = auth
-        self._cache: Dict[str, Dict[int, Optional[dict]]] = {}
-        self._all_folders: Optional[Dict[int, dict]] = None
-        self._folders: Optional[Dict[int, dict]] = None
-        self._users: Optional[Dict[int, dict]] = None
-        self._groups: Optional[Dict[int, dict]] = None
-        self._password_types: Optional[Dict[int, dict]] = None
-        self._sites: Optional[Dict[int, dict]] = None
-        self._secrets: Dict[int, Optional[dict]] = {}
-        self.unreadable: List[Tuple[str, int]] = []
+    def __init__(self, auth: ThycoticAuth) -> None:
+        self._auth = auth
+        self._entity_cache: Dict[str, Dict[int, Optional[Dict[str, Any]]]] = {}
+        self._template_cache: Dict[int, Optional[Dict[str, Any]]] = {}
+        self._template_summaries_cache: Optional[List[Dict[str, Any]]] = None
+        self._secret_cache: Dict[int, Optional[Dict[str, Any]]] = {}
+        self._folders_cache: Optional[Dict[int, Dict[str, Any]]] = None
+        self._users_cache: Optional[Dict[int, Dict[str, Any]]] = None
+        self._groups_cache: Optional[Dict[int, Dict[str, Any]]] = None
+        self._password_types_cache: Optional[Dict[int, Dict[str, Any]]] = None
+        self._sites_cache: Optional[Dict[int, Dict[str, Any]]] = None
+        self._unreadable: List[Tuple[str, int]] = []
         self._unreadable_seen: Set[Tuple[str, int]] = set()
 
+    @property
+    def auth(self) -> ThycoticAuth:
+        """Underlying authenticated Thycotic session."""
+        return self._auth
+
+    @property
+    def unreadable_entities(self) -> Tuple[Tuple[str, int], ...]:
+        """Ordered tuple of ``(resource_key, entity_id)`` misses."""
+        return tuple(self._unreadable)
+
     @classmethod
-    def connect(cls, server: str, proxy: Optional[dict] = None,
-                checkout_comment: Optional[str] = None) -> Optional['DelineaPamClient']:
+    def connect(
+        cls,
+        server: str,
+        proxy: Optional[Dict[str, str]] = None,
+        checkout_comment: Optional[str] = None,
+    ) -> Optional['DelineaPamClient']:
+        """Authenticate against Secret Server and return a configured client.
+
+        Args:
+            server: Secret Server hostname or base URL.
+            proxy: Optional requests proxy dictionary.
+            checkout_comment: Optional comment for checkout-restricted secrets.
+
+        Returns:
+            Connected ``DelineaPamClient`` or None if authentication failed.
+        """
         auth = ThycoticMixin.connect_to_server(server, proxy=proxy)
         if not auth:
             return None
@@ -68,198 +175,459 @@ class DelineaPamClient:
             auth.checkout_comment = normalize_checkout_comment(checkout_comment)
         return cls(auth)
 
-    def _get_cached_entity(self, key: str, entity_id: int) -> Optional[dict]:
-        """Cache 403 and 404. Retry other misses. Record every miss."""
-        bucket = self._cache.setdefault(key, {})
+    def _record_unreadable(self, resource_key: str, entity_id: int) -> None:
+        entry = (resource_key, entity_id)
+        if entry not in self._unreadable_seen:
+            self._unreadable_seen.add(entry)
+            self._unreadable.append(entry)
+
+    def _candidate_endpoints(self, route_key: str, **params: Any) -> List[str]:
+        if isinstance(self._auth, ThycoticAuth):
+            return self._auth.candidate_endpoints(route_key, **params)
+        return [DELINEA_API_ROUTES[route_key][0].format(**params)]
+
+    def _fetch_entity(
+        self,
+        resource_key: str,
+        entity_id: int,
+        ignored_statuses: Tuple[int, ...] = (),
+        unwrap: bool = True,
+    ) -> Tuple[Optional[Dict[str, Any]], int]:
+        candidates = self._candidate_endpoints(resource_key, id=entity_id)
+        if not candidates:
+            return None, HTTP_NOT_FOUND
+
+        last_status = HTTP_NOT_FOUND
+        for endpoint in candidates:
+            response = self._auth.read_entity(endpoint)
+            last_status = response.status
+            if isinstance(response.data, dict):
+                if unwrap:
+                    unwrapped = unwrap_view_model(response.data)
+                    return (unwrapped if unwrapped is not None else response.data), last_status
+                return response.data, last_status
+            if last_status not in PERMANENT_MISS_HTTP_STATUSES:
+                break
+
+        if last_status not in ignored_statuses:
+            self._record_unreadable(resource_key, entity_id)
+        return None, last_status
+
+    def _get_cached_entity(
+        self,
+        resource_key: str,
+        entity_id: int,
+        ignored_statuses: Tuple[int, ...] = (),
+        unwrap: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        bucket = self._entity_cache.setdefault(resource_key, {})
         if entity_id in bucket:
             return bucket[entity_id]
-        data, status = self._read_entity_or_record_miss(key, entity_id)
-        if data is not None or status in _CACHED_MISS:
+        data, status = self._fetch_entity(
+            resource_key,
+            entity_id,
+            ignored_statuses=ignored_statuses,
+            unwrap=unwrap,
+        )
+        if data is not None or status in PERMANENT_MISS_HTTP_STATUSES:
             bucket[entity_id] = data
         return data
 
-    def _read_entity_or_record_miss(
-            self, key: str, entity_id: int, ignored: tuple = ()):
-        """Read one entity. A miss is recorded unless its status is ignored."""
-        response = self.auth._read_entity(ENDPOINTS[key].format(id=entity_id))
-        if response.data is not None:
-            return response.data, response.status
-        if response.status not in ignored:
-            self._record_unreadable_entity(key, entity_id)
-        return None, response.status
+    def _search_records(
+        self,
+        resource_key: str,
+        **params: Any,
+    ) -> List[Dict[str, Any]]:
+        for endpoint in self._candidate_endpoints(resource_key, **params):
+            rows = self._auth.thycotic_search(endpoint)
+            if rows is not None:
+                return [row for row in rows if isinstance(row, dict)]
+        return []
 
-    def _record_unreadable_entity(self, key: str, entity_id: int) -> None:
-        entry = (key, entity_id)
-        if entry in self._unreadable_seen:
-            return
-        self._unreadable_seen.add(entry)
-        self.unreadable.append(entry)
+    def list_folders(self) -> Dict[int, Dict[str, Any]]:
+        """Return all non-personal folders keyed by folder ID."""
+        if self._folders_cache is None:
+            all_folders = ThycoticMixin.load_folders(self._auth) or {}
+            shared = dict(all_folders)
+            shared.pop(PERSONAL_FOLDERS_ROOT_ID, None)
+            self._folders_cache = shared
+        return self._folders_cache
 
-    def _list(self, key: str, entity_id: Optional[int] = None) -> List[dict]:
-        return self.auth.thycotic_search(ENDPOINTS[key].format(id=entity_id))
-
-    def _folder_index(self) -> Dict[int, dict]:
-        """Every folder from ``GET /v1/folders``, including the personal root (id 1)."""
-        if self._all_folders is None:
-            self._all_folders = ThycoticMixin._load_folders(self.auth) or {}
-        return self._all_folders
-
-    def folders(self) -> Dict[int, dict]:
-        """Folder id to ``{id, folderName, folderPath, inheritPermissions, parentFolderId}``, without id 1."""
-        if self._folders is None:
-            shared = dict(self._folder_index())
-            shared.pop(1, None)
-            self._folders = shared
-        return self._folders
-
-    def folder(self, folder_id: int) -> Optional[dict]:
-        """FolderModel: ``inheritSecretPolicy``, ``secretPolicyId``, ``secretTemplates[]``."""
+    def get_folder(self, folder_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch ``FolderModel`` detail for a single folder."""
         return self._get_cached_entity('folder', folder_id)
 
-    def users(self) -> Dict[int, dict]:
-        if self._users is None:
-            self._users = ThycoticMixin.get_user_lookup(self.auth) or {}
-        return self._users
+    def list_users(self) -> Dict[int, Dict[str, Any]]:
+        """Return Secret Server users keyed by user ID."""
+        if self._users_cache is None:
+            self._users_cache = ThycoticMixin.get_user_lookup(self._auth) or {}
+        return self._users_cache
 
-    def groups(self) -> Dict[int, dict]:
-        if self._groups is None:
-            self._groups = ThycoticMixin.get_group_lookup(self.auth) or {}
-        return self._groups
+    def list_groups(self) -> Dict[int, Dict[str, Any]]:
+        """Return Secret Server groups keyed by group ID."""
+        if self._groups_cache is None:
+            self._groups_cache = (
+                ThycoticMixin.get_group_lookup(self._auth) or {}
+            )
+        return self._groups_cache
 
-    def folder_permissions(self, folder_id: int) -> List[dict]:
-        """Rows with ``userId``/``groupId``, ``folderAccessRoleName``, ``secretAccessRoleName``."""
-        return self._list('folder_permissions', folder_id)
+    def list_folder_permissions(self, folder_id: int) -> List[Dict[str, Any]]:
+        """Return folder ACL rows from ``/v1/folder-permissions``."""
+        return self._search_records('folder_permissions', folder_id=folder_id)
 
     @staticmethod
-    def _secret_name(row: dict) -> str:
-        """Lookup rows name the secret in ``value``; some tenants send ``name``."""
+    def _extract_lookup_name(row: Dict[str, Any]) -> str:
         for key in ('value', 'name', 'secretName'):
             name = row.get(key)
             if name:
                 return str(name)
         return ''
 
-    def secrets_lookup(self, folder_id: int) -> List[dict]:
-        """``{'id', 'name'}`` for each secret directly in ``folder_id`` (no subfolders)."""
-        found: List[dict] = []
-        seen = set()
-        for row in self._list('secrets_lookup', folder_id):
-            if not isinstance(row, dict) or row.get('id') is None or row['id'] in seen:
+    def list_folder_secrets(self, folder_id: int) -> List[Dict[str, Any]]:
+        """Return deduplicated ``{'id', 'name'}`` entries in ``folder_id``."""
+        found: List[Dict[str, Any]] = []
+        seen_ids: Set[int] = set()
+        for row in self._search_records(
+            'secrets_lookup', folder_id=folder_id, include_restricted=True
+        ):
+            secret_id = parse_positive_int(row.get('id'))
+            if secret_id is None or secret_id in seen_ids:
                 continue
-            seen.add(row['id'])
-            found.append({'id': row['id'], 'name': self._secret_name(row)})
+            seen_ids.add(secret_id)
+            found.append({
+                'id': secret_id,
+                'name': self._extract_lookup_name(row),
+            })
         return found
 
-    def secret_ids(self, folder_ids: Iterable[int]) -> List[int]:
-        ids: List[int] = []
+    def list_secret_ids(self, folder_ids: Iterable[int]) -> List[int]:
+        """Collect secret IDs directly under each folder in ``folder_ids``."""
+        secret_ids: List[int] = []
         for folder_id in folder_ids:
-            ids.extend(secret['id'] for secret in self.secrets_lookup(folder_id))
-        return ids
+            secret_ids.extend(
+                entry['id'] for entry in self.list_folder_secrets(folder_id)
+            )
+        return secret_ids
 
-    def secret(self, secret_id: int) -> Optional[dict]:
-        """SecretModel including ``items`` (field values) and RPC / launcher flags.
+    def get_secret(self, secret_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch a checkout-aware secret payload and hydrate file key fields.
 
-        Uses checkout-aware ``ThycoticAuth.read_secret`` (same as vault
-        ``import --format=thycotic``): plain read first, then
-        ``autoCheckout=true&autoCheckIn=true`` when Secret Server requires checkout.
+        Only caches permanent 404 errors as ``None``; 403 and transient
+        failures remain retryable.
         """
-        if secret_id not in self._secrets:
-            result = self.auth.read_secret(secret_id)
-            if result.error is not None:
-                logging.warning('Secret %s: %s %s', secret_id,
-                                result.error.status, result.error.message)
-                self._secrets[secret_id] = None
+        if secret_id in self._secret_cache:
+            return self._secret_cache[secret_id]
+        result = self._auth.read_secret(secret_id)
+        if result.error is not None:
+            logging.warning(
+                'Secret %s: HTTP %s %s',
+                secret_id,
+                result.error.status,
+                result.error.message,
+            )
+            if result.error.status == HTTP_FORBIDDEN:
+                self._record_unreadable('secret:forbidden', secret_id)
             else:
-                secret = result.secret
-                if isinstance(secret, dict):
-                    self._hydrate_file_fields(secret_id, secret)
-                self._secrets[secret_id] = secret
-        return self._secrets[secret_id]
+                self._record_unreadable('secret', secret_id)
+            if result.error.status in PERMANENT_MISS_HTTP_STATUSES:
+                self._secret_cache[secret_id] = None
+            return None
 
-    def _hydrate_file_fields(self, secret_id: int, secret: dict) -> None:
-        """Fill file-backed itemValue (e.g. SSH private-key) via field download."""
-        placeholder = '*** not valid for display ***'
+        secret = result.secret if isinstance(result.secret, dict) else None
+        if secret is not None:
+            self._hydrate_key_file_fields(secret_id, secret)
+            self._secret_cache[secret_id] = secret
+        return secret
+
+    def _hydrate_key_file_fields(
+        self,
+        secret_id: int,
+        secret: Dict[str, Any],
+    ) -> None:
+        """Download file-backed SSH key items that are omitted inline."""
         for item in secret.get('items') or []:
             if not isinstance(item, dict):
                 continue
             slug = item.get('slug')
-            if slug not in ('private-key', 'public-key'):
+            if slug not in KEY_FILE_SLUGS:
                 continue
-            raw = item.get('itemValue')
-            needs_download = (
-                item.get('isFile') is True
-                or item.get('fileAttachmentId')
-                or not raw
-                or (isinstance(raw, str) and raw.strip().lower() == placeholder)
+            if not self._needs_file_download(item):
+                continue
+            downloaded = self._download_text_field(secret_id, str(slug))
+            if downloaded is not None:
+                item['itemValue'] = downloaded
+
+    @staticmethod
+    def _needs_file_download(item: Dict[str, Any]) -> bool:
+        raw_value = item.get('itemValue')
+        if item.get('isFile') is True or item.get('fileAttachmentId'):
+            return True
+        if not raw_value:
+            return True
+        return (
+            isinstance(raw_value, str)
+            and raw_value.strip().casefold()
+            == DELINEA_UNVIEWABLE_FILE_PLACEHOLDER
+        )
+
+    def _download_text_field(
+        self,
+        secret_id: int,
+        slug: str,
+    ) -> Optional[str]:
+        """Download a UTF-8 key attachment without silently corrupting bytes."""
+        try:
+            with self._auth.read_secret_field(secret_id, slug) as response:
+                if response.status_code != HTTP_OK:
+                    logging.warning(
+                        'Secret %s field %s returned HTTP %s',
+                        secret_id,
+                        slug,
+                        response.status_code,
+                    )
+                    return None
+                return response.content.decode('utf-8')
+        except UnicodeDecodeError:
+            logging.warning(
+                'Secret %s field %s contains non-UTF-8 binary data; skipped',
+                secret_id,
+                slug,
             )
-            if not needs_download:
-                continue
-            try:
-                with self.auth.read_secret_field(secret_id, slug) as rs:
-                    if rs.status_code == 200:
-                        try:
-                            item['itemValue'] = rs.content.decode()
-                        except Exception:
-                            item['itemValue'] = rs.content.decode('utf-8', errors='replace')
-                    else:
-                        logging.warning('Secret %s field %s: HTTP %s',
-                                        secret_id, slug, rs.status_code)
-            except Exception as exc:
-                logging.warning('Secret %s field %s: %s', secret_id, slug, exc)
+            self._record_unreadable(f'secret_field:{slug}', secret_id)
+            return None
+        except OSError as exc:
+            logging.warning(
+                'Secret %s field %s download failed: %s',
+                secret_id,
+                slug,
+                exc,
+            )
+            return None
 
-    def rpc_script_secrets(self, secret_id: int) -> Optional[dict]:
-        """Privileged-account and script schedule for one secret (cached)."""
-        data = self._get_cached_entity('rpc_script_secrets', secret_id)
-        return data if isinstance(data, dict) else None
+    def get_secret_settings(self, secret_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch launcher and expiration settings from ``/v1/secrets/{id}/settings``."""
+        return self._get_cached_entity('secret_settings', secret_id)
 
-    def secret_settings(self, secret_id: int) -> Optional[dict]:
-        """``expirationDayInterval``, ``rdpLauncherSettings``, ``sshLauncherSettings``."""
-        data, _status = self._read_entity_or_record_miss(
-            'secret_settings', secret_id)
+    def get_secret_rpc(self, secret_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch and unwrap the secret's RPC payload, including ``autoChangeSchedule``.
+
+        Tries ``/v3``, then ``/v2``, then ``/v1`` ``secrets/{id}/rpc-script-secrets``.
+        v1 and v2 return ``SecretDetailRpcViewModel`` on Secret Server 11.x.
+        v3 is only present on 12+, which is why a version gate that called v3
+        alone dropped the schedule. A 404 or 405 moves on to the next path.
+        View-model wrappers are unwrapped.
+        """
+        bucket = self._entity_cache.setdefault('rpc_script_secrets', {})
+        if secret_id in bucket:
+            return bucket[secret_id]
+        data, status, hard_error = self._read_first_dict(
+            (
+                f'/v3/secrets/{secret_id}/rpc-script-secrets',
+                f'/v2/secrets/{secret_id}/rpc-script-secrets',
+                f'/v1/secrets/{secret_id}/rpc-script-secrets',
+            ),
+        )
+        if hard_error and data is None:
+            self._record_unreadable('rpc_script_secrets', secret_id)
+            return None
+        if data is not None or status in PERMANENT_MISS_HTTP_STATUSES:
+            bucket[secret_id] = data
         return data
 
-    def secret_rpc(self, secret_id: int) -> Optional[dict]:
-        """Remote password-change settings. HTTP 404 is pre-11.7, not a miss."""
-        data, _status = self._read_entity_or_record_miss(
-            'secret_rpc', secret_id, ignored=(404,))
-        return data if isinstance(data, dict) else None
+    def get_secret_detail_general(self, secret_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch ``/v1/secrets/secret-detail/{id}/general``.
 
-    def secret_permissions(self, secret_id: int) -> List[dict]:
-        return self._list('secret_permissions', secret_id)
+        This is the schedule source HEAD read before the RPC payload. 404 and
+        405 are a quiet miss. Other failures are recorded and not cached.
+        """
+        bucket = self._entity_cache.setdefault('secret_detail_general', {})
+        if secret_id in bucket:
+            return bucket[secret_id]
+        data, status, hard_error = self._read_first_dict(
+            (f'/v1/secrets/secret-detail/{secret_id}/general',),
+        )
+        if hard_error and data is None:
+            self._record_unreadable('secret_detail_general', secret_id)
+            return None
+        if data is not None or status in PERMANENT_MISS_HTTP_STATUSES:
+            bucket[secret_id] = data
+        return data
 
-    def secret_policy(self, policy_id: int) -> Optional[dict]:
-        """SecretPolicyDetailModelV2: ``rpcItems``, ``launcherItems``, ``securityItems``, ``generalItems``."""
-        return self._get_cached_entity('secret_policy', policy_id)
+    def _read_first_dict(
+        self,
+        endpoints: Tuple[str, ...],
+    ) -> Tuple[Optional[Dict[str, Any]], int, bool]:
+        """GET *endpoints* in order until one returns a JSON object.
 
-    def secret_templates(self) -> List[dict]:
-        return self._list('secret_templates')
+        404 and 405 try the next path. Any other miss stops the chain so a
+        500 is not hidden behind a later, unrelated route.
+        """
+        last_status = HTTP_NOT_FOUND
+        for endpoint in endpoints:
+            response = self._auth.read_entity(endpoint)
+            # A missing status is a transport failure, not a 404.
+            last_status = response.status if isinstance(response.status, int) else 0
+            if isinstance(response.data, dict):
+                unwrapped = unwrap_view_model(response.data)
+                return (unwrapped if unwrapped is not None else response.data), last_status, False
+            if last_status not in (HTTP_NOT_FOUND, HTTP_METHOD_NOT_ALLOWED):
+                return None, last_status, True
+        return None, last_status, False
 
-    def secret_template(self, template_id: int) -> Optional[dict]:
-        return self._get_cached_entity('secret_template', template_id)
+    def list_secret_permissions(self, secret_id: int) -> List[Dict[str, Any]]:
+        """Return direct ACL rows from ``/v1/secret-permissions``."""
+        return self._search_records('secret_permissions', secret_id=secret_id)
 
-    def secrets_for_template(self, template_id: int, limit: int) -> List[dict]:
-        """Up to *limit* SecretSummary rows (``id``, ``name``) using *template_id*; one page, no items."""
+    def get_secret_policy(self, policy_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch and normalize a Secret Policy detail payload by ID."""
+        return normalize_secret_policy(
+            self._get_cached_entity('secret_policy', policy_id, unwrap=False)
+        )
+
+    def list_secret_templates(self) -> List[Dict[str, Any]]:
+        """Return secret template summaries with ``secretCount`` populated."""
+        if self._template_summaries_cache is None:
+            self._template_summaries_cache = self._search_records(
+                'secret_templates', include_secret_count=True
+            )
+        return self._template_summaries_cache
+
+    def get_secret_template(self, template_id: int) -> Optional[Dict[str, Any]]:
+        """Assemble full template detail across Secret Server 11.x and 12.x routes."""
+        if template_id in self._template_cache:
+            return self._template_cache[template_id]
+
+        detail = self._get_cached_entity('secret_template', template_id)
+        if detail is None:
+            self._template_cache[template_id] = None
+            return None
+
+        assembled = dict(detail)
+        pwd_type = self._get_cached_entity(
+            'secret_template_password_type',
+            template_id,
+            ignored_statuses=(HTTP_NOT_FOUND,),
+        )
+        if isinstance(pwd_type, dict):
+            if pwd_type.get('passwordTypeId') is not None:
+                assembled['passwordTypeId'] = pwd_type['passwordTypeId']
+            pwd_type_name = (
+                pwd_type.get('passwordTypeName')
+                or pwd_type.get('friendlyName')
+                or pwd_type.get('displayName')
+            )
+            if pwd_type_name:
+                assembled['passwordTypeName'] = str(pwd_type_name).strip()
+            if isinstance(pwd_type.get('legacyPasswordTypeIds'), list):
+                assembled['passwordTypeIds'] = pwd_type['legacyPasswordTypeIds']
+            if pwd_type.get('defaultPrivilegedSecretId') is not None:
+                assembled['defaultPrivilegedSecretId'] = pwd_type[
+                    'defaultPrivilegedSecretId'
+                ]
+
+        if assembled.get('passwordTypeId') is None or not assembled.get('passwordTypeName'):
+            for summary in self.list_secret_templates() or []:
+                if parse_positive_int(summary.get('id')) != template_id:
+                    continue
+                if assembled.get('passwordTypeId') is None:
+                    summary_id = parse_positive_int(summary.get('passwordTypeId'))
+                    if summary_id is not None:
+                        assembled['passwordTypeId'] = summary_id
+                if not assembled.get('passwordTypeName') and summary.get('passwordTypeName'):
+                    assembled['passwordTypeName'] = str(
+                        summary['passwordTypeName']
+                    ).strip()
+                break
+
+        assembled['fields'] = self._load_template_fields(template_id)
+        self._template_cache[template_id] = assembled
+        return assembled
+
+    def _find_template_password_type_id(self, template_id: int) -> Optional[int]:
+        """Look up ``passwordTypeId`` from ``list_secret_templates()`` as fallback."""
+        for summary in self.list_secret_templates() or []:
+            if parse_positive_int(summary.get('id')) == template_id:
+                return parse_positive_int(summary.get('passwordTypeId'))
+        return None
+
+    def _load_template_fields(self, template_id: int) -> List[Dict[str, Any]]:
+        """Load template field summaries and hydrate password field details."""
+        summaries = self._search_records(
+            'secret_template_fields_search', template_id=template_id
+        )
+        hydrated: List[Dict[str, Any]] = []
+        for summary in summaries:
+            slug = str(summary.get('slugName') or summary.get('slug') or '')
+            field_type = str(summary.get('type') or '').casefold()
+            is_password = (
+                slug.casefold() == 'password' or field_type == 'password'
+            )
+            field_id = parse_positive_int(summary.get('id'))
+            if is_password and field_id is not None:
+                full_field = self._get_cached_entity(
+                    'secret_template_field',
+                    field_id,
+                    ignored_statuses=(HTTP_NOT_FOUND,),
+                )
+                if isinstance(full_field, dict):
+                    merged = dict(summary)
+                    merged.update(full_field)
+                    merged['isPassword'] = True
+                    hydrated.append(merged)
+                    continue
+            hydrated.append(summary)
+        return hydrated
+
+    def list_secrets_by_template(
+        self,
+        template_id: int,
+        limit: int,
+    ) -> List[Dict[str, Any]]:
+        """Return up to ``limit`` secret summaries for ``template_id``."""
         if limit <= 0:
             return []
-        page = self.auth.thycotic_entity(ENDPOINTS['secrets_for_template'].format(id=template_id, take=limit))
-        records = page.get('records') if isinstance(page, dict) else None
-        return [row for row in records or [] if isinstance(row, dict)][:limit]
+        for endpoint in self._candidate_endpoints(
+            'secrets_search',
+            template_id=template_id,
+            include_restricted=True,
+            take=limit,
+        ):
+            page = self._auth.thycotic_entity(endpoint)
+            if isinstance(page, dict):
+                records = page.get('records')
+                return [row for row in records or [] if isinstance(row, dict)][:limit]
+        return []
 
-    def password_types(self) -> Dict[int, dict]:
-        if self._password_types is None:
-            self._password_types = {x['passwordTypeId']: x for x in self._list('password_types')
-                                    if 'passwordTypeId' in x}
-        return self._password_types
+    def list_password_types(self) -> Dict[int, Dict[str, Any]]:
+        """Return all password types keyed by ``passwordTypeId``."""
+        if self._password_types_cache is None:
+            self._password_types_cache = {
+                entry['passwordTypeId']: entry
+                for entry in self._search_records('password_types')
+                if isinstance(entry.get('passwordTypeId'), int)
+            }
+        return self._password_types_cache
 
-    def password_type(self, password_type_id: int) -> Optional[dict]:
-        """Changer detail: ``customPort``, ``windowsCustomPorts``, ``isWeb``, ``runnerType``."""
+    def get_password_type(
+        self,
+        password_type_id: int,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch ``PasswordTypeModel`` detail by ID."""
         return self._get_cached_entity('password_type', password_type_id)
 
-    def password_requirement(self, requirement_id: int) -> Optional[dict]:
+    def get_password_requirement(
+        self,
+        requirement_id: int,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch ``PasswordRequirementModel`` by ID."""
         return self._get_cached_entity('password_requirement', requirement_id)
 
-    def sites(self) -> Dict[int, dict]:
-        if self._sites is None:
-            self._sites = {x['siteId']: x for x in self._list(
-                'sites') if 'siteId' in x}
-        return self._sites
+    def list_sites(self) -> Dict[int, Dict[str, Any]]:
+        """Return distributed engine sites keyed by ``siteId``."""
+        if self._sites_cache is None:
+            self._sites_cache = {
+                entry['siteId']: entry
+                for entry in self._search_records('sites')
+                if isinstance(entry.get('siteId'), int)
+            }
+        return self._sites_cache
