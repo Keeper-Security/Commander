@@ -75,6 +75,8 @@ class DockerSetupPrinter:
         oidc_token_mount_source: str = None,
         kubernetes_setup=None,
         integration_container_name: str = None,
+        ksm_config_base64_path: str = None,
+        ksm_secret_directory: str = None,
     ) -> None:
         """Print common deployment steps (header + steps 1-5)"""
         DockerSetupPrinter.print_header("Next Steps to Deploy")
@@ -128,21 +130,34 @@ class DockerSetupPrinter:
             else "Step 4: Start the services"
         )
         print(f"\n{bcolors.BOLD}{step_4_title}{bcolors.ENDC}")
-        print(
-            f"  {bcolors.OKGREEN}docker compose -f {compose_path} up -d"
-            f"{bcolors.ENDC}"
-        )
+        compose_up = f"docker compose -f {compose_path} up -d"
+        if ksm_config_base64_path:
+            config_path = shlex.quote(ksm_config_base64_path)
+            compose_up = (
+                f'export KSM_CONFIG="$(cat {config_path})" && {compose_up}'
+            )
+        print(f"  {bcolors.OKGREEN}{compose_up}{bcolors.ENDC}")
         if kubernetes_setup:
             print(
                 f"  Namespace '{kubernetes_setup['namespace']}' and ServiceAccount "
                 f"'{kubernetes_setup['service_account']}' must exist."
             )
+            secret_files = kubernetes_setup.get('secret_file_paths') or {}
+            if secret_files:
+                namespace = shlex.quote(kubernetes_setup['namespace'])
+                secret_name = shlex.quote(kubernetes_setup['secret_name'])
+                secret_files_args = ' '.join(
+                    shlex.quote(f'--from-file={key}={path}')
+                    for key, path in secret_files.items()
+                )
+                print(
+                    f"  {bcolors.OKGREEN}kubectl create secret generic {secret_name} "
+                    f"--namespace {namespace} {secret_files_args} "
+                    f"--dry-run=client -o yaml | kubectl apply "
+                    f"--namespace {namespace} -f -{bcolors.ENDC}"
+                )
             manifest_path = shlex.quote(kubernetes_setup['manifest_path'])
             print(f"  {bcolors.OKGREEN}kubectl apply -f {manifest_path}{bcolors.ENDC}")
-            print(
-                f"  {bcolors.OKGREEN}rm {manifest_path}{bcolors.ENDC} "
-                "(optional, after applying; contains bootstrap credentials)"
-            )
         
         step_5_title = (
             "Step 5: Check deployment status"
@@ -175,4 +190,12 @@ class DockerSetupPrinter:
                     f"  {bcolors.OKGREEN}kubectl logs deployment/{integration_deployment} "
                     f"-n {namespace}{bcolors.ENDC} - Integration logs"
                 )
+        if ksm_secret_directory:
+            print(
+                f"  Keep the sensitive local bootstrap files out of source control. "
+                f"After the selected deployment starts, clear the shell variable "
+                f"and remove them: "
+                f"{bcolors.OKGREEN}unset KSM_CONFIG && rm -r "
+                f"{shlex.quote(ksm_secret_directory)}{bcolors.ENDC}"
+            )
 

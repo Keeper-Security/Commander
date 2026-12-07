@@ -261,5 +261,11 @@ class ServiceNowAppSetupCommand(ServiceDockerSetupCommand):
             ),
             cleanup_paths=setup_result.cleanup_paths if setup_result else None,
             kubernetes_setup=kubernetes_setup,
+            ksm_config_base64_path=(
+                setup_result.ksm_config_base64_path if setup_result else None
+            ),
+            ksm_secret_directory=(
+                setup_result.ksm_secret_directory if setup_result else None
+            ),
         )
         print()

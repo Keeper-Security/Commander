@@ -16,6 +16,8 @@ from typing import Dict, Any, List
 
 from .models import DockerLoginMode, DockerSetupConstants, OidcTokenSource
 
+KSM_CONFIG_PLACEHOLDER = '${KSM_CONFIG:?KSM_CONFIG_required}'
+
 # containerboot swaps ${TS_CERT_DOMAIN} for the node's cert domain and re-applies on
 # change. `$$` so Compose emits a literal `$` instead of interpolating it away.
 TAILSCALE_CERT_DOMAIN_PLACEHOLDER = '$${TS_CERT_DOMAIN}'
@@ -129,7 +131,7 @@ class DockerComposeBuilder:
         if ports:
             service['ports'] = ports
         service['environment'] = {
-            'KSM_CONFIG': self.setup_result.b64_config,
+            'KSM_CONFIG': KSM_CONFIG_PLACEHOLDER,
             'COMMANDER_RECORD': self.setup_result.record_uid,
             record_env_key: record_uid
         }
@@ -199,7 +201,7 @@ class DockerComposeBuilder:
     def _add_docker_options(self) -> None:
         self._service_cmd_parts.extend([
             f"-ur {self.setup_result.record_uid}",
-            f"--ksm-config {self.setup_result.b64_config}",
+            f"--ksm-config {KSM_CONFIG_PLACEHOLDER}",
             f"--record {self.setup_result.record_uid}"
         ])
 

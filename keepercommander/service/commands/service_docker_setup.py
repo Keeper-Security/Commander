@@ -202,6 +202,7 @@ class ServiceDockerSetupCommand(Command, DockerSetupBase):
     def generate_and_save_docker_compose(self, setup_result: SetupResult, config: ServiceConfig) -> str:
         """Generate and save docker-compose.yml file"""
         print(f"\n{bcolors.BOLD}Generating docker-compose.yml...{bcolors.ENDC}")
+        self._write_ksm_secret_files(setup_result)
         yaml_content = self.generate_docker_compose_yaml(setup_result, config)
         compose_file = os.path.join(os.getcwd(), 'docker-compose.yml')
         self._write_private_file(compose_file, yaml_content)
@@ -264,6 +265,14 @@ class ServiceDockerSetupCommand(Command, DockerSetupBase):
             integration_service_name=integration_service_name,
         )
         manifest = builder.build()
+        local_secret_file_paths = self._write_ksm_secret_files(
+            setup_result,
+            builder.secret_values,
+        )
+        secret_file_paths = {
+            key: local_secret_file_paths[key]
+            for key in builder.secret_values
+        }
         manifest_filename = KUBERNETES_MANIFEST_FILENAME
         manifest_path = os.path.join(os.getcwd(), manifest_filename)
         self._write_private_file(manifest_path, manifest)
@@ -277,6 +286,8 @@ class ServiceDockerSetupCommand(Command, DockerSetupBase):
             'service_account': service_account,
             'commander_service_name': commander_service_name,
             'integration_service_name': integration_service_name,
+            'secret_name': builder.secret_name,
+            'secret_file_paths': secret_file_paths,
         }
 
     def print_standalone_success_message(
@@ -316,6 +327,12 @@ class ServiceDockerSetupCommand(Command, DockerSetupBase):
             ),
             cleanup_paths=setup_result.cleanup_paths if setup_result else None,
             kubernetes_setup=kubernetes_setup,
+            ksm_config_base64_path=(
+                setup_result.ksm_config_base64_path if setup_result else None
+            ),
+            ksm_secret_directory=(
+                setup_result.ksm_secret_directory if setup_result else None
+            ),
         )
         print()  # Add trailing newline
 

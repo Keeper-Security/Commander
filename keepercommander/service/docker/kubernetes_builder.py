@@ -27,9 +27,38 @@ KUBERNETES_MANIFEST_FILENAME = 'commander-k8s.yaml'
 KUBERNETES_SECRET_NAME = 'commander-ksm-bootstrap'
 KUBERNETES_TOKEN_EXPIRATION_SECONDS = 3600
 COMMANDER_GROUP_ID = 1000
+COMMANDER_USER_ID = 1000
 KUBERNETES_SECRET_FILE_MODE = 0o440
+APPLICATION_RESOURCE_REQUESTS = {'cpu': '100m', 'memory': '256Mi'}
+APPLICATION_RESOURCE_LIMITS = {'cpu': '1', 'memory': '1Gi'}
+INIT_CONTAINER_RESOURCE_REQUESTS = {'cpu': '25m', 'memory': '32Mi'}
+INIT_CONTAINER_RESOURCE_LIMITS = {'cpu': '100m', 'memory': '128Mi'}
 
 _DNS_LABEL = re.compile(r'^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$')
+
+
+def _container_security_context():
+    return {
+        'runAsNonRoot': True,
+        'allowPrivilegeEscalation': False,
+        'capabilities': {'drop': ['ALL']},
+        'seccompProfile': {'type': 'RuntimeDefault'},
+    }
+
+
+def _commander_security_context():
+    return {
+        **_container_security_context(),
+        'runAsUser': COMMANDER_USER_ID,
+        'runAsGroup': COMMANDER_GROUP_ID,
+    }
+
+
+def _container_resources(requests, limits):
+    return {
+        'requests': dict(requests),
+        'limits': dict(limits),
+    }
 
 
 def parse_service_account_subject(subject: str) -> Optional[Tuple[str, str]]:
@@ -103,11 +132,12 @@ class KubernetesManifestBuilder:
         commander_service = compose_services[self.commander_service_name]
         command = commander_service['command']
         args = self._command_args(command)
-        if 'ksm-config' not in self.secret_values:
-            raise ValueError('KSM bootstrap config is missing from the service command')
         port = self.config['port']
         name = self.commander_service_name
         labels = {'app': name}
+        self.secret_values['ksm-config'] = self._decode_ksm_config(
+            self.setup_result.b64_config
+        )
         token_volume = 'oidc-token'
         secret_volume = 'ksm-bootstrap'
         token_directory = DockerSetupConstants.OIDC_MOUNTED_TOKEN_CONTAINER_DIRECTORY
@@ -131,6 +161,11 @@ class KubernetesManifestBuilder:
                                 'name': 'commander',
                                 'image': commander_service['image'],
                                 'imagePullPolicy': 'IfNotPresent',
+                                'securityContext': _commander_security_context(),
+                                'resources': _container_resources(
+                                    APPLICATION_RESOURCE_REQUESTS,
+                                    APPLICATION_RESOURCE_LIMITS,
+                                ),
                                 'args': args,
                                 'env': self._environment(commander_service),
                                 'ports': [{
@@ -221,24 +256,11 @@ class KubernetesManifestBuilder:
                 )
             integration_environment = integration_service.get('environment') or {}
             if 'KSM_CONFIG' in integration_environment:
-                self.secret_values['ksm-config-base64'] = integration_environment['KSM_CONFIG']
+                self.secret_values['ksm-config-base64'] = self.setup_result.b64_config
             resources.extend(self._build_integration_resources(
                 integration_service, port, commander_service['image']
             ))
 
-        resources.insert(0, {
-            'apiVersion': 'v1',
-            'kind': 'Secret',
-            'metadata': {
-                'name': self.secret_name,
-                'namespace': self.namespace,
-            },
-            'type': 'Opaque',
-            'data': {
-                key: base64.b64encode(value.encode('utf-8')).decode('ascii')
-                for key, value in self.secret_values.items()
-            },
-        })
         return yaml.safe_dump_all(resources, sort_keys=False, explicit_start=True)
 
     def _command_args(self, command: str):
@@ -258,11 +280,9 @@ class KubernetesManifestBuilder:
             environment_name, secret_key = secret_argument
             secret_value = args[index + 1]
             if secret_key == 'ksm-config':
-                secret_value = self._decode_ksm_config(secret_value)
-            self.secret_values[secret_key] = secret_value
-            if argument == '--ksm-config':
                 del args[index:index + 2]
                 continue
+            self.secret_values[secret_key] = secret_value
             args[index + 1] = f'$({environment_name})'
             index += 2
         return args
@@ -363,6 +383,11 @@ class KubernetesManifestBuilder:
             'name': name,
             'image': integration_service['image'],
             'imagePullPolicy': 'IfNotPresent',
+            'securityContext': _container_security_context(),
+            'resources': _container_resources(
+                APPLICATION_RESOURCE_REQUESTS,
+                APPLICATION_RESOURCE_LIMITS,
+            ),
             'env': environment,
         }
         if container_ports:
@@ -387,6 +412,11 @@ class KubernetesManifestBuilder:
                             'name': 'wait-for-commander',
                             'image': commander_image,
                             'imagePullPolicy': 'IfNotPresent',
+                            'securityContext': _commander_security_context(),
+                            'resources': _container_resources(
+                                INIT_CONTAINER_RESOURCE_REQUESTS,
+                                INIT_CONTAINER_RESOURCE_LIMITS,
+                            ),
                             'command': ['python3', '-c', wait_for_commander],
                         }],
                         'containers': [integration_container],

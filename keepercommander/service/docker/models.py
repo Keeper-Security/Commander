@@ -86,6 +86,8 @@ class SetupResult:
     cleanup_paths: List[str] = field(default_factory=list)
     oidc_token_source: OidcTokenSource = OidcTokenSource.KEEPER_RECORD
     oidc_token_mount_source: Optional[str] = None
+    ksm_secret_directory: Optional[str] = None
+    ksm_config_base64_path: Optional[str] = None
 
 
 @dataclass
