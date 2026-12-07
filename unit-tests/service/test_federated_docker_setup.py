@@ -18,6 +18,7 @@ from keepercommander.display import bcolors
 from keepercommander.proto import APIRequest_pb2, enterprise_pb2
 from keepercommander.service.core.globals import FEDERATED_LOGIN_COMMANDS
 from keepercommander.service.docker.compose_builder import DockerComposeBuilder
+from keepercommander.service.docker.compose_builder import KSM_CONFIG_PLACEHOLDER
 from keepercommander.service.docker.federated_setup import (
     FederatedSetupOptions,
     create_federated_config,
@@ -1204,7 +1205,7 @@ class TestFederatedDockerCompose(unittest.TestCase):
             app_uid='app-uid',
             app_name='app',
             record_uid='docker-record',
-            b64_config='ksm-b64',
+            b64_config=base64.b64encode(b'{"clientId":"demo"}').decode('ascii'),
             login_mode=login_mode,
             oidc_token_source=token_source,
             oidc_token_mount_source=token_mount_source,
@@ -1239,7 +1240,7 @@ class TestFederatedDockerCompose(unittest.TestCase):
             commander_env[DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV],
             OidcTokenSource.KEEPER_RECORD.value,
         )
-        self.assertEqual(sidecar_env['KSM_CONFIG'], 'ksm-b64')
+        self.assertEqual(sidecar_env['KSM_CONFIG'], KSM_CONFIG_PLACEHOLDER)
         self.assertEqual(sidecar_env['COMMANDER_RECORD'], 'docker-record')
         self.assertNotIn(DockerSetupConstants.FEDERATED_CONFIG_ENV, sidecar_env)
         self.assertNotIn(DockerSetupConstants.OIDC_TOKEN_ENV, sidecar_env)
@@ -1252,7 +1253,11 @@ class TestFederatedDockerCompose(unittest.TestCase):
         self.assertNotIn(DockerSetupConstants.FEDERATED_CONFIG_ENV, environment)
         self.assertNotIn(DockerSetupConstants.OIDC_TOKEN_ENV, environment)
         self.assertNotIn(DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV, environment)
-        self.assertIn('--ksm-config ksm-b64', result['services']['commander']['command'])
+        self.assertIn(
+            f'--ksm-config {KSM_CONFIG_PLACEHOLDER}',
+            result['services']['commander']['command'],
+        )
+        self.assertNotIn('ksm-b64', result['services']['commander']['command'])
 
     def test_generated_compose_file_is_private(self):
         from keepercommander.service.commands.service_docker_setup import (
@@ -1274,6 +1279,11 @@ class TestFederatedDockerCompose(unittest.TestCase):
 
             if os.name == 'posix':
                 self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            with open(path, encoding='utf-8') as compose_file:
+                compose = compose_file.read()
+            self.assertNotIn(setup_result.b64_config, compose)
+            self.assertIn('${KSM_CONFIG:?KSM_CONFIG_required}', compose)
+            self.assertTrue(os.path.isfile(setup_result.ksm_config_base64_path))
 
     def test_mounted_oidc_compose_binds_keeper_token_directory_to_commander(self):
         with tempfile.TemporaryDirectory() as mount_source:
