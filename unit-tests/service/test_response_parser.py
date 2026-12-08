@@ -225,3 +225,144 @@ URL: https://example.com"""
 
                 self.assertEqual(result['status'], 'success')
                 self.assertNotIn('status_code', result)
+
+
+class TestPamProjectUpdateStatus(TestCase):
+    """`pam project update --format json`: plan errors are a failed request (HTTP 400); a failure while writing is a
+    partial result that stays "success" and is reported in the data."""
+
+    PLAN_ERRORS = {'summary': {'errors': 2, 'failed': 0}, 'errors': ['record "A" not found', 'record "B" not found'],
+                   'warnings': [], 'changes': []}
+    WRITE_FAILURE = {'summary': {'errors': 0, 'failed': 1, 'applied': 3},
+                     'errors': [], 'warnings': [], 'changes': [],
+                     'apply': {'applied': ['a', 'b', 'c'], 'errors': ['record "D": write failed'], 'warnings': [],
+                               'not_applied': []}}
+    CLEAN = {'summary': {'errors': 0, 'failed': 0}, 'errors': [], 'warnings': [], 'changes': []}
+
+    COMMANDS = (
+        'pam project update -c CFG -f /tmp/keeper_svc_x/f.json -d --format json',
+        'pam project update -c CFG -f /tmp/keeper_svc_x/f.json -y --format=json',
+        'pam project u -c CFG -f /tmp/keeper_svc_x/f.json --estimate --format json',
+        'pam p u -c CFG -f /tmp/keeper_svc_x/f.json -d --format json',
+    )
+
+    def _finalize(self, command, body):
+        from keepercommander.service.util.command_util import CommandExecutor
+        parsed = KeeperResponseParser.parse_response(command, json.dumps(body))
+        return CommandExecutor._finalize_parsed_response(parsed)
+
+    def test_plan_errors_make_the_request_fail_and_keep_the_full_list(self):
+        for command in self.COMMANDS:
+            with self.subTest(command=command):
+                response, status_code = self._finalize(command, self.PLAN_ERRORS)
+                self.assertEqual(response['status'], 'error')
+                self.assertEqual(status_code, 400)
+                self.assertIn('2 error(s); nothing was written', response['error'])
+                self.assertEqual(response['data']['errors'], self.PLAN_ERRORS['errors'])
+
+    def test_a_clean_result_is_a_success(self):
+        for command in self.COMMANDS:
+            with self.subTest(command=command):
+                response, status_code = self._finalize(command, self.CLEAN)
+                self.assertEqual((response['status'], status_code), ('success', 200))
+                self.assertEqual(response['data'], self.CLEAN)
+
+    def test_a_write_failure_is_a_partial_success_reported_in_the_data(self):
+        response, status_code = self._finalize(self.COMMANDS[1], self.WRITE_FAILURE)
+        self.assertEqual((response['status'], status_code), ('success', 200))
+        self.assertEqual(response['data']['summary']['failed'], 1)
+        self.assertEqual(response['data']['apply']['errors'], ['record "D": write failed'])
+
+    def test_other_json_commands_with_an_errors_key_are_not_affected(self):
+        for command in ('audit-report --format json', 'pam project export -p UID --format json',
+                        'pam project extend -c CFG -f /tmp/f.json --format json'):
+            with self.subTest(command=command):
+                response, status_code = self._finalize(command, self.PLAN_ERRORS)
+                self.assertEqual((response['status'], status_code), ('success', 200))
+
+
+class TestJsonFormatDetectionByTokens(TestCase):
+    """KC-1571 review item 9: `--format json` is found by tokens, not by exact text."""
+
+    PLAN_ERRORS = {'summary': {'errors': 1, 'failed': 0}, 'errors': ['record "A" not found'],
+                   'warnings': [], 'changes': []}
+    TMP = '/tmp/keeper_svc_abc/tmp1.json'
+    SPELLINGS = ('--format json', '--format=json', '--format  json', '--format "json"', "--format='json'",
+                 '--format JSON', '--form json', '--fo=json', '--for json', '--forma json')
+
+    def test_every_spelling_selects_the_json_parser(self):
+        for spelling in self.SPELLINGS:
+            with self.subTest(spelling=spelling):
+                self.assertEqual(KeeperResponseParser._find_parser_method(f'audit-report {spelling}'),
+                                 '_parse_json_format_command')
+                self.assertEqual(KeeperResponseParser._find_parser_method(f'tree {spelling} -v'),
+                                 '_parse_json_format_command')
+
+    def test_other_formats_and_look_alikes_do_not(self):
+        for command in ('tree', 'tree --format table', 'tree --format=table', 'tree --format',
+                        'tree --format json --format table',      # the last format option wins, as in argparse
+                        'tree --f json', 'tree -f json', 'tree --folder json', 'tree --formats json',
+                        'tree --title "--format json"'):
+            with self.subTest(command=command):
+                self.assertNotEqual(KeeperResponseParser._find_parser_method(command), '_parse_json_format_command')
+
+    def test_last_format_option_wins(self):
+        self.assertEqual(KeeperResponseParser._find_parser_method('tree --format table --format json'),
+                         '_parse_json_format_command')
+
+    def test_plan_errors_are_a_400_in_every_spelling(self):
+        from keepercommander.service.util.command_util import CommandExecutor
+        for spelling in self.SPELLINGS:
+            for prefix in ('pam project update -c CFG -d -f', 'pam p u -c CFG -y -f'):
+                command = f'{prefix} {self.TMP} {spelling}'
+                with self.subTest(command=command):
+                    parsed = KeeperResponseParser.parse_response(command, json.dumps(self.PLAN_ERRORS))
+                    response, status_code = CommandExecutor._finalize_parsed_response(parsed)
+                    self.assertEqual((response['status'], status_code), ('error', 400))
+                    self.assertEqual(response['data']['errors'], self.PLAN_ERRORS['errors'])
+                    self.assertIn('1 error(s); nothing was written', response['error'])
+
+    def test_a_clean_result_is_a_200_in_every_spelling(self):
+        from keepercommander.service.util.command_util import CommandExecutor
+        clean = {'summary': {'errors': 0}, 'errors': [], 'warnings': [], 'changes': []}
+        for spelling in self.SPELLINGS:
+            command = f'pam project update -c CFG -y -f {self.TMP} {spelling}'
+            with self.subTest(command=command):
+                parsed = KeeperResponseParser.parse_response(command, json.dumps(clean))
+                response, status_code = CommandExecutor._finalize_parsed_response(parsed)
+                self.assertEqual((response['status'], status_code, response['data']), ('success', 200, clean))
+
+    def test_the_response_never_echoes_the_temp_path(self):
+        for verb in ('import', 'extend', 'update', 'i', 'e', 'u'):
+            for spelling in ('--format json', '--format=json', '--form json'):
+                command = f'pam project {verb} -c CFG -f {self.TMP} {spelling}'
+                with self.subTest(command=command):
+                    parsed = KeeperResponseParser.parse_response(command, json.dumps(self.PLAN_ERRORS))
+                    self.assertNotIn('keeper_svc', json.dumps(parsed))
+                    self.assertTrue(parsed['command'].startswith('pam project '), parsed['command'])
+
+    def test_other_commands_keep_their_name_and_options_before_the_format(self):
+        parsed = KeeperResponseParser._parse_json_format_command('audit-report --format=json', '{"a": 1}')
+        self.assertEqual(parsed['command'], 'audit-report')
+        parsed = KeeperResponseParser._parse_json_format_command('tree --form json', '{"a": 1}')
+        self.assertEqual(parsed['command'], 'tree')
+        parsed = KeeperResponseParser._parse_json_format_command('ls  -l  --format  "json"', '{"a": 1}')
+        self.assertEqual(parsed['command'], 'ls -l')
+
+    def test_pam_project_import_alias_uses_the_import_parser(self):
+        for command in ('pam project import -f X', 'pam p i -f X', 'pam project i -f X'):
+            with self.subTest(command=command):
+                self.assertEqual(KeeperResponseParser._find_parser_method(command),
+                                 '_parse_pam_project_import_command')
+
+    def test_untokenizable_command_falls_back_to_the_text_match(self):
+        self.assertEqual(KeeperResponseParser._find_parser_method('tree --format json "unclosed'),
+                         '_parse_json_format_command')
+
+    def test_record_add_gets_json_appended_only_when_missing(self):
+        for spelling in ('--format json', '--format=json', '--form json', '--format  "json"'):
+            command = f'record-add -t T {spelling}'
+            self.assertEqual(ensure_record_add_json_format(command), command)
+        self.assertEqual(ensure_record_add_json_format('record-add -t T'), 'record-add -t T --format=json')
+        self.assertEqual(ensure_record_add_json_format('record-add -t T --format table'),
+                         'record-add -t T --format table --format=json')

@@ -57,6 +57,41 @@ class KeeperResponseParser:
         # Clean ANSI codes once
         return KeeperResponseParser._clean_ansi_codes(response_str)
     
+    # '--fo' is the shortest abbreviation of '--format' that can still be meant as such by argparse
+    _FORMAT_FLAG = '--format'
+    _MIN_FORMAT_FLAG_LEN = 4
+
+    @staticmethod
+    def _tokens(command: str) -> Optional[List[str]]:
+        """The command split the way the service executes it (None when it cannot be tokenized)."""
+        from .verified_command import Verifycommand
+        try:
+            return Verifycommand.tokenize_service_command(command)
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _json_format_index(tokens: List[str]) -> int:
+        """Index of the token that makes the output JSON (``--format json``, ``--format=json``, ``--format  "json"``,
+        ``--form json``, ``--fo=json``), or -1. Like argparse the LAST format option wins."""
+        found = -1
+        value: Optional[str] = None
+        for i, token in enumerate(tokens[1:], start=1):
+            name, sep, attached = token.lower().partition('=')
+            if (len(name) < KeeperResponseParser._MIN_FORMAT_FLAG_LEN or not name.startswith('--')
+                    or not KeeperResponseParser._FORMAT_FLAG.startswith(name)):
+                continue
+            found = i
+            value = attached if sep else (tokens[i + 1].lower() if i + 1 < len(tokens) else None)
+        return found if value == 'json' else -1
+
+    @staticmethod
+    def _wants_json(command: str) -> bool:
+        tokens = KeeperResponseParser._tokens(command)
+        if tokens is None:      # cannot be tokenized: the old text match is all there is
+            return '--format=json' in command or '--format json' in command
+        return KeeperResponseParser._json_format_index(tokens) >= 0
+
     @staticmethod
     def _find_parser_method(command: str) -> str:
         """Find the appropriate parser method for a command.
@@ -68,8 +103,12 @@ class KeeperResponseParser:
             return '_parse_pam_project_export_command'
 
         # Check for JSON format first (highest priority)
-        if '--format=json' in command or '--format json' in command:
+        if KeeperResponseParser._wants_json(command):
             return '_parse_json_format_command'
+
+        # alias-aware: `pam p i ...` is `pam project import ...`
+        if KeeperResponseParser._pam_project_verb(command) == 'import':
+            return '_parse_pam_project_import_command'
 
         # Check for other substring matches
         substring_patterns = {
@@ -887,6 +926,18 @@ class KeeperResponseParser:
         return Verifycommand._is_pam_project_export(tokens)
 
     @staticmethod
+    def _pam_project_verb(command: str) -> Optional[str]:
+        """The verb of 'pam project <verb>' (alias-aware), or None."""
+        from .verified_command import Verifycommand
+        tokens = KeeperResponseParser._tokens(command)
+        return Verifycommand._pam_project_verb(tokens) if tokens else None
+
+    @staticmethod
+    def _is_pam_project_update(command: str) -> bool:
+        """Whether command is 'pam project update' (alias-aware)."""
+        return KeeperResponseParser._pam_project_verb(command) == 'update'
+
+    @staticmethod
     def _parse_pam_project_export_command(command: str, response: str) -> Dict[str, Any]:
         """Parse 'pam project export' output; the project JSON is returned in 'data'."""
         result = {
@@ -923,13 +974,14 @@ class KeeperResponseParser:
             base_command = 'export'
         elif is_pam_debug_dump_command(command_parts):
             base_command = 'pam action debug dump'
-        # Extract base command by removing --format=json or --format json
-        elif ' --format=json' in command:
-            base_command = command.split(' --format=json')[0]
-        elif ' --format json' in command:
-            base_command = command.split(' --format json')[0]
+        elif KeeperResponseParser._pam_project_verb(command) in ('import', 'extend', 'update'):
+            # never echo the options: they hold the request's temp path (-f /tmp/keeper_svc_x/f.json)
+            base_command = f'pam project {KeeperResponseParser._pam_project_verb(command)}'
         else:
-            base_command = command.split()[0] if command.split() else command
+            # everything before the format option, whatever its spelling
+            tokens = KeeperResponseParser._tokens(command) or command_parts
+            cut = KeeperResponseParser._json_format_index(tokens)
+            base_command = ' '.join(tokens[:cut]) if cut > 0 else (command_parts[0] if command_parts else command)
         result = {
             "status": "success",
             "command": base_command,
@@ -961,7 +1013,16 @@ class KeeperResponseParser:
                 result.pop("data", None)
                 return result
             result["data"] = parsed_data
-        
+            # `pam project update` returns its plan errors in "errors" (nothing was written). That is a failed
+            # request, so the status is "error" (HTTP 400) and "data" keeps the complete list. A failure while
+            # writing is a partial result: it stays "success" and is reported in data.apply.errors / summary.failed.
+            plan_errors = parsed_data.get("errors") if isinstance(parsed_data, dict) else None
+            if plan_errors and KeeperResponseParser._is_pam_project_update(command):
+                count = len(plan_errors) if isinstance(plan_errors, list) else 1
+                result["status"] = "error"
+                result["error"] = (f"pam project update: {count} error(s); nothing was written "
+                                   f"(the complete list is in data.errors)")
+
         except TypeError:
             result["data"] = response
             
@@ -1399,7 +1460,7 @@ def ensure_record_add_json_format(command: str) -> str:
     """Append ``--format=json`` for record-add when missing. Not applied to tree."""
     if not command.strip().startswith('record-add'):
         return command
-    if '--format=json' in command or '--format json' in command:
+    if KeeperResponseParser._wants_json(command):
         return command
     return f'{command} --format=json'
 

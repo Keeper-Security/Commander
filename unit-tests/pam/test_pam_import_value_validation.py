@@ -36,7 +36,7 @@ def _valid_data():
 
 class TestEnums(unittest.TestCase):
     def test_tuples_mirror_enums(self):
-        self.assertEqual(ROTATION_MODES, ('general', 'iam_user', 'scripts_only'))
+        self.assertEqual(ROTATION_MODES, ('general', 'iam_user', 'scripts_only', 'saas'))
         self.assertEqual(FEATURE_MODE_CHOICES, ('on', 'off', 'default'))
         self.assertEqual(ROTATION_SCHEDULE_TYPES, ('on-demand', 'cron'))
         self.assertEqual(RotationMode.IAM_USER, 'iam_user')
