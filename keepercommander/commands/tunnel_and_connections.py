@@ -3649,7 +3649,7 @@ class PAMConnectionJitCommand(Command):
         prog='pam connection jit',
         description='Configure Just-In-Time (JIT) ephemeral user creation or privilege elevation on a PAM resource.')
     parser.add_argument('record', type=str, action='store',
-                        help='Record UID, path, or title (pamMachine, pamDatabase, or pamDirectory)')
+                        help='Record UID, path, or title (pamMachine, pamDatabase, pamDirectory, or pamCloudResource)')
     parser.add_argument('--configuration', '-c', type=str, dest='configuration', action='store', default=None,
                         help='PAM Configuration UID or title (required when record is linked to 2+ configs)')
     parser.add_argument('--create-ephemeral', type=str, dest='create_ephemeral', action='store', default=None,
@@ -3715,7 +3715,7 @@ class PAMConnectionJitCommand(Command):
         # 1. Resolve record: try UID/path first, then title search across PAM resource types
         record = RecordMixin.resolve_single_record(params, record_name)
         if record is None:
-            pam_resource_types = {'pamMachine', 'pamDatabase', 'pamDirectory'}
+            pam_resource_types = {'pamMachine', 'pamDatabase', 'pamDirectory', 'pamCloudResource'}
             matches = []
             for uid in params.record_cache:
                 rec = vault.KeeperRecord.load(params, uid)
@@ -3730,10 +3730,10 @@ class PAMConnectionJitCommand(Command):
 
         # 2. Record type check
         if not isinstance(record, vault.TypedRecord) or \
-                record.record_type not in ('pamMachine', 'pamDatabase', 'pamDirectory'):
+                record.record_type not in ('pamMachine', 'pamDatabase', 'pamDirectory', 'pamCloudResource'):
             raise CommandError('',
                 f'{bcolors.FAIL}JIT settings are only supported on pamMachine, pamDatabase, '
-                f'and pamDirectory records.{bcolors.ENDC}')
+                f'pamDirectory, and pamCloudResource records.{bcolors.ENDC}')
 
         record_uid = record.record_uid
 
@@ -4001,10 +4001,16 @@ _PAM_CONNECTION_AI_RESOURCE_TYPES = frozenset({
     'pamDatabase',
     'pamDirectory',
     'pamRemoteBrowser',
+    'pamCloudResource',
 })
 _PAM_CONNECTION_AI_RESOURCE_TYPES_LABEL = (
-    'pamMachine, pamDatabase, pamDirectory, or pamRemoteBrowser'
+    'pamMachine, pamDatabase, pamDirectory, pamRemoteBrowser, or pamCloudResource'
 )
+# KeeperAI can only analyze resources when both supported session recording
+# streams are enabled by the linked PAM Configuration.  This mirrors the
+# Web Vault's prerequisite warning; the AI setting is still written so the
+# command remains consistent with the Vault behavior.
+_KEEPER_AI_REQUIRED_RECORDING_SETTINGS = ('sessionRecording', 'typescriptRecording')
 
 
 class PAMConnectionAiCommand(Command):
@@ -4225,6 +4231,15 @@ class PAMConnectionAiCommand(Command):
                 f'Use: pam connection edit {record_uid} --config <ConfigUID> --connections=on '
                 f'(list configs: pam config list).{bcolors.ENDC}')
 
+        if enabled == 'on':
+            recording_types_enabled = all(
+                tdag.get_resource_setting(config_uid, 'allowedSettings', setting) == 'on'
+                for setting in _KEEPER_AI_REQUIRED_RECORDING_SETTINGS
+            )
+            if not recording_types_enabled:
+                print(f'{bcolors.WARNING}All session recording types are required to enable KeeperAI.'
+                      f'{bcolors.ENDC}')
+
         tdag.set_resource_allowed(
             resource_uid=record_uid,
             ai_enabled=enabled,
@@ -4315,7 +4330,7 @@ class PAMRbiEditCommand(Command):
 
     # Record and Configuration
     parser.add_argument('--record', '-r', type=str, required=True, dest='record', action='store',
-                        help='The record UID or path of the RBI record.')
+                        help='The record UID or path of the RBI record (pamRemoteBrowser or pamCloudResource).')
     parser.add_argument('--configuration', '-c', required=False, dest='config', action='store',
                         help='The PAM Configuration UID or path to use for connections. '
                         'Use command `pam config list` to view available PAM Configurations.')
@@ -4454,10 +4469,11 @@ class PAMRbiEditCommand(Command):
 
         record_uid = record.record_uid
         record_type = record.record_type
-        if record_type != "pamRemoteBrowser":
+        if record_type not in ("pamRemoteBrowser", "pamCloudResource"):
             raise CommandError('pam rbi edit', f"{bcolors.FAIL}Record {record_uid} of type {record_type} "
                                "cannot be set up for RBI connections. "
-                               f"RBI connection records must be of type: pamRemoteBrowser{bcolors.ENDC}")
+                               f"RBI connection records must be of type: pamRemoteBrowser or pamCloudResource"
+                               f"{bcolors.ENDC}")
 
         # record data (JSON) manipulations: autofill, key_events
         dirty = False
