@@ -76,7 +76,6 @@ _MONTHLY_NTH_WEEKDAY_KINDS = frozenset((
     'dayofweekmonth',
     'weekdayofmonth',
 ))
-_CALENDAR_SCHEDULE_TYPES = frozenset(('weekly', 'monthly'))
 _PASSWORD_TYPE_NAME_KEYS = (
     'friendlyName', 'displayName', 'passwordTypeName', 'name',
 )
@@ -91,11 +90,6 @@ def _schedule_type_name(schedule: Dict[str, Any]) -> str:
         .strip()
         .casefold()
     )
-
-
-def _kept_calendar_shift(schedule_type: str, day_shift: int) -> int:
-    """Weekly and monthly keep the local day; a UTC shift would fire a week early."""
-    return 0 if schedule_type in _CALENDAR_SCHEDULE_TYPES else day_shift
 
 
 def _daily_schedule_cron(mapper_cls, schedule, minute, hour, _day_shift):
@@ -122,10 +116,7 @@ def _cron_for_schedule_type(mapper_cls, schedule, minute, hour, day_shift, sched
     builder = _SCHEDULE_CRON_BUILDERS.get(schedule_type)
     if builder is None:
         return None
-    return builder(
-        mapper_cls, schedule, minute, hour,
-        _kept_calendar_shift(schedule_type, day_shift),
-    )
+    return builder(mapper_cls, schedule, minute, hour, day_shift)
 
 
 class RotationMapper:
@@ -422,7 +413,6 @@ class RotationMapper:
     ) -> None:
         coerced = _coerce_schedule_dict(schedule_value)
         subject = changer_name or str(secret_id)
-        _note_shifted_calendar_day(self._findings, subject, coerced, schedule_cron)
         _note_unmapped_schedule(self._findings, subject, coerced, schedule_cron)
 
     def _resolve_site(
@@ -690,25 +680,6 @@ def _expiration_interval_cron(mapper: 'RotationMapper', settings: Optional[Dict[
     if not isinstance(settings, dict):
         return None
     return mapper.days_to_cron(settings.get('expirationDayInterval'))
-
-
-def _note_shifted_calendar_day(
-    findings: FindingCollector,
-    subject: str,
-    coerced: Any,
-    schedule_cron: Optional[str],
-) -> None:
-    if not isinstance(coerced, dict) or not schedule_cron:
-        return
-    _, _, day_shift = parse_iso_utc_clock(coerced.get('startingOn'))
-    if not day_shift or _schedule_type_name(coerced) not in _CALENDAR_SCHEDULE_TYPES:
-        return
-    findings.add(
-        FindingCategory.ROTATION_SCHEDULE.value,
-        subject,
-        'UTC conversion would move this schedule onto another '
-        'calendar day; the original weekday or day-of-month was kept',
-    )
 
 
 def _note_unmapped_schedule(

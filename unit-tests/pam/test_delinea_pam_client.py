@@ -377,6 +377,7 @@ class TestApiVersionCompatibility(_ClientCase):
             [
                 '/v2/secrets/99/rpc-script-secrets',
                 '/v1/secrets/99/rpc-script-secrets',
+                '/v3/secrets/99/rpc-script-secrets',
             ],
         )
 
@@ -433,6 +434,7 @@ class TestApiVersionCompatibility(_ClientCase):
             [
                 '/v2/secrets/1/rpc-script-secrets',
                 '/v1/secrets/1/rpc-script-secrets',
+                '/v3/secrets/1/rpc-script-secrets',
             ],
         )
         client.get_secret_policy(5)
@@ -443,6 +445,33 @@ class TestApiVersionCompatibility(_ClientCase):
         client.list_secrets_by_template(6007, 5)
         auth.thycotic_entity.assert_called_once_with(
             '/v2/secrets?filter.secretTemplateIds=6007&filter.includeRestricted=true&take=5'
+        )
+
+    def test_11_10_reads_schedule_from_v3_after_v1_and_v2_reject_get(self):
+        auth = self._auth_for_version('11.10.0')
+        schedule = {
+            'autoChangeEnabled': True,
+            'autoChangeSchedule': {'scheduleType': 'Daily', 'days': 1},
+        }
+
+        def _read(path):
+            if path == '/v3/secrets/106/rpc-script-secrets':
+                return _EntityResponse(data=schedule, status=200)
+            if 'rpc-script-secrets' in path:
+                return _EntityResponse(status=405)
+            return _EntityResponse(status=404)
+
+        auth.read_entity = mock.Mock(side_effect=_read)
+        client = DelineaPamClient(auth)
+        rpc = client.get_secret_rpc(106)
+        self.assertEqual(rpc['autoChangeSchedule'], {'scheduleType': 'Daily', 'days': 1})
+        self.assertEqual(
+            [call.args[0] for call in auth.read_entity.call_args_list],
+            [
+                '/v2/secrets/106/rpc-script-secrets',
+                '/v1/secrets/106/rpc-script-secrets',
+                '/v3/secrets/106/rpc-script-secrets',
+            ],
         )
 
     def test_12_1_2_uses_v3_rpc_and_v2_routes(self):
