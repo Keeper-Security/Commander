@@ -148,7 +148,7 @@ def validate_cron_expression(expr, for_rotation=False):
     # but actually back-end don't accept all valid standard CRON and uses unspecified custom CRON format
     if for_rotation is True:
         if len(parts) not in (6, 7):
-            return False, f"CRON: Rotation schedules require all 6 parts incl. seconds - ex. Daily at 04:00:00 cron: 0 0 4 * * ? got {len(parts)} parts"
+            return False, f"CRON: Rotation schedules require all 6 or 7 Quartz fields, got {len(parts)}, parts incl. seconds - ex. Daily at 04:00:00 cron: 0 0 4 * * ? got {len(parts)} parts"
         if not (parts[3] == '?' or parts[5] == "?"):
             logging.warning(
                 "CRON: Rotation schedule CRON format - must use ? character in one of these fields: day-of-week, day-of-month")

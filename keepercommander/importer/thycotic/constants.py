@@ -18,7 +18,7 @@ fall back to the last (oldest) template.
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Callable, Dict, Optional, Sequence, Tuple
 from urllib.parse import quote
 
 # First Secret Server release with GET /api/v2/secrets and /api/v2/secret-policy.
@@ -38,11 +38,37 @@ HTTP_METHOD_NOT_ALLOWED = 405
 PERMANENT_MISS_HTTP_STATUSES = (HTTP_NOT_FOUND,)
 
 
+def _render_bool_query(value: object) -> str:
+    return 'true' if value else 'false'
+
+
+def _render_text_query(value: object) -> str:
+    return str(value)
+
+
+# Exact types only. ``bool`` is a subclass of ``int``, so isinstance would
+# accept a bool as a number and stringify it as ``True``/``False``.
+_QUERY_VALUE_RENDERERS: Dict[type, Callable[[object], str]] = {
+    bool: _render_bool_query,
+    int: _render_text_query,
+    str: _render_text_query,
+}
+
+
+def _render_query_value(key: str, value: object) -> str:
+    """Render one query value. Only str, int, and bool are accepted."""
+    renderer = _QUERY_VALUE_RENDERERS.get(type(value))
+    if renderer is None:
+        raise ValueError(f'Invalid query value {key}={value!r}')
+    return renderer(value)
+
+
 class ApiRoute:
     """One Secret Server path template plus the query arguments it accepts.
 
     ``format`` ignores keyword arguments the template does not declare, so a
-    caller can pass a shared parameter dict to every route.
+    caller can pass a shared parameter dict to every route. Query values must
+    be ``str``, ``int``, or ``bool``.
     """
 
     def __init__(
@@ -72,10 +98,8 @@ class ApiRoute:
         for key, query_name in self.query:
             if key not in params or params[key] is None:
                 continue
-            value = params[key]
-            if isinstance(value, bool):
-                value = 'true' if value else 'false'
-            parts.append(f'{query_name}={quote(str(value), safe="")}')
+            text = _render_query_value(key, params[key])
+            parts.append(f'{query_name}={quote(text, safe="")}')
         if not parts:
             return rendered
         return rendered + '?' + '&'.join(parts)
