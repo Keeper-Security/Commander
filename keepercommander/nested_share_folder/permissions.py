@@ -173,13 +173,19 @@ def merge_record_access_roles(*roles):
         for field, value in permissions.items():
             required[field] |= value
 
+    # Viewing already includes everything requesting access would grant.
+    # No record role has both flags, so leaving both set matches nothing
+    # and used to fall through to full-manager.
+    if required.get('can_view'):
+        required['can_request_access'] = False
+
     candidates = []
     for role_type in _RECORD_ROLE_PERMISSIONS:
         permissions = get_record_permissions_for_role(role_type)
         if all(not value or permissions[field] for field, value in required.items()):
             candidates.append((sum(permissions.values()), role_type))
     if not candidates:
-        return 'full-manager'
+        raise ValueError(f'No NSF role covers {roles!r}')
     role_type = min(candidates)[1]
     return {
         0: 'navigator',

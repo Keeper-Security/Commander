@@ -180,7 +180,10 @@ def get_records_in_folder(params, folder_uid: str) -> list:
 
 def snapshot_nsf_folder_keys(params) -> dict:
     out = {}
-    for uid, info in (getattr(params, 'nested_share_folders', None) or {}).items():
+    folders = getattr(params, 'nested_share_folders', None)
+    if not isinstance(folders, dict):
+        return out
+    for uid, info in folders.items():
         key = info.get('folder_key_unencrypted') if isinstance(info, dict) else None
         if not key:
             continue
