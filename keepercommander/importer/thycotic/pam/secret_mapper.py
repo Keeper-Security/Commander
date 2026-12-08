@@ -89,7 +89,6 @@ class SecretMapper:
     ) -> None:
         self._client = client
         self._resolver = resolver
-        self._crosswalk = crosswalk
         self._rotation_mapper = rotation_mapper
         self._launcher_mapper = launcher_mapper
         self._findings = findings
@@ -152,15 +151,18 @@ class SecretMapper:
 
     def allocate_unique_title(self, secret_id: int, raw_name: str) -> str:
         """Allocate a stable, case-insensitively unique title for a secret."""
-        existing = self._titles_by_id.get(secret_id)
-        if existing is not None:
-            return existing
-        candidate = (
-            raw_name
-            if raw_name.casefold() not in self._used_titles
-            else f'{raw_name} #{secret_id}'
-        )
-        self._titles_by_id[secret_id] = candidate
+        if secret_id > 0 and secret_id in self._titles_by_id:
+            return self._titles_by_id[secret_id]
+        candidate = raw_name
+        if candidate.casefold() in self._used_titles:
+            base = f'{raw_name} #{secret_id}' if secret_id > 0 else raw_name
+            candidate = base
+            counter = 2
+            while candidate.casefold() in self._used_titles:
+                candidate = f'{base} ({counter})'
+                counter += 1
+        if secret_id > 0:
+            self._titles_by_id[secret_id] = candidate
         self._used_titles.add(candidate.casefold())
         return candidate
 
@@ -588,7 +590,7 @@ class SecretMapper:
                 str(admin_id),
                 'Could not be read',
             )
-            return self.allocate_unique_title(admin_id, f'Secret {admin_id}'), None
+            return '', None
 
         admin_title = self.allocate_unique_title(
             admin_id, str(admin_secret.get('name') or admin_id)

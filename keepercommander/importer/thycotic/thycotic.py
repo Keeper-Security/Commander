@@ -2473,19 +2473,6 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                 yield shared_folder
 
     @staticmethod
-    def _permission_rows_for_secret(auth, secret_id):
-        # type: (ThycoticAuth, int) -> List[Dict]
-        """Fetch all permission rows for a secret."""
-        try:
-            permissions = auth.thycotic_search(
-                select_api_endpoint(auth, 'secret_permissions', secret_id=secret_id)
-            )
-            return permissions if isinstance(permissions, list) else []
-        except Exception as exc:
-            logging.warning('Failed to fetch permissions for secret %d: %s', secret_id, exc)
-            return []
-
-    @staticmethod
     def _effective_folder_rows(folders, folder_id):
         # type: (Dict[int, Dict], Optional[int]) -> List[Dict]
         """Permission rows of the nearest folder (self or ancestor) that gets NSF grants.

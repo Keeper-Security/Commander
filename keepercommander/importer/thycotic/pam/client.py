@@ -362,8 +362,6 @@ class DelineaPamClient:
         raw_value = item.get('itemValue')
         if item.get('isFile') is True or item.get('fileAttachmentId'):
             return True
-        if not raw_value:
-            return True
         return (
             isinstance(raw_value, str)
             and raw_value.strip().casefold()
@@ -409,50 +407,43 @@ class DelineaPamClient:
         return self._get_cached_entity('secret_settings', secret_id)
 
     def get_secret_rpc(self, secret_id: int) -> Optional[Dict[str, Any]]:
-        """Fetch and unwrap the secret's RPC payload, including ``autoChangeSchedule``.
-
-        Tries ``/v3``, then ``/v2``, then ``/v1`` ``secrets/{id}/rpc-script-secrets``.
-        v1 and v2 return ``SecretDetailRpcViewModel`` on Secret Server 11.x.
-        v3 is only present on 12+, which is why a version gate that called v3
-        alone dropped the schedule. A 404 or 405 moves on to the next path.
-        View-model wrappers are unwrapped.
-        """
-        bucket = self._entity_cache.setdefault('rpc_script_secrets', {})
-        if secret_id in bucket:
-            return bucket[secret_id]
-        data, status, hard_error = self._read_first_dict(
+        """Fetch and unwrap the secret's RPC payload, including ``autoChangeSchedule``."""
+        return self._get_cached_first_dict(
+            'rpc_script_secrets',
+            secret_id,
             (
                 f'/v3/secrets/{secret_id}/rpc-script-secrets',
                 f'/v2/secrets/{secret_id}/rpc-script-secrets',
                 f'/v1/secrets/{secret_id}/rpc-script-secrets',
             ),
         )
-        if hard_error and data is None:
-            self._record_unreadable('rpc_script_secrets', secret_id)
-            return None
-        if data is not None or status in PERMANENT_MISS_HTTP_STATUSES:
-            bucket[secret_id] = data
-        return data
-
+        
+    
     def get_secret_detail_general(self, secret_id: int) -> Optional[Dict[str, Any]]:
-        """Fetch ``/v1/secrets/secret-detail/{id}/general``.
-
-        This is the schedule source HEAD read before the RPC payload. 404 and
-        405 are a quiet miss. Other failures are recorded and not cached.
-        """
-        bucket = self._entity_cache.setdefault('secret_detail_general', {})
-        if secret_id in bucket:
-            return bucket[secret_id]
-        data, status, hard_error = self._read_first_dict(
+        """Fetch ``/v1/secrets/secret-detail/{id}/general``."""
+        return self._get_cached_first_dict(
+            'secret_detail_general',
+            secret_id,
             (f'/v1/secrets/secret-detail/{secret_id}/general',),
         )
+        
+    def _get_cached_first_dict(
+        self,
+        cache_key: str,
+        secret_id: int,
+        endpoints: Tuple[str, ...],
+    ) -> Optional[Dict[str, Any]]:
+        bucket = self._entity_cache.setdefault(cache_key, {})
+        if secret_id in bucket:
+            return bucket[secret_id]
+        data, status, hard_error = self._read_first_dict(endpoints)
         if hard_error and data is None:
-            self._record_unreadable('secret_detail_general', secret_id)
+            self._record_unreadable(cache_key, secret_id)
             return None
         if data is not None or status in PERMANENT_MISS_HTTP_STATUSES:
             bucket[secret_id] = data
         return data
-
+    
     def _read_first_dict(
         self,
         endpoints: Tuple[str, ...],
@@ -602,9 +593,9 @@ class DelineaPamClient:
         """Return all password types keyed by ``passwordTypeId``."""
         if self._password_types_cache is None:
             self._password_types_cache = {
-                entry['passwordTypeId']: entry
+                type_id: entry
                 for entry in self._search_records('password_types')
-                if isinstance(entry.get('passwordTypeId'), int)
+                if (type_id := parse_positive_int(entry.get('passwordTypeId'))) is not None
             }
         return self._password_types_cache
 
@@ -626,8 +617,8 @@ class DelineaPamClient:
         """Return distributed engine sites keyed by ``siteId``."""
         if self._sites_cache is None:
             self._sites_cache = {
-                entry['siteId']: entry
+                site_id: entry
                 for entry in self._search_records('sites')
-                if isinstance(entry.get('siteId'), int)
+                if (site_id := parse_positive_int(entry.get('siteId'))) is not None
             }
         return self._sites_cache

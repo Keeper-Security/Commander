@@ -93,17 +93,109 @@ class LauncherMapper:
         launch_title: str,
         admin_title: str,
     ) -> Dict[str, Any]:
-        connection: Dict[str, Any] = {}
-        if mapping.protocol:
-            connection['protocol'] = mapping.protocol
-            connection['port'] = mapping.connection_port or mapping.port
-            if mapping.protocol == 'rdp':
-                connection.update(self.build_rdp_options(settings, policy))
+        if not mapping.protocol:
+            return {}
+        connection: Dict[str, Any] = {
+            'protocol': mapping.protocol,
+            'port': mapping.connection_port or mapping.port,
+        }
+        if mapping.protocol == 'rdp':
+            connection.update(self.build_rdp_options(settings, policy))
         if launch_title:
             connection['launch_credentials'] = launch_title
         if admin_title:
             connection['administrative_credentials'] = admin_title
         return connection
+
+    def is_session_recording_enabled(
+        self,
+        secret: Optional[Dict[str, Any]],
+        policy: Optional[Dict[str, Any]],
+    ) -> bool:
+        """Determine whether session recording is effectively enabled."""
+        secret_dict = secret or {}
+        enabled, _ = SecretPolicyResolver.resolve_policy_group_item(
+            secret_dict.get('sessionRecordingEnabled'),
+            policy,
+            'securityItems',
+            'isSessionRecordingEnabled',
+        )
+        return bool(enabled)
+
+    def _record_ssh_command_restrictions(
+        self,
+        secret: Optional[Dict[str, Any]],
+        policy: Optional[Dict[str, Any]],
+    ) -> None:
+        secret_dict = secret or {}
+        secret_ssh_restrict = secret_dict.get('restrictSshCommands')
+        if secret_ssh_restrict is None:
+            secret_ssh_restrict = secret_dict.get(
+                'enableSshCommandRestrictions'
+            )
+        restricted, _ = SecretPolicyResolver.resolve_policy_group_item(
+            secret_ssh_restrict,
+            policy,
+            'securityItems',
+            'enableSshCommandRestrictions',
+        )
+        if restricted:
+            self._findings.add(
+                FindingCategory.SESSION_RECORDING.value,
+                'SSH command restrictions',
+                'Delinea SSH command restrictions have no Keeper equivalent',
+            )
+
+    def build_rdp_options(
+        self,
+        settings: Optional[Dict[str, Any]],
+        policy: Optional[Dict[str, Any]],
+    ) -> Dict[str, bool]:
+        """Extract Keeper RDP connection options from launcher settings."""
+        secret_rdp = (
+            settings.get('rdpLauncherSettings')
+            if isinstance(settings, dict)
+            else None
+        )
+        policy_item = (
+            (policy.get('launcherItems') or {}).get('launcherSettings')
+            if isinstance(policy, dict)
+            else None
+        )
+        policy_rdp = (
+            policy_item.get('value') if isinstance(policy_item, dict) else None
+        )
+
+        def _effective_flag(field_name: str) -> Optional[bool]:
+            secret_val = (
+                parse_yes_no_preference(secret_rdp.get(field_name))
+                if isinstance(secret_rdp, dict)
+                else None
+            )
+            key_policy = (
+                {
+                    'policyApplyType': policy_item.get('policyApplyType'),
+                    'value': parse_yes_no_preference(policy_rdp.get(field_name)),
+                }
+                if isinstance(policy_item, dict) and isinstance(policy_rdp, dict)
+                else None
+            )
+            val, _ = SecretPolicyResolver.resolve_effective_value(secret_val, key_policy)
+            return parse_yes_no_preference(val)
+
+        options: Dict[str, bool] = {}
+        if _effective_flag('allowClipboard') is False:
+            options['disable_copy'] = True
+            options['disable_paste'] = True
+
+        for field_name, label in _UNSUPPORTED_RDP_OPTIONS:
+            if _effective_flag(field_name) is True:
+                self._findings.add(
+                    FindingCategory.RDP_LAUNCHER.value,
+                    label,
+                    'No Keeper equivalent',
+                )
+        return options
 
     def resolve_connect_as_secret_id(
         self,
@@ -136,79 +228,3 @@ class LauncherMapper:
             'runLauncherUsingSSHKeySecretId',
         )
         return parse_positive_int(effective_id)
-
-    def is_session_recording_enabled(
-        self,
-        secret: Optional[Dict[str, Any]],
-        policy: Optional[Dict[str, Any]],
-    ) -> bool:
-        """Determine whether session recording is effectively enabled.
-
-        Also surfaces a Finding when SSH command restrictions are active
-        (``restrictSshCommands`` on ``SecretModelV2`` or policy
-        ``enableSshCommandRestrictions``).
-        """
-        secret_dict = secret or {}
-        enabled, _ = SecretPolicyResolver.resolve_policy_group_item(
-            secret_dict.get('sessionRecordingEnabled'),
-            policy,
-            'securityItems',
-            'isSessionRecordingEnabled',
-        )
-        secret_ssh_restrict = secret_dict.get('restrictSshCommands')
-        if secret_ssh_restrict is None:
-            secret_ssh_restrict = secret_dict.get(
-                'enableSshCommandRestrictions'
-            )
-        restricted, _ = SecretPolicyResolver.resolve_policy_group_item(
-            secret_ssh_restrict,
-            policy,
-            'securityItems',
-            'enableSshCommandRestrictions',
-        )
-        if restricted:
-            self._findings.add(
-                FindingCategory.SESSION_RECORDING.value,
-                'SSH command restrictions',
-                'Delinea SSH command restrictions have no Keeper equivalent',
-            )
-        return bool(enabled)
-
-    def build_rdp_options(
-        self,
-        settings: Optional[Dict[str, Any]],
-        policy: Optional[Dict[str, Any]],
-    ) -> Dict[str, bool]:
-        """Extract Keeper RDP connection options from launcher settings.
-
-        Normalizes both ``YesNoPreferenceOption`` enum strings from
-        ``/v1/secrets/{id}/settings`` and JSON booleans from
-        ``/v2/secret-policy/{id}``.
-        """
-        secret_rdp = (
-            settings.get('rdpLauncherSettings')
-            if isinstance(settings, dict)
-            else None
-        )
-        effective_rdp, _ = SecretPolicyResolver.resolve_policy_group_item(
-            secret_rdp,
-            policy,
-            'launcherItems',
-            'launcherSettings',
-        )
-        if not isinstance(effective_rdp, dict):
-            return {}
-
-        options: Dict[str, bool] = {}
-        if parse_yes_no_preference(effective_rdp.get('allowClipboard')) is False:
-            options['disable_copy'] = True
-            options['disable_paste'] = True
-
-        for field_name, label in _UNSUPPORTED_RDP_OPTIONS:
-            if parse_yes_no_preference(effective_rdp.get(field_name)) is True:
-                self._findings.add(
-                    FindingCategory.RDP_LAUNCHER.value,
-                    label,
-                    'No Keeper equivalent',
-                )
-        return options

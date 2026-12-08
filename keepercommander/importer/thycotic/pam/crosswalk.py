@@ -16,7 +16,7 @@ import csv
 from dataclasses import replace
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .builtin_changers import DEFAULT_CROSSWALK, FALLBACK_MAPPING
+from .builtin_changers import DEFAULT_CROSSWALK
 from .client import SecretServerClient
 from .constants import (
     CROSSWALK_CSV_COLUMNS,
@@ -29,6 +29,7 @@ from .constants import (
     LOGIN_SLUGS,
     PASSWORD_SLUGS,
     PORT_SLUGS,
+    PRIVATE_KEY_SLUGS,
     RecordType,
     VALID_DATABASE_TYPES,
     VALID_DIRECTORY_TYPES,
@@ -292,33 +293,23 @@ class CrosswalkCsvCodec:
         base = DEFAULT_CROSSWALK.get(changer_name.casefold())
         port = (
             (base.port if base else '')
-            if raw_fields['port'] in ('', DELINEA_UNSET_PORT_SENTINEL)
+            if raw_fields['port'] == DELINEA_UNSET_PORT_SENTINEL
             else raw_fields['port']
         )
         return ChangerMapping(
             changer_name=changer_name,
             record_type=record_type,
-            rotation=raw_fields['rotation'] or (base.rotation if base else None),
-            protocol=raw_fields['protocol'] or (base.protocol if base else None),
+            rotation=raw_fields['rotation'] or None,
+            protocol=raw_fields['protocol'] or None,
             port=port,
             connection_port=(
                 raw_fields['connection_port']
                 or (base.connection_port if base else '')
             ),
-            database_type=(
-                raw_fields['database_type']
-                or (base.database_type if base else '')
-            ),
-            directory_type=(
-                raw_fields['directory_type']
-                or (base.directory_type if base else '')
-            ),
-            operating_system=(
-                raw_fields['operating_system'].casefold()
-                or (base.operating_system if base else '')
-            ),
+            database_type=raw_fields['database_type'],
+            directory_type=raw_fields['directory_type'],
+            operating_system=raw_fields['operating_system'].casefold(),
         )
-
 
 class Crosswalk:
     """In-memory lookup of Delinea password changers to Keeper PAM types."""
@@ -532,15 +523,16 @@ class CrosswalkAuditor:
 
         if not _has_nonempty_slug(secret, LOGIN_SLUGS):
             problems.append('no username')
-        if not _has_nonempty_slug(secret, PASSWORD_SLUGS):
-            problems.append('no password')
+        if not (
+            _has_nonempty_slug(secret, PASSWORD_SLUGS)
+            or _has_nonempty_slug(secret, PRIVATE_KEY_SLUGS)
+        ):
+            problems.append('no password or private key')
         return problems
-
 
 __all__ = [
     'Crosswalk',
     'CrosswalkAuditor',
     'CrosswalkCsvCodec',
     'DEFAULT_CROSSWALK',
-    'FALLBACK_MAPPING',
 ]

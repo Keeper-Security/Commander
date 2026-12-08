@@ -1619,7 +1619,7 @@ def _import(params, file_format, filename, **kwargs):
     if use_nsf and not dry_run:
         from .nsf_import import apply_nsf_folder_permissions, apply_nsf_record_permissions
         # Folder ACL needs declared NSF folders; record shares can exist on
-        # secrets with no folder (README: secret's own permissions).
+        # secrets with no folder
         if declared_nsf_folders:
             apply_nsf_folder_permissions(
                 params, declared_nsf_folders, manage_users, manage_records, can_edit, can_share)

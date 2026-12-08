@@ -137,13 +137,18 @@ class PermissionMapper:
 
         Returns None in classic mode when the role has no classic equivalent.
         """
+        if use_nsf:
+            return {
+                'name': keeper_name,
+                'role': grant.role,
+            }
+
         flags = RoleResolver.to_classic_folder_flags(grant.role)
-        if flags is None and not use_nsf:
+        if flags is None:
             return None
-        manage_users, manage_records = flags or (False, False)
+        manage_users, manage_records = flags
         return {
             'name': keeper_name,
-            'role': grant.role,
             'manage_users': manage_users,
             'manage_records': manage_records,
         }

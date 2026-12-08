@@ -8,7 +8,6 @@ from keepercommander.importer.importer import Record
 from keepercommander.importer.thycotic.nsf_acl import (
     REVOKED_ACCESS_ACTION,
     thycotic_secret_role_to_nsf_role,
-    diff_secret_acl,
     nsf_record_shares_for_secret_acl,
     parse_secret_inherit_permissions,
     revoked_folder_emails,
@@ -82,7 +81,7 @@ class TestSecretAclDiff(unittest.TestCase):
         folder_roles = {'user1@example.com': 'viewer'}
         secret_roles = {'user1@example.com': 'viewer'}
 
-        deltas = diff_secret_acl(folder_roles, secret_roles)
+        deltas = nsf_record_shares_for_secret_acl(secret_roles, folder_roles)
         self.assertEqual(len(deltas), 0)
 
     def test_secret_more_permissive(self):
@@ -90,7 +89,7 @@ class TestSecretAclDiff(unittest.TestCase):
         folder_roles = {'user1@example.com': 'viewer'}
         secret_roles = {'user1@example.com': 'content-manager'}
 
-        deltas = diff_secret_acl(folder_roles, secret_roles)
+        deltas = nsf_record_shares_for_secret_acl(secret_roles, folder_roles)
         self.assertEqual(len(deltas), 1)
         self.assertIn(('user1@example.com', 'content-manager'), deltas)
 
@@ -99,7 +98,7 @@ class TestSecretAclDiff(unittest.TestCase):
         folder_roles = {'user1@example.com': 'content-manager'}
         secret_roles = {'user1@example.com': 'viewer'}
 
-        deltas = diff_secret_acl(folder_roles, secret_roles)
+        deltas = nsf_record_shares_for_secret_acl(secret_roles, folder_roles)
         self.assertEqual(len(deltas), 1)
         self.assertIn(('user1@example.com', 'viewer'), deltas)
 
@@ -108,7 +107,7 @@ class TestSecretAclDiff(unittest.TestCase):
         folder_roles = {}
         secret_roles = {'user2@example.com': 'viewer'}
 
-        deltas = diff_secret_acl(folder_roles, secret_roles)
+        deltas = nsf_record_shares_for_secret_acl(secret_roles, folder_roles)
         self.assertEqual(len(deltas), 1)
         self.assertIn(('user2@example.com', 'viewer'), deltas)
 
@@ -124,7 +123,7 @@ class TestSecretAclDiff(unittest.TestCase):
             'user3@example.com': 'viewer',
         }
 
-        deltas = diff_secret_acl(folder_roles, secret_roles)
+        deltas = nsf_record_shares_for_secret_acl(secret_roles, folder_roles)
         self.assertEqual(len(deltas), 2)
         self.assertIn(('user1@example.com', 'content-manager'), deltas)
         self.assertIn(('user3@example.com', 'viewer'), deltas)
@@ -414,7 +413,7 @@ class TestSecretAclOverrides(unittest.TestCase):
         folder_roles = {'user@example.com': 'content-manager'}
         secret_roles = {'user@example.com': 'viewer'}
 
-        deltas = diff_secret_acl(folder_roles, secret_roles)
+        deltas = nsf_record_shares_for_secret_acl(secret_roles, folder_roles)
         self.assertEqual(len(deltas), 1)
         self.assertIn(('user@example.com', 'viewer'), deltas)
 
@@ -423,7 +422,7 @@ class TestSecretAclOverrides(unittest.TestCase):
         folder_roles = {'user@example.com': 'viewer'}
         secret_roles = {'user@example.com': 'content-manager'}
 
-        deltas = diff_secret_acl(folder_roles, secret_roles)
+        deltas = nsf_record_shares_for_secret_acl(secret_roles, folder_roles)
         self.assertEqual(len(deltas), 1)
         self.assertIn(('user@example.com', 'content-manager'), deltas)
 
@@ -432,7 +431,7 @@ class TestSecretAclOverrides(unittest.TestCase):
         folder_roles = {'user@example.com': 'viewer'}
         secret_roles = {'user@example.com': 'full-manager'}
 
-        deltas = diff_secret_acl(folder_roles, secret_roles)
+        deltas = nsf_record_shares_for_secret_acl(secret_roles, folder_roles)
         self.assertEqual(len(deltas), 1)
         self.assertIn(('user@example.com', 'full-manager'), deltas)
 
@@ -449,7 +448,7 @@ class TestSecretAclOverrides(unittest.TestCase):
             'user3@example.com': 'viewer',  # differ, delta
         }
 
-        deltas = diff_secret_acl(folder_roles, secret_roles)
+        deltas = nsf_record_shares_for_secret_acl(secret_roles, folder_roles)
         self.assertEqual(len(deltas), 2)
         self.assertIn(('user2@example.com', 'full-manager'), deltas)
         self.assertIn(('user3@example.com', 'viewer'), deltas)
@@ -474,11 +473,11 @@ class TestRevokedFolderEmails(unittest.TestCase):
             revoked_folder_emails(folder, {}),
             ['alice@example.com', 'bob@example.com'])
 
-    def test_diff_secret_acl_does_not_emit_revocations(self):
+    def test_nsf_record_shares_for_secret_acl_does_not_emit_revocations(self):
         """Positive deltas only — removals are tracked separately."""
         folder = {'alice@example.com': 'full-manager'}
         secret = {}
-        self.assertEqual(diff_secret_acl(folder, secret), [])
+        self.assertEqual(nsf_record_shares_for_secret_acl(secret, folder), [])
         self.assertEqual(revoked_folder_emails(folder, secret), ['alice@example.com'])
 
 
@@ -646,7 +645,6 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         baselines = {}
         with patch.object(ThycoticImporter, 'get_user_lookup') as users, \
                 patch.object(ThycoticImporter, 'get_group_lookup') as groups, \
-                patch.object(ThycoticImporter, '_permission_rows_for_secret') as per_secret, \
                 patch('keepercommander.importer.thycotic.thycotic.folder_roles_by_email',
                       wraps=folder_roles_by_email) as roles:
             for secret_id, name in ((1, 'One'), (2, 'Two')):
@@ -657,7 +655,6 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
 
         users.assert_not_called()
         groups.assert_not_called()
-        per_secret.assert_not_called()
         self.auth.thycotic_search.assert_not_called()
         self.assertEqual(roles.call_count, 1)
         self.assertIn(10, baselines)

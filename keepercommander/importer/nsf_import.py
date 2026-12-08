@@ -172,7 +172,7 @@ def _is_throttle_error(exc):  # type: (BaseException) -> bool
     return 'throttl' in text or 'too many' in text or 'rate limit' in text
 
 
-def _call_with_throttle_retry(description, fn, *args, **kwargs):
+def call_with_throttle_retry(description, fn, *args, **kwargs):
     """Retry *fn* with progressive backoff when the API returns throttled."""
     wait = NSF_IMPORT_THROTTLE_BASE_WAIT
     for attempt in range(1, NSF_IMPORT_THROTTLE_MAX_RETRIES + 1):
@@ -223,7 +223,7 @@ def create_nsf_folders_batch(params, folders):
             }
             for name, parent_uid in chunk
         ]
-        results = _call_with_throttle_retry(
+        results = call_with_throttle_retry(
             'NSF folder create',
             create_folders_batch_v3,
             params,
@@ -435,7 +435,7 @@ def execute_nsf_records_add(params, record_adds):
     for start in range(0, len(record_adds), NSF_RECORD_BATCH_SIZE):
         batch = record_adds[start:start + NSF_RECORD_BATCH_SIZE]
         try:
-            rs = _call_with_throttle_retry(
+            rs = call_with_throttle_retry(
                 'NSF record add',
                 record_add_v3,
                 params,
@@ -460,7 +460,7 @@ def execute_nsf_record_links(params, folder_record_links):
         for start in range(0, len(record_uids), NSF_FOLDER_RECORD_BATCH_SIZE):
             chunk = record_uids[start:start + NSF_FOLDER_RECORD_BATCH_SIZE]
             try:
-                results = _call_with_throttle_retry(
+                results = call_with_throttle_retry(
                     'NSF record link',
                     manage_folder_records_batch_v3,
                     params,
@@ -524,7 +524,7 @@ def apply_nsf_folder_permissions(
         if getattr(fol, 'break_inheritance', False) is True:
             label = fol.path or fol.uid
             try:
-                _call_with_throttle_retry(
+                call_with_throttle_retry(
                     f'NSF folder break inheritance for "{label}"',
                     update_folder_v3,
                     params,
@@ -604,7 +604,7 @@ def apply_nsf_folder_permissions(
                 as_team = False
 
             try:
-                result = _call_with_throttle_retry(
+                result = call_with_throttle_retry(
                     'NSF folder permission',
                     grant_folder_access_v3,
                     params, fol.uid, recipient, role=role, as_team=as_team,
@@ -656,11 +656,7 @@ def apply_nsf_record_permissions(
     records: List[ImportRecord],
     dry_run: bool = False,
 ) -> GrantResult:
-    """Apply NSF record-level permissions from ``nsf_record_shares``.
-
-    Uses ``batch_create_record_shares_v3`` for per-user overrides and skips
-    grants already present in the session share cache for idempotency.
-    """
+    """Apply NSF record-level permissions from ``nsf_record_shares``."""
     from ..nested_share_folder.record_api import batch_create_record_shares_v3
     from ..nested_share_folder.permissions import resolve_role_name
 
@@ -670,6 +666,7 @@ def apply_nsf_record_permissions(
     all_record_shares: List[Dict[str, Any]] = []
     records_with_shares = 0
     already_granted = 0
+    owner = (params.user or '').strip().lower()
     for record in records:
         if not record.nsf_record_shares:
             continue
@@ -684,11 +681,11 @@ def apply_nsf_record_permissions(
 
         existing_shares = _existing_record_shares(params, record_uid)
         for record_share in record.nsf_record_shares:
-            recipient = record_share.recipient_email
-            role = record_share.role
+            recipient = (record_share.recipient_email or '').strip()
+            role = (record_share.role or '').strip()
             if not recipient or not role:
                 continue
-            if params.user and recipient.lower() == params.user.lower():
+            if owner and recipient.lower() == owner:
                 continue
 
             try:
@@ -697,8 +694,8 @@ def apply_nsf_record_permissions(
                 logging.warning('Invalid NSF role for record "%s": "%s"', record_uid, role)
                 continue
 
-            if (recipient.strip().lower(), role_pb) in existing_shares or (
-                recipient.strip().lower(), role.strip().lower()
+            if (recipient.lower(), role_pb) in existing_shares or (
+                recipient.lower(), role.lower()
             ) in existing_shares:
                 already_granted += 1
                 continue
@@ -716,18 +713,9 @@ def apply_nsf_record_permissions(
             records_with_shares, already_granted)
         return GrantResult(skipped=already_granted)
 
-    logging.debug(
-        'apply_nsf_record_permissions: applying %d grant(s) across import batch: %s',
-        len(all_record_shares),
-        ', '.join(
-            '%s→%s on %r' % (s.get('email'), s.get('access_role_type'), s.get('record_title'))
-            for s in all_record_shares))
-
     granted = 0
     skipped = already_granted
     failed = 0
-    # batch_create_record_shares_v3 already splits the request at its own
-    # chunk size and returns one result per share.
     if dry_run:
         granted = len(all_record_shares)
         for share in all_record_shares:
@@ -736,24 +724,34 @@ def apply_nsf_record_permissions(
                 share.get('record_uid'), share.get('access_role_type'), share.get('email'))
     else:
         try:
-            results = _call_with_throttle_retry(
+            results = call_with_throttle_retry(
                 f'NSF record permission batch ({len(all_record_shares)} items)',
                 batch_create_record_shares_v3,
                 params,
                 all_record_shares,
             )
+        except Exception as exc:
+            failed += len(all_record_shares)
+            logging.warning('NSF record permission batch failed: %s', exc)
+        else:
             if not isinstance(results, list):
-                raise TypeError(
-                    f'batch_create_record_shares_v3 returned {type(results).__name__}, expected list of (item, result)'
+                failed += len(all_record_shares)
+                logging.warning(
+                    'batch_create_record_shares_v3 returned %s, expected list',
+                    type(results).__name__,
                 )
+                results = []
             for entry in results:
-                if not isinstance(entry, tuple) or len(entry) != 2:
-                    raise TypeError(
-                        f'batch_create_record_shares_v3 entry {entry!r} must be a (item, result) 2-tuple'
-                    )
+                if (
+                    not isinstance(entry, tuple)
+                    or len(entry) != 2
+                    or not isinstance(entry[0], dict)
+                    or not isinstance(entry[1], dict)
+                ):
+                    failed += 1
+                    logging.warning('Unexpected NSF record share result entry: %r', entry)
+                    continue
                 item, result = entry
-                if not isinstance(item, dict) or not isinstance(result, dict):
-                    raise TypeError('batch_create_record_shares_v3 entry must contain dict item and result')
                 if result.get('success'):
                     granted += 1
                     logging.debug(
@@ -773,9 +771,6 @@ def apply_nsf_record_permissions(
                         'NSF record share failed for "%s" on "%s" (%s): %s',
                         item.get('email'), item.get('record_title') or item.get('record_uid'),
                         item.get('record_uid'), result.get('message') or result)
-        except Exception as exc:
-            failed += len(all_record_shares)
-            logging.warning('NSF record permission batch failed: %s', exc)
 
     logging.info(
         'NSF record permissions: granted=%d skipped=%d failed=%d (of %d prepared)',

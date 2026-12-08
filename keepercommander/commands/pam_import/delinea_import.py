@@ -165,7 +165,7 @@ class DelineaImportOptions:
         return cls(
             server=server,
             project_name=project_name,
-            gateway=kwargs.get('gateway') or '',
+            gateway=(kwargs.get('gateway') or '').strip(),
             use_nsf=kwargs.get('use_nsf') is True,
             folders=folders,
             dry_run=kwargs.get('dry_run') is True,
@@ -188,19 +188,26 @@ class DelineaFolderNameMapper:
 
     def __init__(self) -> None:
         self._seen: Dict[str, int] = {}
+        self._used: Set[str] = set()
 
-    def allocate_folder_name(self, raw_name: str, _project_name: str = '') -> str:
+    def allocate_folder_name(self, raw_name: str) -> str:
         """Return a unique, sanitized Keeper shared-folder name for one Delinea folder ID."""
         sanitized = re.sub(r'[^\w\s\-]', '', raw_name or '')
         sanitized = re.sub(r'\s+', ' ', sanitized).strip() or DEFAULT_FOLDER_NAME
-        count = self._seen.get(sanitized, 0) + 1
-        self._seen[sanitized] = count
-        if count == 1:
-            return sanitized[:MAX_SAFE_NAME_LENGTH]
-        suffix = f' #{count}'
-        max_base = MAX_SAFE_NAME_LENGTH - len(suffix)
-        return f'{sanitized[:max_base]}{suffix}'
-
+        base = sanitized[:MAX_SAFE_NAME_LENGTH]
+        key = base.casefold()
+        count = self._seen.get(key, 0) + 1
+        while True:
+            if count == 1:
+                candidate = base
+            else:
+                suffix = f' #{count}'
+                candidate = f'{base[:MAX_SAFE_NAME_LENGTH - len(suffix)]}{suffix}'
+            if candidate.casefold() not in self._used:
+                self._seen[key] = count
+                self._used.add(candidate.casefold())
+                return candidate
+            count += 1
 
 @dataclass
 class _MappingState:
@@ -240,12 +247,18 @@ class DelineaRedactor:
         for key, child in list(value.items()):
             key_lower = str(key).casefold()
             if cls._is_credential_key(key_lower):
-                if isinstance(child, (dict, list)):
-                    cls._redact_value(child)
-                elif child:
-                    value[key] = REDACTED_SECRET_VALUE
+                value[key] = cls._redact_credential_value(child)
             else:
                 cls._redact_value(child)
+
+    @classmethod
+    def _redact_credential_value(cls, value: Any) -> Any:
+        if isinstance(value, list):
+            return [cls._redact_credential_value(item) for item in value]
+        if isinstance(value, dict):
+            cls._redact_value(value)
+            return value
+        return REDACTED_SECRET_VALUE if value else value
 
     @staticmethod
     def _is_credential_key(key_lower: str) -> bool:
@@ -322,7 +335,7 @@ class DelineaMapper:
             return state.folder_names[folder_id]
         folder = folders.get(folder_id) or {}
         raw_name = str(folder.get('folderName') or folder.get('folderPath') or folder_id)
-        folder_name = state.folder_name_mapper.allocate_folder_name(raw_name, self.options.project_name)
+        folder_name = state.folder_name_mapper.allocate_folder_name(raw_name)
         state.folder_names[folder_id] = folder_name
         rows = self._folder_permission_rows(folder_id)
         state.folder_rows[folder_id] = rows
@@ -351,6 +364,8 @@ class DelineaMapper:
         state.references.update(mapped.reference_secret_ids)
         if mapped.resource:
             state.plan.resources.append(mapped.resource)
+            if len(mapped.resource.get('users') or []) > 1 and mapped.rotation.admin_secret_id:
+                state.mapped_ids.add(mapped.rotation.admin_secret_id)
         if mapped.login_record:
             state.plan.users.append(mapped.login_record)
         if self.options.skip_permissions:
@@ -458,7 +473,7 @@ class DelineaMapper:
             return self.client.list_folder_permissions(folder_id) or []
         except Exception as exc:
             self.findings.add(
-                FindingCategory.FOLDER_PERMISSION.value,
+                FindingCategory.FOLDER_PERMISSIONS.value,
                 str(folder_id),
                 f'Could not be read: {exc}',
             )
@@ -563,7 +578,7 @@ class ImportDocumentBuilder:
                 if not keeper_name:
                     label = grant.principal.name or grant.principal.source_id
                     self._findings.add(
-                        FindingCategory.FOLDER_PERMISSION.value,
+                        FindingCategory.FOLDER_PERMISSIONS.value,
                         f'{name}/{label}',
                         'No Keeper user or team matched this principal; access not migrated',
                     )
@@ -715,20 +730,19 @@ class DelineaImportOrchestrator:
         for warning in validate_import_data(mapped.resources, mapped.users):
             logging.warning('%s', warning)
 
-        document = self.build_import_json(mapped, use_nsf)
         if opts.dry_run or opts.output_file:
+            document = self.build_import_json(mapped, use_nsf)
             self.write_output(document)
-        if opts.dry_run:
-            self.print_dry_run(mapped, document)
-            if opts.add_users or opts.add_teams:
-                importer = ThycoticImporter()
-                if opts.add_users:
-                    importer.preview_users(self.client.auth)
-                if opts.add_teams:
-                    importer.preview_teams(self.client.auth)
+            if opts.dry_run:
+                self.print_dry_run(mapped, document)
+                if opts.add_users or opts.add_teams:
+                    importer = ThycoticImporter()
+                    if opts.add_users:
+                        importer.preview_users(self.client.auth)
+                    if opts.add_teams:
+                        importer.preview_teams(self.client.auth)
             return
-        if opts.output_file:
-            return
+
         provision = [
             label
             for flag, label in ((opts.add_users, 'Keeper users'), (opts.add_teams, 'Keeper teams'))
@@ -749,7 +763,18 @@ class DelineaImportOrchestrator:
                 importer.migrate_users(self.client.auth, self.params)
             if opts.add_teams:
                 importer.migrate_teams(self.client.auth, self.params)
+            try:
+                api.query_enterprise(self.params)
+            except Exception as exc:
+                logging.warning('Enterprise users could not be refreshed: %s', exc)
+            try:
+                api.load_available_teams(self.params)
+            except Exception as exc:
+                logging.warning('Available teams could not be refreshed: %s', exc)
+            if not opts.skip_permissions:
+                self.matcher = self.build_matcher()
 
+        document = self.build_import_json(mapped, use_nsf)
         last_import_result: Dict[str, Any] = {}
 
         def _run_attempt(nsf: bool) -> None:

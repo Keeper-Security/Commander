@@ -723,13 +723,15 @@ def grant_pam_folder_permissions(params, folder_uid, permissions, command='pam')
             continue
 
         kind, identifier = classified
-        requested_role = (perm.get('role') or '').strip().lower()
+        raw_role = perm.get('role')
+        requested_role = raw_role.strip().lower() if isinstance(raw_role, str) else ''
         manage_users = bool(perm.get('manage_users'))
         manage_records = bool(perm.get('manage_records'))
+        derived_role = _role_from_flags(manage_users, manage_records)
         if requested_role:
             if requested_role in ROLE_NAME_MAP:
                 role = requested_role
-                if manage_users or manage_records:
+                if (manage_users or manage_records) and derived_role != role:
                     logging.warning(
                         'Explicit role %r overrides manage_users/manage_records for %s',
                         role, identifier,
@@ -739,9 +741,9 @@ def grant_pam_folder_permissions(params, folder_uid, permissions, command='pam')
                     'Unknown role %r for %s; deriving from legacy flags',
                     requested_role, identifier,
                 )
-                role = _role_from_flags(manage_users, manage_records)
+                role = derived_role
         else:
-            role = _role_from_flags(manage_users, manage_records)
+            role = derived_role
 
         result = grant_folder_access_v3(
             params,

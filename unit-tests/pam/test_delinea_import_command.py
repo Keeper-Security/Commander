@@ -15,7 +15,6 @@ from keepercommander.importer.thycotic.pam import (
     Crosswalk,
     DelineaImportPlan,
     FindingCollector,
-    FindingLog,
 )
 from keepercommander.importer.thycotic.pam.models import AccessGrant, Principal, PrincipalKind
 from keepercommander.importer.thycotic.pam.parsers import normalize_folder_path
@@ -109,15 +108,6 @@ class FakeClient:
 
     def list_password_types(self):
         return {}
-
-
-class TestImportSmoke(unittest.TestCase):
-    def test_commands_module_imports_and_finding_log_alias_is_exported(self):
-        from keepercommander.commands.pam_import import commands
-        self.assertIs(FindingLog, FindingCollector)
-        cmd = commands.PAMProjectCommand()
-        self.assertIn('delinea-import', cmd.subcommands)
-
 
 class TestFolderMatches(unittest.TestCase):
     FOLDERS = [
@@ -381,7 +371,7 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.assertEqual([r['title'] for r in mapped.resources], ['web01'])
         self.assertEqual(mapped.folder_grants.get('Servers'), [])
         self.assertTrue(any(
-            f.category == 'Folder permission' and f.item == '5'
+            f.category == 'Folder permissions' and f.item == '5'
             for f in orchestrator.findings))
 
     def test_map_continues_when_map_secret_raises(self):
@@ -680,7 +670,7 @@ class TestFolderGrantFindings(unittest.TestCase):
         document = orchestrator.build_import_json(mapped, use_nsf=True)
         self.assertEqual(document['safe_folders'][0]['permissions'], [])
         self.assertTrue(any(
-            f.category == 'Folder permission'
+            f.category == 'Folder permissions'
             and f.item == 'Servers/nobody'
             and 'access not migrated' in f.action
             for f in orchestrator.findings))

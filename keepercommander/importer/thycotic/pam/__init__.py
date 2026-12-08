@@ -10,7 +10,7 @@
 #
 """Delinea Secret Server PAM import package."""
 
-from .builtin_changers import DEFAULT_CROSSWALK, FALLBACK_MAPPING
+from .builtin_changers import DEFAULT_CROSSWALK
 from .client import DelineaPamClient, SecretServerClient
 from .constants import (
     FeatureMode,
@@ -34,7 +34,6 @@ from .models import (
     DelineaImportPlan,
     Finding,
     FindingCollector,
-    FindingLog,
     MappedSecret,
     PasswordComplexity,
     Principal,
@@ -58,12 +57,10 @@ __all__ = [
     'DEFAULT_CROSSWALK',
     'DelineaImportPlan',
     'DelineaPamClient',
-    'FALLBACK_MAPPING',
     'FeatureMode',
     'Finding',
     'FindingCategory',
     'FindingCollector',
-    'FindingLog',
     'LauncherMapper',
     'MappedSecret',
     'NSF_ROLE_WEIGHTS',

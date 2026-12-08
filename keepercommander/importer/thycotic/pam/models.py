@@ -117,7 +117,6 @@ class RotationPolicy:
     site_id: Optional[int] = None
     site_name: str = ''
     admin_secret_id: Optional[int] = None
-    reason: str = ''
 
     @property
     def is_inherited(self) -> bool:
@@ -176,9 +175,6 @@ class FindingCollector:
 
     def __len__(self) -> int:
         return len(self._items)
-
-
-FindingLog = FindingCollector
 
 
 @dataclass

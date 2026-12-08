@@ -69,14 +69,6 @@ class RoleResolver:
         return NSF_ROLE_WEIGHTS.get(nsf_role.strip().casefold(), 0)
 
     @staticmethod
-    def map_folder_role_only(folder_role: Optional[str]) -> Optional[str]:
-        """Map Delinea ``folderAccessRoleName`` alone to an NSF folder role."""
-        normalized = (folder_role or '').strip().casefold()
-        if normalized in _EMPTY_DELINEA_ROLES:
-            return None
-        return DELINEA_FOLDER_ONLY_TO_NSF.get(normalized)
-
-    @staticmethod
     def map_folder_to_nsf(
         folder_role: Optional[str],
         secret_role: Optional[str],

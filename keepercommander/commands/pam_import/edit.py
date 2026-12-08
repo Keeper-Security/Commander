@@ -1730,6 +1730,8 @@ class PAMProjectImportCommand(Command):
         logging.warning(msg)
 
         created_records: Dict[tuple, str] = {}
+        rotation_failures: List[tuple] = []
+
         # Create records
         if users:
             logging.warning(f"Processing external users: {len(users)}")
@@ -1943,4 +1945,12 @@ class PAMProjectImportCommand(Command):
             "folder_map": dict(safe_folder_map),
             "record_uids": created_records,
         }
+        if rotation_failures:
+            raise CommandError(
+                'pam project import',
+                'Rotation setup failed for %d user(s): %s' % (
+                    len(rotation_failures),
+                    '; '.join(f'{who}: {err}' for who, err in rotation_failures),
+                ),
+            )
         logging.debug("Done processing project data.")

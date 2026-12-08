@@ -27,6 +27,8 @@ from .constants import (
     RotationState,
     ScheduleType,
     WEEK_INSTANCE_ALIASES,
+    _MONTHLY_DOW_KEYS,
+    _MONTHLY_NTH_KEYS
 )
 from .crosswalk import Crosswalk
 from .models import (
@@ -631,26 +633,8 @@ class RotationMapper:
         )
         if months is None:
             return None
-        raw_dow = _first_present(
-            schedule,
-            (
-                'changeEveryMonthsInstanceTarget',
-                'monthlyDay',
-                'monthlyDayOfWeek',
-                'weekDay',
-                'dayOfWeek',
-            ),
-        )
-        raw_nth = _first_present(
-            schedule,
-            (
-                'changeEveryMonthsInstance',
-                'monthlyDayOrder',
-                'monthlyWeekOrder',
-                'weekNumber',
-                'weekOfMonth',
-            ),
-        )
+        raw_dow = _first_present(schedule, _MONTHLY_DOW_KEYS)
+        raw_nth = _first_present(schedule, _MONTHLY_NTH_KEYS)
         dow = QUARTZ_DAY_ALIASES.get(str(raw_dow or '').strip().casefold())
         nth = WEEK_INSTANCE_ALIASES.get(str(raw_nth or '').strip().casefold())
         if not dow or not nth:
@@ -659,6 +643,7 @@ class RotationMapper:
         occurrence = f'{shifted_dow}L' if nth == 'L' else f'{shifted_dow}#{nth}'
         month_field = '*' if months == 1 else f'1/{months}'
         return f'0 {minute} {hour} ? {month_field} {occurrence}'
+        
     @staticmethod
     def _extract_weekdays(schedule: Dict[str, Any]) -> List[str]:
         lowered = {str(key).casefold(): value for key, value in schedule.items()}
@@ -704,18 +689,6 @@ def _has_configured_schedule(raw_schedule: Any) -> bool:
     return bool(schedule_type) and schedule_type != 'none'
 
 
-def _has_weekday_target(schedule: Dict[str, Any]) -> bool:
-    return any(
-        schedule.get(key) not in (None, '', False)
-        for key in (
-            'monthlyDay',
-            'changeEveryMonthsInstanceTarget',
-            'weekDay',
-            'dayOfWeek',
-        )
-    )
-
-
 def _weekly_repeat_interval(raw_schedule: Any) -> Optional[int]:
     """Return Secret Server ``weeks`` when the schedule repeats every N weeks."""
     schedule = _coerce_schedule_dict(raw_schedule)
@@ -739,26 +712,8 @@ def _first_present(mapping: Dict[str, Any], keys: Iterable[str]) -> Any:
     return None
 
 def _has_weekday_occurrence(schedule: Dict[str, Any]) -> bool:
-    raw_dow = _first_present(
-        schedule,
-        (
-            'changeEveryMonthsInstanceTarget',
-            'monthlyDay',
-            'monthlyDayOfWeek',
-            'weekDay',
-            'dayOfWeek',
-        ),
-    )
-    raw_nth = _first_present(
-        schedule,
-        (
-            'changeEveryMonthsInstance',
-            'monthlyDayOrder',
-            'monthlyWeekOrder',
-            'weekNumber',
-            'weekOfMonth',
-        ),
-    )
+    raw_dow = _first_present(schedule, _MONTHLY_DOW_KEYS)
+    raw_nth = _first_present(schedule, _MONTHLY_NTH_KEYS)
     return (
         QUARTZ_DAY_ALIASES.get(str(raw_dow or '').strip().casefold()) is not None
         and WEEK_INSTANCE_ALIASES.get(str(raw_nth or '').strip().casefold()) is not None
@@ -772,7 +727,11 @@ def _month_interval(
         'monthlyDayOrderRecurrence',
     ),
 ) -> Optional[int]:
-    """Months between runs."""
+    """Months between runs.
+
+    ``changeEveryMonths`` of 0 is invalid. Policy schedules omit that field
+    and store 0 in the monthly recurrence fields to mean every month.
+    """
     raw_change = schedule.get('changeEveryMonths')
     if raw_change not in (None, ''):
         positive = parse_positive_int(raw_change)
@@ -790,7 +749,6 @@ def _month_interval(
     if 'changeEveryMonths' in schedule and raw_change not in (None, ''):
         return None
     return 1
-
 
 def _first_positive(
     mapping: Dict[str, Any],

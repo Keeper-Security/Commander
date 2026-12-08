@@ -593,7 +593,7 @@ def _describe_unsupported_quartz_cron(
         return f'month expression {month!r} requires raw Quartz cron'
     if any(ch in dom for ch in ('W', 'L', '-', '/')) and _parse_cron_step(dom) is None:
         return f'unsupported day-of-month token {dom!r}'
-    if any(ch in dow for ch in ('#', 'L', '-', 'W', '/')) and dow != '7':
+    if any(ch in dow for ch in ('#', 'L', '-', 'W', '/')):
         return f'unsupported day-of-week token {dow!r}'
     return f'unsupported Quartz cron combination ({dom} {month} {dow})'
 
@@ -653,10 +653,12 @@ def quartz_cron_to_keeper_schedules(
     if dom in (CRON_NO_SPECIFIC_VALUE, CRON_ANY_VALUE) and (
         month == CRON_ANY_VALUE
     ):
-        days = list(dict.fromkeys(
-            '7' if part.upper() == 'L' else part
-            for part in dow.split(',') if part
-        ))
+        raw_days = dow.split(',')
+        days = (
+            list(dict.fromkeys('7' if part.upper() == 'L' else part for part in raw_days))
+            if all(raw_days)
+            else []
+        )
         if days and all(day in CRON_WEEKDAY_FROM_NUMBER for day in days):
             return [
                 {

@@ -161,7 +161,7 @@ class TestCrosswalk(unittest.TestCase):
         self.assertTrue(by_name['ok'].is_valid)
         self.assertEqual(
             set(by_name['bad'].problems),
-            {'no host', 'port is not a valid port (1-65535)', 'no password'},
+            {'no host', 'port is not a valid port (1-65535)', 'no password or private key'},
         )
         self.assertEqual(auditor.validate_samples(rows, 0), [])
         self.assertEqual(auditor.validate_samples([CrosswalkRow(1, 'unused')], 3), [])

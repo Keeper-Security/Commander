@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from enum import Enum
 
+import re
+
 # Secret Server's built-in personal-folder root. It is not a shared folder.
 PERSONAL_FOLDERS_ROOT_ID = 1
 
@@ -44,6 +46,7 @@ DEFAULT_WINRM_TLS_PORT = '5986'
 # Spreadsheet formula triggers. A leading apostrophe is added on CSV export.
 CSV_FORMULA_PREFIXES = frozenset(('=', '+', '-', '@', '\t', '\r'))
 
+_FRACTIONAL_SECONDS_RE = re.compile(r'(\.\d{6})\d+')
 
 class FeatureMode(Enum):
     """Keeper three-state feature flag written into pam_settings."""
@@ -133,7 +136,6 @@ class FindingCategory(Enum):
     SECRET = 'Secret'
     SECRET_PERMISSION = 'Secret permission'
     FOLDER = 'Folder'
-    FOLDER_PERMISSION = 'Folder permission'
     FOLDER_PERMISSIONS = 'Folder permissions'
     PERMISSION = 'Permission'
     HOST = 'Host'
@@ -162,7 +164,7 @@ CONNECT_AS_LAUNCHER_TYPES = frozenset((
     'ConnectAsDifferentSecret',
 ))
 
-# Secret item slugs from the HEAD SecretMapper / crosswalk.
+# Secret item slugs from Delinea Platform
 HOST_SLUGS = frozenset(('machine', 'server', 'host', 'ip-address---host-name'))
 DOMAIN_SLUGS = frozenset(('domain',))
 LOGIN_SLUGS = frozenset(('username',))
@@ -199,7 +201,7 @@ CROSSWALK_MAPPING_FIELDS = (
     'operating_system',
 )
 
-# Record types a crosswalk row may name. Same set HEAD kept on the CSV codec.
+# Record types a crosswalk row may name.
 CROSSWALK_RECORD_TYPES = frozenset((
     RecordType.PAM_MACHINE.value,
     RecordType.PAM_DATABASE.value,
@@ -252,3 +254,18 @@ WEEK_INSTANCE_ALIASES = {
     'fourth': '4', '4': '4',
     'last': 'L', 'l': 'L',
 }
+
+_MONTHLY_DOW_KEYS = (
+    'changeEveryMonthsInstanceTarget',
+    'monthlyDay',
+    'monthlyDayOfWeek',
+    'weekDay',
+    'dayOfWeek',
+)
+_MONTHLY_NTH_KEYS = (
+    'changeEveryMonthsInstance',
+    'monthlyDayOrder',
+    'monthlyWeekOrder',
+    'weekNumber',
+    'weekOfMonth',
+)

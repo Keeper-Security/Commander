@@ -216,19 +216,6 @@ def parse_secret_inherit_permissions(
         return bool(raw)
     return default
 
-
-def diff_secret_acl(
-    folder_roles: Dict[str, str],
-    secret_roles: Dict[str, str],
-) -> List[Tuple[str, str]]:
-    """Return [(email, nsf_role), ...] where the secret role differs from the folder role."""
-    deltas: List[Tuple[str, str]] = []
-    for email, secret_role in secret_roles.items():
-        if secret_role != folder_roles.get(email):
-            deltas.append((email, secret_role))
-    return deltas
-
-
 def revoked_folder_emails(
     folder_roles: Optional[Dict[str, str]],
     secret_roles: Optional[Dict[str, str]],
@@ -242,35 +229,22 @@ def revoked_folder_emails(
     effective_secret_roles = secret_roles or {}
     return sorted(email for email in effective_folder_roles if email not in effective_secret_roles)
 
-
-def secret_owner_emails_from_perm_rows(
-    perm_rows: Optional[List[Dict[str, Any]]],
-    users_by_id: Optional[Dict[int, Dict[str, Any]]],
-    old_domain: Optional[str] = None,
-    new_domain: Optional[str] = None,
-) -> Set[str]:
-    """Emails granted Delinea secretAccessRoleName Owner on a secret (any co-owner)."""
-    owners: Set[str] = set()
-    users_by_id = users_by_id or {}
-    for perm in perm_rows or []:
-        if (perm.get('secretAccessRoleName') or '').strip().lower() != 'owner':
-            continue
-        user_id = perm.get('userId') or 0
-        if user_id <= 0 or user_id not in users_by_id:
-            continue
-        email = users_by_id[user_id].get('emailAddress')
-        if email:
-            owners.add(replace_email_domain(email, old_domain, new_domain).lower())
-    return owners
-
-
 def nsf_record_shares_for_secret_acl(
-    record_roles: Optional[Dict[str, str]],
+    secret_roles: Optional[Dict[str, str]],
     folder_roles: Optional[Dict[str, str]],
 ) -> List[Tuple[str, str]]:
-    """Direct shares where the record role differs from the folder role (or no folder role)."""
-    return diff_secret_acl(folder_roles or {}, record_roles or {})
+    """Direct shares where the record role differs from the folder role (or no folder role).
 
+    A missing folder map is an empty baseline, so every secret role is a direct
+    share. Folder principals omitted from the secret are not shares; callers
+    report those with ``revoked_folder_emails``.
+    """
+    baseline = folder_roles or {}
+    deltas: List[Tuple[str, str]] = []
+    for email, secret_role in (secret_roles or {}).items():
+        if secret_role != baseline.get(email):
+            deltas.append((email, secret_role))
+    return deltas
 
 def nsf_acl_log(message: str, *args: Any, **kwargs: Any) -> None:
     """NSF ACL trace (visible when logging level is DEBUG)."""

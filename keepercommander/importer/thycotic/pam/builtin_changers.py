@@ -202,10 +202,3 @@ _BUILTIN_CHANGERS: Tuple[ChangerMapping, ...] = (
 )
 
 DEFAULT_CROSSWALK: Dict[str, ChangerMapping] = _index(_BUILTIN_CHANGERS)
-
-FALLBACK_MAPPING = ChangerMapping(
-    changer_name='',
-    record_type='login',
-    rotation=None,
-    protocol=None,
-)

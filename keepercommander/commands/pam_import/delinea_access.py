@@ -17,7 +17,7 @@ from ..register import ShareRecordCommand
 from ... import api, vault
 from ...constants import EMAIL_PATTERN
 from ...error import CommandError, KeeperApiError
-from ...importer.nsf_import import _call_with_throttle_retry
+from ...importer.nsf_import import call_with_throttle_retry
 from ...importer.thycotic.pam.constants import (
     FindingCategory,
     PAM_CONFIG_RECORD_VERSION,
@@ -40,6 +40,7 @@ from ...proto import folder_pb2, record_pb2
 from .cyberark_import import is_matching_title
 from .nsf_helpers import get_folder_record_uids
 from .record_loader import iter_accessible_record_uids, load_pam_record
+from keepercommander.commands.pam_import.nsf_helpers import sync_down_preserving_nsf_keys
 
 COMMAND = 'pam project delinea-import'
 
@@ -55,9 +56,6 @@ _SECRET_PERMISSION_CATEGORY = FindingCategory.SECRET_PERMISSION.value
 
 PrincipalResolution = Union[Optional[str], Tuple[Optional[str], PrincipalKind]]
 
-
-class NSFUnavailableError(CommandError):
-    """Raised when Nested Share Folders cannot be used and classic fallback is permitted."""
 
 
 def nsf_available(params) -> bool:
@@ -160,36 +158,16 @@ def run_with_classic_fallback(
     run: Callable[[bool], None],
     findings: FindingCollector,
 ) -> bool:
-    """Execute *run* with NSF, falling back once to classic mode if NSF fails safely.
-
-    An NSF failure is retried once in classic mode only if it is an NSF/command
-    failure (not an authentication error or programming bug) and happened before
-    any new PAM configuration or record was created in the vault.
-
-    Args:
-        params: Active Keeper session parameters.
-        project_name: Target PAM project name.
-        use_nsf: Whether Nested Share Folder mode was requested/selected.
-        run: Import callback accepting ``use_nsf: bool``.
-        findings: Collector for surfaced fallback findings.
-
-    Returns:
-        Boolean indicating whether NSF mode was used (True) or classic (False).
-
-    Raises:
-        CommandError: If NSF failed after creating partial vault objects or if
-            sync verification failed.
-    """
     before_configs = project_config_uids(params, project_name) if use_nsf else set()
     before_records = set(iter_accessible_record_uids(params)) if use_nsf else set()
     try:
         run(use_nsf)
         return use_nsf
-    except (NSFUnavailableError, CommandError, KeeperApiError) as exc:
+    except (CommandError, KeeperApiError) as exc:
         if not use_nsf or _is_auth_or_network_error(exc):
             raise
         try:
-            api.sync_down(params)
+            sync_down_preserving_nsf_keys(params)
         except Exception as sync_exc:
             raise CommandError(
                 COMMAND,
@@ -211,7 +189,6 @@ def run_with_classic_fallback(
         )
     run(False)
     return False
-
 
 def locate_record_uid(
     params,
@@ -407,7 +384,12 @@ def apply_secret_grants(
     """
     if not targets:
         return 0
-    api.sync_down(params)
+    
+    if use_nsf:
+        sync_down_preserving_nsf_keys(params)
+    else:
+        api.sync_down(params)
+
     owner = (getattr(params, 'user', None) or '').strip().casefold()
     applied = 0
     nsf_user_batch: List[Tuple[Dict[str, Any], str]] = []
@@ -481,7 +463,7 @@ def _execute_nsf_share_batch(
     payloads = [item for item, _label in entries]
     labels = [label for _item, label in entries]
     try:
-        outcomes = _call_with_throttle_retry(
+        outcomes = call_with_throttle_retry(
             f'{description} ({len(payloads)} items)',
             batch_fn,
             params,

@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
+from .constants import _FRACTIONAL_SECONDS_RE
 
 # Keys that may accompany ``value`` on a Secret Server view-model wrapper.
 # Rich ``ViewFieldValue`` payloads also carry label, sort, and help metadata.
@@ -85,17 +86,13 @@ def parse_port(value: Any) -> Optional[int]:
 
 
 def parse_iso_utc_clock(value: Any) -> Tuple[int, int, int]:
-    """Return ``(minute, hour, day_shift)`` for an ISO timestamp in UTC.
-
-    Naive timestamps are treated as UTC. An offset that crosses midnight sets
-    ``day_shift`` to +1 or -1 so weekly and monthly schedules move with the
-    clock. Unparseable values return midnight with no shift.
-    """
+    """Return ``(minute, hour, day_shift)`` for an ISO timestamp in UTC."""
     if not isinstance(value, str) or not value.strip():
         return 0, 0, 0
     text = value.strip()
     if text.endswith(('Z', 'z')):
         text = text[:-1] + '+00:00'
+    text = _FRACTIONAL_SECONDS_RE.sub(r'\1', text)
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:
@@ -105,7 +102,6 @@ def parse_iso_utc_clock(value: Any) -> Tuple[int, int, int]:
     utc = parsed.astimezone(timezone.utc)
     day_shift = (utc.date() - parsed.date()).days
     return utc.minute, utc.hour, day_shift
-
 
 def parse_yes_no_preference(value: Any) -> Optional[bool]:
     """Map a Delinea Yes/No preference or JSON boolean to True, False, or None.
