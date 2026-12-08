@@ -8,6 +8,7 @@ from helper import KeeperApiHelper
 from keepercommander.commands import utils
 from keepercommander import __main__ as keeper_main
 from keepercommander.__main__ import parser as keeper_parser
+from keepercommander.error import CommandError
 
 
 vault_env = VaultEnvironment()
@@ -97,6 +98,56 @@ class TestRegister(TestCase):
             mock_getpass.return_value = ''
             cmd.execute(params)
             mock_login.assert_not_called()
+
+    def test_login_server_option_is_blocked_in_service_mode_without_session(self):
+        params = get_user_params()
+        params.service_mode = True
+        original_server = params.server
+
+        with mock.patch('keepercommander.api.login') as mock_login:
+            with self.assertRaisesRegex(CommandError, 'Service Mode'):
+                utils.LoginCommand().execute(
+                    params,
+                    email=params.user,
+                    server='127.0.0.1:8443',
+                    show_help=False
+                )
+
+        self.assertEqual(params.server, original_server)
+        mock_login.assert_not_called()
+
+    def test_login_server_option_is_blocked_while_logged_in(self):
+        params = get_connected_params()
+        original_server = params.server
+
+        with mock.patch('keepercommander.api.login') as mock_login:
+            with self.assertRaisesRegex(CommandError, 'while logged in'):
+                utils.LoginCommand().execute(
+                    params,
+                    email=params.user,
+                    server='127.0.0.1:8443',
+                    show_help=False
+                )
+
+        self.assertEqual(params.server, original_server)
+        mock_login.assert_not_called()
+
+    def test_failed_login_does_not_sync_using_existing_session(self):
+        params = get_connected_params()
+        params.config['config_storage'] = 'file'
+        existing_session = params.session_token
+
+        with mock.patch('keepercommander.api.login', side_effect=RuntimeError('login failed')), \
+                mock.patch.object(utils.SyncDownCommand, 'execute') as sync_down:
+            utils.LoginCommand().execute(
+                params,
+                email=params.user,
+                password='bad-password',
+                show_help=False
+            )
+
+        self.assertEqual(params.session_token, existing_session)
+        sync_down.assert_not_called()
 
     def test_login_skip_scan_keeps_vault_and_enterprise_sync(self):
         params = get_user_params()

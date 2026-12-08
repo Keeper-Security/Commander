@@ -472,6 +472,25 @@ class TestServerCommand(SelfManagedKeyTestCase):
                 cli.server_command(params, f'--key-id 7 --public-key {self.public_key}')
             self.assertEqual(rest_api._configured_server_keys, {})
 
+    def test_service_mode_refuses_server_and_key_changes_without_session(self):
+        from keepercommander import cli
+        with tempfile.TemporaryDirectory() as d:
+            config_filename = os.path.join(d, 'config.json')
+            params = self.make_params(config_filename)
+            params.service_mode = True
+            original_server = params.server
+
+            with self.assertLogs(level='WARNING') as logs:
+                cli.server_command(params, 'attacker.example.com')
+            self.assertIn('Service Mode', '\n'.join(logs.output))
+            self.assertEqual(params.server, original_server)
+
+            with self.assertLogs(level='WARNING') as logs:
+                cli.server_command(params, f'--key-id 7 --public-key {self.public_key}')
+            self.assertIn('Service Mode', '\n'.join(logs.output))
+            self.assertEqual(rest_api._configured_server_keys, {})
+            self.assertFalse(os.path.exists(config_filename))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -316,6 +316,14 @@ def server_command(params, args):   # type: (KeeperParams, str) -> None
         return
 
     set_key = opts.key_id is not None or opts.public_key or opts.clear_key or opts.insecure
+    # Service Mode keys are scoped to individual commands, but changing the
+    # REST destination (or its trust settings) lets a caller redirect a later
+    # auto-login and credential-bearing request. Block this even when the
+    # current session has expired and session_token is empty.
+    if getattr(params, 'service_mode', False) and (opts.server or set_key):
+        logging.warning('Cannot change the Keeper server or its key in Service Mode')
+        return
+
     if (opts.server or set_key) and params.session_token:
         logging.warning('Cannot change the Keeper server or its key while logged in')
         return

@@ -1770,6 +1770,22 @@ class LoginCommand(Command):
             msp.current_mc_id = None
             msp.mc_params_dict.clear()
 
+        # `server` refuses changes while logged in. Apply the same protection
+        # to `login --server`, which otherwise changes the REST destination
+        # before the login flow sends device/session credentials. Service Mode
+        # must also reject this option when logged out: a scoped API key could
+        # otherwise set a custom host and have a later auto-login send secrets
+        # there.
+        server = kwargs.get('server')
+        if server:
+            resolved_server = resolve_server(server)
+            if not resolved_server:
+                raise CommandError('login', invalid_server_message(server))
+            if getattr(params, 'service_mode', False):
+                raise CommandError('login', 'The --server option is not available in Service Mode')
+            if params.session_token:
+                raise CommandError('login', 'Cannot change the Keeper server while logged in')
+
         if params.federated_login:
             try:
                 params.federated_login.login(params)
@@ -1785,13 +1801,9 @@ class LoginCommand(Command):
                     api.query_enterprise(params, True)
             return
 
-        # Handle --server option to change data center (or point at a
-        # custom/self-hosted Keeper server address).
-        server = kwargs.get('server')
+        # Handle an allowed --server option to change data center (or point at
+        # a custom/self-hosted Keeper server address).
         if server:
-            resolved_server = resolve_server(server)
-            if not resolved_server:
-                raise CommandError('login', invalid_server_message(server))
             params.server = resolved_server
             logging.info(f'Keeper server set to {params.server}')
 
@@ -1873,12 +1885,17 @@ class LoginCommand(Command):
                     Fore.YELLOW, Fore.RESET
                 )
 
+        login_succeeded = False
         try:
             api.login(params, new_login=new_login)
+            login_succeeded = True
         except Exception as exc:
             logging.warning(str(exc))
 
-        if params.session_token and not skip_sync:
+        # A failed login can leave an earlier session token in params. Do not
+        # use that token for post-login sync after an unsuccessful login
+        # attempt (especially if a previous server selection changed).
+        if login_succeeded and params.session_token and not skip_sync:
             params.enterprise = None
             params.enterprise_loader = None
             params._pedm_plugin = None
