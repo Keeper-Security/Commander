@@ -19,7 +19,7 @@ def resources(document):
 
 
 def by_title(document, title):
-    return next(r for r in resources(document) if r['title'] == title)
+    return next(resource for resource in resources(document) if resource['title'] == title)
 
 
 def user_titles(resource):

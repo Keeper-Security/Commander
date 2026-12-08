@@ -160,9 +160,9 @@ class DelineaImportOptions:
         if raw_folders is None:
             folders: List[str] = []
         elif isinstance(raw_folders, str):
-            folders = [x.strip() for x in raw_folders.split(',') if x.strip()]
+            folders = [folder_name.strip() for folder_name in raw_folders.split(',') if folder_name.strip()]
         elif isinstance(raw_folders, (list, tuple, set)):
-            folders = [str(x).strip() for x in raw_folders if str(x).strip()]
+            folders = [str(folder_name).strip() for folder_name in raw_folders if str(folder_name).strip()]
         else:
             raise CommandError(
                 COMMAND,
@@ -643,19 +643,19 @@ class DelineaOutputWriter:
         target = path or self._options.output_file or DEFAULT_IMPORT_JSON
         data = self.redacted_document(import_data)
         directory = os.path.dirname(os.path.abspath(target)) or '.'
-        fd, tmp_path = tempfile.mkstemp(dir=directory, prefix='.delinea-', suffix='.json')
+        file_descriptor, tmp_path = tempfile.mkstemp(dir=directory, prefix='.delinea-', suffix='.json')
         try:
             if hasattr(os, 'fchmod'):
-                os.fchmod(fd, PRIVATE_FILE_MODE)
-            with os.fdopen(fd, 'w', encoding='utf-8') as fh:
-                fd = -1
-                json.dump(data, fh, indent=2)
-                fh.write('\n')
+                os.fchmod(file_descriptor, PRIVATE_FILE_MODE)
+            with os.fdopen(file_descriptor, 'w', encoding='utf-8') as temp_file:
+                file_descriptor = -1
+                json.dump(data, temp_file, indent=2)
+                temp_file.write('\n')
             os.replace(tmp_path, target)
             utils.set_file_permissions(target)
         finally:
-            if fd >= 0:
-                os.close(fd)
+            if file_descriptor >= 0:
+                os.close(file_descriptor)
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
         print(f'Import JSON saved to: {target}')
@@ -670,7 +670,7 @@ class DelineaOutputWriter:
             f'[DRY RUN COMPLETE] {len(mapped.resources)} resources, '
             f'{len(users)} users would be imported.'
         )
-        section = format_unmapped_section([f.to_dict() for f in self._findings])
+        section = format_unmapped_section([finding.to_dict() for finding in self._findings])
         if section:
             print(section)
 
@@ -684,14 +684,14 @@ class DelineaOutputWriter:
         )
         if mapped.rotations:
             rotation = RotationMapper.summarize_policies(mapped.rotations)
-            print('Rotation: ' + ', '.join(f'{k} {v}' for k, v in sorted(rotation.items())))
+            print('Rotation: ' + ', '.join(f'{rotation_state} {policy_count}' for rotation_state, policy_count in sorted(rotation.items())))
         else:
             enabled = sum(
                 1 for user in users
                 if (user.get('rotation_settings') or {}).get('enabled') == FeatureMode.ON.value
             )
             print(f'Rotation: enabled {enabled}, disabled {len(users) - enabled}')
-        section = format_unmapped_section([f.to_dict() for f in self._findings])
+        section = format_unmapped_section([finding.to_dict() for finding in self._findings])
         if section:
             print(section)
 
@@ -930,8 +930,8 @@ class DelineaImportOrchestrator:
         opts = self.options
         auditor = CrosswalkAuditor(self.client, crosswalk)
         rows = auditor.discover_changers()
-        mapped = [r for r in rows if r.mapping]
-        unmapped = [r.changer_name for r in rows if not r.mapping]
+        mapped = [row for row in rows if row.mapping]
+        unmapped = [row.changer_name for row in rows if not row.mapping]
         logging.info(
             'Password changers: %d (%d mapped, %d unmapped)',
             len(rows), len(mapped), len(unmapped),
@@ -944,7 +944,7 @@ class DelineaImportOrchestrator:
             logging.info('Wrote %s', opts.crosswalk_out)
         if opts.crosswalk_check:
             checks = auditor.validate_samples(rows, opts.crosswalk_check)
-            failed = [c for c in checks if not c.is_valid]
+            failed = [check for check in checks if not check.is_valid]
             logging.info(
                 'Crosswalk check: %d ok, %d with problems',
                 len(checks) - len(failed), len(failed),

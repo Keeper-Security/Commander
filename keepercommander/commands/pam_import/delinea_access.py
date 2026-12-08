@@ -599,12 +599,12 @@ def _grant_classic(
     if request is None:
         findings.add(_SECRET_PERMISSION_CATEGORY, label, 'Keeper could not prepare the share')
         return False
-    rs = api.communicate_rest(
+    response = api.communicate_rest(
         params, request, _SHARE_UPDATE_ENDPOINT, rs_type=record_pb2.RecordShareUpdateResponse
     )
     statuses: List[Any] = []
     for attr in ('addSharedRecordStatus', 'updateSharedRecordStatus'):
-        entries = getattr(rs, attr, None)
+        entries = getattr(response, attr, None)
         if entries:
             statuses.extend(entries)
     if not statuses:

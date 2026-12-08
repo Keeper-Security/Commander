@@ -312,13 +312,13 @@ class PAMProjectImportCommand(Command):
 
             elif project["options"]["file_name"] != "" and os.path.isfile(project["options"]["file_name"]):
                 try:
-                    with open(project["options"]["file_name"], encoding="utf-8") as f:
-                        project["data"] = json.load(f)
-                except json.JSONDecodeError as e:
+                    with open(project["options"]["file_name"], encoding="utf-8") as import_file:
+                        project["data"] = json.load(import_file)
+                except json.JSONDecodeError as decode_error:
                     raise CommandError(
                         'pam project import',
-                        f"Invalid JSON in file '{project['options']['file_name']}': {e}",
-                    ) from e
+                        f"Invalid JSON in file '{project['options']['file_name']}': {decode_error}",
+                    ) from decode_error
 
                 if not isinstance(project["data"], dict):
                     raise CommandError(
@@ -387,8 +387,8 @@ class PAMProjectImportCommand(Command):
         if not params.enterprise and needs_enterprise_data:
             try:
                 _enterprise_module.query_enterprise(params)
-            except Exception as e:
-                logging.debug("query_enterprise failed: %s", e)
+            except Exception as decode_error:
+                logging.debug("query_enterprise failed: %s", decode_error)
             if not params.enterprise:
                 raise CommandError(
                     'pam project import',

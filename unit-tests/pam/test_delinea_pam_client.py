@@ -86,7 +86,7 @@ class _ClientCase(unittest.TestCase):
         self.auth = _Auth(entities, lookups)
         patcher = mock.patch.object(
             ThycoticMixin, 'load_folders',
-            return_value={k: dict(v) for k, v in FOLDERS.items()},
+            return_value={folder_id: dict(folder) for folder_id, folder in FOLDERS.items()},
         )
         self.load_folders = patcher.start()
         self.addCleanup(patcher.stop)
@@ -259,8 +259,8 @@ class TestCachedEntityReads(_ClientCase):
             policy['rpcItems']['autoChangeSchedule']['value'],
             {'scheduleType': 'Weekly', 'friday': True},
         )
-        req = client.get_password_requirement(3)
-        self.assertEqual(req, {'minPasswordLength': 16})
+        requirement = client.get_password_requirement(3)
+        self.assertEqual(requirement, {'minPasswordLength': 16})
 
 
 class TestSecretRead(_ClientCase):
@@ -476,7 +476,7 @@ class TestApiVersionCompatibility(_ClientCase):
         policy = client.get_secret_policy(5)
         self.assertEqual(policy['generalItems']['siteId']['value'], 4)
         self.assertEqual(
-            [c.args[0] for c in auth.read_entity.call_args_list],
+            [call.args[0] for call in auth.read_entity.call_args_list],
             ['/v2/secret-policy/5', '/v1/secret-policy/5'],
         )
         self.assertEqual(client.unreadable_entities, ())
@@ -489,15 +489,15 @@ class TestApiVersionCompatibility(_ClientCase):
             '11.7.2': os.path.join(repo_root, 'specs', 'delinea_openapi_11_7_2.json'),
             '12.1.2': os.path.join(repo_root, 'specs', 'delinea_openapi_12_1_2.json'),
         }
-        if not all(os.path.isfile(p) for p in spec_files.values()):
+        if not all(os.path.isfile(parameter) for parameter in spec_files.values()):
             self.skipTest('OpenAPI spec files not present under specs/')
 
         def _assert_matches_spec(spec, endpoint_url):
             parsed = urlparse(endpoint_url)
             path = parsed.path
             paths = spec['paths']
-            op = (paths.get(path) or {}).get('get')
-            if op is None:
+            operation = (paths.get(path) or {}).get('get')
+            if operation is None:
                 # Match parameter name variants like {secretTemplateId} or {secretFieldId}
                 segments = path.split('/')
                 for spec_path, methods in paths.items():
@@ -507,10 +507,10 @@ class TestApiVersionCompatibility(_ClientCase):
                     if len(spec_segs) != len(segments):
                         continue
                     if all(
-                        a == b or (re.fullmatch(r'\{[^}]+\}', a) and b)
-                        for a, b in zip(spec_segs, segments)
+                        spec_segment == path_segment or (re.fullmatch(r'\{[^}]+\}', spec_segment) and path_segment)
+                        for spec_segment, path_segment in zip(spec_segs, segments)
                     ):
-                        op = methods['get']
+                        operation = methods['get']
                         path_params = methods.get('parameters', [])
                         break
                 else:
@@ -518,9 +518,9 @@ class TestApiVersionCompatibility(_ClientCase):
             else:
                 path_params = paths[path].get('parameters', [])
             self.assertIsNotNone(
-                op, f'GET {path} missing from OpenAPI {spec["info"]["version"]}')
-            allowed_q = {p['name'] for p in (
-                path_params + op.get('parameters', [])) if p.get('in') == 'query'}
+                operation, f'GET {path} missing from OpenAPI {spec["info"]["version"]}')
+            allowed_q = {parameter['name'] for parameter in (
+                path_params + operation.get('parameters', [])) if parameter.get('in') == 'query'}
             for qname, _ in parse_qsl(parsed.query, keep_blank_values=True):
                 self.assertIn(
                     qname, allowed_q, f'Query param {qname!r} invalid for {path} in {spec["info"]["version"]}')
@@ -538,23 +538,23 @@ class TestApiVersionCompatibility(_ClientCase):
             'take': 5,
         }
         lookup_calls = []
-        for ver, path in spec_files.items():
+        for version, path in spec_files.items():
             lookup_calls.clear()
-            with open(path, encoding='utf-8') as fh:
-                spec = json.load(fh)
-            auth = self._auth_for_version(ver)
+            with open(path, encoding='utf-8') as spec_file:
+                spec = json.load(spec_file)
+            auth = self._auth_for_version(version)
             for route_key in DELINEA_API_ROUTES:
-                ep = auth.select_endpoint(route_key, **sample_params)
-                if ep is None:
+                endpoint = auth.select_endpoint(route_key, **sample_params)
+                if endpoint is None:
                     self.assertEqual(route_key, 'rpc_script_secrets')
-                    self.assertNotEqual(ver, '12.1.2')
+                    self.assertNotEqual(version, '12.1.2')
                     continue
-                _assert_matches_spec(spec, ep)
+                _assert_matches_spec(spec, endpoint)
 
-            lookup_secret_ids(lambda q: lookup_calls.append(
-                q) or [], [10], include_restricted=True)
-            for ep in lookup_calls:
-                _assert_matches_spec(spec, ep)
+            lookup_secret_ids(lambda lookup_query: lookup_calls.append(
+                lookup_query) or [], [10], include_restricted=True)
+            for endpoint in lookup_calls:
+                _assert_matches_spec(spec, endpoint)
             _assert_matches_spec(spec, select_api_endpoint(
                 auth, 'secrets_search', include_restricted=True))
             _assert_matches_spec(spec, with_secret_access_params(
