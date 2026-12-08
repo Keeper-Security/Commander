@@ -13,6 +13,9 @@ import keepercommander.commands.record  # noqa: F401,E402
 
 from keepercommander import crypto, utils  # noqa: E402
 from keepercommander.commands.pam_import import update_plan as up  # noqa: E402
+
+# '0 30 18 * * ?' (UTC) is stored as a Keeper schedule (rotation_schedule.resolve_rotation_cron), not as a raw cron
+DAILY_1830 = {'type': 'DAILY', 'utcTime': '18:30', 'intervalCount': 1, 'tz': 'Etc/UTC'}
 from keepercommander.commands.pam_import import update_rotation as ur  # noqa: E402
 from keepercommander.commands.pam_import.import_items import load_items  # noqa: E402
 from keepercommander.commands.pam_import.record_matcher import MatchRecord, RecordIndex  # noqa: E402
@@ -141,8 +144,8 @@ class TestApplyRotations(unittest.TestCase):
         self.assertEqual((args['config'], args['record_name'], args['resource'], args['admin']),
                          (tp.CFG, tp.U1, tp.M1, tp.U1))
         self.assertTrue(args['force'])
-        self.assertEqual((args['enable'], args['schedule_cron_data'], args['pwd_complexity']),
-                         (True, ['0 30 18 * * ?'], '32,5,5,5,5'))
+        self.assertEqual((args['enable'], args['schedule_json_data'], args['pwd_complexity']),
+                         (True, [json.dumps(DAILY_1830)], '32,5,5,5,5'))
 
     def test_the_admin_set_by_the_same_run_is_enough(self):
         plan, _ = make_plan(SAME, rotation_state=None, acl_admin=None)    # the vault machine has no admin yet
@@ -322,8 +325,8 @@ class TestApplyRotations(unittest.TestCase):
                              (tp.CFG, tp.U1, profile, True))
             self.assertNotIn('admin', args)                                # no machine, no admin
             self.assertNotIn('resource', args)
-            self.assertEqual((args['enable'], args['schedule_cron_data'], args['pwd_complexity']),
-                             (True, ['0 30 18 * * ?'], '32,5,5,5,5'))
+            self.assertEqual((args['enable'], args['schedule_json_data'], args['pwd_complexity']),
+                             (True, [json.dumps(DAILY_1830)], '32,5,5,5,5'))
 
     def test_an_added_saas_rotation_carries_the_saas_configuration(self):
         from unittest import mock

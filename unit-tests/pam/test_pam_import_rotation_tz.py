@@ -15,16 +15,19 @@ def _user(schedule):
     return SimpleNamespace(rotation_settings=settings)
 
 
-def test_a_cron_without_tz_keeps_the_old_utc_path():
+DAILY_1830 = {'type': 'DAILY', 'utcTime': '18:30', 'intervalCount': 1, 'tz': 'Etc/UTC'}
+
+
+def test_a_cron_without_tz_is_stored_as_a_utc_keeper_schedule():
     args = batch_step2._rotation_common_args(_user({'type': 'cron', 'cron': CRON6}))
-    assert args['schedule_cron_data'] == [CRON6]
-    assert 'schedule_json_data' not in args
+    assert [json.loads(x) for x in args['schedule_json_data']] == [DAILY_1830]
+    assert 'schedule_cron_data' not in args
 
 
-def test_utc_spellings_use_the_old_path_too():
+def test_utc_spellings_use_the_utc_path_too():
     for tz in ('UTC', 'utc', 'Etc/UTC'):
         args = batch_step2._rotation_common_args(_user({'type': 'cron', 'cron': CRON6, 'tz': tz}))
-        assert args['schedule_cron_data'] == [CRON6] and 'schedule_json_data' not in args
+        assert [json.loads(x) for x in args['schedule_json_data']] == [DAILY_1830] and 'schedule_cron_data' not in args
 
 
 def test_another_time_zone_is_sent_with_the_schedule():

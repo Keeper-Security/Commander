@@ -150,7 +150,7 @@ class TestImportAndExtendDropTheFiles(unittest.TestCase):
                 mock.patch.object(edit, 'preflight_port_forward', side_effect=self._spy(seen)), \
                 mock.patch('builtins.print'), self.assertLogs(level='WARNING') as logs:
             logging.warning('placeholder')                       # assertLogs needs at least one record
-            edit.PAMProjectImportCommand()._execute(SimpleNamespace(service_mode=service_mode),
+            edit.PAMProjectImportCommand().run_import(SimpleNamespace(service_mode=service_mode),
                                                     file_name=self._write(tmp), project_name='P1')
         return seen, logs.output
 
@@ -206,7 +206,7 @@ class TestSampleDataInServiceMode(unittest.TestCase):
         cmd = edit.PAMProjectImportCommand()
         with mock.patch.object(edit.api, 'sync_down', side_effect=self._Reached) as sync,                 mock.patch.object(edit.PAMProjectImportCommand, 'generate_sample_data') as gen:
             try:
-                cmd._execute(params, **kwargs)
+                cmd.run_import(params, **kwargs)
                 reached = False
             except self._Reached:
                 reached = True

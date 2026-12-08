@@ -382,40 +382,28 @@ def _skip_nested_scripts_only(user, mach) -> bool:
 
 def _rotation_common_args(user) -> dict:
     """enable/disable, schedule and password complexity of user.rotation_settings as `pam rotation set` kwargs."""
+    # the import's own argument builders (cron -> Keeper schedule conversion, weekly interval, raw-cron fallback);
+    # lazy import: edit.py imports this module
+    from .edit import _apply_password_complexity_arg, _apply_rotation_enabled_flag, _apply_schedule_rotation
     args = {}
-    enabled = user.rotation_settings.enabled
-    key = {'on': 'enable', 'off': 'disable'}.get(enabled, '')
-    if key:
-        args[key] = True
-    schedule_type = (
-        user.rotation_settings.schedule.type
-        if user.rotation_settings.schedule and user.rotation_settings.schedule.type else ''
-    )
-    schedule_type_lc = (schedule_type or '').lower().replace('_', '-')
-    if schedule_type_lc == 'on-demand':
-        args['on_demand'] = True
-    elif schedule_type_lc == 'cron':
-        if user.rotation_settings.schedule.cron:
-            cron = user.rotation_settings.schedule.cron
-            tz = (user.rotation_settings.schedule.tz or '').strip()
-            if tz and tz.lower() not in ('utc', 'etc/utc'):
-                from ..discoveryrotation import validate_cron_expression   # lazy: circular import at module level
-                # `schedule_cron_data` always stores the schedule in Etc/UTC, so a schedule with its own time zone
-                # goes through `schedule_json_data` (stored verbatim, like the Web Vault custom cron). That path does
-                # not validate the cron, so do it here, the same way the cron path does.
-                valid, err = validate_cron_expression(cron, for_rotation=True)
-                if valid:
-                    args['schedule_json_data'] = [json.dumps({'type': 'CRON', 'cron': cron, 'tz': tz})]
-                else:
-                    logging.error(f'Invalid CRON "{cron}" Error: {err}')
-            else:
-                args['schedule_cron_data'] = [cron]
+    _apply_rotation_enabled_flag(args, user)
+    schedule = user.rotation_settings.schedule
+    tz = ((schedule.tz if schedule else '') or '').strip()
+    cron = (schedule.cron if schedule else '') or ''
+    if (schedule and (schedule.type or '').lower().replace('_', '-') == 'cron' and cron
+            and tz and tz.lower() not in ('utc', 'etc/utc')):
+        from ..discoveryrotation import validate_cron_expression   # lazy: circular import at module level
+        # A schedule with its own time zone goes through `schedule_json_data` (stored verbatim, like the Web Vault
+        # custom cron): the Keeper-schedule conversion of the import is UTC only. That path does not validate the
+        # cron, so do it here, the same way the cron path does.
+        valid, err = validate_cron_expression(cron, for_rotation=True)
+        if valid:
+            args['schedule_json_data'] = [json.dumps({'type': 'CRON', 'cron': cron, 'tz': tz})]
         else:
-            logging.warning(
-                f'{bcolors.WARNING}schedule.type=cron but schedule.cron is empty (skipped){bcolors.ENDC}',
-            )
-    if user.rotation_settings.password_complexity:
-        args['pwd_complexity'] = user.rotation_settings.password_complexity
+            logging.error(f'Invalid CRON "{cron}" Error: {err}')
+    else:
+        _apply_schedule_rotation(args, user)
+    _apply_password_complexity_arg(args, user)
     return args
 
 

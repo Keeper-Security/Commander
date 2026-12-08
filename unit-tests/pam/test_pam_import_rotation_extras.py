@@ -3,6 +3,7 @@
 - pamUser rotation_settings.service_resources / update_services (service accounts, controls_services)
 - rotation: saas + saas_config, SaaS configuration records (saasConfiguration / legacy login with "SaaS Type")
 """
+import json
 import logging
 import os
 import sys
@@ -191,13 +192,14 @@ class TestGlobalSaasStep:
 
     def test_saas_user_sends_the_web_vault_shape(self):
         prc = self._run([_user('saas', saas_config='cfg', enabled='on',
-                               schedule={'type': 'cron', 'cron': '30 18 * * *'})])
+                               schedule={'type': 'cron', 'cron': '0 30 18 * * ?'})])
         kwargs = prc.execute.call_args.kwargs
         assert kwargs['rotation_profile'] == 'saas'
         assert kwargs['saas_config_uid'] == SAAS_UID
         assert kwargs['saas_in_request'] is True
         assert kwargs['record_name'] == USER_UID and kwargs['config'] == CONFIG_UID
-        assert kwargs['enable'] is True and kwargs['schedule_cron_data'] == ['30 18 * * *']
+        assert kwargs['enable'] is True and [json.loads(x) for x in kwargs['schedule_json_data']] == [
+            {'type': 'DAILY', 'utcTime': '18:30', 'intervalCount': 1, 'tz': 'Etc/UTC'}]
         assert 'resource' not in kwargs      # noop + resource is a router error
 
     def test_skips_other_profiles_existing_users_existing_rotation_and_unresolved_config(self):
