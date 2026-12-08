@@ -167,7 +167,7 @@ def test_requires_biometric_flag(env):
     online, _, _ = env
     _create(online)
     with mock.patch.object(offline, '_biometric_is_set', return_value=False):
-        with pytest.raises(offline.OfflineError, match='Biometric login is not set'):
+        with pytest.raises(offline.OfflineError, match='No master-password offline vault'):
             offline.load_offline_session(_offline_params(online), online.user)
 
 
@@ -293,3 +293,73 @@ def test_windows_roundtrip_uses_dpapi_and_hello(env, tmp_path):
         offline.load_offline_session(restored, online.user)
         assert restored.offline and restored.record_cache == online.record_cache
         assert touch_id == ['unlock the Keeper vault offline']
+
+
+@pytest.fixture
+def password_env(env):
+    from keepercommander import utils
+    online, _, touch_id = env
+    store = {}
+    fake_keyring = mock.Mock(get_password=lambda s, n: store.get((s, n)),
+                             set_password=lambda s, n, v: store.__setitem__((s, n), v))
+    online._offline_password_blob = utils.create_encryption_params('correct horse', os.urandom(16), 100000,
+                                                                   online.data_key)
+    with mock.patch.dict('sys.modules', {'keyring': fake_keyring}), \
+            mock.patch.object(offline, '_biometric_is_set', return_value=False):
+        yield online, store, touch_id
+
+
+def test_password_offline_roundtrip(password_env):
+    online, store, touch_id = password_env
+    offline.refresh_snapshot(online)
+    doc = json.load(open(offline.password_snapshot_path(online)))
+    assert doc['method'] == 'password' and 'params' in doc and 'data' in doc
+    assert 'correct horse' not in json.dumps(doc) and len(store) == 1
+
+    online._offline_password_blob = None            # a later biometric-login sync keeps the stored wrap
+    offline.refresh_snapshot(online)
+    assert json.load(open(offline.password_snapshot_path(online)))['params'] == doc['params']
+
+    restored = _offline_params(online)
+    with mock.patch.object(offline.getpass, 'getpass', side_effect=['wrong', 'correct horse']):
+        offline.load_offline_session(restored, online.user)
+    assert restored.offline and restored.record_cache == online.record_cache
+    assert touch_id == []
+
+
+def test_password_offline_rejects_bad_password_and_missing_device_secret(password_env):
+    online, store, _ = password_env
+    offline.refresh_snapshot(online)
+    with mock.patch.object(offline.getpass, 'getpass', return_value='nope'):
+        with pytest.raises(offline.OfflineError, match='Too many'):
+            offline.load_offline_session(_offline_params(online), online.user)
+    store.clear()                                   # file copied to another device
+    with mock.patch.object(offline.getpass, 'getpass', return_value='correct horse'):
+        with pytest.raises(offline.OfflineError, match='device key'):
+            offline.load_offline_session(_offline_params(online), online.user)
+
+
+def test_password_offline_expires_and_respects_restriction(password_env):
+    online, _, _ = password_env
+    offline.refresh_snapshot(online)
+    with mock.patch.object(offline.time, 'time', return_value=offline.time.time() + 31 * 24 * 3600), \
+            mock.patch.object(offline.getpass, 'getpass', return_value='correct horse'):
+        with pytest.raises(offline.OfflineError, match='older than'):
+            offline.load_offline_session(_offline_params(online), online.user)
+    online.enforcements = {'booleans': [{'key': 'restrict_offline_access', 'value': True}]}
+    offline.refresh_snapshot(online)
+    with pytest.raises(offline.OfflineError, match='restricted'):
+        offline.load_offline_session(_offline_params(online), online.user)
+    online.enforcements = {'booleans': []}
+    offline.refresh_snapshot(online)                # lifted: markers dropped, copies recreated
+    assert 'data' in json.load(open(offline.password_snapshot_path(online)))
+
+
+def test_biometric_registered_without_local_copy_falls_back_to_password(password_env):
+    online, _, touch_id = password_env
+    offline.refresh_snapshot(online)                # only the master-password copy exists
+    restored = _offline_params(online)
+    with mock.patch.object(offline, '_biometric_is_set', return_value=True), \
+            mock.patch.object(offline.getpass, 'getpass', return_value='correct horse'):
+        offline.load_offline_session(restored, online.user)
+    assert restored.offline and touch_id == []

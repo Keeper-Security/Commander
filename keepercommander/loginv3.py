@@ -457,6 +457,7 @@ class LoginV3Flow:
         elif resp.encryptedDataKeyType == APIRequest_pb2.BY_PASSWORD:
             decrypted_data_key = \
                 utils.decrypt_encryption_params(resp.encryptedDataKey, params.password)
+            params._offline_password_blob = bytes(resp.encryptedDataKey)   # for the master-password offline vault
             login_type_message = bcolors.UNDERLINE + "Master Password"
 
         elif resp.encryptedDataKeyType == APIRequest_pb2.BY_ALTERNATE:
