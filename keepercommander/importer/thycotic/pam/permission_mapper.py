@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ..nsf_acl import (
     REVOKED_ACCESS_ACTION,
+    merge_nsf_roles,
     parse_secret_inherit_permissions,
     secret_acl_differs_from_folder_rows,
 )
@@ -280,8 +281,8 @@ def _keep_highest_grant(
 ) -> None:
     key = (candidate.principal.kind, candidate.principal.source_id)
     existing = best_by_principal.get(key)
-    if existing is None or (
-        RoleResolver.role_weight(candidate.role)
-        > RoleResolver.role_weight(existing.role)
-    ):
+    if existing is None:
         best_by_principal[key] = candidate
+        return
+    merged = merge_nsf_roles(existing.role, candidate.role) or existing.role
+    best_by_principal[key] = AccessGrant(existing.principal, merged)

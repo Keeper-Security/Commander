@@ -72,11 +72,38 @@ def thycotic_secret_role_to_nsf_role(
     return DELINEA_SECRET_TO_NSF.get(secret_access_role_name.strip().casefold())
 
 
-def _keep_highest_role(roles: Dict[str, str], email: str, role: str) -> None:
-    """Keep the higher-weight role for *email* (no downgrade)."""
-    current = roles.get(email)
-    if current is None or NSF_ROLE_WEIGHTS.get(role, 0) > NSF_ROLE_WEIGHTS.get(current, 0):
-        roles[email] = role
+def merge_nsf_roles(
+    current: Optional[str], incoming: Optional[str]) -> Optional[str]:
+  """Return the role that covers both grants.
+
+  A stronger ranked role is kept (full-manager covers viewer). Roles that
+  are not a ranking are combined: share-manager plus content-manager
+  becomes content-share-manager.
+
+  Args:
+    current: Existing role (or None).
+    incoming: New role to merge in (or None).
+
+  Returns:
+    Merged role that covers both, or None if both are None.
+  """
+  if not incoming:
+    return current
+  if not current:
+    return incoming
+  try:
+    from ...nested_share_folder.permissions import merge_record_access_roles
+    return merge_record_access_roles(current, incoming)
+  except ValueError:
+    if NSF_ROLE_WEIGHTS.get(incoming, 0) > NSF_ROLE_WEIGHTS.get(current, 0):
+      return incoming
+    return current
+
+
+def _keep_highest_role(
+    roles: Dict[str, str], email: str, role: str) -> None:
+  """Keep a role for *email* that covers every grant seen so far."""
+  roles[email] = merge_nsf_roles(roles.get(email), role) or role
 
 
 def _roles_by_email(
@@ -112,11 +139,10 @@ def _roles_by_email(
                 if email:
                     email_normalized = replace_email_domain(email, old_domain, new_domain).lower()
                     _keep_highest_role(group_roles, email_normalized, role)
-    # Merge: highest role wins; on a tie, a direct user row beats a group grant.
+    # A direct user row and a group grant for the same email combine into one
+    # role that covers both.
     for email, role in user_roles.items():
-        current = group_roles.get(email)
-        if current is None or NSF_ROLE_WEIGHTS.get(role, 0) >= NSF_ROLE_WEIGHTS.get(current, 0):
-            group_roles[email] = role
+        _keep_highest_role(group_roles, email, role)
     return group_roles
 
 

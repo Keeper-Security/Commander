@@ -50,8 +50,8 @@ from .constants import (
 )
 from ... import record_types, vault, api
 from .nsf_acl import (
-    NSF_ROLE_WEIGHTS,
     REVOKED_ACCESS_ACTION,
+    merge_nsf_roles,
     folder_roles_by_email,
     nsf_acl_log,
     nsf_record_shares_for_secret_acl,
@@ -2448,8 +2448,8 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             shared_folder.uid = None
             shared_folder.path = folder['folderPath']
             shared_folder.break_inheritance = folder.get('inheritPermissions') is False
-            # The same user or team can appear on more than one row. Keep the
-            # higher NSF role so a later View row cannot replace Owner.
+            # The same user or team can appear on more than one row. Keep a
+            # role that covers every row, so a later View cannot replace Owner.
             chosen = {}  # type: Dict[Tuple[str, str], Permission]
             for row in permissions:
                 built = self._build_nsf_folder_permission(
@@ -2465,8 +2465,11 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                     continue
                 key, perm = built
                 current = chosen.get(key)
-                if current is None or NSF_ROLE_WEIGHTS.get(perm.role, 0) > NSF_ROLE_WEIGHTS.get(current.role, 0):
+                if current is None:
                     chosen[key] = perm
+                    continue
+                current.role = merge_nsf_roles(
+                    current.role, perm.role) or current.role
 
             shared_folder.permissions = list(chosen.values())
             if shared_folder.permissions:
