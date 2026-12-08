@@ -336,19 +336,19 @@ class TestDelineaAccessGrantsAndFallback(unittest.TestCase):
     def test_run_with_classic_fallback_narrows_exceptions(self):
         params = mock.Mock(record_cache={}, nested_share_records={}, nested_share_record_data={})
         findings = FindingCollector()
-        with self.assertRaises(RuntimeError):
-            delinea_access.run_with_classic_fallback(
-                params, 'Proj', True,
-                mock.Mock(side_effect=RuntimeError('bug')),
-                findings,
-            )
-        with self.assertRaises(KeeperApiError):
-            delinea_access.run_with_classic_fallback(
-                params, 'Proj', True,
-                mock.Mock(side_effect=KeeperApiError('session_expired', 'expired')),
-                findings,
-            )
         with mock.patch.object(delinea_access.api, 'sync_down'):
+            with self.assertRaises(RuntimeError):
+                delinea_access.run_with_classic_fallback(
+                    params, 'Proj', True,
+                    mock.Mock(side_effect=RuntimeError('bug')),
+                    findings,
+                )
+            with self.assertRaises(KeeperApiError):
+                delinea_access.run_with_classic_fallback(
+                    params, 'Proj', True,
+                    mock.Mock(side_effect=KeeperApiError('session_expired', 'expired')),
+                    findings,
+                )
             used_nsf = delinea_access.run_with_classic_fallback(
                 params, 'Proj', True,
                 mock.Mock(side_effect=[CommandError('nsf', 'disabled'), None]),

@@ -212,20 +212,20 @@ class TestConvertScheduleToCron(unittest.TestCase):
             ({'scheduleType': 'Daily', 'startingOn': '2024-01-01T23:15:00+05:30'}, '0 45 17 * * ?'),
         ])
 
-    def test_utc_day_shift_moves_weekday_and_day_of_month(self):
+    def test_utc_day_shift_keeps_local_weekday_and_day_of_month(self):
+        """Hour converts to UTC. The calendar day stays put when that crosses midnight."""
         late = '2024-01-01T23:00:00-05:00'   # 04:00 UTC next day
         early = '2024-01-01T01:00:00+05:00'  # 20:00 UTC previous day
         monthly = {'scheduleType': 'Monthly', 'monthScheduleType': 'Week_Day'}
         self.assertCron([
             ({'scheduleType': 'Daily', 'startingOn': late}, '0 0 4 * * ?'),
-            ({'scheduleType': 'Weekly', 'monday': True, 'saturday': True, 'startingOn': late}, '0 0 4 ? * SUN,TUE'),
-            ({'scheduleType': 'Weekly', 'sunday': True, 'startingOn': early}, '0 0 20 ? * SAT'),
-            ({'scheduleType': 'Monthly', 'day': 15, 'startingOn': late}, '0 0 4 16 * ?'),
-            # Day 32 wraps to the 1st. Day 0 is Quartz ``L`` (last day of month).
-            ({'scheduleType': 'Monthly', 'day': 31, 'startingOn': late}, '0 0 4 1 * ?'),
-            ({'scheduleType': 'Monthly', 'day': 1, 'startingOn': early}, '0 0 20 L * ?'),
-            ({**monthly, 'weekNumber': 'second', 'weekDay': 'tue', 'startingOn': late}, '0 0 4 ? * WED#2'),
-            ({**monthly, 'weekNumber': 'first', 'weekDay': 'sun', 'startingOn': early}, '0 0 20 ? * SAT#1'),
+            ({'scheduleType': 'Weekly', 'monday': True, 'saturday': True, 'startingOn': late}, '0 0 4 ? * MON,SAT'),
+            ({'scheduleType': 'Weekly', 'sunday': True, 'startingOn': early}, '0 0 20 ? * SUN'),
+            ({'scheduleType': 'Monthly', 'day': 15, 'startingOn': late}, '0 0 4 15 * ?'),
+            ({'scheduleType': 'Monthly', 'day': 31, 'startingOn': late}, '0 0 4 31 * ?'),
+            ({'scheduleType': 'Monthly', 'day': 1, 'startingOn': early}, '0 0 20 1 * ?'),
+            ({**monthly, 'weekNumber': 'second', 'weekDay': 'tue', 'startingOn': late}, '0 0 4 ? * TUE#2'),
+            ({**monthly, 'weekNumber': 'first', 'weekDay': 'sun', 'startingOn': early}, '0 0 20 ? * SUN#1'),
         ])
 
     def test_weekly(self):

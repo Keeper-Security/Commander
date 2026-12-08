@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 from keepercommander.importer.importer import Record
 from keepercommander.importer.thycotic.nsf_acl import (
     REVOKED_ACCESS_ACTION,
+    merge_nsf_roles,
     thycotic_secret_role_to_nsf_role,
     nsf_record_shares_for_secret_acl,
     parse_secret_inherit_permissions,
@@ -16,6 +17,8 @@ from keepercommander.importer.thycotic.nsf_acl import (
     folder_roles_by_email,
     record_roles_by_email,
 )
+from keepercommander.importer.thycotic.pam.role_mapper import RoleResolver
+from keepercommander.nested_share_folder.permissions import merge_record_access_roles
 from keepercommander.importer.thycotic.thycotic import ThycoticImporter
 
 
@@ -720,6 +723,39 @@ class TestPamRevokedOverride(unittest.TestCase):
         self.assertEqual(items[0].category, 'Secret permission')
         self.assertIn('priya@example.com', items[0].item)
         self.assertEqual(items[0].action, REVOKED_ACCESS_ACTION)
+
+
+class TestMergeNsfRoles(unittest.TestCase):
+    def test_requestor_plus_viewer_does_not_escalate(self):
+        self.assertEqual(merge_record_access_roles('viewer', 'requestor'), 'viewer')
+        self.assertEqual(merge_nsf_roles('viewer', 'requestor'), 'viewer')
+
+    def test_unknown_role_raises(self):
+        with self.assertRaises(ValueError):
+            merge_nsf_roles('owner', 'viewer')
+
+    def test_casing_and_underscores_are_normalized(self):
+        self.assertEqual(merge_nsf_roles('Viewer', None), 'viewer')
+        self.assertEqual(merge_nsf_roles('full_manager', 'viewer'), 'full-manager')
+        self.assertEqual(RoleResolver.role_weight('Full_Manager'), 5)
+        self.assertEqual(RoleResolver.role_weight('Viewer'), 1)
+
+    def test_string_user_id_and_nested_group(self):
+        users = {
+            1: {'emailAddress': 'alice@example.com'},
+            2: {'emailAddress': 'bob@example.com'},
+        }
+        groups = {
+            10: {'name': 'parent', 'users': [], 'groups': ['11']},
+            11: {'name': 'child', 'users': ['2'], 'groups': []},
+        }
+        rows = [
+            {'userId': '1', 'groupId': 0, 'secretAccessRoleName': 'View'},
+            {'userId': 0, 'groupId': '10', 'secretAccessRoleName': 'Edit'},
+        ]
+        roles = record_roles_by_email(rows, users, groups)
+        self.assertEqual(roles['alice@example.com'], 'viewer')
+        self.assertEqual(roles['bob@example.com'], 'content-manager')
 
 
 if __name__ == '__main__':

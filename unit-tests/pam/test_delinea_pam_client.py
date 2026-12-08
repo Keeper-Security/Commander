@@ -375,7 +375,6 @@ class TestApiVersionCompatibility(_ClientCase):
         self.assertEqual(
             [call.args[0] for call in auth.read_entity.call_args_list],
             [
-                '/v3/secrets/99/rpc-script-secrets',
                 '/v2/secrets/99/rpc-script-secrets',
                 '/v1/secrets/99/rpc-script-secrets',
             ],
@@ -432,7 +431,6 @@ class TestApiVersionCompatibility(_ClientCase):
         self.assertEqual(
             [call.args[0] for call in auth.read_entity.call_args_list],
             [
-                '/v3/secrets/1/rpc-script-secrets',
                 '/v2/secrets/1/rpc-script-secrets',
                 '/v1/secrets/1/rpc-script-secrets',
             ],

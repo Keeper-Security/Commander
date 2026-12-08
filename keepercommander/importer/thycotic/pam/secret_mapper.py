@@ -333,13 +333,17 @@ class SecretMapper:
                 'No Keeper mapping; imported as a login',
             )
         raw_user = self.get_item_value(secret, LOGIN_SLUGS)
-        _, username = self.normalize_domain_username(
+        domain, username = self.normalize_domain_username(
             self.get_item_value(secret, DOMAIN_SLUGS), raw_user
         )
+        if domain and username:
+            login = f'{domain}\\{username}'
+        else:
+            login = username or domain
         record: Dict[str, Any] = {
             'type': RecordType.LOGIN.value,
             'title': record_title,
-            'login': username,
+            'login': login,
             'password': self.get_item_value(secret, PASSWORD_SLUGS),
             'folder_path': build_users_folder_path(folder_name),
         }

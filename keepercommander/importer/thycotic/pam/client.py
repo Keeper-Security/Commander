@@ -33,6 +33,8 @@ from .constants import (
     KEY_FILE_SLUGS,
     PERSONAL_FOLDERS_ROOT_ID,
 )
+
+_MAX_KEY_FIELD_BYTES = 1024 * 1024 # 1 MB
 from .parsers import normalize_secret_policy, parse_positive_int, unwrap_view_model
 
 
@@ -141,6 +143,10 @@ class DelineaPamClient:
         self._unreadable: List[Tuple[str, int]] = []
         self._unreadable_seen: Set[Tuple[str, int]] = set()
 
+    def clear_secret_cache(self) -> None:
+        """Drop decrypted secret payloads kept for the rest of the run."""
+        self._secret_cache.clear()
+
     @property
     def auth(self) -> ThycoticAuth:
         """Underlying authenticated Thycotic session."""
@@ -238,10 +244,19 @@ class DelineaPamClient:
         resource_key: str,
         **params: Any,
     ) -> List[Dict[str, Any]]:
+        last_error = None
         for endpoint in self._candidate_endpoints(resource_key, **params):
-            rows = self._auth.thycotic_search(endpoint)
+            try:
+                rows = self._auth.thycotic_search(endpoint)
+            except Exception as exc:
+                # A 404 on the newest route must not skip the older candidates.
+                last_error = exc
+                logging.debug('Secret Server search %s failed: %s', endpoint, exc)
+                continue
             if rows is not None:
                 return [row for row in rows if isinstance(row, dict)]
+        if last_error is not None:
+            logging.debug('Secret Server search %s exhausted candidates: %s', resource_key, last_error)
         return []
 
     def list_folders(self) -> Dict[int, Dict[str, Any]]:
@@ -384,7 +399,14 @@ class DelineaPamClient:
                         response.status_code,
                     )
                     return None
-                return response.content.decode('utf-8')
+                content = response.content
+                if len(content) > _MAX_KEY_FIELD_BYTES:
+                    logging.warning(
+                        'Secret %s field %s is %s bytes; skipped',
+                        secret_id, slug, len(content),
+                    )
+                    return None
+                return content.decode('utf-8')
         except UnicodeDecodeError:
             logging.warning(
                 'Secret %s field %s contains non-UTF-8 binary data; skipped',
@@ -407,16 +429,26 @@ class DelineaPamClient:
         return self._get_cached_entity('secret_settings', secret_id)
 
     def get_secret_rpc(self, secret_id: int) -> Optional[Dict[str, Any]]:
-        """Fetch and unwrap the secret's RPC payload, including ``autoChangeSchedule``."""
-        return self._get_cached_first_dict(
-            'rpc_script_secrets',
-            secret_id,
-            (
-                f'/v3/secrets/{secret_id}/rpc-script-secrets',
+        """Fetch and unwrap the secret's RPC payload, including ``autoChangeSchedule``.
+
+        Secret Server 11.x has no v3 route. The version gate skips it so every
+        secret does not start with a guaranteed 404.
+        """
+        specs = DELINEA_API_ROUTES['rpc_script_secrets']
+        if isinstance(self._auth, ThycoticAuth):
+            endpoints = tuple(
+                spec.format(id=secret_id)
+                for spec in specs
+                if spec.min_version is None or self._auth.supports_api_version(spec.min_version)
+            )
+        else:
+            endpoints = tuple(spec.format(id=secret_id) for spec in specs)
+        if not endpoints:
+            endpoints = (
                 f'/v2/secrets/{secret_id}/rpc-script-secrets',
                 f'/v1/secrets/{secret_id}/rpc-script-secrets',
-            ),
-        )
+            )
+        return self._get_cached_first_dict('rpc_script_secrets', secret_id, endpoints)
         
     
     def get_secret_detail_general(self, secret_id: int) -> Optional[Dict[str, Any]]:
@@ -490,7 +522,8 @@ class DelineaPamClient:
 
         detail = self._get_cached_entity('secret_template', template_id)
         if detail is None:
-            self._template_cache[template_id] = None
+            # 404 is already remembered by the entity cache. A 5xx must stay
+            # retryable, so do not pin None here for the rest of the run.
             return None
 
         assembled = dict(detail)
@@ -533,13 +566,6 @@ class DelineaPamClient:
         assembled['fields'] = self._load_template_fields(template_id)
         self._template_cache[template_id] = assembled
         return assembled
-
-    def _find_template_password_type_id(self, template_id: int) -> Optional[int]:
-        """Look up ``passwordTypeId`` from ``list_secret_templates()`` as fallback."""
-        for summary in self.list_secret_templates() or []:
-            if parse_positive_int(summary.get('id')) == template_id:
-                return parse_positive_int(summary.get('passwordTypeId'))
-        return None
 
     def _load_template_fields(self, template_id: int) -> List[Dict[str, Any]]:
         """Load template field summaries and hydrate password field details."""

@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ..nsf_acl import (
     REVOKED_ACCESS_ACTION,
+    collect_group_user_ids,
     merge_nsf_roles,
     parse_secret_inherit_permissions,
     secret_acl_differs_from_folder_rows,
@@ -246,33 +247,8 @@ class PermissionMapper:
     def _expand_team_members(self, principal: Principal) -> List[Principal]:
         if principal.kind is not PrincipalKind.TEAM:
             return [principal]
-        visited_groups: Set[int] = set()
-        user_ids = self._collect_group_user_ids(
-            principal.source_id, visited_groups
-        )
+        user_ids = collect_group_user_ids(self._groups, principal.source_id)
         return [self._build_user_principal(uid) for uid in user_ids]
-
-    def _collect_group_user_ids(
-        self,
-        group_id: int,
-        visited_groups: Set[int],
-    ) -> List[int]:
-        if group_id in visited_groups:
-            return []
-        visited_groups.add(group_id)
-        group = self._groups.get(group_id) or {}
-        user_ids = [
-            uid
-            for raw_id in group.get('users') or []
-            if (uid := parse_positive_int(raw_id)) is not None
-        ]
-        for child_raw in group.get('groups') or []:
-            child_id = parse_positive_int(child_raw)
-            if child_id is not None:
-                user_ids.extend(
-                    self._collect_group_user_ids(child_id, visited_groups)
-                )
-        return user_ids
 
 
 def _keep_highest_grant(

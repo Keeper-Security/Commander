@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from ...nested_share_folder.permissions import merge_record_access_roles
 from ..importer import replace_email_domain
 
 # Explicit privilege ranking for Keeper NSF roles (higher weight wins).
@@ -72,38 +73,60 @@ def thycotic_secret_role_to_nsf_role(
     return DELINEA_SECRET_TO_NSF.get(secret_access_role_name.strip().casefold())
 
 
+def _norm_role(role: Optional[str]) -> Optional[str]:
+    """Return a lowercase hyphenated NSF role name, or None when blank."""
+    if not role or not isinstance(role, str):
+        return None
+    normalized = role.strip().casefold().replace('_', '-')
+    return normalized or None
+
+
 def merge_nsf_roles(
-    current: Optional[str], incoming: Optional[str]) -> Optional[str]:
-  """Return the role that covers both grants.
+    current: Optional[str], incoming: Optional[str],
+) -> Optional[str]:
+    """Return the least-privileged NSF role that covers both grants.
 
-  A stronger ranked role is kept (full-manager covers viewer). Roles that
-  are not a ranking are combined: share-manager plus content-manager
-  becomes content-share-manager.
-
-  Args:
-    current: Existing role (or None).
-    incoming: New role to merge in (or None).
-
-  Returns:
-    Merged role that covers both, or None if both are None.
-  """
-  if not incoming:
-    return current
-  if not current:
-    return incoming
-  try:
-    from ...nested_share_folder.permissions import merge_record_access_roles
+    Unknown role names raise ValueError instead of being treated as viewer.
+    None means there is no grant on that side.
+    """
+    current, incoming = _norm_role(current), _norm_role(incoming)
+    if not current or not incoming:
+        return current or incoming
     return merge_record_access_roles(current, incoming)
-  except ValueError:
-    if NSF_ROLE_WEIGHTS.get(incoming, 0) > NSF_ROLE_WEIGHTS.get(current, 0):
-      return incoming
-    return current
 
 
 def _keep_highest_role(
-    roles: Dict[str, str], email: str, role: str) -> None:
-  """Keep a role for *email* that covers every grant seen so far."""
-  roles[email] = merge_nsf_roles(roles.get(email), role) or role
+    roles: Dict[str, str], email: str, role: str,
+) -> None:
+    """Keep a role for *email* that covers every grant seen so far."""
+    roles[email] = merge_nsf_roles(roles.get(email), role) or role
+
+
+def collect_group_user_ids(
+    groups_by_id: Optional[Dict[int, Dict[str, Any]]],
+    group_id: Any,
+    visited: Optional[Set[int]] = None,
+) -> List[int]:
+    """Return user ids in *group_id*, including users of nested groups."""
+    from .pam.parsers import parse_positive_int
+
+    parsed_group_id = parse_positive_int(group_id)
+    if parsed_group_id is None:
+        return []
+    if visited is None:
+        visited = set()
+    if parsed_group_id in visited:
+        return []
+    visited.add(parsed_group_id)
+    group = (groups_by_id or {}).get(parsed_group_id) or {}
+    user_ids = []
+    for raw_id in group.get('users') or []:
+        user_id = parse_positive_int(raw_id)
+        if user_id is not None:
+            user_ids.append(user_id)
+    for child_raw in group.get('groups') or []:
+        user_ids.extend(collect_group_user_ids(groups_by_id, child_raw, visited))
+    return user_ids
 
 
 def _roles_by_email(
@@ -115,6 +138,8 @@ def _roles_by_email(
     old_domain: Optional[str] = None,
     new_domain: Optional[str] = None,
 ) -> Dict[str, str]:
+    from .pam.parsers import parse_positive_int
+
     users_by_id = users_by_id or {}
     groups_by_id = groups_by_id or {}
     group_roles: Dict[str, str] = {}
@@ -123,18 +148,18 @@ def _roles_by_email(
         role = role_of(row)
         if not role:
             continue
-        user_id = row.get('userId') or 0
-        group_id = row.get('groupId') or 0
-        if user_id > 0:
+        user_id = parse_positive_int(row.get('userId'))
+        group_id = parse_positive_int(row.get('groupId'))
+        if user_id is not None:
             email = (users_by_id.get(user_id) or {}).get('emailAddress')
             if email:
                 email_normalized = replace_email_domain(email, old_domain, new_domain).lower()
                 _keep_highest_role(user_roles, email_normalized, role)
-        elif group_id > 0 and group_id in groups_by_id:
+        elif group_id is not None and group_id in groups_by_id:
             group = groups_by_id[group_id]
             if group_filter is not None and not group_filter(group):
                 continue
-            for member_id in group.get('users', []) or []:
+            for member_id in collect_group_user_ids(groups_by_id, group_id):
                 email = (users_by_id.get(member_id) or {}).get('emailAddress')
                 if email:
                     email_normalized = replace_email_domain(email, old_domain, new_domain).lower()
@@ -175,11 +200,13 @@ def record_roles_by_email(
 
 
 def _permission_principal_key(perm_row: Dict[str, Any]) -> Optional[Tuple[str, int]]:
-    user_id = perm_row.get('userId') or 0
-    group_id = perm_row.get('groupId') or 0
-    if user_id > 0:
+    from .pam.parsers import parse_positive_int
+
+    user_id = parse_positive_int(perm_row.get('userId'))
+    group_id = parse_positive_int(perm_row.get('groupId'))
+    if user_id is not None:
         return ('user', user_id)
-    if group_id > 0:
+    if group_id is not None:
         return ('group', group_id)
     return None
 
@@ -266,11 +293,11 @@ def nsf_record_shares_for_secret_acl(
     report those with ``revoked_folder_emails``.
     """
     baseline = folder_roles or {}
-    deltas: List[Tuple[str, str]] = []
-    for email, secret_role in (secret_roles or {}).items():
-        if secret_role != baseline.get(email):
-            deltas.append((email, secret_role))
-    return deltas
+    return [
+        (email, role)
+        for email, role in (secret_roles or {}).items()
+        if role != baseline.get(email)
+    ]
 
 def nsf_acl_log(message: str, *args: Any, **kwargs: Any) -> None:
     """NSF ACL trace (visible when logging level is DEBUG)."""

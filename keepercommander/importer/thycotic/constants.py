@@ -57,7 +57,17 @@ class ApiRoute:
 
     def format(self, **params: object) -> str:
         """Fill path placeholders and append only the query keys this route owns."""
-        rendered = self.path.format(**params)
+        path_params = dict(params)
+        for key, value in list(path_params.items()):
+            placeholder = '{' + key + '}'
+            if placeholder not in self.path or value is None:
+                continue
+            text = str(value)
+            if key == 'id' or key.endswith('_id'):
+                if not text.isdecimal():
+                    raise ValueError(f'Invalid path id {key}={text!r}')
+            path_params[key] = quote(text, safe='')
+        rendered = self.path.format(**path_params)
         parts = []
         for key, query_name in self.query:
             if key not in params or params[key] is None:
@@ -159,6 +169,8 @@ DELINEA_API_ROUTES: Dict[str, Tuple[ApiRoute, ...]] = {
             '/v3/secrets/{id}/rpc-script-secrets',
             min_version=V3_RPC_MIN_VERSION,
         ),
+        _route('/v2/secrets/{id}/rpc-script-secrets'),
+        _route('/v1/secrets/{id}/rpc-script-secrets'),
     ),
     'secret_templates': (
         _route(

@@ -13,9 +13,11 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
-from .constants import _FRACTIONAL_SECONDS_RE
+
+_FRACTION_RE = re.compile(r'\.(\d+)')
 
 # Keys that may accompany ``value`` on a Secret Server view-model wrapper.
 # Rich ``ViewFieldValue`` payloads also carry label, sort, and help metadata.
@@ -62,7 +64,7 @@ def parse_int(value: Any) -> Optional[int]:
             return None
         sign = text[0] == '-'
         digits = text[1:] if sign else text
-        if digits.isdigit():
+        if digits.isdecimal():
             return -int(digits) if sign else int(digits)
     return None
 
@@ -77,12 +79,24 @@ def parse_positive_int(value: Any) -> Optional[int]:
 
 def parse_port(value: Any) -> Optional[int]:
     """Parse a TCP/UDP port in 1..65535. Sentinels such as -1 are rejected."""
-    if isinstance(value, str) and not value.strip().isdigit():
+    if isinstance(value, str) and not value.strip().isdecimal():
         return None
     number = parse_int(value)
     if number is None or not 1 <= number <= 65535:
         return None
     return number
+
+
+def _fit_iso_fraction(text: str) -> str:
+    """Trim or pad the fractional seconds so Python 3.9 fromisoformat accepts them.
+
+    .NET writes seven digits. 3.9 and 3.10 only accept 3 or 6.
+    """
+    def _repl(match: re.Match) -> str:
+        digits = match.group(1)[:6].ljust(6, '0')
+        return '.' + digits
+
+    return _FRACTION_RE.sub(_repl, text, count=1)
 
 
 def parse_iso_utc_clock(value: Any) -> Tuple[int, int, int]:
@@ -92,7 +106,7 @@ def parse_iso_utc_clock(value: Any) -> Tuple[int, int, int]:
     text = value.strip()
     if text.endswith(('Z', 'z')):
         text = text[:-1] + '+00:00'
-    text = _FRACTIONAL_SECONDS_RE.sub(r'\1', text)
+    text = _fit_iso_fraction(text)
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:
@@ -156,12 +170,13 @@ def unwrap_view_model(data: Any) -> Any:
 def _policy_item_value(item: Dict[str, Any]) -> Any:
     """Read one v1 secret-policy item, parsing schedule JSON when present."""
     value_type = str(item.get('valueType') or '').strip().casefold()
-    if value_type == 'bool':
-        return item.get('valueBool')
-    if value_type == 'int':
-        return item.get('valueInt')
-    if value_type == 'secretid':
-        return item.get('valueSecretId')
+    _POLICY_VALUE_FIELDS = {
+        'bool': 'valueBool',
+        'int': 'valueInt',
+        'secretid': 'valueSecretId',
+    }
+    if value_type in _POLICY_VALUE_FIELDS:
+        return item.get(_POLICY_VALUE_FIELDS[value_type])
     if value_type in ('string', 'schedule'):
         raw = item.get('valueString')
         if value_type == 'schedule' and isinstance(raw, str):

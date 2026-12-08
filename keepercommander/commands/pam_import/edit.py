@@ -157,21 +157,33 @@ class PAMProjectImportCommand(Command):
                 logging.warning(f"{bcolors.WARNING}Warning: --sample-data|-s overrides other options {extra}{bcolors.ENDC}")
 
         if project["options"]["sample_data"] is False:
-            if project["options"]["file_name"] == "":
-                print("the following arguments are required: --filename/-f")
-                return
+            supplied = kwargs.get('data')
+            if isinstance(supplied, dict):
+                project["data"] = supplied
+            elif project["options"]["file_name"] == "":
+                raise CommandError('pam project import', 'the following arguments are required: --filename/-f')
 
-            if project["options"]["file_name"] != "" and os.path.isfile(project["options"]["file_name"]):
+            elif project["options"]["file_name"] != "" and os.path.isfile(project["options"]["file_name"]):
                 try:
                     with open(project["options"]["file_name"], encoding="utf-8") as f:
                         project["data"] = json.load(f)
                 except json.JSONDecodeError as e:
-                    logging.error(f"Invalid JSON in file '{project['options']['file_name']}': {e}")
-                    return
+                    raise CommandError(
+                        'pam project import',
+                        f"Invalid JSON in file '{project['options']['file_name']}': {e}",
+                    ) from e
 
                 if not isinstance(project["data"], dict):
-                    logging.error(f"Invalid JSON structure: root must be an object/dictionary, got {type(project['data']).__name__}")
-                    return
+                    raise CommandError(
+                        'pam project import',
+                        'Invalid JSON structure: root must be an object/dictionary, '
+                        f"got {type(project['data']).__name__}",
+                    )
+            elif not isinstance(supplied, dict):
+                raise CommandError(
+                    'pam project import',
+                    f"Import file not found: {project['options']['file_name']}",
+                )
 
         # Verify min required entries - project name, etc.
         # Project name from command line overrides project name from JSON file
@@ -179,10 +191,11 @@ class PAMProjectImportCommand(Command):
         if project["options"]["project_name"] == "":
             project["options"]["project_name"] = project["data"].get("project", "") or ""
         if project["options"]["project_name"] == "":
-            logging.warning(f"{bcolors.FAIL}Project name is required{bcolors.ENDC} - ex. "
-                            f"""command-line option: {bcolors.OKBLUE}--name="Project 1"{bcolors.ENDC} or """
-                            f"""JSON property: {bcolors.OKGREEN}"project"{bcolors.ENDC}: "Project 1" """)
-            return
+            raise CommandError(
+                'pam project import',
+                'Project name is required - command-line option --name="Project 1" '
+                'or JSON property "project": "Project 1"',
+            )
 
         if project["options"].get("dry_run", False) is True:
             print("[DRY RUN] No changes will be made. This is a simulation only.")
@@ -226,12 +239,11 @@ class PAMProjectImportCommand(Command):
             except Exception as e:
                 logging.debug("query_enterprise failed: %s", e)
             if not params.enterprise:
-                logging.warning(
-                    f"{bcolors.FAIL}pam project import requires an enterprise admin "
-                    f"account with permission to access users and teams {bcolors.ENDC} "
-                    "Your account is either not part of an enterprise or lacks the required role enforcement."
+                raise CommandError(
+                    'pam project import',
+                    'pam project import did not complete: an enterprise admin account '
+                    'with permission to access users and teams is required',
                 )
-                return
 
         # 1. Create Shared Folder for the Project (incl. parent folders)
         project["folders"] = self.process_folders(params, project)
@@ -1867,13 +1879,7 @@ class PAMProjectImportCommand(Command):
             # Re-assert last so later meta writes cannot drop is_admin.
             self._apply_machine_launch_credentials(tdag, mach, launch_uid, admin_uid)
             if rotation_failures:
-                raise CommandError(
-                    'pam project import',
-                    'Rotation setup failed for %d user(s): %s' % (
-                        len(rotation_failures),
-                        '; '.join(f'{who}: {err}' for who, err in rotation_failures),
-                    ),
-                )
+                project.setdefault('rotation_failures', []).extend(rotation_failures)
         if resources: print(f"{len(resources)}/{len(resources)}\n")
 
         # link machine -> pamDirectory (LINK, path=domain) for jit_settings.pam_directory_uid
@@ -1941,16 +1947,18 @@ class PAMProjectImportCommand(Command):
             from .nsf_helpers import sync_down_preserving_nsf_keys
             sync_down_preserving_nsf_keys(params)
 
+        rotation_failures = project.get('rotation_failures') or []
         project["import_result"] = {
             "folder_map": dict(safe_folder_map),
             "record_uids": created_records,
+            "rotation_failures": [
+                {'user': who, 'error': err} for who, err in rotation_failures
+            ],
         }
         if rotation_failures:
-            raise CommandError(
-                'pam project import',
-                'Rotation setup failed for %d user(s): %s' % (
-                    len(rotation_failures),
-                    '; '.join(f'{who}: {err}' for who, err in rotation_failures),
-                ),
+            logging.error(
+                'Rotation setup failed for %d user(s): %s',
+                len(rotation_failures),
+                '; '.join(f'{who}: {err}' for who, err in rotation_failures),
             )
         logging.debug("Done processing project data.")

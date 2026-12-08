@@ -584,24 +584,11 @@ def apply_nsf_folder_permissions(
                 uid_str = ''
             else:
                 uid_str = str(raw_uid).strip()
-            recipient = name or uid_str
+            is_email = '@' in (name or '')
+            as_team = not is_email and bool(uid_str or name)
+            recipient = uid_str if (as_team and uid_str) else (name or uid_str)
             if not recipient:
                 continue
-            if uid_str and '@' not in uid_str and (not name or '@' not in name):
-                as_team = True
-                recipient = uid_str
-            elif name and '@' in name:
-                as_team = False
-                recipient = name
-            elif name and '@' not in name and not uid_str:
-                # Team name only (no Keeper uid resolved) — grant by team name
-                as_team = True
-                recipient = name
-            elif name:
-                as_team = False
-                recipient = name
-            else:
-                as_team = False
 
             try:
                 result = call_with_throttle_retry(
@@ -678,6 +665,11 @@ def apply_nsf_record_permissions(
                 'Record "%s" has nsf_record_shares but no uid — cannot apply NSF record shares',
                 record.title)
             continue
+        cache = getattr(params, 'record_cache', None)
+        if not dry_run and isinstance(cache, dict) and cache and record_uid not in cache:
+            logging.warning(
+                'Record "%s" was not created; skipping NSF shares', record.title or record_uid)
+            continue
 
         existing_shares = _existing_record_shares(params, record_uid)
         for record_share in record.nsf_record_shares:
@@ -704,6 +696,7 @@ def apply_nsf_record_permissions(
                 'record_uid': record_uid,
                 'email': recipient,
                 'access_role_type': role_pb,
+                'role_name': role,
                 'record_title': record.title,
             })
 
@@ -721,7 +714,9 @@ def apply_nsf_record_permissions(
         for share in all_record_shares:
             logging.info(
                 'Would grant NSF record "%s" role "%s" to "%s"',
-                share.get('record_uid'), share.get('access_role_type'), share.get('email'))
+                share.get('record_title') or share.get('record_uid'),
+                share.get('role_name') or share.get('access_role_type'),
+                share.get('email'))
     else:
         try:
             results = call_with_throttle_retry(

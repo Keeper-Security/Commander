@@ -97,7 +97,9 @@ class SecretPolicyResolver:
             visited.append(current)
             folder = self._client.get_folder(current)
             if not isinstance(folder, dict):
-                break
+                # A 5xx and a 404 both come back as None. Caching that as
+                # "no policy" would hide the policy for the rest of the run.
+                return None
             if folder.get('inheritSecretPolicy'):
                 current = parse_positive_int(folder.get('parentFolderId'))
                 continue

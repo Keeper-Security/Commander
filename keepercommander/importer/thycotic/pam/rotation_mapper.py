@@ -46,13 +46,15 @@ from .parsers import (
 from .policy import SecretPolicyResolver
 
 _CHARACTER_SET_BUCKETS = (
+    # "non-alphanumeric" contains "numeric"; check the symbol rule first.
+    ('non-alpha', 'symbols'),
+    ('symbol', 'symbols'),
+    ('special', 'symbols'),
     ('upper', 'upper'),
     ('lower', 'lower'),
     ('digit', 'digits'),
     ('numeric', 'digits'),
     ('number', 'digits'),
-    ('symbol', 'symbols'),
-    ('special', 'symbols'),
 )
 
 _WEEKDAY_FIELD_PAIRS = tuple(
@@ -219,10 +221,14 @@ class RotationMapper:
         )
         if schedule_type in ('days', 'daily'):
             return cls._build_daily_cron(schedule, minute, hour)
+        # A non-zero day shift would turn "1st Sunday 22:00 -05:00" into
+        # Monday#1 UTC, which fires a week early. Keep the local day and
+        # let the caller record a finding.
+        calendar_shift = 0 if schedule_type in ('weekly', 'monthly') else day_shift
         if schedule_type == 'weekly':
-            return cls._build_weekly_cron(schedule, minute, hour, day_shift)
+            return cls._build_weekly_cron(schedule, minute, hour, calendar_shift)
         if schedule_type == 'monthly':
-            return cls._build_monthly_cron(schedule, minute, hour, day_shift)
+            return cls._build_monthly_cron(schedule, minute, hour, calendar_shift)
         return None
 
     @staticmethod
@@ -431,6 +437,18 @@ class RotationMapper:
         )
         schedule_cron = self.convert_schedule_to_cron(schedule_value)
         coerced = _coerce_schedule_dict(schedule_value)
+        if isinstance(coerced, dict) and schedule_cron:
+            _, _, day_shift = parse_iso_utc_clock(coerced.get('startingOn'))
+            schedule_type = str(
+                coerced.get('scheduleType') or coerced.get('changeType') or ''
+            ).strip().casefold()
+            if day_shift and schedule_type in ('weekly', 'monthly'):
+                self._findings.add(
+                    FindingCategory.ROTATION_SCHEDULE.value,
+                    changer_name or str(secret_id),
+                    'UTC conversion would move this schedule onto another '
+                    'calendar day; the original weekday or day-of-month was kept',
+                )
         if (
             isinstance(coerced, dict)
             and not schedule_cron

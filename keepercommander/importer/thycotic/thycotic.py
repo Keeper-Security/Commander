@@ -290,6 +290,39 @@ class FolderPermissionCache:
             return folder_id in self._rows
 
 
+_TEMPLATE_RECORD_TYPES = {
+    'Pin': 'encryptedNotes',
+    'Security Alarm Code': 'encryptedNotes',
+    'Contact': 'address',
+    'Credit Card': 'bankCard',
+}
+_FIELD_RECORD_TYPES = (
+    ({'private-key'}, 'sshKeys'),
+    ({'card-number'}, 'bankCard'),
+    ({'account-number', 'routing-number'}, 'bankAccount'),
+    ({'ssn'}, 'ssnCard'),
+    ({'license-key'}, 'softwareLicense'),
+    ({'combination'}, 'encryptedNotes'),
+    ({'healthcare-provider-name'}, 'healthInsurance'),
+)
+_HOST_FIELDS = {'host', 'server', 'ip-address---host-name'}
+
+
+def _detect_record_type(template_name, items, loaded_record_types):
+    # type: (str, Dict[str, Any], Dict) -> str
+    if template_name in loaded_record_types:
+        return template_name
+    if template_name in _TEMPLATE_RECORD_TYPES:
+        return _TEMPLATE_RECORD_TYPES[template_name]
+    keys = items.keys()
+    for required, record_type in _FIELD_RECORD_TYPES:
+        if required <= keys:
+            return record_type
+    if _HOST_FIELDS & keys:
+        return 'databaseCredentials' if 'database' in keys else 'serverCredentials'
+    return 'login'
+
+
 class ThycoticMixin:
     @staticmethod
     def url_from_tenant(tenant):  # type: (Optional[str]) -> str
@@ -567,8 +600,15 @@ class ThycoticMixin:
         return folders
 
     @staticmethod
-    def get_folders(auth, skip_permissions=False):
-        # type: (ThycoticAuth, bool) -> Optional[Dict[int, Dict]]
+    def get_folders(auth, skip_permissions=False, collapse_heuristics=True):
+        # type: (ThycoticAuth, bool, bool) -> Optional[Dict[int, Dict]]
+        """Load folders and, unless skipped, their permission rows.
+
+        ``collapse_heuristics`` is the classic importer's shortcut: a folder
+        with a single user row, or the same ACL as its parent, is treated as
+        inheriting and its rows are dropped. NSF imports must pass False so
+        a folder that breaks inheritance for one user keeps that grant.
+        """
         logging.debug('Enter get_folders')
         folders = ThycoticMixin._load_folders(auth)
 
@@ -590,18 +630,20 @@ class ThycoticMixin:
                 permissions = auth.thycotic_search(
                     select_api_endpoint(auth, 'folder_permissions', folder_id=folder_id)
                 )
-                if isinstance(permissions, list):
-                    if len(permissions) == 1:
-                        permission = permissions[0]
-                        user_id = permission.get('userId') or 0
-                        if user_id > 0:
-                            permissions = []
-                else:
-                    permissions = []
-                if len(permissions) > 0:
+                if collapse_heuristics and isinstance(permissions, list) and len(permissions) == 1:
+                    permission = permissions[0]
+                    user_id = permission.get('userId') or 0
+                    if user_id > 0:
+                        permissions = []
+                elif not isinstance(permissions, list):
+                    permissions = [] if collapse_heuristics else None
+                if isinstance(permissions, list) and len(permissions) > 0:
                     folder['permissions'] = permissions
-                else:
+                elif collapse_heuristics:
                     folder['inheritPermissions'] = True
+
+            if not collapse_heuristics:
+                return folders
 
             # check permissions are really modified
             folder_ids = [x['id'] for x in folders.values() if (x.get('inheritPermissions') is False) and x['id'] != 1]
@@ -669,14 +711,13 @@ class ThycoticMixin:
         List and View are both read-only. Keeper direct shares have no
         title-only role, so List cannot be kept apart from View.
         """
-        role = (role or '').strip().casefold()
-        if role == 'owner':
-            return True, True
-        if role == 'edit':
-            return True, False
-        if role in ('view', 'list'):
-            return False, False
-        return None
+        _SECRET_ROLE_FLAGS = {
+            'owner': (True, True),
+            'edit': (True, False),
+            'view': (False, False),
+            'list': (False, False),
+        }
+        return _SECRET_ROLE_FLAGS.get((role or '').strip().casefold())
 
     @staticmethod
     def _remember_email(emails, user_id, email):
@@ -1115,6 +1156,7 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         # omit a folder principal — NSF cannot express a deny share.
         self._nsf_revoked_access = []
         self._nsf_team_cache = {}  # type: Dict[str, Optional[str]]
+        self._nsf_folder_permission_cache = {}  # type: Dict[int, list]
 
     def support_folder_filter(self):
         return True
@@ -1811,7 +1853,41 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             return
         self._create_enterprise_teams(params, groups)
 
+    def _folders_for_selected_secrets(self, auth, folders, secret_ids):
+        """Keep the selected secrets' folders and their ancestors.
+
+        ``--secret-ids`` must not create or grant every custom-ACL folder
+        in the tenant. The secret payloads are kept so the later load does
+        not read them twice.
+        """
+        wanted = set()
+        prefetched = []
+        for secret_id in secret_ids:
+            result = auth.read_secret(secret_id)
+            if result.error is not None or not isinstance(getattr(result, 'secret', None), dict):
+                continue
+            secret = result.secret
+            prefetched.append((secret_id, secret))
+            folder_id = secret.get('folderId')
+            seen = set()
+            while folder_id and folder_id not in seen:
+                seen.add(folder_id)
+                if folder_id not in folders:
+                    break
+                wanted.add(folder_id)
+                folder_id = folders[folder_id].get('parentFolderId')
+        self._prefetched_secrets = prefetched
+        return {folder_id: folder for folder_id, folder in folders.items() if folder_id in wanted}
+
     def do_import(self, filename, **kwargs):
+        # type: (ThycoticImporter, str, ...) -> Iterable[Union[Record, SharedFolder]]
+        self._nsf_revoked_access = []
+        try:
+            yield from self._do_import_body(filename, **kwargs)
+        finally:
+            self.print_nsf_revoked_access()
+
+    def _do_import_body(self, filename, **kwargs):
         # type: (ThycoticImporter, str, ...) -> Iterable[Union[Record, SharedFolder]]
         loaded_record_types = {}
         params = kwargs.get('params')
@@ -1910,7 +1986,8 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         # Fetch folder permissions if needed for NSF
         use_nsf = kwargs.get('use_nsf') or False
         if use_nsf:
-            folders_with_perms = ThycoticImporter.get_folders(auth, skip_permissions=False)
+            folders_with_perms = ThycoticImporter.get_folders(
+                auth, skip_permissions=False, collapse_heuristics=False)
             for folder_id, folder_data in folders_with_perms.items():
                 if folder_id in folders:
                     folders[folder_id].update(folder_data)
@@ -1966,6 +2043,9 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
 
         self._send_keep_alive_if_needed(params)
 
+        if use_nsf and debug_ids:
+            folders = self._folders_for_selected_secrets(auth, folders, secrets_ids)
+
         # NSF: yield shared folders with NSF ACL before secrets
         users_by_id = {}  # type: Dict[int, Dict]
         groups_by_id = {}  # type: Dict[int, Dict]
@@ -1988,13 +2068,20 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         secrets = []
         skipped_secrets = []
         skipped_fields = []
+        prefetched = {
+            str(secret_id): secret
+            for secret_id, secret in getattr(self, '_prefetched_secrets', None) or []
+        }
         for secret_id in secrets_ids:
-            result = auth.read_secret(secret_id)
-            if result.error is not None:
-                skipped_secrets.append({'ID': secret_id, 'Status': result.error.status,
-                                        'Message': result.error.message})
-                continue
-            secrets.append(result.secret)
+            secret = prefetched.get(str(secret_id))
+            if secret is None:
+                result = auth.read_secret(secret_id)
+                if result.error is not None:
+                    skipped_secrets.append({'ID': secret_id, 'Status': result.error.status,
+                                            'Message': result.error.message})
+                    continue
+                secret = result.secret
+            secrets.append(secret)
             if len(secrets) % 10 == 9:
                 print('.', flush=True, end='')
             if len(secrets) % 100 == 99:
@@ -2033,35 +2120,7 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
 
             template_name = secret.get('secretTemplateName', '')
             template_name = template_name[:32]
-            if template_name in loaded_record_types:
-                record.type = template_name
-            elif template_name in ('Pin', 'Security Alarm Code'):
-                record.type = 'encryptedNotes'
-            elif template_name == 'Contact':
-                record.type = 'address'
-            elif template_name == 'Credit Card':
-                record.type = 'bankCard'
-            elif 'private-key' in items:
-                record.type = 'sshKeys'
-            elif 'card-number' in items:
-                record.type = 'bankCard'
-            elif 'account-number' in items and 'routing-number' in items:
-                record.type = 'bankAccount'
-            elif 'ssn' in items:
-                record.type = 'ssnCard'
-            elif 'license-key' in items:
-                record.type = 'softwareLicense'
-            elif 'combination' in items:
-                record.type = 'encryptedNotes'
-            elif 'healthcare-provider-name' in items:
-                record.type = 'healthInsurance'
-            elif any(True for x in ('host', 'server', 'ip-address---host-name') if x in items):
-                if 'database' in items:
-                    record.type = 'databaseCredentials'
-                else:
-                    record.type = 'serverCredentials'
-            else:
-                record.type = 'login'
+            record.type = _detect_record_type(template_name, items, loaded_record_types)
 
             rt = loaded_record_types.get(record.type, [])
 
@@ -2352,7 +2411,6 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             yield record
         print(' Done', flush=True)
         ThycoticImporter.print_skipped(skipped_secrets, skipped_fields)
-        self.print_nsf_revoked_access()
 
 
     @staticmethod
@@ -2515,17 +2573,21 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         name = (group.get('name') or '').strip()
         return bool(self._resolve_nsf_team_uid(name, params))
 
-    @staticmethod
-    def _folder_permission_rows_for_folder(auth, folder_id):
+    def _folder_permission_rows_for_folder(self, auth, folder_id):
         # type: (ThycoticAuth, int) -> List[Dict]
+        cache = self.__dict__.setdefault('_nsf_folder_permission_cache', {})
+        if folder_id in cache:
+            return cache[folder_id]
         try:
             rows = auth.thycotic_search(
                 select_api_endpoint(auth, 'folder_permissions', folder_id=folder_id)
             )
-            return rows if isinstance(rows, list) else []
+            rows = rows if isinstance(rows, list) else []
         except Exception as exc:
-            logging.warning('Failed to fetch folder permissions for folder %d: %s', folder_id, exc)
+            logging.warning('Failed to fetch folder permissions for folder %s: %s', folder_id, exc)
             return []
+        cache[folder_id] = rows
+        return rows
 
     def _apply_nsf_secret_acl(self, record, secret, secret_id, folder_id, folders,
                               users_by_id, groups_by_id, secret_permissions,
@@ -2722,7 +2784,8 @@ class ThycoticAuth:
     max_throttle_wait_seconds = 300
     page_size = 1000
 
-    def __init__(self, base_url, checkout_comment=None):    # type: (str, Optional[str]) -> None
+    def __init__(self, base_url, checkout_comment=None):
+        # type: (str, Optional[str]) -> None
         if not base_url.endswith('/'):
             base_url += '/'
         self.base_url = base_url
@@ -2736,6 +2799,7 @@ class ThycoticAuth:
         self._supports_v2_secrets = None  # type: Optional[bool]
         self._server_version = None  # type: Optional[Tuple[int, int]]
         self._version_lock = threading.Lock()
+        self._version_probe_failed_at = None  # type: Optional[float]
         warnings.simplefilter('ignore', InsecureRequestWarning)
 
     def authenticate(self, username, password, on_totp=None):  # type: (str, str, Optional[Callable[[], str]]) -> None
@@ -3020,12 +3084,18 @@ class ThycoticAuth:
         with self._version_lock:
             if self._supports_v2_secrets is not None:
                 return self._server_version
+            failed_at = self._version_probe_failed_at
+            if failed_at is not None and time.time() - failed_at < 60:
+                return self._server_version
             try:
                 version = self.get_secret_server_version()
             except requests.exceptions.RequestException as exc:
-                # Do not remember this. A blip must not lock an 11.0 server onto /v2/secrets.
+                # Remember the failure for a minute only. A blip must not lock
+                # an 11.0 server onto /v2/secrets for the rest of the run.
+                self._version_probe_failed_at = time.time()
                 logging.info('Could not read the Secret Server version, will try again: %s', exc)
                 return None
+            self._version_probe_failed_at = None
             if version is None:
                 logging.info('Secret Server version unknown; using /v2/secrets')
                 self._supports_v2_secrets = True
@@ -3064,10 +3134,12 @@ class ThycoticAuth:
         return supported
 
     def select_endpoint(self, route_key, **params):
-        # type: (str, Any) -> Optional[str]
-        """Select the preferred supported endpoint URL for ``route_key``, or None if unsupported."""
+        # type: (str, Any) -> str
+        """Select the preferred supported endpoint URL for ``route_key``."""
         candidates = self.candidate_endpoints(route_key, **params)
-        return candidates[0] if candidates else None
+        if not candidates:
+            raise ValueError(f'No supported Secret Server endpoint for {route_key}')
+        return candidates[0]
 
     def build_secret_read_endpoint(self, secret_id):  # type: (Any) -> str
         """GET /v2/secrets/{id} when that route exists, else GET /v1/secrets/{id}."""

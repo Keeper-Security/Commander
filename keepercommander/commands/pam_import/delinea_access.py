@@ -144,6 +144,13 @@ def project_config_uids(params, project_name: str) -> Set[str]:
     return uids
 
 
+def _nsf_folder_keys(params) -> Set[str]:
+    folders = getattr(params, 'nested_share_folders', None)
+    if isinstance(folders, dict):
+        return set(folders)
+    return set()
+
+
 def _is_auth_or_network_error(exc: BaseException) -> bool:
     if isinstance(exc, KeeperApiError):
         code = str(getattr(exc, 'result_code', '') or '').strip().lower()
@@ -158,13 +165,20 @@ def run_with_classic_fallback(
     run: Callable[[bool], None],
     findings: FindingCollector,
 ) -> bool:
+    if use_nsf:
+        api.sync_down(params)
     before_configs = project_config_uids(params, project_name) if use_nsf else set()
     before_records = set(iter_accessible_record_uids(params)) if use_nsf else set()
+    before_nsf = _nsf_folder_keys(params) if use_nsf else set()
     try:
         run(use_nsf)
         return use_nsf
     except (CommandError, KeeperApiError) as exc:
-        if not use_nsf or _is_auth_or_network_error(exc):
+        if (
+            not use_nsf
+            or _is_auth_or_network_error(exc)
+            or 'did not complete' in str(getattr(exc, 'message', exc))
+        ):
             raise
         try:
             sync_down_preserving_nsf_keys(params)
@@ -175,7 +189,8 @@ def run_with_classic_fallback(
             ) from exc
         new_configs = project_config_uids(params, project_name) - before_configs
         new_records = set(iter_accessible_record_uids(params)) - before_records
-        if new_configs or new_records:
+        new_nsf = _nsf_folder_keys(params) - before_nsf
+        if new_configs or new_records or new_nsf:
             raise CommandError(
                 COMMAND,
                 f'Nested Share Folder import failed after partial vault writes were created: {exc}. '
@@ -250,9 +265,11 @@ def _scoped_folder_uids(
     names: Tuple[str, ...],
 ) -> List[str]:
     """Return *folder_uid* plus any matching Users/Resources subfolders under it."""
-    scoped: List[str] = [folder_uid]
+    seen = {folder_uid}
+    scoped = [folder_uid]
     for uid, name, parent_uid in _iter_cached_folders(params):
-        if parent_uid == folder_uid and name.casefold() in names and uid not in scoped:
+        if parent_uid == folder_uid and name.casefold() in names and uid not in seen:
+            seen.add(uid)
             scoped.append(uid)
     return scoped
 
@@ -475,12 +492,16 @@ def _execute_nsf_share_batch(
         return 0
 
     applied = 0
-    for idx, entry in enumerate(outcomes or []):
-        label = labels[idx] if idx < len(labels) else 'unknown'
+    # Skipped items are appended before the items that were sent, so position
+    # does not match the request. Match the same dict the batch call returned.
+    label_by_item = {id(item): label for item, label in entries}
+    for entry in outcomes or []:
         if not isinstance(entry, tuple) or len(entry) != 2:
-            findings.add(_SECRET_PERMISSION_CATEGORY, label, 'Unexpected share response shape')
+            findings.add(
+                _SECRET_PERMISSION_CATEGORY, 'unknown', 'Unexpected share response shape')
             continue
-        _item, result = entry
+        item, result = entry
+        label = label_by_item.get(id(item), 'unknown')
         if isinstance(result, dict) and result.get('success'):
             applied += 1
         else:
@@ -491,10 +512,9 @@ def _execute_nsf_share_batch(
 
 def _target_record_uids(params, target: SecretGrantTarget) -> List[str]:
     """Return target user/login and resource record UIDs, preferring resolved UIDs."""
-    found: List[str] = []
-    for direct_uid in (target.record_uid, target.resource_uid):
-        if direct_uid and direct_uid not in found:
-            found.append(direct_uid)
+    found = list(dict.fromkeys(
+        uid for uid in (target.record_uid, target.resource_uid) if uid
+    ))
     if found:
         return found
 

@@ -741,6 +741,9 @@ class DelineaImportOrchestrator:
                         importer.preview_users(self.client.auth)
                     if opts.add_teams:
                         importer.preview_teams(self.client.auth)
+            clear_secrets = getattr(self.client, 'clear_secret_cache', None)
+            if callable(clear_secrets):
+                clear_secrets()
             return
 
         provision = [
@@ -755,6 +758,9 @@ class DelineaImportOrchestrator:
             'yn',
             'n',
         ).lower() != 'y':
+            clear_secrets = getattr(self.client, 'clear_secret_cache', None)
+            if callable(clear_secrets):
+                clear_secrets()
             return
 
         if opts.add_users or opts.add_teams:
@@ -780,9 +786,19 @@ class DelineaImportOrchestrator:
         def _run_attempt(nsf: bool) -> None:
             payload = document if nsf == use_nsf else self.build_import_json(mapped, nsf)
             result = self.import_project(payload, nsf)
-            if isinstance(result, dict):
-                last_import_result.clear()
-                last_import_result.update(result)
+            if not isinstance(result, dict):
+                raise CommandError(COMMAND, 'PAM project import did not complete')
+            last_import_result.clear()
+            last_import_result.update(result)
+            failures = result.get('rotation_failures') or []
+            for failure in failures:
+                who = failure.get('user') if isinstance(failure, dict) else failure
+                err = failure.get('error') if isinstance(failure, dict) else ''
+                self.findings.add(
+                    FindingCategory.ROTATION_SCHEDULE.value,
+                    str(who or 'rotation'),
+                    str(err or 'Rotation setup failed'),
+                )
 
         used_nsf = run_with_classic_fallback(
             self.params,
@@ -802,6 +818,9 @@ class DelineaImportOrchestrator:
             )
             print(f'Secret permissions applied: {applied}')
         self.report(mapped, used_nsf=used_nsf)
+        clear_secrets = getattr(self.client, 'clear_secret_cache', None)
+        if callable(clear_secrets):
+            clear_secrets()
 
     @staticmethod
     def _populate_grant_target_uids(
@@ -881,18 +900,14 @@ class DelineaImportOrchestrator:
         ).build(mapped, use_nsf)
 
     def import_project(self, import_data: dict, use_nsf: bool) -> Optional[Dict[str, Any]]:
-        """Execute ``pam project import`` using a secure temporary file."""
-        path = _temp_store.write_json(import_data)
-        try:
-            return PAMProjectImportCommand().run_import(
-                self.params,
-                project_name=self.options.project_name,
-                file_name=path,
-                dry_run=False,
-                use_nsf=use_nsf,
-            )
-        finally:
-            _temp_store.remove(path)
+        """Execute ``pam project import`` with the document kept in memory."""
+        return PAMProjectImportCommand().run_import(
+            self.params,
+            project_name=self.options.project_name,
+            data=import_data,
+            dry_run=False,
+            use_nsf=use_nsf,
+        )
 
     def write_output(self, import_data: dict, path: str = '') -> None:
         """Save the redacted import document (default ``delinea_import.json``)."""

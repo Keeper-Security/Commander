@@ -43,6 +43,17 @@ from .parsers import parse_int, parse_port, parse_positive_int
 _REQUIRED_CSV_COLUMNS = ('changer_name', 'record_type')
 
 
+def _canonical_choice(value: str, allowed: frozenset) -> str:
+    """Match *value* to *allowed* without requiring the CSV to match case."""
+    if not value:
+        return value
+    folded = value.casefold()
+    for item in allowed:
+        if item.casefold() == folded:
+            return item
+    return value
+
+
 def _validate_choice(
     value: str,
     allowed: frozenset[str],
@@ -78,10 +89,12 @@ def _escape_csv_formula(value: Any) -> str:
 
 def _unescape_csv_formula(value: Optional[str]) -> str:
     """Reverse ``_escape_csv_formula`` prefixing on CSV import."""
-    text = (value or '').strip()
-    if len(text) > 1 and text[0] == "'" and text[1] in CSV_FORMULA_PREFIXES:
-        return text[1:]
-    return text
+    text = value or ''
+    if text.startswith("'"):
+        rest = text[1:]
+        if rest.lstrip(' ')[:1] in CSV_FORMULA_PREFIXES:
+            return rest
+    return text.strip()
 
 
 def _extract_custom_port(password_type: Optional[Dict[str, Any]]) -> str:
@@ -248,7 +261,9 @@ class CrosswalkCsvCodec:
         csv_row: Dict[str, Optional[str]],
         line_num: int,
     ) -> Optional[ChangerMapping]:
-        record_type = _unescape_csv_formula(csv_row.get('record_type'))
+        record_type = _canonical_choice(
+            _unescape_csv_formula(csv_row.get('record_type')), CROSSWALK_RECORD_TYPES
+        )
         changer_name = _unescape_csv_formula(csv_row.get('changer_name'))
         if not record_type or not changer_name:
             return None
@@ -260,6 +275,18 @@ class CrosswalkCsvCodec:
             key: _unescape_csv_formula(csv_row.get(key))
             for key in CROSSWALK_MAPPING_FIELDS
         }
+        raw_fields['rotation'] = _canonical_choice(
+            raw_fields['rotation'], VALID_ROTATION_MODES
+        )
+        raw_fields['protocol'] = _canonical_choice(
+            raw_fields['protocol'], VALID_PROTOCOLS
+        )
+        raw_fields['database_type'] = _canonical_choice(
+            raw_fields['database_type'], VALID_DATABASE_TYPES
+        )
+        raw_fields['directory_type'] = _canonical_choice(
+            raw_fields['directory_type'], VALID_DIRECTORY_TYPES
+        )
         _validate_choice(
             raw_fields['rotation'], VALID_ROTATION_MODES, 'rotation', line_num
         )
@@ -318,6 +345,7 @@ class Crosswalk:
         self,
         overrides: Optional[Dict[str, ChangerMapping]] = None,
     ) -> None:
+        self._csv_overrides = set((overrides or {}))
         self._mappings: Dict[str, ChangerMapping] = {
             **DEFAULT_CROSSWALK,
             **(overrides or {}),
@@ -351,7 +379,9 @@ class Crosswalk:
         if mapping is None:
             return None
         custom_port = _extract_custom_port(password_type)
-        if custom_port:
+        # A port written in the crosswalk CSV wins. customPort still fills
+        # the built-in mapping when the admin has not overridden that changer.
+        if custom_port and (changer_name or '').casefold() not in self._csv_overrides:
             return replace(mapping, port=custom_port)
         return mapping
 

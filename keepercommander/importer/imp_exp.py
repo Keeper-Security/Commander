@@ -1458,6 +1458,9 @@ def _import(params, file_format, filename, **kwargs):
                 records_v3_to_add.append(v3_add_rq)
         if dry_run:
             base.dump_report_data(table, header, column_width=40)
+            if use_nsf:
+                from .nsf_import import apply_nsf_record_permissions
+                apply_nsf_record_permissions(params, records, dry_run=True)
             return
 
         for v3_add_rq in records_v3_to_add:
