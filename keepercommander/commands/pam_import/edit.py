@@ -47,6 +47,8 @@ from .base import (
     set_launch_record_uid,
     set_sftp_uid,
     set_user_record_uid,
+)
+from .rotation_schedule import (
     CronResolution,
     EMPTY_CRON_ERROR,
     resolve_rotation_cron,

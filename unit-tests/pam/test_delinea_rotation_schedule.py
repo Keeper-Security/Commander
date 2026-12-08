@@ -2,7 +2,7 @@
 
 import unittest
 
-from keepercommander.commands.pam_import.base import (
+from keepercommander.commands.pam_import.rotation_schedule import (
     UnsupportedCronError,
     quartz_cron_to_keeper_schedules,
 )
