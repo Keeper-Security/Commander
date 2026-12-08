@@ -78,7 +78,7 @@ class TestFindInvalidValues(unittest.TestCase):
 
 class TestCronValidation(unittest.TestCase):
     def test_cron_schedule_error(self):
-        from keepercommander.commands.pam_import.base import cron_schedule_error
+        from keepercommander.commands.pam_import.rotation_schedule import cron_schedule_error
         for cron in ('0 0 9 ? * MON', '0 0 0 ? 1/2 FRIL', '0 0 0 ? * MON#2', '0 5 14 */3 * ?', '0 0 0 L * ?'):
             with self.subTest(cron=cron):
                 self.assertIsNone(cron_schedule_error(cron))
@@ -87,7 +87,7 @@ class TestCronValidation(unittest.TestCase):
                 self.assertTrue(cron_schedule_error(cron))
 
     def test_resolve_rotation_cron_outcomes(self):
-        from keepercommander.commands.pam_import.base import EMPTY_CRON_ERROR, resolve_rotation_cron
+        from keepercommander.commands.pam_import.rotation_schedule import EMPTY_CRON_ERROR, resolve_rotation_cron
         converted = resolve_rotation_cron('0 0 9 ? * MON')
         self.assertEqual(converted.keeper_schedules[0]['type'], 'WEEKLY')
         self.assertIsNone(converted.raw_cron)
@@ -106,7 +106,8 @@ class TestCronValidation(unittest.TestCase):
         from types import SimpleNamespace
 
         from keepercommander.commands.pam_import import edit
-        from keepercommander.commands.pam_import.base import PamRotationScheduleObject, cron_schedule_error
+        from keepercommander.commands.pam_import.base import PamRotationScheduleObject
+        from keepercommander.commands.pam_import.rotation_schedule import cron_schedule_error
         for cron in ('0 0 9 ? * MON', '0 0 0 ? 1/2 FRIL', '0 0 0 L * ?', '0 0 25 * * ?', 'garbage'):
             with self.subTest(cron=cron):
                 schedule = PamRotationScheduleObject()
