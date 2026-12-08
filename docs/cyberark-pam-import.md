@@ -228,6 +228,7 @@ pam project cyberark-cleanup --name "CyberArk Migration" --dry-run
 | `--no-verify-ssl` | Disable SSL verification (self-hosted only) |
 | `--include-system-safes` | Include system safes (PSM, PasswordManager, etc.) |
 | `--add-cyberark-users` | Create CybeArk Users in Keeper Admin Console. |
+| `--api-page-size-limit` | Records per page for accounts API requests (default: 500, minimum: 1). |
 
 ---
 
