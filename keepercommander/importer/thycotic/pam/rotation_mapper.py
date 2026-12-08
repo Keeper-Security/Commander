@@ -576,12 +576,12 @@ class RotationMapper:
             return None
         raw_dow = _first_present(schedule, _MONTHLY_DOW_KEYS)
         raw_nth = _first_present(schedule, _MONTHLY_NTH_KEYS)
-        dow = QUARTZ_DAY_ALIASES.get(str(raw_dow or '').strip().casefold())
-        nth = WEEK_INSTANCE_ALIASES.get(str(raw_nth or '').strip().casefold())
-        if not dow or not nth:
+        day_of_week = QUARTZ_DAY_ALIASES.get(str(raw_dow or '').strip().casefold())
+        week_instance = WEEK_INSTANCE_ALIASES.get(str(raw_nth or '').strip().casefold())
+        if not day_of_week or not week_instance:
             return None
-        shifted_dow = _shift_weekday(dow, day_shift)
-        occurrence = f'{shifted_dow}L' if nth == 'L' else f'{shifted_dow}#{nth}'
+        shifted_dow = _shift_weekday(day_of_week, day_shift)
+        occurrence = f'{shifted_dow}L' if week_instance == 'L' else f'{shifted_dow}#{week_instance}'
         month_field = '*' if months == 1 else f'1/{months}'
         return f'0 {minute} {hour} ? {month_field} {occurrence}'
         

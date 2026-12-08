@@ -333,17 +333,17 @@ class TestNsfImport(TestCase):
 
     def test_record_permissions_run_without_declared_nsf_folders(self):
         """M-11: record shares apply even when no NSF folders were declared."""
-        rec = Record()
-        rec.uid = 'rec1'
-        rec.title = 'lonely'
+        record = Record()
+        record.uid = 'rec1'
+        record.title = 'lonely'
         share = NsfRecordShare(recipient_email='user@example.com', role='viewer')
-        rec.nsf_record_shares = [share]
+        record.nsf_record_shares = [share]
 
         class FakeImporter:
             verbose_import_summary = False
 
             def execute(self, *args, **kwargs):
-                yield rec
+                yield record
 
         with mock.patch('keepercommander.importer.imp_exp.importer_for_format', return_value=FakeImporter), \
                 mock.patch('keepercommander.importer.imp_exp.sync_down.sync_down'), \
@@ -356,7 +356,7 @@ class TestNsfImport(TestCase):
         prepare.assert_called_once()
         folders.assert_not_called()
         records.assert_called_once()
-        self.assertIs(records.call_args.args[1][0], rec)
+        self.assertIs(records.call_args.args[1][0], record)
 
     def test_json_loads_permissions_and_roles(self):
         payload = {
@@ -669,28 +669,28 @@ class TestNsfImport(TestCase):
 
 class TestApplyNsfRecordPermissions(TestCase):
     def test_dry_run_grants_without_undefined_batch_name(self):
-        rec = Record()
-        rec.uid = 'rec-uid'
-        rec.title = 'Secret'
+        record = Record()
+        record.uid = 'rec-uid'
+        record.title = 'Secret'
         share = NsfRecordShare(recipient_email='alice@example.com', role='viewer')
-        rec.nsf_record_shares = [share]
+        record.nsf_record_shares = [share]
         params = _params()
         params.user = 'importer@example.com'
 
         with mock.patch('keepercommander.importer.nsf_import.logging') as log:
-            res = nsf_import.apply_nsf_record_permissions(params, [rec], dry_run=True)
+            result = nsf_import.apply_nsf_record_permissions(params, [record], dry_run=True)
 
-        self.assertEqual((res.granted, res.skipped, res.failed), (1, 0, 0))
+        self.assertEqual((result.granted, result.skipped, result.failed), (1, 0, 0))
         log.info.assert_any_call(
             'NSF record permissions: granted=%d skipped=%d failed=%d (of %d prepared)',
             1, 0, 0, 1)
 
     def test_apply_sends_one_batch_for_a_real_share(self):
-        rec = Record()
-        rec.uid = 'rec-uid'
-        rec.title = 'Secret'
+        record = Record()
+        record.uid = 'rec-uid'
+        record.title = 'Secret'
         share = NsfRecordShare(recipient_email='alice@example.com', role='viewer')
-        rec.nsf_record_shares = [share]
+        record.nsf_record_shares = [share]
         params = _params()
         params.user = 'importer@example.com'
         created = [{
@@ -703,9 +703,9 @@ class TestApplyNsfRecordPermissions(TestCase):
             'keepercommander.nested_share_folder.record_api.batch_create_record_shares_v3',
             return_value=[(created[0], created[1])],
         ) as batch:
-            res = nsf_import.apply_nsf_record_permissions(params, [rec], dry_run=False)
+            result = nsf_import.apply_nsf_record_permissions(params, [record], dry_run=False)
 
-        self.assertEqual((res.granted, res.skipped, res.failed), (1, 0, 0))
+        self.assertEqual((result.granted, result.skipped, result.failed), (1, 0, 0))
         batch.assert_called_once()
         shares = batch.call_args.args[1]
         self.assertEqual(len(shares), 1)
@@ -713,10 +713,10 @@ class TestApplyNsfRecordPermissions(TestCase):
         self.assertEqual(shares[0]['email'], 'alice@example.com')
 
     def test_idempotency_skips_already_granted_shares(self):
-        rec = Record()
-        rec.uid = 'rec-uid'
-        rec.title = 'Secret'
-        rec.nsf_record_shares = [
+        record = Record()
+        record.uid = 'rec-uid'
+        record.title = 'Secret'
+        record.nsf_record_shares = [
             NsfRecordShare(recipient_email='alice@example.com', role='viewer'),
         ]
         params = _params()
@@ -725,16 +725,16 @@ class TestApplyNsfRecordPermissions(TestCase):
             'rec-uid': [{'email': 'alice@example.com', 'role': 'viewer', 'is_inherited': False}],
         }
         with mock.patch('keepercommander.nested_share_folder.record_api.batch_create_record_shares_v3') as batch:
-            res = nsf_import.apply_nsf_record_permissions(params, [rec], dry_run=False)
+            result = nsf_import.apply_nsf_record_permissions(params, [record], dry_run=False)
         batch.assert_not_called()
-        self.assertEqual((res.granted, res.skipped, res.failed), (0, 1, 0))
+        self.assertEqual((result.granted, result.skipped, result.failed), (0, 1, 0))
 
     def test_record_validate_checks_nsf_record_shares(self):
         from keepercommander.error import CommandError
-        rec = Record()
-        rec.title = 'Secret'
-        rec.nsf_record_shares = [NsfRecordShare(recipient_email='alice@example.com', role='viewer')]
-        rec.validate()
-        rec.nsf_record_shares = [NsfRecordShare(recipient_email=None, role='viewer')]
+        record = Record()
+        record.title = 'Secret'
+        record.nsf_record_shares = [NsfRecordShare(recipient_email='alice@example.com', role='viewer')]
+        record.validate()
+        record.nsf_record_shares = [NsfRecordShare(recipient_email=None, role='viewer')]
         with self.assertRaises(CommandError):
-            rec.validate()
+            record.validate()

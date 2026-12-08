@@ -125,13 +125,13 @@ def _check_rotation_settings(errors: list, path: str, settings: Any) -> None:
     if not isinstance(settings, dict):
         return  # profile name (str) is validated via rotation_profiles
     _check_enum_value(errors, f'{path}.rotation', settings.get("rotation"),
-                      ROTATION_MODES, lambda v: v.strip().lower())
+                      ROTATION_MODES, lambda mode_value: mode_value.strip().lower())
     _check_enum_value(errors, f'{path}.enabled', settings.get("enabled"),
-                      FEATURE_MODE_CHOICES, lambda v: v.strip().lower())
+                      FEATURE_MODE_CHOICES, lambda mode_value: mode_value.strip().lower())
     schedule = settings.get("schedule")
     if isinstance(schedule, dict):
         _check_enum_value(errors, f'{path}.schedule.type', schedule.get("type"),
-                          ROTATION_SCHEDULE_TYPES, lambda v: v.strip().lower().replace("_", "-"))
+                          ROTATION_SCHEDULE_TYPES, lambda mode_value: mode_value.strip().lower().replace("_", "-"))
         schedule_type = schedule.get("type")
         if isinstance(schedule_type, str) and schedule_type.strip().lower() == RotationScheduleType.CRON.value:
             cron = schedule.get("cron")
@@ -147,7 +147,7 @@ def _check_pam_settings_options(errors: list, path: str, resource: dict) -> None
         return
     for field in PAM_CONFIG_MODE_FIELDS:
         _check_enum_value(errors, f'{path}.pam_settings.options.{field}', options.get(field),
-                          FEATURE_MODE_CHOICES, lambda v: v.lower())
+                          FEATURE_MODE_CHOICES, lambda value: value.lower())
 
 
 def _dict_items(container: Any, key: str) -> list:
@@ -168,7 +168,7 @@ def find_invalid_import_values(data: Any) -> List[str]:
     if isinstance(pam_cfg, dict):
         for field in PAM_CONFIG_MODE_FIELDS:
             _check_enum_value(errors, f'pam_configuration.{field}', pam_cfg.get(field),
-                              FEATURE_MODE_CHOICES, lambda v: v)
+                              FEATURE_MODE_CHOICES, lambda value: value)
     pam_data = data.get("pam_data")
     if not isinstance(pam_data, dict):
         return errors
@@ -176,13 +176,13 @@ def find_invalid_import_values(data: Any) -> List[str]:
     if isinstance(profiles, dict):
         for name, profile in profiles.items():
             _check_rotation_settings(errors, f'pam_data.rotation_profiles.{name}', profile)
-    for i, user in enumerate(_dict_items(pam_data, "users")):
-        _check_rotation_settings(errors, f'pam_data.users[{i}].rotation_settings', user.get("rotation_settings"))
-    for i, resource in enumerate(_dict_items(pam_data, "resources")):
-        path = f'pam_data.resources[{i}]'
+    for item_index, user in enumerate(_dict_items(pam_data, "users")):
+        _check_rotation_settings(errors, f'pam_data.users[{item_index}].rotation_settings', user.get("rotation_settings"))
+    for item_index, resource in enumerate(_dict_items(pam_data, "resources")):
+        path = f'pam_data.resources[{item_index}]'
         _check_pam_settings_options(errors, path, resource)
-        for j, user in enumerate(_dict_items(resource, "users")):
-            _check_rotation_settings(errors, f'{path}.users[{j}].rotation_settings', user.get("rotation_settings"))
+        for user_index, user in enumerate(_dict_items(resource, "users")):
+            _check_rotation_settings(errors, f'{path}.users[{user_index}].rotation_settings', user.get("rotation_settings"))
     return errors
 
 PROJECT_IMPORT_MIN_JSON_TEMPLATE = """{ "project": "Project 1" }"""

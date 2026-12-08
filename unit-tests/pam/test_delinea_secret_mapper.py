@@ -176,13 +176,13 @@ class TestSecretMapperParity(unittest.TestCase):
         merged = mapper.merge_resources([off, on])
         self.assertEqual(len(merged), 1)
         self.assertEqual(merged[0]['pam_settings']['options']['rotation'], 'on')
-        self.assertEqual([u['title'] for u in merged[0]['users']], ['a', 'b'])
+        self.assertEqual([user['title'] for user in merged[0]['users']], ['a', 'b'])
         self.assertEqual(
             merged[0]['pam_settings']['connection']['administrative_credentials'],
             'AdminA')
         self.assertTrue(any(
-            f.category == 'Administrative credentials' and 'AdminB' in f.action
-            for f in findings))
+            finding.category == 'Administrative credentials' and 'AdminB' in finding.action
+            for finding in findings))
 
 
 if __name__ == '__main__':

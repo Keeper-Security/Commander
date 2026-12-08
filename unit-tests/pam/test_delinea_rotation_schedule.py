@@ -52,12 +52,12 @@ class TestQuartzCronToKeeperSchedules(unittest.TestCase):
                 self.assertEqual(quartz_cron_to_keeper_schedules(cron), expected)
 
     def test_every_weekday_name(self):
-        for dow, name in (
+        for day_abbreviation, name in (
             ('SUN', 'SUNDAY'), ('MON', 'MONDAY'), ('TUE', 'TUESDAY'), ('WED', 'WEDNESDAY'),
             ('THU', 'THURSDAY'), ('FRI', 'FRIDAY'), ('SAT', 'SATURDAY'),
         ):
-            with self.subTest(dow=dow):
-                self.assertEqual(quartz_cron_to_keeper_schedules(f'0 0 9 ? * {dow}')[0]['weekday'], name)
+            with self.subTest(day_abbreviation=day_abbreviation):
+                self.assertEqual(quartz_cron_to_keeper_schedules(f'0 0 9 ? * {day_abbreviation}')[0]['weekday'], name)
 
     def test_unmapped_shapes_return_empty_and_raise_when_requested(self):
         for cron in (
@@ -387,8 +387,6 @@ class TestWeeklyIntervalPreservation(unittest.TestCase):
         self.assertTrue(any('every 3 weeks' in line for line in logs.output))
 
     def test_raw_cron_fallback_warns(self):
-        from unittest import mock
-
         from keepercommander.commands.pam_import import edit
 
         args = {}
