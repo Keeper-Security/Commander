@@ -15,10 +15,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 import time
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
 from keepercommander.constants import EMAIL_PATTERN
 import re
-_EMAIL_RE = re.compile(EMAIL_PATTERN)
 
 from .importer import (
     Folder as ImportFolder,
@@ -44,6 +43,7 @@ from ..nested_share_folder.common import (
 from ..params import KeeperParams
 from ..subfolder import BaseFolderNode
 
+_EMAIL_RE = re.compile(EMAIL_PATTERN)
 
 def classic_perms_to_nsf_role(manage_users=False, manage_records=False,
                               can_edit=False, can_share=False):
@@ -58,7 +58,7 @@ def classic_perms_to_nsf_role(manage_users=False, manage_records=False,
         return 'share-manager'
     return 'viewer'
 
-def _classify_principal(name: str, uid: str) -> tuple[str, bool]:
+def _classify_team_uid(name: str, uid: str) -> tuple[str, bool]:
     """Return (recipient, as_team). Prefer explicit uid + email validation."""
     name = (name or "").strip()
     uid = (uid or "").strip()
@@ -67,7 +67,7 @@ def _classify_principal(name: str, uid: str) -> tuple[str, bool]:
     if uid and not _EMAIL_RE.fullmatch(uid):
         return uid, True  # team uid / team name path
     if name:
-        # Ambiguous non-email name without team uid — fail closed
+        # Ambiguous non-email name without team uid, fail closed
         raise ValueError(f"Ambiguous NSF principal {name!r}; expected email or team uid")
     raise ValueError("NSF permission missing recipient")
 
@@ -600,8 +600,8 @@ def apply_nsf_folder_permissions(
                 uid_str = ''
             else:
                 uid_str = str(raw_uid).strip()
-            is_email = '@' in (name or '')
-            recipient, as_team = _classify_principal(name, uid_str)
+
+            recipient, as_team = _classify_team_uid(name, uid_str)
             if not recipient:
                 continue
 
