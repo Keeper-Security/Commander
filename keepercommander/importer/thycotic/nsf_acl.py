@@ -310,6 +310,7 @@ def secret_acl_differs_from_folder_rows(
 
 def parse_secret_inherit_permissions(
     secret: Dict[str, Any],
+    *,
     default: bool = True,
 ) -> bool:
     """Return whether the secret inherits folder permissions.

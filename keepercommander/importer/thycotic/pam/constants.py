@@ -12,7 +12,7 @@
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import Enum, StrEnum
 
 import re
 
@@ -97,7 +97,7 @@ class PrincipalKind(Enum):
     TEAM = 'team'
 
 
-class NsfRole(Enum):
+class NsfRole(StrEnum):
     """Keeper Nested Share Folder role names."""
 
     FULL_MANAGER = 'full-manager'
