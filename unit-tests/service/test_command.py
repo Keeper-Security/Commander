@@ -78,11 +78,16 @@ class TestCommandAPI(TestCase):
         with mock.patch(
                 'keepercommander.service.core.globals.ensure_params_loaded',
                 return_value=params):
-            for command in ('history', 'h', 'server host --insecure'):
+            for command in ('history', 'h'):
                 with self.subTest(command=command):
                     response, status_code = CommandExecutor.execute(command)
                     self.assertEqual(status_code, 403)
                     self.assertIn('Interactive shell/session commands', response['error'])
+
+            # `server` is available in Service Mode; it is not an interactive
+            # session control like history or quit.
+            response, status_code = CommandExecutor.execute('server host --insecure')
+            self.assertEqual(status_code, 200)
 
     @unittest.skip
     def test_command_execution_success(self):

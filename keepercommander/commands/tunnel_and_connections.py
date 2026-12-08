@@ -3329,6 +3329,62 @@ class PAMConnectionEditCommand(Command):
                     f'Allowed protocols: rdp.{bcolors.ENDC}')
 
         encrypted_session_token, encrypted_transmission_key, transmission_key = get_keeper_tokens(params)
+        cloud_key_events_dirty = False
+        key_events = kwargs.get('key_events')
+        if record_type == 'pamCloudResource' and key_events is not None:
+            # Key-Events on Cloud Resources live in pamRemoteBrowserSettings.
+            # Preserve the existing connection-edit path when the caller also
+            # asks to change connection or DAG settings.
+            if key_events == 'default':
+                settings_field = record.get_typed_field('pamRemoteBrowserSettings')
+                settings_value = settings_field.value[0] if (
+                    settings_field and settings_field.value) else None
+                connection = settings_value.get('connection') if isinstance(settings_value, dict) else None
+                changed = isinstance(connection, dict) and 'recordingIncludeKeys' in connection
+                if changed:
+                    connection.pop('recordingIncludeKeys')
+            elif key_events in ('on', 'off'):
+                settings_field = record.get_typed_field('pamRemoteBrowserSettings')
+                changed = False
+                if not settings_field:
+                    settings_field = vault.TypedField.new_field(
+                        'pamRemoteBrowserSettings', {"connection": {}}, "")
+                    record.fields.append(settings_field)
+                    changed = True
+                if not settings_field.value:
+                    settings_field.value.append({"connection": {}})
+                    changed = True
+                if not isinstance(settings_field.value[0], dict):
+                    settings_field.value[0] = {"connection": {}}
+                    changed = True
+                if not isinstance(settings_field.value[0].get("connection"), dict):
+                    settings_field.value[0]["connection"] = {}
+                    changed = True
+                connection = settings_field.value[0]["connection"]
+                target_value = key_events == 'on'
+                if connection.get('recordingIncludeKeys') != target_value:
+                    connection['recordingIncludeKeys'] = target_value
+                    changed = True
+            else:
+                changed = False
+            cloud_key_events_dirty = changed
+
+            other_options = (
+                'config', 'admin', 'launch_user', 'clear_launch_user',
+                'protocol', 'connections', 'recording', 'typescriptrecording',
+                'connections_override_port', 'scrollback', 'ignore_server_cert',
+                'security_mode', 'rotate_on_termination',
+            )
+            has_other_options = any(
+                kwargs.get(name) is not None and kwargs.get(name) is not False
+                for name in other_options
+            )
+            if not has_other_options:
+                if cloud_key_events_dirty:
+                    was_nsf = update_pam_record(params, record, command='pam connection edit')
+                    reload_pam_record_if_nsf_updated(params, record, record_uid, was_nsf)
+                return
+
         if record_type in "pamNetworkConfiguration pamAwsConfiguration pamAzureConfiguration".split():
             tdag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, record_uid, is_config=True,
                              transmission_key=transmission_key)
@@ -3338,7 +3394,7 @@ class PAMConnectionEditCommand(Command):
             traffic_encryption_key = record.get_typed_field('trafficEncryptionSeed')
             # Generate a 256-bit (32-byte) random seed
             seed = os.urandom(32)
-            dirty = False
+            dirty = cloud_key_events_dirty
             if not traffic_encryption_key or not traffic_encryption_key.value:
                 base64_seed = bytes_to_base64(seed)
                 record_seed = vault.TypedField.new_field('trafficEncryptionSeed', base64_seed, "")
@@ -3387,30 +3443,35 @@ class PAMConnectionEditCommand(Command):
                         pam_settings.value[0]["connection"].pop("protocol", None)
                     dirty = True
 
-            # pam_settings.value already initialized above
-            key_events = kwargs.get('key_events')  # on/off/default
-            if key_events:
-                psv = pam_settings.value[0] if pam_settings and pam_settings.value else {}
-                vcon = psv.get('connection', {}) if isinstance(psv, dict) else {}
-                rik = vcon.get('recordingIncludeKeys') if isinstance(vcon, dict) else None
+            # pam_settings.value is initialized above for the supported
+            # resource types handled by this shared path.
+            if key_events and record_type != 'pamCloudResource':
+                # This command updates pamRemoteBrowser's legacy pamSettings
+                # field; RBI-specific settings are handled by `pam rbi edit`.
+                settings_field = pam_settings
+                if not settings_field.value:
+                    settings_field.value.append({"connection": {}})
+                if not isinstance(settings_field.value[0], dict):
+                    settings_field.value[0] = {"connection": {}}
+                if not isinstance(settings_field.value[0].get("connection"), dict):
+                    settings_field.value[0]["connection"] = {}
+                connection = settings_field.value[0]["connection"]
                 if key_events == 'default':
-                    if rik is not None:
-                        pam_settings.value[0]["connection"].pop('recordingIncludeKeys', None)
+                    if 'recordingIncludeKeys' in connection:
+                        connection.pop('recordingIncludeKeys')
                         dirty = True
                     else:
                         logging.debug(f'recordingIncludeKeys is already set to "default" on record={record_uid}')
-                elif key_events == 'on':
-                    if value_to_boolean(key_events) != value_to_boolean(rik):
-                        pam_settings.value[0]["connection"]["recordingIncludeKeys"] = True
+                elif key_events in ('on', 'off'):
+                    target_value = key_events == 'on'
+                    if connection.get('recordingIncludeKeys') != target_value:
+                        connection['recordingIncludeKeys'] = target_value
                         dirty = True
                     else:
-                        logging.debug(f'recordingIncludeKeys is already enabled on record={record_uid}')
-                elif key_events == 'off':
-                    if value_to_boolean(key_events) != value_to_boolean(rik):
-                        pam_settings.value[0]["connection"]["recordingIncludeKeys"] = False
-                        dirty = True
-                    else:
-                        logging.debug(f'recordingIncludeKeys is already disabled on record={record_uid}')
+                        logging.debug(
+                            f'recordingIncludeKeys is already '
+                            f'{"enabled" if target_value else "disabled"} on record={record_uid}'
+                        )
                 else:
                     logging.debug(f'Unexpected value for --key-events {key_events} (ignored)')
 
