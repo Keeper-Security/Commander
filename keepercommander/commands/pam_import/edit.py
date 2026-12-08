@@ -26,6 +26,7 @@ from .base import (
     PROJECT_IMPORT_JSON_TEMPLATE,
     PamConfigEnvironment,
     PamUserObject,
+    find_invalid_import_values,
     LoginUserObject,
     PamMachineObject,
     PamDatabaseObject,
@@ -46,10 +47,9 @@ from .base import (
     set_launch_record_uid,
     set_sftp_uid,
     set_user_record_uid,
-    quartz_cron_to_keeper_schedules,
-    normalize_quartz_step_fields,
-    normalize_quartz_weekday_names,
-    UnsupportedCronError,
+    CronResolution,
+    EMPTY_CRON_ERROR,
+    resolve_rotation_cron,
 )
 from ..base import Command
 from ..ksm import KSMCommand
@@ -127,62 +127,65 @@ def _stamp_weekly_interval(item: dict, week_interval: int) -> None:
         item['intervalCount'] = week_interval
 
 
-def _apply_weekly_interval(keeper_schedules: list, schedule) -> None:
+def _warn_dropped_week_interval(user: PamUserObject, schedule, reason: str) -> None:
     week_interval = _weekly_interval_override(schedule)
     if week_interval is None:
+        return
+    logging.warning(
+        '%sRotation schedule for %s: source "every %d weeks" cannot be '
+        'preserved (%s); rotation cadence will differ from source%s',
+        bcolors.WARNING, _rotation_subject(user), week_interval, reason, bcolors.ENDC,
+    )
+
+
+def _apply_weekly_interval(keeper_schedules: list, schedule, user: PamUserObject) -> None:
+    week_interval = _weekly_interval_override(schedule)
+    if week_interval is None:
+        return
+    if not any(item.get('type') == 'WEEKLY' for item in keeper_schedules):
+        _warn_dropped_week_interval(user, schedule, 'converted schedule is not WEEKLY')
         return
     for item in keeper_schedules:
         _stamp_weekly_interval(item, week_interval)
 
 
-def _apply_converted_keeper_schedules(args: dict, user: PamUserObject, raw_cron) -> None:
-    keeper_schedules = quartz_cron_to_keeper_schedules(
-        raw_cron, raise_on_unsupported=True,
-    )
-    _apply_weekly_interval(keeper_schedules, user.rotation_settings.schedule)
+def _apply_keeper_schedules(args: dict, user: PamUserObject, keeper_schedules: list) -> None:
+    _apply_weekly_interval(keeper_schedules, user.rotation_settings.schedule, user)
     args["schedule_json_data"] = [json.dumps(item) for item in keeper_schedules]
 
 
-def _warn_empty_cron() -> None:
+def _apply_raw_cron(args: dict, user: PamUserObject, resolution: CronResolution) -> None:
     logging.warning(
-        '%sschedule.type=cron but schedule.cron is empty (skipped)%s',
-        bcolors.WARNING, bcolors.ENDC,
+        'Rotation schedule for %s could not be converted to a Keeper '
+        'schedule (%s: %s); sending the cron as-is',
+        _rotation_subject(user), resolution.raw_cron, resolution.unsupported_reason,
     )
+    _warn_dropped_week_interval(user, user.rotation_settings.schedule, 'raw cron fallback')
+    args["schedule_cron_data"] = [resolution.raw_cron]
 
 
-def _apply_validated_raw_cron(args: dict, user: PamUserObject, cron_expr, unsupported_exc) -> None:
-    from ..discoveryrotation import validate_cron_expression
-
-    subject = _rotation_subject(user)
-    valid, err = validate_cron_expression(cron_expr, for_rotation=True)
-    if valid:
+def _warn_unapplied_cron(user: PamUserObject, raw_cron, error: str) -> None:
+    if error == EMPTY_CRON_ERROR:
         logging.warning(
-            'Rotation schedule for %s could not be converted to a Keeper '
-            'schedule (%s: %s); sending the cron as-is',
-            subject, cron_expr, unsupported_exc,
+            '%sschedule.type=cron but schedule.cron is empty (skipped)%s',
+            bcolors.WARNING, bcolors.ENDC,
         )
-        args["schedule_cron_data"] = [cron_expr]
         return
     logging.warning(
         'Rotation schedule for %s was not applied (%s): %s',
-        subject, cron_expr, err,
+        _rotation_subject(user), raw_cron, error,
     )
-
-
-def _apply_raw_cron_fallback(args: dict, user: PamUserObject, raw_cron, unsupported_exc) -> None:
-    cron_expr = normalize_quartz_step_fields(normalize_quartz_weekday_names(raw_cron))
-    if not cron_expr:
-        _warn_empty_cron()
-        return
-    _apply_validated_raw_cron(args, user, cron_expr, unsupported_exc)
 
 
 def _apply_cron_rotation(args: dict, user: PamUserObject) -> None:
     raw_cron = user.rotation_settings.schedule.cron
-    try:
-        _apply_converted_keeper_schedules(args, user, raw_cron)
-    except UnsupportedCronError as unsupported_exc:
-        _apply_raw_cron_fallback(args, user, raw_cron, unsupported_exc)
+    resolution = resolve_rotation_cron(raw_cron)
+    if resolution.keeper_schedules is not None:
+        _apply_keeper_schedules(args, user, resolution.keeper_schedules)
+    elif resolution.raw_cron:
+        _apply_raw_cron(args, user, resolution)
+    else:
+        _warn_unapplied_cron(user, raw_cron, resolution.error)
 
 
 def _apply_on_demand_rotation(args: dict, _user: PamUserObject) -> None:
@@ -218,6 +221,7 @@ class PAMProjectImportCommand(Command):
     parser.add_argument("--sample-data", "-s", required=False, dest="sample_data", action="store_true", default=False, help="Generate sample data.")
     parser.add_argument("--show-template", "-t", required=False, dest="show_template", action="store_true", default=False, help="Print JSON template required for manual import.")
     parser.add_argument("--nsf", required=False, dest="use_nsf", action="store_true", default=False, help="Create project folders and records in Nested Share Folders.")
+    parser.add_argument("--lenient", required=False, dest="lenient", action="store_true", default=False, help="Do not abort on invalid values (rotation, enabled, schedule type/cron, on/off/default modes); log them and use defaults.")
     # parser.add_argument("--force", "-e", required=False, dest="force", action="store_true", default=False, help="Force data import (re/configure later)")
     parser.add_argument("--output", "-o", required=False, dest="output", action="store", choices=["token", "base64", "json", "k8s"], default="base64", help="Output format (token: one-time token, config: base64/json/k8s)")
 
@@ -246,6 +250,23 @@ class PAMProjectImportCommand(Command):
     def execute(self, params, **kwargs):
         self.run_import(params, **kwargs)
 
+    @staticmethod
+    def _check_import_values(project: dict) -> None:
+        if project["options"].get("sample_data"):
+            return
+        errors = find_invalid_import_values(project.get("data"))
+        if not errors:
+            return
+        if project["options"].get("lenient"):
+            for error in errors:
+                logging.warning('%s%s (using default)%s', bcolors.WARNING, error, bcolors.ENDC)
+            return
+        raise CommandError(
+            'pam project import',
+            f'{len(errors)} invalid value(s) in import data (re-run with --lenient '
+            'to import with defaults instead):\n  ' + '\n  '.join(errors),
+        )
+
     def run_import(self, params, **kwargs) -> Optional[Dict[str, Any]]:
         # Create objects in following order:
         # Shared Folder, KSM Application, Gateway/Controller,
@@ -258,6 +279,7 @@ class PAMProjectImportCommand(Command):
         project["options"]["sample_data"] = kwargs.get("sample_data", False)
         project["options"]["show_template"] = kwargs.get("show_template", False)
         project["options"]["use_nsf"] = kwargs.get("use_nsf", False)
+        project["options"]["lenient"] = bool(kwargs.get("lenient", False))
         project["options"]["force"] = kwargs.get("force", False)
         project["options"]["output"] = kwargs.get("output", "") or ""
 
@@ -324,6 +346,10 @@ class PAMProjectImportCommand(Command):
 
         if project["options"].get("dry_run", False) is True:
             print("[DRY RUN] No changes will be made. This is a simulation only.")
+
+        # Fail closed before any vault change: loaders would otherwise log and
+        # silently fall back to defaults for unknown enum values.
+        self._check_import_values(project)
 
         # Initialize the caches
         api.sync_down(params)
