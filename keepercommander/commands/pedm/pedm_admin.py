@@ -1084,8 +1084,17 @@ class PedmPolicyCommand(base.GroupCommandNew):
         self.default_verb = 'list'
 
 
+POLICY_FILTER_FIELD_NAMES: Dict[str, str] = {
+    'USER': 'UserCheck',
+    'MACHINE': 'MachineCheck',
+    'APP': 'ApplicationCheck',
+    'TIME': 'TimeCheck',
+    'DATE': 'DateCheck',
+    'DAY': 'DayCheck',
+}
+
+
 class PedmPolicyMixin:
-    ALL_FILTERS: List[str] = ['USER', 'MACHINE', 'APP', 'TIME', 'DATE', 'DAY']
     ALL_CONTROLS: List[str] = ['ALLOW', 'DENY', 'NOTIFY', 'MFA', 'JUSTIFY', 'APPROVAL', 'AUDIT', 'RECORD']
 
     policy_filter = argparse.ArgumentParser(add_help=False)
@@ -1101,18 +1110,6 @@ class PedmPolicyMixin:
                         help='Policy time filter. Hour range in 24-hour format: HH-HH (e.g. 9-17)')
     policy_filter.add_argument('--day-filter', dest='day_filter', action='append',
                         help='Policy day filter. Day of Week')
-    policy_filter.add_argument('--clear-user-filter', dest='clear_user_filter', action='store_true',
-                        help='Clear all user filters')
-    policy_filter.add_argument('--clear-machine-filter', dest='clear_machine_filter', action='store_true',
-                        help='Clear all machine filters')
-    policy_filter.add_argument('--clear-app-filter', dest='clear_app_filter', action='store_true',
-                        help='Clear all application filters')
-    policy_filter.add_argument('--clear-date-filter', dest='clear_date_filter', action='store_true',
-                        help='Clear all date filters')
-    policy_filter.add_argument('--clear-time-filter', dest='clear_time_filter', action='store_true',
-                        help='Clear all time filters')
-    policy_filter.add_argument('--clear-day-filter', dest='clear_day_filter', action='store_true',
-                        help='Clear all day filters')
     policy_filter.add_argument('--risk-level', dest='risk_level', type=int, help='Policy risk level')
 
     @staticmethod
@@ -1318,30 +1315,15 @@ class PedmPolicyMixin:
     @staticmethod
     def get_policy_filter(plugin: admin_plugin.PedmPlugin, **kwargs) -> Dict[str, Any]:
         policy_filter: Dict[str, Any] = {}
-        clear_filter_names = {
-            'USER': 'clear_user_filter',
-            'MACHINE': 'clear_machine_filter',
-            'APP': 'clear_app_filter',
-            'DATE': 'clear_date_filter',
-            'TIME': 'clear_time_filter',
-            'DAY': 'clear_day_filter',
-        }
-        for f in PedmPolicyMixin.ALL_FILTERS:
+        for f, filter_name in POLICY_FILTER_FIELD_NAMES.items():
             arg_name = f'{f.lower()}_filter'
             p_filter: Any = kwargs.get(arg_name)
-            clear_filter = kwargs.get(clear_filter_names[f]) is True
+            clear_arg_name = f'clear_{arg_name}'
+            clear_filter = kwargs.get(clear_arg_name) is True
             if clear_filter and p_filter:
                 raise base.CommandError(f'--{arg_name.replace("_", "-")} cannot be used with '
-                                        f'--{clear_filter_names[f].replace("_", "-")}')
+                                        f'--{clear_arg_name.replace("_", "-")}')
             if clear_filter:
-                filter_name = {
-                    'USER': 'UserCheck',
-                    'MACHINE': 'MachineCheck',
-                    'APP': 'ApplicationCheck',
-                    'DATE': 'DateCheck',
-                    'TIME': 'TimeCheck',
-                    'DAY': 'DayCheck',
-                }[f]
                 policy_filter[filter_name] = []
                 continue
             if not p_filter:
@@ -1349,20 +1331,6 @@ class PedmPolicyMixin:
             if isinstance(p_filter, str):
                 p_filter = [p_filter]
 
-            if f == 'USER':
-                filter_name = 'UserCheck'
-            elif f == 'MACHINE':
-                filter_name = 'MachineCheck'
-            elif f == 'APP':
-                filter_name = 'ApplicationCheck'
-            elif f == 'DATE':
-                filter_name = 'DateCheck'
-            elif f == 'TIME':
-                filter_name = 'TimeCheck'
-            elif f == 'DAY':
-                filter_name = 'DayCheck'
-            else:
-                continue
             if '*' in p_filter:
                 policy_filter[filter_name] = ['*']
             else:
@@ -1522,12 +1490,19 @@ class PedmPolicyAddCommand(base.ArgparseCommand, PedmPolicyMixin):
         if policy_filter:
             policy_data.update(policy_filter)
 
-        # An unspecified filter means no filter, not a wildcard. The admin
-        # console represents this as an empty array and wildcard values can
-        # still be requested explicitly with e.g. --user-filter '*'.
-        for filter_name in ('UserCheck', 'MachineCheck', 'ApplicationCheck',
-                            'DateCheck', 'TimeCheck', 'DayCheck'):
-            policy_data.setdefault(filter_name, [])
+        # Keep collection defaults aligned with the Admin Console. These
+        # defaults are policy-type-specific; filters can be explicitly
+        # cleared later with the policy edit --clear-* options.
+        collection_defaults = {
+            'PrivilegeElevation': {'UserCheck': ['*'], 'MachineCheck': ['*'], 'ApplicationCheck': ['*']},
+            'FileAccess':         {'UserCheck': ['*'], 'MachineCheck': ['*'], 'ApplicationCheck': ['*']},
+            'CommandLine':        {'UserCheck': ['*'], 'MachineCheck': ['*'], 'ApplicationCheck': []},
+            'LeastPrivilege':     {'UserCheck': [],    'MachineCheck': ['*'], 'ApplicationCheck': []},
+        }
+        for filter_name, default in {**collection_defaults.get(policy_type, {}),
+                                      **{'DateCheck': [], 'TimeCheck': [], 'DayCheck': []}}.items():
+            if policy_data.get(filter_name) is None:
+                policy_data[filter_name] = default
 
         arg_status = kwargs.get('status')
         if isinstance(arg_status, str):
@@ -1576,6 +1551,11 @@ class PedmPolicyEditCommand(base.ArgparseCommand, PedmPolicyMixin):
     def __init__(self):
         parser = argparse.ArgumentParser(prog='edit', description='Edit EPM policy', parents=[PedmPolicyMixin.policy_filter])
         parser.add_argument('policy', help='Policy UID or name')
+        for name, label in (
+                ('user', 'user'), ('machine', 'machine'), ('app', 'application'),
+                ('date', 'date'), ('time', 'time'), ('day', 'day')):
+            parser.add_argument(f'--clear-{name}-filter', dest=f'clear_{name}_filter',
+                                action='store_true', help=f'Clear all {label} filters')
         parser.add_argument('--policy-type', dest='policy_type', action='store',
                             choices=['elevation', 'file_access', 'command', 'least_privilege'],
                             help='Change policy type')

@@ -3222,6 +3222,31 @@ class PAMConnectionEditCommand(Command):
                                    f"pamRemoteBrowser, pamCloudResource, pamNetworkConfiguration pamAwsConfiguration, and "
                                    f"pamAzureConfiguration records{bcolors.ENDC}")
 
+        if record_type == 'pamCloudResource':
+            unsupported_options = {
+                '--configuration': kwargs.get('config'),
+                '--admin-user': kwargs.get('admin'),
+                '--launch-user': kwargs.get('launch_user'),
+                '--clear-launch-user': kwargs.get('clear_launch_user'),
+                '--protocol': kwargs.get('protocol'),
+                '--connections': kwargs.get('connections'),
+                '--connections-recording': kwargs.get('recording'),
+                '--typescript-recording': kwargs.get('typescriptrecording'),
+                '--connections-override-port': kwargs.get('connections_override_port'),
+                '--scrollback': kwargs.get('scrollback'),
+                '--ignore-server-cert': kwargs.get('ignore_server_cert'),
+                '--security-mode': kwargs.get('security_mode'),
+                '--rotate-on-termination': kwargs.get('rotate_on_termination'),
+            }
+            selected_options = [name for name, value in unsupported_options.items()
+                                if value is not None and value is not False]
+            if selected_options:
+                raise CommandError(
+                    'pam connection edit',
+                    f'{bcolors.FAIL}PAM Cloud Resource records support only --key-events; '
+                    f'unsupported option(s): {", ".join(selected_options)}.{bcolors.ENDC}'
+                )
+
         # Effective protocol (existing, or the one being set by this same call via
         # --connections=on --protocol) — shared by --scrollback, --ignore-server-cert,
         # and --security-mode gating below.
@@ -3303,6 +3328,48 @@ class PAMConnectionEditCommand(Command):
                     f'Allowed protocols: rdp.{bcolors.ENDC}')
 
         encrypted_session_token, encrypted_transmission_key, transmission_key = get_keeper_tokens(params)
+        if record_type == 'pamCloudResource':
+            # Cloud Resources are supported here only for Key-Event settings.
+            # They do not use the connection seed or pamSettings fields.
+            key_events = kwargs.get('key_events')
+            if key_events == 'default':
+                settings_field = record.get_typed_field('pamRemoteBrowserSettings')
+                settings_value = settings_field.value[0] if (
+                    settings_field and settings_field.value) else None
+                connection = settings_value.get('connection') if isinstance(settings_value, dict) else None
+                changed = isinstance(connection, dict) and 'recordingIncludeKeys' in connection
+                if changed:
+                    connection.pop('recordingIncludeKeys')
+            elif key_events in ('on', 'off'):
+                settings_field = record.get_typed_field('pamRemoteBrowserSettings')
+                changed = False
+                if not settings_field:
+                    settings_field = vault.TypedField.new_field(
+                        'pamRemoteBrowserSettings', {"connection": {}}, "")
+                    record.fields.append(settings_field)
+                    changed = True
+                if not settings_field.value:
+                    settings_field.value.append({"connection": {}})
+                    changed = True
+                if not isinstance(settings_field.value[0], dict):
+                    settings_field.value[0] = {"connection": {}}
+                    changed = True
+                if not isinstance(settings_field.value[0].get("connection"), dict):
+                    settings_field.value[0]["connection"] = {}
+                    changed = True
+                connection = settings_field.value[0]["connection"]
+                target_value = key_events == 'on'
+                if connection.get('recordingIncludeKeys') != target_value:
+                    connection['recordingIncludeKeys'] = target_value
+                    changed = True
+            else:
+                changed = False
+
+            if changed:
+                was_nsf = update_pam_record(params, record, command='pam connection edit')
+                reload_pam_record_if_nsf_updated(params, record, record_uid, was_nsf)
+            return
+
         if record_type in "pamNetworkConfiguration pamAwsConfiguration pamAzureConfiguration".split():
             tdag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, record_uid, is_config=True,
                              transmission_key=transmission_key)
@@ -3367,23 +3434,13 @@ class PAMConnectionEditCommand(Command):
                     logging.warning(f'Connection override port and protocol can be set only when connections are enabled '
                             f'with {bcolors.OKGREEN}--connections=on{bcolors.ENDC} option')
 
-            # pam_settings.value already initialized above.  Keep the
-            # recordingIncludeKeys update independent of the DAG connection
-            # settings: pamCloudResource records commonly invoke this command
-            # with only --key-events.
+            # pam_settings.value is initialized above for the supported
+            # resource types handled by this shared path.
             key_events = kwargs.get('key_events')  # on/off/default
             if key_events:
-                # PAM Cloud/RBI records persist this setting in
-                # pamRemoteBrowserSettings (the field consumed by the Web
-                # Vault), not pamSettings.
+                # This command updates pamRemoteBrowser's legacy pamSettings
+                # field; RBI-specific settings are handled by `pam rbi edit`.
                 settings_field = pam_settings
-                if record_type == 'pamCloudResource':
-                    settings_field = record.get_typed_field('pamRemoteBrowserSettings')
-                    if not settings_field:
-                        settings_field = vault.TypedField.new_field(
-                            'pamRemoteBrowserSettings', {"connection": {}}, "")
-                        record.fields.append(settings_field)
-                        dirty = True
                 if not settings_field.value:
                     settings_field.value.append({"connection": {}})
                 if not isinstance(settings_field.value[0], dict):
