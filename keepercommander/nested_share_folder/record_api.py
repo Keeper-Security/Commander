@@ -5,6 +5,7 @@ Nested Share Folder — record CRUD, sharing, and ownership transfer.
 import json
 import logging
 import os
+import time
 from typing import Optional, List, Dict, Any
 
 from .. import utils, crypto, api
@@ -19,6 +20,9 @@ from .common import (
     get_user_public_key, encrypt_for_recipient, handle_share_invite,
     resolve_uid_email, resolve_team_identifier, get_team_keys, encrypt_for_team,
     parse_sharing_status,
+    NSF_IMPORT_THROTTLE_BACKOFF_MULTIPLIER,
+    NSF_IMPORT_THROTTLE_BASE_WAIT,
+    NSF_IMPORT_THROTTLE_MAX_RETRIES,
     NSF_RECORD_BATCH_SIZE, NSF_RECORD_PAGE_SIZE,
 )
 from .permissions import resolve_role_name
@@ -905,6 +909,61 @@ _SHARE_BATCH_SIZE = 200
 """Maximum number of permissions per vault/records/v3/share request."""
 
 
+def _build_sharing_status_lookup(statuses):
+    # type: (List[Dict[str, Any]]) -> Dict[tuple, Dict[str, Any]]
+    """Map (record_uid, recipient_uid) → status; prefer success over failure."""
+    lookup = {}  # type: Dict[tuple, Dict[str, Any]]
+    for status in statuses:
+        key = (status['record_uid'], status['recipient_uid'])
+        previous = lookup.get(key)
+        if previous is None or (status.get('success') and not previous.get('success')):
+            lookup[key] = status
+    return lookup
+
+
+def _is_share_throttle(exc):
+    # type: (BaseException) -> bool
+    if isinstance(exc, KeeperApiError) and str(getattr(exc, 'result_code', '')).lower() in (
+            'throttled', '429', 'too_many_requests'):
+        return True
+    text = str(getattr(exc, 'message', None) or exc).lower()
+    return 'throttl' in text or 'too many' in text or 'rate limit' in text
+
+
+def _communicate_share(params, request):
+    """POST one share chunk, retrying only this request when the API throttles."""
+    wait = NSF_IMPORT_THROTTLE_BASE_WAIT
+    for attempt in range(1, NSF_IMPORT_THROTTLE_MAX_RETRIES + 1):
+        try:
+            return api.communicate_rest(
+                params, request, 'vault/records/v3/share',
+                rs_type=record_sharing_pb2.Response)
+        except Exception as exc:
+            if not _is_share_throttle(exc) or attempt >= NSF_IMPORT_THROTTLE_MAX_RETRIES:
+                raise
+            logging.warning(
+                'Record share throttled (attempt %d/%d); waiting %.0fs before retrying this chunk',
+                attempt, NSF_IMPORT_THROTTLE_MAX_RETRIES, wait,
+            )
+            time.sleep(wait)
+            wait *= NSF_IMPORT_THROTTLE_BACKOFF_MULTIPLIER
+    raise KeeperApiError('throttled', 'Record share stayed throttled')
+
+
+def _sharing_status_for_recipient(lookup, record_uid, recipient_uid):
+    # type: (Dict[tuple, Dict[str, Any]], str, str) -> Dict[str, Any]
+    """Status for the recipient uid that was placed on the share request.
+
+    Re-resolving the email here can miss (the key is already cached, the uid is
+    not) and then a successful share is reported as failed. It can also assign
+    one user's status to everyone on the same record.
+    """
+    if not recipient_uid:
+        return {'success': False, 'message': 'No status returned'}
+    return lookup.get((record_uid, recipient_uid),
+                      {'success': False, 'message': 'No status returned'})
+
+
 def batch_update_record_shares_v3(params, updates, expiration_timestamp=None, chunk_size=_SHARE_BATCH_SIZE):
     """Send multiple updateSharingPermissions in as few REST calls as possible.
 
@@ -936,8 +995,7 @@ def batch_update_record_shares_v3(params, updates, expiration_timestamp=None, ch
             if not built:
                 continue
             try:
-                rs = api.communicate_rest(params, rq, 'vault/records/v3/share',
-                                          rs_type=record_sharing_pb2.Response)
+                rs = _communicate_share(params, rq)
                 statuses = [parse_sharing_status(x) for x in rs.revokedSharingStatus]
                 if statuses:
                     revoked = {s['record_uid'] for s in statuses if s['success']}
@@ -970,7 +1028,7 @@ def batch_update_record_shares_v3(params, updates, expiration_timestamp=None, ch
                     include_role=True, skip_sync=True,
                 )
                 rq.updateSharingPermissions.append(perm)
-                built.append(u)
+                built.append((u, utils.base64_url_encode(perm.recipientUid)))
             except Exception as exc:
                 outcomes.append((u, {'success': False, 'skipped': True,
                                       'message': str(exc)}))
@@ -979,16 +1037,14 @@ def batch_update_record_shares_v3(params, updates, expiration_timestamp=None, ch
             continue
 
         try:
-            rs = api.communicate_rest(params, rq, 'vault/records/v3/share',
-                                      rs_type=record_sharing_pb2.Response)
+            rs = _communicate_share(params, rq)
             statuses = [parse_sharing_status(s) for s in rs.updatedSharingStatus]
-            status_by_uid = {s['record_uid']: s for s in statuses}
-            for u in built:
-                outcomes.append((u, status_by_uid.get(u['record_uid'],
-                                                        {'success': False,
-                                                         'message': 'No status returned'})))
+            status_lookup = _build_sharing_status_lookup(statuses)
+            for u, recipient_uid in built:
+                outcomes.append((u, _sharing_status_for_recipient(
+                    status_lookup, u['record_uid'], recipient_uid)))
         except Exception as exc:
-            for u in built:
+            for u, _recipient_uid in built:
                 outcomes.append((u, {'success': False, 'message': str(exc)}))
 
     return outcomes
@@ -1026,7 +1082,7 @@ def batch_create_record_shares_v3(params, creates, expiration_timestamp=None, ch
                     include_role=True, skip_sync=True,
                 )
                 rq.createSharingPermissions.append(perm)
-                built.append(c)
+                built.append((c, utils.base64_url_encode(perm.recipientUid)))
             except Exception as exc:
                 outcomes.append((c, {'success': False, 'skipped': True,
                                       'message': str(exc)}))
@@ -1035,16 +1091,14 @@ def batch_create_record_shares_v3(params, creates, expiration_timestamp=None, ch
             continue
 
         try:
-            rs = api.communicate_rest(params, rq, 'vault/records/v3/share',
-                                      rs_type=record_sharing_pb2.Response)
+            rs = _communicate_share(params, rq)
             statuses = [parse_sharing_status(s) for s in rs.createdSharingStatus]
-            status_by_uid = {s['record_uid']: s for s in statuses}
-            for c in built:
-                outcomes.append((c, status_by_uid.get(c['record_uid'],
-                                                        {'success': False,
-                                                         'message': 'No status returned'})))
+            status_lookup = _build_sharing_status_lookup(statuses)
+            for c, recipient_uid in built:
+                outcomes.append((c, _sharing_status_for_recipient(
+                    status_lookup, c['record_uid'], recipient_uid)))
         except Exception as exc:
-            for c in built:
+            for c, _recipient_uid in built:
                 outcomes.append((c, {'success': False, 'message': str(exc)}))
 
     return outcomes
@@ -1141,9 +1195,7 @@ def batch_upsert_record_accesses_v3(params, grants, chunk_size=_SHARE_BATCH_SIZE
                 continue
 
             try:
-                response = api.communicate_rest(
-                    params, request, 'vault/records/v3/share',
-                    rs_type=record_sharing_pb2.Response)
+                response = _communicate_share(params, request)
                 statuses = [
                     parse_sharing_status(status)
                     for status in getattr(response, response_field)
@@ -1211,7 +1263,7 @@ def batch_unshare_records_v3(params, revokes, chunk_size=_SHARE_BATCH_SIZE):
                 perm.rules.recordUid = uid_b
 
                 rq.revokeSharingPermissions.append(perm)
-                built.append(r)
+                built.append((r, utils.base64_url_encode(uid_bytes)))
             except Exception as exc:
                 outcomes.append((r, {'success': False, 'skipped': True,
                                       'message': str(exc)}))
@@ -1220,16 +1272,14 @@ def batch_unshare_records_v3(params, revokes, chunk_size=_SHARE_BATCH_SIZE):
             continue
 
         try:
-            rs = api.communicate_rest(params, rq, 'vault/records/v3/share',
-                                      rs_type=record_sharing_pb2.Response)
+            rs = _communicate_share(params, rq)
             statuses = [parse_sharing_status(s) for s in rs.revokedSharingStatus]
-            status_by_uid = {s['record_uid']: s for s in statuses}
-            for r in built:
-                outcomes.append((r, status_by_uid.get(r['record_uid'],
-                                                        {'success': False,
-                                                         'message': 'No status returned'})))
+            status_lookup = _build_sharing_status_lookup(statuses)
+            for r, recipient_uid in built:
+                outcomes.append((r, _sharing_status_for_recipient(
+                    status_lookup, r['record_uid'], recipient_uid)))
         except Exception as exc:
-            for r in built:
+            for r, _recipient_uid in built:
                 outcomes.append((r, {'success': False, 'message': str(exc)}))
 
     return outcomes
