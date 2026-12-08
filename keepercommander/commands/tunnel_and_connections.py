@@ -3248,31 +3248,6 @@ class PAMConnectionEditCommand(Command):
                 f'--connections-recording on` instead.{bcolors.ENDC}'
             )
 
-        if record_type == 'pamCloudResource':
-            unsupported_options = {
-                '--configuration': kwargs.get('config'),
-                '--admin-user': kwargs.get('admin'),
-                '--launch-user': kwargs.get('launch_user'),
-                '--clear-launch-user': kwargs.get('clear_launch_user'),
-                '--protocol': kwargs.get('protocol'),
-                '--connections': kwargs.get('connections'),
-                '--connections-recording': kwargs.get('recording'),
-                '--typescript-recording': kwargs.get('typescriptrecording'),
-                '--connections-override-port': kwargs.get('connections_override_port'),
-                '--scrollback': kwargs.get('scrollback'),
-                '--ignore-server-cert': kwargs.get('ignore_server_cert'),
-                '--security-mode': kwargs.get('security_mode'),
-                '--rotate-on-termination': kwargs.get('rotate_on_termination'),
-            }
-            selected_options = [name for name, value in unsupported_options.items()
-                                if value is not None and value is not False]
-            if selected_options:
-                raise CommandError(
-                    'pam connection edit',
-                    f'{bcolors.FAIL}PAM Cloud Resource records support only --key-events; '
-                    f'unsupported option(s): {", ".join(selected_options)}.{bcolors.ENDC}'
-                )
-
         # Effective protocol (existing, or the one being set by this same call via
         # --connections=on --protocol) — shared by --scrollback, --ignore-server-cert,
         # and --security-mode gating below.
@@ -3354,10 +3329,12 @@ class PAMConnectionEditCommand(Command):
                     f'Allowed protocols: rdp.{bcolors.ENDC}')
 
         encrypted_session_token, encrypted_transmission_key, transmission_key = get_keeper_tokens(params)
-        if record_type == 'pamCloudResource':
-            # Cloud Resources are supported here only for Key-Event settings.
-            # They do not use the connection seed or pamSettings fields.
-            key_events = kwargs.get('key_events')
+        cloud_key_events_dirty = False
+        key_events = kwargs.get('key_events')
+        if record_type == 'pamCloudResource' and key_events is not None:
+            # Key-Events on Cloud Resources live in pamRemoteBrowserSettings.
+            # Preserve the existing connection-edit path when the caller also
+            # asks to change connection or DAG settings.
             if key_events == 'default':
                 settings_field = record.get_typed_field('pamRemoteBrowserSettings')
                 settings_value = settings_field.value[0] if (
@@ -3390,11 +3367,23 @@ class PAMConnectionEditCommand(Command):
                     changed = True
             else:
                 changed = False
+            cloud_key_events_dirty = changed
 
-            if changed:
-                was_nsf = update_pam_record(params, record, command='pam connection edit')
-                reload_pam_record_if_nsf_updated(params, record, record_uid, was_nsf)
-            return
+            other_options = (
+                'config', 'admin', 'launch_user', 'clear_launch_user',
+                'protocol', 'connections', 'recording', 'typescriptrecording',
+                'connections_override_port', 'scrollback', 'ignore_server_cert',
+                'security_mode', 'rotate_on_termination',
+            )
+            has_other_options = any(
+                kwargs.get(name) is not None and kwargs.get(name) is not False
+                for name in other_options
+            )
+            if not has_other_options:
+                if cloud_key_events_dirty:
+                    was_nsf = update_pam_record(params, record, command='pam connection edit')
+                    reload_pam_record_if_nsf_updated(params, record, record_uid, was_nsf)
+                return
 
         if record_type in "pamNetworkConfiguration pamAwsConfiguration pamAzureConfiguration".split():
             tdag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, record_uid, is_config=True,
@@ -3405,7 +3394,7 @@ class PAMConnectionEditCommand(Command):
             traffic_encryption_key = record.get_typed_field('trafficEncryptionSeed')
             # Generate a 256-bit (32-byte) random seed
             seed = os.urandom(32)
-            dirty = False
+            dirty = cloud_key_events_dirty
             if not traffic_encryption_key or not traffic_encryption_key.value:
                 base64_seed = bytes_to_base64(seed)
                 record_seed = vault.TypedField.new_field('trafficEncryptionSeed', base64_seed, "")
@@ -3456,8 +3445,7 @@ class PAMConnectionEditCommand(Command):
 
             # pam_settings.value is initialized above for the supported
             # resource types handled by this shared path.
-            key_events = kwargs.get('key_events')  # on/off/default
-            if key_events:
+            if key_events and record_type != 'pamCloudResource':
                 # This command updates pamRemoteBrowser's legacy pamSettings
                 # field; RBI-specific settings are handled by `pam rbi edit`.
                 settings_field = pam_settings

@@ -486,7 +486,9 @@ class TestPamConnectionEditCloudResource(unittest.TestCase):
         settings = next(field for field in record.custom if field.type == 'pamSettings')
         connection = settings.value[0]['connection']
         self.assertEqual(connection['port'], 2122)
-        self.assertEqual(connection['recordingIncludeKeys'], True)
+        self.assertNotIn('recordingIncludeKeys', connection)
+        remote_browser_settings = record.get_typed_field('pamRemoteBrowserSettings')
+        self.assertTrue(remote_browser_settings.value[0]['connection']['recordingIncludeKeys'])
         dag.set_resource_allowed.assert_called_once()
         self.assertEqual(dag.set_resource_allowed.call_args.kwargs['session_recording'], 'on')
         self.assertEqual(dag.set_resource_allowed.call_args.kwargs['typescript_recording'], 'on')
@@ -579,24 +581,6 @@ class TestPamConnectionEditCloudResourceKeyEvents(unittest.TestCase):
         self.assertEqual(no_op_record.fields, [])
         self.assertEqual(no_op_record.custom, [])
         update_record.assert_not_called()
-
-    def test_other_connection_options_are_rejected_for_cloud_resources(self):
-        for options in ({'connections': 'on'}, {'protocol': 'ssh'}, {'config': 'config-uid'}):
-            with self.subTest(options=options):
-                record = self._cloud_resource()
-                with mock.patch(
-                        'keepercommander.commands.tunnel_and_connections.sync_down_preserving_nsf_keys'), \
-                        mock.patch('keepercommander.commands.tunnel_and_connections.RecordMixin.resolve_single_record',
-                                   side_effect=[record, None]), \
-                        mock.patch('keepercommander.commands.tunnel_and_connections.get_keeper_tokens') as get_tokens:
-                    with self.assertRaises(CommandError) as ctx:
-                        PAMConnectionEditCommand().execute(
-                            mock.MagicMock(), record=record.record_uid, **options)
-                self.assertIn('only --key-events', str(ctx.exception))
-                self.assertEqual(record.fields, [])
-                self.assertEqual(record.custom, [])
-                get_tokens.assert_not_called()
-
 
 if __name__ == '__main__':
     unittest.main()
