@@ -37,6 +37,33 @@ PAM_ROTATION_TYPES = ("pamDatabase", "pamDirectory", "pamMachine", "pamUser")
 PAM_CONFIG_TYPES = ("pamNetworkConfiguration", "pamAwsConfiguration", "pamAzureConfiguration", "pamDomainConfiguration", "pamGcpConfiguration", "pamOciConfiguration")
 PAM_ENVIRONMENT_TYPES = ("local", "aws", "azure", "domain", "gcp", "oci")
 
+# Cron field symbols
+CRON_ANY_VALUE = '*'
+CRON_NO_SPECIFIC_VALUE = '?'
+CRON_STEP_PREFIX = '*/'
+
+# Cron weekday mapping
+CRON_WEEKDAYS = {
+    'SUN': 'SUNDAY', 'MON': 'MONDAY', 'TUE': 'TUESDAY', 'WED': 'WEDNESDAY',
+    'THU': 'THURSDAY', 'FRI': 'FRIDAY', 'SAT': 'SATURDAY',
+}
+CRON_WEEKDAY_NUMBERS = {
+    'SUN': '1', 'MON': '2', 'TUE': '3', 'WED': '4',
+    'THU': '5', 'FRI': '6', 'SAT': '7',
+}
+CRON_WEEKDAY_FROM_NUMBER = {
+    number: CRON_WEEKDAYS[name] for name, number in CRON_WEEKDAY_NUMBERS.items()
+}
+
+# Rotation schedule types
+ROTATION_SCHEDULE_TYPES = ("on-demand", "cron")
+
+# Rotation configuration modes
+ROTATION_MODES = ("general", "iam_user", "scripts_only")
+
+# PAM three-state configuration modes (on / off / default)
+FEATURE_MODE_CHOICES = ("on", "off", "default")
+
 PROJECT_IMPORT_MIN_JSON_TEMPLATE = """{ "project": "Project 1" }"""
 PROJECT_IMPORT_JSON_TEMPLATE = """
 {
@@ -203,23 +230,20 @@ class PamConfigEnvironment():
 
         # gateway_name, ksm_app_name used externally during gw creation, use controllerUid here
 
-        choices = ("on", "off", "default")
-        val = settings.get("connections", None)
-        if isinstance(val, str) and val in choices: self.connections = val
-        val = settings.get("rotation", None)
-        if isinstance(val, str) and val in choices: self.rotation = val
-        val = settings.get("tunneling", None)
-        if isinstance(val, str) and val in choices: self.tunneling = val
-        val = settings.get("remote_browser_isolation", None)
-        if isinstance(val, str) and val in choices: self.remote_browser_isolation = val
-        val = settings.get("graphical_session_recording", None)
-        if isinstance(val, str) and val in choices: self.graphical_session_recording = val
-        val = settings.get("text_session_recording", None)
-        if isinstance(val, str) and val in choices: self.text_session_recording = val
-        val = settings.get("ai_threat_detection", None)
-        if isinstance(val, str) and val in choices: self.ai_threat_detection = val
-        val = settings.get("ai_terminate_session_on_detection", None)
-        if isinstance(val, str) and val in choices: self.ai_terminate_session_on_detection = val
+        mode_fields = (
+            "connections",
+            "rotation",
+            "tunneling",
+            "remote_browser_isolation",
+            "graphical_session_recording",
+            "text_session_recording",
+            "ai_threat_detection",
+            "ai_terminate_session_on_detection",
+        )
+        for field_name in mode_fields:
+            mode_val = settings.get(field_name)
+            if isinstance(mode_val, str) and mode_val in FEATURE_MODE_CHOICES:
+                setattr(self, field_name, mode_val)
 
         val = settings.get("port_mapping", None) # multiline
         if isinstance(val, str): val = [val]
@@ -462,41 +486,272 @@ class PamAttachmentObject():
     # def to_json(self): pass  # File upload will create the JSON format
 
 
+_QUARTZ_WEEKDAY_REGEX = re.compile(
+    r'\b(SUNDAY|MONDAY|TUESDAY|WEDNESDAY|THURSDAY|FRIDAY|SATURDAY'
+    r'|SUN|MON|TUE|WED|THU|FRI|SAT)(?=#|L\b|\b)',
+    re.IGNORECASE,
+)
+_NTH_WEEKDAY_REGEX = re.compile(r'^([1-7])(?:#([1-4])|L)$', re.IGNORECASE)
+_WEEKDAY_OCCURRENCE = {
+    '1': 'FIRST',
+    '2': 'SECOND',
+    '3': 'THIRD',
+    '4': 'FOURTH',
+    'L': 'LAST',
+}
+
+
+class UnsupportedCronError(ValueError):
+    """Raised when a Quartz cron expression uses tokens Keeper schedules cannot store."""
+
+
+def _parse_cron_step(field_expr: str) -> Optional[int]:
+    """Parse ``*``, ``*/N``, or ``1/N`` into a positive step interval.
+
+    Keeper's scheduler is Quartz. In a 1-based field, ``1/5`` means every 5
+    units starting at 1 (``0 0 0 1 1/5 ?`` is the 1st day of every 5th month).
+    ``*/N`` is the same interval. A different start such as ``3/5`` is not a
+    plain interval and stays unmapped.
+    """
+    if field_expr == CRON_ANY_VALUE:
+        return 1
+    if field_expr.startswith(CRON_STEP_PREFIX) and len(field_expr) >= 3:
+        step_str = field_expr[2:]
+    elif field_expr.startswith('1/') and len(field_expr) >= 3:
+        step_str = field_expr[2:]
+    else:
+        return None
+    try:
+        interval = int(step_str, 10)
+    except ValueError:
+        return None
+    return interval if interval > 0 else None
+
+
+def normalize_quartz_step_fields(cron: Optional[str]) -> Optional[str]:
+    """Convert ``*/N`` to ``1/N`` in 1-based Quartz fields (day-of-month, month).
+
+    Quartz treats ``*/N`` as ``0/N``, which is out of range for day-of-month
+    (1-31) and month (1-12).
+    """
+    parts = str(cron or '').split()
+    if len(parts) not in (6, 7):
+        return cron
+    for idx in (3, 4):
+        field = parts[idx]
+        if field.startswith(CRON_STEP_PREFIX) and field[2:].isdigit():
+            parts[idx] = f'1/{field[2:]}'
+    return ' '.join(parts)
+
+def normalize_quartz_weekday_names(cron: Optional[str]) -> Optional[str]:
+    """Replace Quartz weekday names with 1-7 across tokens, lists, and #N/L.
+
+    ``FRIL`` becomes ``6L`` and ``MON#2`` becomes ``2#2``. A bare ``L`` is left
+    alone so it still means Saturday.
+
+    Args:
+        cron: Six-field Quartz cron string (or None).
+
+    Returns:
+        Normalized 6-field Quartz cron string, or the input unchanged if it
+        does not have 6 fields or has malformed comma delimiters.
+    """
+    parts = str(cron or '').split()
+    if len(parts) != 6:
+        return cron
+    dow_field = parts[5]
+    if not dow_field or dow_field.startswith(',') or dow_field.endswith(','):
+        return cron
+    if any(not token.strip() for token in dow_field.split(',')):
+        return cron
+
+    def _replace_day(match: re.Match) -> str:
+        return CRON_WEEKDAY_NUMBERS[match.group(1).upper()[:3]]
+
+    parts[5] = _QUARTZ_WEEKDAY_REGEX.sub(_replace_day, dow_field)
+    return ' '.join(parts)
+
+
+def _describe_unsupported_quartz_cron(
+    second: str,
+    minute_str: str,
+    hour_str: str,
+    dom: str,
+    month: str,
+    dow: str,
+) -> str:
+    """Return a concise explanation naming the unsupported Quartz cron token."""
+    if not second.isdigit() or not 0 <= int(second) <= 59:
+        return f'unsupported seconds field {second!r}'
+    if not minute_str.isdigit() or not hour_str.isdigit():
+        return f'unsupported time expression {minute_str!r} {hour_str!r} (fixed minute/hour required)'
+    minute = int(minute_str, 10)
+    hour = int(hour_str, 10)
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return f'out-of-range hour/minute {hour}:{minute}'
+    if _parse_cron_step(month) is None:
+        return f'month expression {month!r} requires raw Quartz cron'
+    if any(ch in dom for ch in ('W', 'L', '-', '/')) and _parse_cron_step(dom) is None:
+        return f'unsupported day-of-month token {dom!r}'
+    if any(ch in dow for ch in ('#', 'L', '-', 'W', '/')):
+        return f'unsupported day-of-week token {dow!r}'
+    return f'unsupported Quartz cron combination ({dom} {month} {dow})'
+
+
+def quartz_cron_to_keeper_schedules(
+    cron: Optional[str],
+    *,
+    raise_on_unsupported: bool = False,
+) -> List[Dict[str, Any]]:
+    """Convert a 6-field Quartz cron expression into Keeper schedule dicts.
+
+    Supports ``DAILY`` (``*``, ``*/N``, or ``1/N`` day-of-month with ``*``
+    month and ``?``/``*`` day-of-week), ``WEEKLY`` (comma-separated 1-7 or
+    named weekdays with ``?``/``*`` day-of-month and ``*`` month),
+    ``MONTHLY_BY_DAY`` (integer 1-31 day-of-month with ``*``, ``*/N``, or
+    ``1/N`` month and ``?``/``*`` day-of-week), and ``MONTHLY_BY_WEEKDAY``
+    (``DOW#1``-``DOW#4`` or ``DOWL`` with ``*``, ``*/N``, or ``1/N`` month and
+    ``?``/``*`` day-of-month). The month step becomes ``intervalCount``.
+    ``1/N`` is the Quartz form for 1-based fields; ``*/N`` is accepted as the
+    same interval.
+    """
+    def _unsupported(reason: str) -> List[Dict[str, Any]]:
+        if raise_on_unsupported:
+            raise UnsupportedCronError(reason)
+        return []
+
+    normalized = normalize_quartz_weekday_names(cron)
+    parts = str(normalized or '').split()
+    if len(parts) != 6:
+        return _unsupported(f'expected 6 Quartz fields, got {len(parts)} ({cron!r})')
+    second, minute_str, hour_str, dom, month, dow = parts
+    if (
+        not second.isdigit()
+        or not minute_str.isdigit()
+        or not hour_str.isdigit()
+        or not 0 <= int(second) <= 59
+    ):
+        return _unsupported(_describe_unsupported_quartz_cron(second, minute_str, hour_str, dom, month, dow))
+    minute = int(minute_str, 10)
+    hour = int(hour_str, 10)
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return _unsupported(_describe_unsupported_quartz_cron(second, minute_str, hour_str, dom, month, dow))
+    utc_time = f'{hour:02d}:{minute:02d}'
+
+    if month == CRON_ANY_VALUE and dow in (
+        CRON_NO_SPECIFIC_VALUE, CRON_ANY_VALUE
+    ):
+        interval = _parse_cron_step(dom)
+        if interval is not None:
+            return [{
+                'type': 'DAILY',
+                'utcTime': utc_time,
+                'intervalCount': interval,
+                'tz': 'Etc/UTC',
+            }]
+
+    if dom in (CRON_NO_SPECIFIC_VALUE, CRON_ANY_VALUE) and (
+        month == CRON_ANY_VALUE
+    ):
+        raw_days = dow.split(',')
+        days = (
+            list(dict.fromkeys('7' if part.upper() == 'L' else part for part in raw_days))
+            if all(raw_days)
+            else []
+        )
+        if days and all(day in CRON_WEEKDAY_FROM_NUMBER for day in days):
+            return [
+                {
+                    'type': 'WEEKLY',
+                    'utcTime': utc_time,
+                    'weekday': CRON_WEEKDAY_FROM_NUMBER[day],
+                    'intervalCount': 1,
+                    'tz': 'Etc/UTC',
+                }
+                for day in days
+            ]
+
+    if dow in (CRON_NO_SPECIFIC_VALUE, CRON_ANY_VALUE) and dom.isdigit():
+        month_interval = _parse_cron_step(month)
+        day = int(dom, 10)
+        if month_interval is not None and 1 <= day <= 31:
+            return [{
+                'type': 'MONTHLY_BY_DAY',
+                'utcTime': utc_time,
+                'monthDay': day,
+                'intervalCount': month_interval,
+                'tz': 'Etc/UTC',
+            }]
+
+    if dom in (CRON_NO_SPECIFIC_VALUE, CRON_ANY_VALUE):
+        month_interval = _parse_cron_step(month)
+        nth_match = _NTH_WEEKDAY_REGEX.fullmatch(dow)
+        if month_interval is not None and nth_match is not None:
+            weekday_number, occurrence_number = nth_match.group(1), nth_match.group(2)
+            occurrence = _WEEKDAY_OCCURRENCE[
+                'L' if occurrence_number is None else occurrence_number
+            ]
+            return [{
+                'type': 'MONTHLY_BY_WEEKDAY',
+                'utcTime': utc_time,
+                'weekday': CRON_WEEKDAY_FROM_NUMBER[weekday_number],
+                'occurrence': occurrence,
+                'intervalCount': month_interval,
+                'tz': 'Etc/UTC',
+            }]
+
+    return _unsupported(_describe_unsupported_quartz_cron(second, minute_str, hour_str, dom, month, dow))
+
+
 class PamRotationScheduleObject():
     def __init__(self):
         self.type: str = ""  # on-demand|CRON
         self.cron: str = ""  # ex. "cron": "30 18 * * *"
         self.tz: str = ""    # timezone - default = "Etc/UTC"
+        # Secret Server "every N weeks" has no Quartz field. Kept beside cron.
+        self.interval_count: Optional[int] = None
         # {"type": "on-demand"}|{"type": "CRON", "cron": "30 18 * * *"}
         # http://www.quartz-scheduler.org/documentation/quartz-2.3.0/tutorials/crontrigger.html#examples
 
     @classmethod
     def load(cls, data: Union[str, dict]) -> PamRotationScheduleObject:
-        schedule_types = ("on-demand", "cron")
         obj = cls()
-        try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Failed to load rotation schedule from: {str(data)[:80]}")
-        if not isinstance(data, dict): return obj
+        try:
+            data = json.loads(data) if isinstance(data, str) else data
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            logging.error('Failed to load rotation schedule from %.80s: %s', data, exc)
+        if not isinstance(data, dict):
+            return obj
 
-        type = data.get("type", None)
-        type_norm = type.strip().lower().replace("_", "-") if isinstance(type, str) else ""
-        if type_norm in schedule_types:
+        schedule_type = data.get("type", None)
+        type_norm = schedule_type.strip().lower().replace("_", "-") if isinstance(schedule_type, str) else ""
+        if type_norm in ROTATION_SCHEDULE_TYPES:
             obj.type = type_norm
-        elif type:
-            logging.error(f"""Schedule type "{str(type)[:80]}" is unknown - must be one of {schedule_types}""")
+        elif schedule_type:
+            logging.error(
+                'Schedule type "%.80s" is unknown - must be one of %s',
+                schedule_type, ROTATION_SCHEDULE_TYPES,
+            )
 
         if obj.type.lower().replace("_", "-") == "cron":
             cron = data.get("cron", None)
-            if isinstance(cron, str) and cron.strip() != "": obj.cron = cron.strip()
+            if isinstance(cron, str) and cron.strip() != "":
+                obj.cron = cron.strip()
             if obj.cron:  # validate
                 try:
                     parsed_cron = vault.TypedField.import_schedule_field(obj.cron)
-                except:
+                except Exception:
                     parsed_cron = {}
                 if not (parsed_cron and parsed_cron.get("time", "")):
-                    logging.error(f"Failed to load CRON from: {obj.cron}")
+                    logging.error('Failed to load CRON from: %s', obj.cron)
             tz = data.get("tz", None)
-            if isinstance(tz, str) and tz.strip() != "": obj.tz = tz.strip()
+            if isinstance(tz, str) and tz.strip() != "":
+                obj.tz = tz.strip()
+            raw_interval = data.get("intervalCount")
+            if isinstance(raw_interval, str) and raw_interval.strip().isdigit():
+                raw_interval = int(raw_interval.strip())
+            if isinstance(raw_interval, int) and not isinstance(raw_interval, bool) and raw_interval > 1:
+                obj.interval_count = raw_interval
 
         return obj
 
@@ -518,8 +773,6 @@ class PamRotationSettingsObject():
 
     @classmethod
     def load(cls, data: Optional[Union[str, dict]], rotation_params: Optional[PamRotationParams] = None) -> PamRotationSettingsObject:
-        rotation_types = ("general", "iam_user", "scripts_only")
-        enabled_types = ("on", "off", "default")
         rx_complexity = r"^(\d+,\d+,\d+,\d+,\d+)$"
         obj = cls()
 
@@ -529,15 +782,21 @@ class PamRotationSettingsObject():
             if profile and isinstance(profile, dict):
                 data = profile
 
-        try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Failed to load rotation settings from: {str(data)[:80]}")
-        if not isinstance(data, dict): return obj
+        try:
+            data = json.loads(data) if isinstance(data, str) else data
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            logging.error('Failed to load rotation settings from %.80s: %s', data, exc)
+        if not isinstance(data, dict):
+            return obj
 
         rotation = data.get("rotation", None)
-        if rotation and isinstance(rotation, str) and rotation.strip().lower() in rotation_types:
+        if rotation and isinstance(rotation, str) and rotation.strip().lower() in ROTATION_MODES:
             obj.rotation = rotation.strip().lower()
         elif rotation:
-            logging.error(f"""Rotation type "{str(rotation)[:80]}" is unknown - must be one of {rotation_types}""")
+            logging.error(
+                'Rotation type "%.80s" is unknown - must be one of %s',
+                rotation, ROTATION_MODES,
+            )
 
         # type: iam_user|scripts_only=NOOP - automatically pick up current PAM Config
         # type: general - automatically picks owner record (uid by title)
@@ -547,19 +806,24 @@ class PamRotationSettingsObject():
                 obj.resource = resource.strip()
             if rotation_params and rotation_params.ownerTitle:
                 if obj.resource and obj.resource.lower() != rotation_params.ownerTitle.lower():
-                    logging.warning("Rotation record owner must be its parent - replacing "
-                                    f"""configured owner "resource":"{obj.resource}" """
-                                    f"""with actual parent "{rotation_params.ownerTitle}" """)
+                    logging.warning(
+                        'Rotation record owner must be its parent - replacing '
+                        'configured owner "resource":"%s" with actual parent "%s"',
+                        obj.resource, rotation_params.ownerTitle,
+                    )
                 obj.resource = rotation_params.ownerTitle
         elif obj.rotation in ("iam_user", "scripts_only"):
             if rotation_params and rotation_params.configUid:
                 obj.resource = rotation_params.configUid
 
         enabled = data.get("enabled", None)
-        if enabled and isinstance(enabled, str) and enabled.strip().lower() in enabled_types:
+        if enabled and isinstance(enabled, str) and enabled.strip().lower() in FEATURE_MODE_CHOICES:
             obj.enabled = enabled.strip().lower()
         elif enabled:
-            logging.error(f"""Unknown rotation enablement type "{str(enabled)[:80]}" - must be one of {enabled_types}""")
+            logging.error(
+                'Unknown rotation enablement type "%.80s" - must be one of %s',
+                enabled, FEATURE_MODE_CHOICES,
+            )
 
         obj.schedule = PamRotationScheduleObject.load(data.get("schedule", None) or "")
         complexity = data.get("password_complexity", None)
@@ -567,7 +831,10 @@ class PamRotationSettingsObject():
             if re.fullmatch(rx_complexity, complexity):
                 obj.password_complexity = complexity.strip()
         if complexity and not obj.password_complexity:
-            logging.error(f"""Invalid password complexity "{str(enabled)[:20]}" - must be in csv format, ex. "32,5,5,5,5" """)
+            logging.error(
+                'Invalid password complexity "%.20s" - must be in csv format, ex. "32,5,5,5,5"',
+                complexity,
+            )
         # pwd_complexity_rule_list = {} populated by password_complexity
 
         return obj
@@ -3324,7 +3591,13 @@ class PamSettingsFieldData:
                     pr = getattr(con, "protocol", "")
                     if isinstance(pr, ConnectionProtocol) and pr.value.lower() == proto:  # pylint: disable=E1101
                         return con.load(cdata)
-            logging.warning(f"""Connection skipped: unknown protocol "{str(proto)[:24]}" """)
+            if cdata.get("administrative_credentials") or cdata.get("launch_credentials"):
+                logging.error(
+                    'Connection protocol %r is unknown and carries credentials; skipping connection',
+                    proto,
+                )
+                return None
+            logging.warning('Connection skipped: unknown protocol "%.24s"', proto)
         return None
 
     def is_empty(self):
