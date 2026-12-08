@@ -301,7 +301,7 @@ class TestDelineaAccessGrantsAndFallback(unittest.TestCase):
                 AccessGrant(Principal(PrincipalKind.TEAM, 20, 'Ops'), 'content-manager'),
             ],
         )
-        params = mock.Mock(user='owner@example.com', nested_share_folders={})
+        params = mock.Mock(user='owner@example.com')
 
         with mock.patch.object(delinea_access.api, 'sync_down'), \
                 mock.patch.object(delinea_access, 'batch_create_record_shares_v3',
@@ -334,7 +334,7 @@ class TestDelineaAccessGrantsAndFallback(unittest.TestCase):
         self.assertTrue(any('classic mode' in f.action for f in classic_findings))
 
     def test_run_with_classic_fallback_narrows_exceptions(self):
-        params = mock.Mock(record_cache={}, nested_share_records={}, nested_share_record_data={}, nested_share_folders={})
+        params = mock.Mock(record_cache={}, nested_share_records={}, nested_share_record_data={})
         findings = FindingCollector()
         with mock.patch.object(delinea_access.api, 'sync_down'):
             with self.assertRaises(RuntimeError):
