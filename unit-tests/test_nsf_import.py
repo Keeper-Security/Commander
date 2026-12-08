@@ -275,7 +275,7 @@ class TestNsfImport(TestCase):
             return 'ok'
 
         with mock.patch('keepercommander.importer.nsf_import.time.sleep') as sleep:
-            self.assertEqual(nsf_import._call_with_throttle_retry('t', flaky), 'ok')
+            self.assertEqual(nsf_import.call_with_throttle_retry('t', flaky), 'ok')
         self.assertEqual((n['c'], sleep.call_count), (3, 2))
 
     def test_apply_permissions_classic_and_role(self):
