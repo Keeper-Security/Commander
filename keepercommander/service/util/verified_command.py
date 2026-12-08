@@ -2,6 +2,7 @@ import argparse
 import contextlib
 import io
 import os
+import re
 
 
 class Verifycommand:
@@ -104,6 +105,14 @@ class Verifycommand:
     _AUTOMATOR_DATA_EXPANSION_MSG = (
         'Automator file and environment expansions are not permitted through Service Mode'
     )
+    _SENSITIVE_FILE_MSG = (
+        'Access to Service Mode configuration and credential files is not permitted through Service Mode'
+    )
+    _FILE_EXPANSION_OPENING = re.compile(r'\$\{(?:file|base64):', re.IGNORECASE)
+    _SENSITIVE_FILE_NAMES = (
+        'config.json', 'service_config.json', 'service_config.yaml',
+        'federated-config.json', 'federated-ksm-config.json',
+    )
 
     @staticmethod
     def validate_service_mode_restrictions(command_tokens, request_temp_dir=None):
@@ -127,10 +136,88 @@ class Verifycommand:
             Verifycommand.validate_service_mode_host_filesystem_command,
             Verifycommand.validate_service_mode_host_path_args,
             Verifycommand.validate_service_mode_file_input_command,
+            Verifycommand.validate_service_mode_sensitive_file_reference,
         ):
             error = validator(command_tokens, request_temp_dir)
             if error:
                 return error
+        return None
+
+    @staticmethod
+    def _resolve_path(path):
+        """Canonical absolute form of a host path, or None if it cannot be resolved."""
+        try:
+            return os.path.normcase(os.path.realpath(os.path.expanduser(path)))
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _sensitive_file_paths():
+        """Resolved paths of the Commander config, Service Mode config and federated login files."""
+        from ... import utils
+        from ...federated_login import FederatedLogin
+        from ..core.globals import get_current_params
+
+        default_dir = utils.get_default_path()
+        paths = [os.path.join(default_dir, name) for name in Verifycommand._SENSITIVE_FILE_NAMES]
+        paths.append(getattr(get_current_params(), 'config_filename', None))
+        paths.append(os.environ.get('KEEPER_CONFIG_FILE'))
+        paths.append(os.environ.get('KEEPER_OIDC_TOKEN_FILE', '').strip())
+        federated_config = os.environ.get('KEEPER_FEDERATED_CONFIG', '').strip()
+        if federated_config:
+            paths.append(FederatedLogin(federated_config, '').config_path())
+
+        resolved = (Verifycommand._resolve_path(path) for path in paths if path)
+        return {path for path in resolved if path}
+
+    @staticmethod
+    def _file_expansion_values(token):
+        """
+        A value cannot contain '}', so each '}'-delimited segment holds at most
+        one expansion; splitting first keeps the scan linear in the token length.
+        """
+        values = []
+        for segment in token.split('}')[:-1]:
+            match = Verifycommand._FILE_EXPANSION_OPENING.search(segment)
+            if match:
+                values.append(segment[match.end():])
+        return values
+
+    @staticmethod
+    def _path_candidates(token):
+        """Values in a token that a command may open as a host path."""
+        raw = {token, token.partition('=')[2], token.rpartition('=')[2]}
+        raw.update(Verifycommand._file_expansion_values(token))
+        candidates = (value.strip().strip('"\'').removeprefix('@') for value in raw)
+        return {value for value in candidates if value}
+
+    @staticmethod
+    def _same_file(path, other):
+        try:
+            return os.path.samefile(path, other)
+        except (OSError, ValueError):
+            return False
+
+    @staticmethod
+    def _is_sensitive_path(candidate, sensitive_paths):
+        resolved = Verifycommand._resolve_path(candidate)
+        if resolved is None:
+            return False
+        if resolved in sensitive_paths:
+            return True
+        return os.path.isfile(resolved) and any(
+            Verifycommand._same_file(resolved, path) for path in sensitive_paths)
+
+    @staticmethod
+    def validate_service_mode_sensitive_file_reference(command_tokens, request_temp_dir=None):
+        """Block any argument that points at a sensitive file, whatever the command or flag."""
+        if not command_tokens:
+            return None
+        sensitive_paths = Verifycommand._sensitive_file_paths()
+        for token in command_tokens[1:]:
+            for candidate in Verifycommand._path_candidates(token):
+                if Verifycommand._is_sensitive_path(candidate, sensitive_paths):
+                    return Verifycommand._SENSITIVE_FILE_MSG
         return None
 
     @staticmethod
