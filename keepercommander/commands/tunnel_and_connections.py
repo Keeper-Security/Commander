@@ -628,11 +628,11 @@ class PAMTunnelEditCommand(Command):
 
             tmp_dag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, config_uid,
                                 transmission_key=transmission_key)
-            old_dag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, existing_config_uid,
-                                transmission_key=transmission_key)
-
             if config_uid and existing_config_uid != config_uid:
-                old_dag.remove_from_dag(record_uid)
+                if existing_config_uid:
+                    old_dag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key,
+                                        existing_config_uid, transmission_key=transmission_key)
+                    old_dag.remove_from_dag(record_uid)
                 tmp_dag.link_resource_to_config(record_uid)
 
             if tmp_dag is None or not tmp_dag.linking_dag.has_graph:
@@ -3575,11 +3575,11 @@ class PAMConnectionEditCommand(Command):
 
             tdag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, config_uid,
                              transmission_key=transmission_key)
-            old_dag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, existing_config_uid,
-                                transmission_key=transmission_key)
-
             if config_uid and existing_config_uid != config_uid:
-                old_dag.remove_from_dag(record_uid)
+                if existing_config_uid:
+                    old_dag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key,
+                                        existing_config_uid, transmission_key=transmission_key)
+                    old_dag.remove_from_dag(record_uid)
                 tdag.link_resource_to_config(record_uid)
 
             if tdag is None or not tdag.linking_dag.has_graph:
