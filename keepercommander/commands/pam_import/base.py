@@ -75,14 +75,115 @@ _BARE_WEEKDAY_LAST = {'L': '7'}
 _DOM_SPECIAL_CHARACTERS = frozenset('WL-/')
 _DOW_SPECIAL_CHARACTERS = frozenset('#L-W/')
 
-# Rotation schedule types
-ROTATION_SCHEDULE_TYPES = ("on-demand", "cron")
+# str-mixin enums (StrEnum needs Python 3.11; Commander supports 3.9+).
+class RotationScheduleType(str, Enum):
+    """Rotation schedule discriminator (``rotation_settings.schedule.type``)."""
+    ON_DEMAND = "on-demand"
+    CRON = "cron"
 
-# Rotation configuration modes
-ROTATION_MODES = ("general", "iam_user", "scripts_only")
 
-# PAM three-state configuration modes (on / off / default)
-FEATURE_MODE_CHOICES = ("on", "off", "default")
+class RotationMode(str, Enum):
+    """pamUser rotation engine (``rotation_settings.rotation``)."""
+    GENERAL = "general"
+    IAM_USER = "iam_user"
+    SCRIPTS_ONLY = "scripts_only"
+
+
+class FeatureMode(str, Enum):
+    """PAM three-state configuration mode (on / off / default)."""
+    ON = "on"
+    OFF = "off"
+    DEFAULT = "default"
+
+
+def _enum_values(enum_cls) -> tuple:
+    return tuple(member.value for member in enum_cls)
+
+
+# Tuple views kept for existing callers and error messages.
+ROTATION_SCHEDULE_TYPES = _enum_values(RotationScheduleType)
+ROTATION_MODES = _enum_values(RotationMode)
+FEATURE_MODE_CHOICES = _enum_values(FeatureMode)
+
+# Three-state fields read from "pam_configuration" and "pam_settings.options".
+PAM_CONFIG_MODE_FIELDS = (
+    "connections", "rotation", "tunneling", "remote_browser_isolation",
+    "graphical_session_recording", "text_session_recording",
+    "ai_threat_detection", "ai_terminate_session_on_detection",
+)
+
+
+def _check_enum_value(errors: list, path: str, value: Any, allowed: tuple, normalize) -> None:
+    if value is None or value == "":
+        return  # unset - loaders apply defaults
+    if isinstance(value, str) and normalize(value) in allowed:
+        return
+    errors.append(f'{path}: invalid value {str(value)[:80]!r} - must be one of {allowed}')
+
+
+def _check_rotation_settings(errors: list, path: str, settings: Any) -> None:
+    if not isinstance(settings, dict):
+        return  # profile name (str) is validated via rotation_profiles
+    _check_enum_value(errors, f'{path}.rotation', settings.get("rotation"),
+                      ROTATION_MODES, lambda v: v.strip().lower())
+    _check_enum_value(errors, f'{path}.enabled', settings.get("enabled"),
+                      FEATURE_MODE_CHOICES, lambda v: v.strip().lower())
+    schedule = settings.get("schedule")
+    if isinstance(schedule, dict):
+        _check_enum_value(errors, f'{path}.schedule.type', schedule.get("type"),
+                          ROTATION_SCHEDULE_TYPES, lambda v: v.strip().lower().replace("_", "-"))
+        schedule_type = schedule.get("type")
+        if isinstance(schedule_type, str) and schedule_type.strip().lower() == RotationScheduleType.CRON.value:
+            cron = schedule.get("cron")
+            cron_error = cron_schedule_error(cron.strip() if isinstance(cron, str) else None)
+            if cron_error:
+                errors.append(f'{path}.schedule.cron: {str(cron)[:80]!r} - {cron_error}')
+
+
+def _check_pam_settings_options(errors: list, path: str, resource: dict) -> None:
+    pam_settings = resource.get("pam_settings")
+    options = pam_settings.get("options") if isinstance(pam_settings, dict) else None
+    if not isinstance(options, dict):
+        return
+    for field in PAM_CONFIG_MODE_FIELDS:
+        _check_enum_value(errors, f'{path}.pam_settings.options.{field}', options.get(field),
+                          FEATURE_MODE_CHOICES, lambda v: v.lower())
+
+
+def _dict_items(container: Any, key: str) -> list:
+    value = container.get(key) if isinstance(container, dict) else None
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def find_invalid_import_values(data: Any) -> List[str]:
+    """Return every invalid enum-like value or cron schedule in ``pam project import`` JSON.
+
+    Matches the normalization each loader applies, so a value reported here is
+    exactly one the loader would otherwise log and silently replace with a default.
+    """
+    errors: List[str] = []
+    if not isinstance(data, dict):
+        return errors
+    pam_cfg = data.get("pam_configuration")
+    if isinstance(pam_cfg, dict):
+        for field in PAM_CONFIG_MODE_FIELDS:
+            _check_enum_value(errors, f'pam_configuration.{field}', pam_cfg.get(field),
+                              FEATURE_MODE_CHOICES, lambda v: v)
+    pam_data = data.get("pam_data")
+    if not isinstance(pam_data, dict):
+        return errors
+    profiles = pam_data.get("rotation_profiles")
+    if isinstance(profiles, dict):
+        for name, profile in profiles.items():
+            _check_rotation_settings(errors, f'pam_data.rotation_profiles.{name}', profile)
+    for i, user in enumerate(_dict_items(pam_data, "users")):
+        _check_rotation_settings(errors, f'pam_data.users[{i}].rotation_settings', user.get("rotation_settings"))
+    for i, resource in enumerate(_dict_items(pam_data, "resources")):
+        path = f'pam_data.resources[{i}]'
+        _check_pam_settings_options(errors, path, resource)
+        for j, user in enumerate(_dict_items(resource, "users")):
+            _check_rotation_settings(errors, f'{path}.users[{j}].rotation_settings', user.get("rotation_settings"))
+    return errors
 
 PROJECT_IMPORT_MIN_JSON_TEMPLATE = """{ "project": "Project 1" }"""
 PROJECT_IMPORT_JSON_TEMPLATE = """
@@ -250,20 +351,15 @@ class PamConfigEnvironment():
 
         # gateway_name, ksm_app_name used externally during gw creation, use controllerUid here
 
-        mode_fields = (
-            "connections",
-            "rotation",
-            "tunneling",
-            "remote_browser_isolation",
-            "graphical_session_recording",
-            "text_session_recording",
-            "ai_threat_detection",
-            "ai_terminate_session_on_detection",
-        )
-        for field_name in mode_fields:
+        for field_name in PAM_CONFIG_MODE_FIELDS:
             mode_val = settings.get(field_name)
             if isinstance(mode_val, str) and mode_val in FEATURE_MODE_CHOICES:
                 setattr(self, field_name, mode_val)
+            elif mode_val not in (None, ""):
+                logging.error(
+                    'pam_configuration.%s "%.80s" is unknown - must be one of %s (ignored)',
+                    field_name, mode_val, FEATURE_MODE_CHOICES,
+                )
 
         val = settings.get("port_mapping", None) # multiline
         if isinstance(val, str): val = [val]
@@ -808,6 +904,58 @@ def quartz_cron_to_keeper_schedules(
     )
 
 
+EMPTY_CRON_ERROR = 'schedule.type is cron but schedule.cron is empty'
+
+
+class CronResolution:
+    """Outcome of resolving a rotation cron - exactly one of the three is set.
+
+    * ``keeper_schedules`` - converted Keeper schedule dicts (preferred).
+    * ``raw_cron`` - normalized Quartz cron to send as-is; ``unsupported_reason``
+      says why conversion was not possible.
+    * ``error`` - why the cron cannot be applied at all.
+    """
+
+    def __init__(
+        self,
+        keeper_schedules: Optional[List[Dict[str, Any]]] = None,
+        raw_cron: Optional[str] = None,
+        unsupported_reason: Optional[str] = None,
+        error: Optional[str] = None,
+    ):
+        self.keeper_schedules = keeper_schedules
+        self.raw_cron = raw_cron
+        self.unsupported_reason = unsupported_reason
+        self.error = error
+
+
+def resolve_rotation_cron(cron: Optional[str]) -> CronResolution:
+    """Single source of truth for how ``pam project import`` applies a cron.
+
+    Keeper schedule conversion first, then the normalized raw Quartz cron
+    validated for rotation. Validation and the import both call this.
+    """
+    if not isinstance(cron, str) or not cron.strip():
+        return CronResolution(error=EMPTY_CRON_ERROR)
+    try:
+        return CronResolution(keeper_schedules=quartz_cron_to_keeper_schedules(cron, raise_on_unsupported=True))
+    except UnsupportedCronError as exc:
+        unsupported_reason = str(exc)
+    from ..discoveryrotation import validate_cron_expression  # local: avoids circular import
+    cron_expr = normalize_quartz_step_fields(normalize_quartz_weekday_names(cron))
+    if not cron_expr:
+        return CronResolution(error=EMPTY_CRON_ERROR)
+    valid, err = validate_cron_expression(cron_expr, for_rotation=True)
+    if not valid:
+        return CronResolution(error=str(err), unsupported_reason=unsupported_reason)
+    return CronResolution(raw_cron=cron_expr, unsupported_reason=unsupported_reason)
+
+
+def cron_schedule_error(cron: Optional[str]) -> Optional[str]:
+    """Return why ``cron`` can't be applied as a rotation schedule, or None."""
+    return resolve_rotation_cron(cron).error
+
+
 class PamRotationScheduleObject():
     def __init__(self):
         self.type: str = ""  # on-demand|CRON
@@ -815,6 +963,8 @@ class PamRotationScheduleObject():
         self.tz: str = ""    # timezone - default = "Etc/UTC"
         # Secret Server "every N weeks" has no Quartz field. Kept beside cron.
         self.interval_count: Optional[int] = None
+        # Why a cron schedule cannot be applied (None when valid or not cron).
+        self.error: Optional[str] = None
         # {"type": "on-demand"}|{"type": "CRON", "cron": "30 18 * * *"}
         # http://www.quartz-scheduler.org/documentation/quartz-2.3.0/tutorials/crontrigger.html#examples
 
@@ -842,13 +992,9 @@ class PamRotationScheduleObject():
             cron = data.get("cron", None)
             if isinstance(cron, str) and cron.strip() != "":
                 obj.cron = cron.strip()
-            if obj.cron:  # validate
-                try:
-                    parsed_cron = vault.TypedField.import_schedule_field(obj.cron)
-                except Exception:
-                    parsed_cron = {}
-                if not (parsed_cron and parsed_cron.get("time", "")):
-                    logging.error('Failed to load CRON from: %s', obj.cron)
+            obj.error = cron_schedule_error(obj.cron)
+            if obj.error:
+                logging.error('Failed to load CRON from %r: %s', obj.cron, obj.error)
             tz = data.get("tz", None)
             if isinstance(tz, str) and tz.strip() != "":
                 obj.tz = tz.strip()
