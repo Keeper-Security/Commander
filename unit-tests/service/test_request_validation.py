@@ -98,6 +98,25 @@ class TestValidatePamFiledataPaths(unittest.TestCase):
         self.assertIsNotNone(error)
         self.assertIn("Local attachment and script paths are not permitted", error)
 
+    def test_update_is_rejected_like_import_and_extend(self):
+        """pam project update (and its aliases) follows the import / extend rule: file paths are refused."""
+        request_data = {"filedata": {"pam_data": {"resources": [
+            {"title": "M", "attachments": [{"file": "/etc/passwd"}], "scripts": ["/tmp/x.sh"]}]}}}
+        for command in ("pam project update -c CFG --filename=FILEDATA",
+                        "pam project update -c CFG -f FILEDATA",
+                        "pam project u -c CFG -f FILEDATA",
+                        "pam p u -c CFG -f FILEDATA",
+                        "pam project extend -c CFG -f FILEDATA"):
+            with self.subTest(command=command):
+                error = RequestValidator.validate_pam_filedata_paths(request_data, command)
+                self.assertIsNotNone(error)
+                self.assertIn("Local attachment and script paths are not permitted", error)
+
+    def test_update_filedata_without_file_paths_allowed(self):
+        request_data = {"filedata": {"pam_data": {"resources": [{"title": "M", "attachments": []}]}}}
+        self.assertIsNone(RequestValidator.validate_pam_filedata_paths(
+            request_data, "pam project update -c CFG -f FILEDATA"))
+
     def test_filedata_with_script_file_path_rejected(self):
         """PAM FILEDATA with script file paths must be rejected."""
         request_data = {

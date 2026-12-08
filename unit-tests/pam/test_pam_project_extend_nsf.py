@@ -89,6 +89,15 @@ def test_create_subfolder_uses_pre_generated_uid_for_nsf():
     create_sub.assert_called_once_with(params, 'Child', 'users_nsf', folder_uid='pre_generated')
 
 
+def _process_and_create(params, project):
+    """process_folders only plans the new folders; create_new_folders creates them (after the input validated)."""
+    cmd = PAMProjectExtendCommand()
+    folders = cmd.process_folders(params, project)
+    if not project['options'].get('dry_run'):
+        cmd.create_new_folders(params, project)
+    return folders
+
+
 def test_process_folders_creates_new_nsf_folder_paths():
     params = _params()
     project = {
@@ -110,7 +119,7 @@ def test_process_folders_creates_new_nsf_folder_paths():
     with patch('keepercommander.commands.pam_import.extend.create_nsf_subfolder',
                return_value='admins_nsf') as create_sub, \
             patch('keepercommander.commands.pam_import.extend.api.sync_down'):
-        folders = PAMProjectExtendCommand().process_folders(params, project)
+        folders = _process_and_create(params, project)
 
     create_sub.assert_called_once()
     assert folders['path_to_folder_uid']['NSF Project - Users/Admins'] == 'admins_nsf'
@@ -159,7 +168,7 @@ def test_process_folders_registers_new_nsf_child_on_ksm_app(capsys):
                   side_effect=lambda _p, _a, uids, **_kw: list(uids)) as grant, \
             patch('keepercommander.commands.pam_import.extend.sync_down_preserving_nsf_keys') as nsf_sync, \
             patch('keepercommander.commands.pam_import.extend.api.sync_down') as plain_sync:
-        folders = PAMProjectExtendCommand().process_folders(params, project)
+        folders = _process_and_create(params, project)
 
     # The folder UID is pre-generated before creation, so grant the UID that was used.
     new_uid = folders['path_to_folder_uid']['NSF Project - Users/Admins']
@@ -185,7 +194,7 @@ def test_process_folders_warns_when_a_folder_could_not_be_registered(capsys):
             patch('keepercommander.commands.pam_import.extend.sync_down_preserving_nsf_keys'), \
             patch('keepercommander.commands.pam_import.extend.api.sync_down'), \
             patch('keepercommander.commands.pam_import.extend.logging.warning') as warn:
-        PAMProjectExtendCommand().process_folders(params, project)
+        _process_and_create(params, project)
 
     assert 'Registered 0 of 1 new Nested Share Folder(s)' in capsys.readouterr().out
     assert any('not be visible to the Gateway' in str(c.args[0]) for c in warn.call_args_list)
@@ -205,7 +214,7 @@ def test_process_folders_classic_child_is_not_registered():
             patch('keepercommander.commands.pam_import.extend.grant_nsf_folders_to_ksm_app') as grant, \
             patch('keepercommander.commands.pam_import.extend.sync_down_preserving_nsf_keys') as nsf_sync, \
             patch('keepercommander.commands.pam_import.extend.api.sync_down') as plain_sync:
-        PAMProjectExtendCommand().process_folders(params, project)
+        _process_and_create(params, project)
 
     grant.assert_not_called()
     nsf_sync.assert_not_called()
@@ -222,7 +231,7 @@ def test_process_folders_warns_when_ksm_app_uid_missing():
             patch('keepercommander.commands.pam_import.extend.sync_down_preserving_nsf_keys'), \
             patch('keepercommander.commands.pam_import.extend.api.sync_down'), \
             patch('keepercommander.commands.pam_import.extend.logging.warning') as warn:
-        PAMProjectExtendCommand().process_folders(params, project)
+        _process_and_create(params, project)
 
     grant.assert_not_called()
     assert any('not registered' in str(c.args[0]) for c in warn.call_args_list)
@@ -235,7 +244,7 @@ def test_process_folders_dry_run_reports_nsf_registration_without_calling_api(ca
     with patch('keepercommander.commands.pam_import.extend.create_nsf_subfolder') as create_sub, \
             patch('keepercommander.commands.pam_import.extend.grant_nsf_folders_to_ksm_app') as grant, \
             patch('keepercommander.commands.pam_import.extend.api.sync_down'):
-        PAMProjectExtendCommand().process_folders(params, project)
+        _process_and_create(params, project)
 
     create_sub.assert_not_called()
     grant.assert_not_called()
@@ -473,3 +482,25 @@ def test_extend_parser_accepts_folder_overrides():
 
     assert (args.resources_folder, args.users_folder) == ('R', 'U')
     assert PAMProjectExtendCommand.parser.parse_args(['-c', 'c', '-f', 'f']).resources_folder == ''
+
+
+def test_autodetect_nsf_share_is_not_recursive_import_nsf_layout():
+    """`import --nsf` shares the project folder AND its Resources / Users children: the records of a child must not
+    make the project folder a second holder (seen live: "found in multiple folders (TestNSF, TestNSF - Resources)")."""
+    tree = {'TestNSF - Resources': {'uid': 'res', 'name': 'TestNSF - Resources', 'subfolders': {}},
+            'TestNSF - Users': {'uid': 'usr', 'name': 'TestNSF - Users', 'subfolders': {}}}
+    shared = [dict(_shf('proj', 'TestNSF', tree), source='nested'),
+              dict(_shf('usr', 'TestNSF - Users'), source='nested'),
+              dict(_shf('res', 'TestNSF - Resources'), source='nested')]
+    project = _new_project(shared)
+
+    assert _autodetect(project, {'res': ['pamMachine'], 'usr': ['pamUser']}) == []
+    assert project['folders'] == {'resources_folder_uid': 'res', 'users_folder_uid': 'usr'}
+
+
+def test_autodetect_classic_share_still_looks_into_subfolders_of_a_nested_named_tree():
+    tree = {'Prod': {'uid': 'a_prod', 'name': 'Prod', 'subfolders': {}}}
+    project = _new_project([dict(_shf('a', 'Alpha', tree), source='classic'), dict(_shf('b', 'Beta'), source='classic')])
+
+    assert _autodetect(project, {'a_prod': ['pamDirectory'], 'b': ['login']}) == []
+    assert project['folders'] == {'resources_folder_uid': 'a', 'users_folder_uid': 'b'}
