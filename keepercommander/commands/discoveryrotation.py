@@ -112,18 +112,32 @@ from ..vault import TypedRecord
 PAM_DEFAULT_SPECIAL_CHAR = '''!@#$%^?();',.=+[]<>{}-_/\\*&:"`~|'''
 
 
-def validate_cron_field(field, min_val, max_val):
-    # Accept *, single number, range, step, list, and L suffix for last day/week
-    pattern = r'^(\*|\d+L?|L[W]?|\d+-\d+|\*/\d+|\d+(,\d+)*|\d+-\d+/\d+)$'
-    if not re.match(pattern, field):
+def validate_cron_field(field, min_val, max_val, allow_nth_weekday=None):
+    if allow_nth_weekday is None:
+        allow_nth_weekday = (max_val == 7)
+    # Accept Quartz nth-weekday (DOW#1..5) for day-of-week fields.
+    nth_weekday_match = re.fullmatch(r'(\d+)#([1-5])', field)
+    if nth_weekday_match:
+        if not allow_nth_weekday:
+            return False
+        return min_val <= int(nth_weekday_match.group(1)) <= max_val
+
+    # Accept *, single number, range, step (*, start, or range), list, and L/LW suffix.
+    pattern = r'^(\*|\d+L?|L[W]?|\d+-\d+|\*/\d+|\d+/\d+|\d+(,\d+)*|\d+-\d+/\d+)$'
+    if not re.fullmatch(pattern, field):
         return False
 
     def is_valid_number(n):
-        # Strip L and W suffix if present (for last day/week expressions)
         n_stripped = n.rstrip('LW')
         return n_stripped and n_stripped.isdigit() and min_val <= int(n_stripped) <= max_val
 
-    parts = re.split(r'[,\-/]', field)
+    if '/' in field:
+        base, step = field.split('/', 1)
+        if not step.isdigit() or int(step) <= 0:
+            return False
+        field = base
+
+    parts = re.split(r'[,\-]', field)
     return all(part == '*' or part in ('L', 'LW') or is_valid_number(part) for part in parts if part != '*')
 
 
@@ -133,7 +147,7 @@ def validate_cron_expression(expr, for_rotation=False):
     # All internal docs, MRD etc. specify that rotation schedule is using CRON format
     # but actually back-end don't accept all valid standard CRON and uses unspecified custom CRON format
     if for_rotation is True:
-        if len(parts) != 6:
+        if len(parts) not in (6, 7):
             return False, f"CRON: Rotation schedules require all 6 parts incl. seconds - ex. Daily at 04:00:00 cron: 0 0 4 * * ? got {len(parts)} parts"
         if not (parts[3] == '?' or parts[5] == "?"):
             logging.warning(
