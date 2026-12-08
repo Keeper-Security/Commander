@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import copy
+from collections import defaultdict
 from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -73,6 +74,152 @@ def build_resources_folder_path(folder_name: str) -> str:
 def build_users_folder_path(folder_name: str) -> str:
     """Return the Keeper sub-folder path for PAM users and logins."""
     return f'{folder_name}/{build_users_subfolder_name(folder_name)}'
+
+
+def _item_value_for_slugs(item: Any, slugs: frozenset) -> str:
+    if not isinstance(item, dict):
+        return ''
+    if item.get('slug') not in slugs or not item.get('itemValue'):
+        return ''
+    return str(item['itemValue'])
+
+
+def _split_domain_user(packed: str) -> Optional[Tuple[str, str]]:
+    left, right = (part.strip() for part in packed.split('\\', 1))
+    if left and right:
+        return left, right
+    return None
+
+
+def _split_packed_domain(clean_domain: str, clean_user: str) -> Tuple[str, str]:
+    if '\\' not in clean_domain:
+        return clean_domain, clean_user
+    parts = _split_domain_user(clean_domain)
+    if parts is None:
+        return clean_domain, clean_user
+    left, right = parts
+    aliases = (
+        '',
+        clean_domain.casefold(),
+        right.casefold(),
+        f'{left}\\{right}'.casefold(),
+    )
+    if clean_user.casefold() in aliases:
+        clean_user = right
+    return left, clean_user
+
+
+def _split_packed_username(clean_domain: str, clean_user: str) -> Tuple[str, str]:
+    if '\\' not in clean_user:
+        return clean_domain, clean_user
+    parts = _split_domain_user(clean_user)
+    if parts is None:
+        return clean_domain, clean_user
+    left, right = parts
+    domain = clean_domain or left
+    return domain, right
+
+
+def _username_already_qualified(clean_user: str, clean_domain: str) -> bool:
+    return (
+        not clean_user
+        or not clean_domain
+        or '@' in clean_user
+        or '\\' in clean_user
+    )
+
+
+def _upn_login(clean_user: str, clean_domain: str) -> str:
+    return f'{clean_user}@{clean_domain}'
+
+
+def _windows_login(clean_user: str, clean_domain: str) -> str:
+    if '.' in clean_domain:
+        return _upn_login(clean_user, clean_domain)
+    return f'{clean_domain}\\{clean_user}'
+
+
+def _username_qualifier(mapper_cls, mapping: Optional[ChangerMapping]):
+    if mapping is not None and mapping.record_type == RecordType.PAM_DIRECTORY.value:
+        return _upn_login
+    if mapping is None or mapper_cls.is_windows_mapping(mapping):
+        return _windows_login
+    return None
+
+
+def _effective_host(mapping: ChangerMapping, domain: str, host: str) -> str:
+    if mapping.record_type == RecordType.PAM_DIRECTORY.value:
+        return domain or host
+    return host
+
+
+def _resource_users(
+    pam_user: Dict[str, Any],
+    admin_user: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    if admin_user is None or admin_user['title'] == pam_user['title']:
+        return [pam_user]
+    return [pam_user, admin_user]
+
+
+def _resource_merge_key(resource: Dict[str, Any]) -> Tuple[Any, ...]:
+    host_key = (resource.get('host') or '').casefold()
+    if not host_key:
+        return (id(resource),)
+    return (
+        resource.get('type'),
+        host_key,
+        str(resource.get('port') or ''),
+        resource.get('folder_path'),
+    )
+
+
+def _user_title_keys(resource: Dict[str, Any]) -> Set[str]:
+    return {
+        str(user.get('title') or '').casefold()
+        for user in resource.get('users') or []
+        if user.get('title')
+    }
+
+
+def _append_user_if_new(
+    existing_users: List[Dict[str, Any]],
+    seen_titles: Set[str],
+    user: Dict[str, Any],
+) -> None:
+    title_key = str(user.get('title') or '').casefold()
+    if title_key and title_key in seen_titles:
+        return
+    if title_key:
+        seen_titles.add(title_key)
+    existing_users.append(copy.deepcopy(user))
+
+
+def _append_new_users(
+    existing: Dict[str, Any],
+    resource: Dict[str, Any],
+    seen_titles: Set[str],
+) -> None:
+    existing_users = existing.setdefault('users', [])
+    for user in resource.get('users') or []:
+        _append_user_if_new(existing_users, seen_titles, user)
+
+
+def _rotation_enabled(user: Dict[str, Any]) -> bool:
+    rotation_settings = user.get('rotation_settings') or {}
+    return rotation_settings.get('enabled') == FeatureMode.ON.value
+
+
+def _apply_merged_rotation(resource: Dict[str, Any]) -> None:
+    options = (resource.get('pam_settings') or {}).get('options')
+    if options is None:
+        return
+    has_enabled_rotation = any(
+        _rotation_enabled(user) for user in resource.get('users') or []
+    )
+    options['rotation'] = (
+        FeatureMode.ON.value if has_enabled_rotation else FeatureMode.OFF.value
+    )
 
 
 class SecretMapper:
@@ -184,56 +331,28 @@ class SecretMapper:
             New list of merged resource dictionaries.
         """
         merged: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
-        seen_titles: Dict[Tuple[Any, ...], Set[str]] = {}
-
+        seen_titles: Dict[Tuple[Any, ...], Set[str]] = defaultdict(set)
         for resource in resources:
-            host_key = (resource.get('host') or '').casefold()
-            merge_key: Tuple[Any, ...] = (
-                (
-                    resource.get('type'),
-                    host_key,
-                    str(resource.get('port') or ''),
-                    resource.get('folder_path'),
-                )
-                if host_key
-                else (id(resource),)
-            )
-            if merge_key not in merged:
-                cloned = copy.deepcopy(resource)
-                merged[merge_key] = cloned
-                seen_titles[merge_key] = {
-                    str(user.get('title') or '').casefold()
-                    for user in cloned.get('users') or []
-                    if user.get('title')
-                }
-                continue
-
-            existing = merged[merge_key]
-            self._record_admin_conflict(existing, resource)
-            existing_users = existing.setdefault('users', [])
-            for user in resource.get('users') or []:
-                title_key = str(user.get('title') or '').casefold()
-                if title_key and title_key in seen_titles[merge_key]:
-                    continue
-                if title_key:
-                    seen_titles[merge_key].add(title_key)
-                existing_users.append(copy.deepcopy(user))
-
+            self._absorb_resource(merged, seen_titles, resource)
         for resource in merged.values():
-            options = (resource.get('pam_settings') or {}).get('options')
-            if options is None:
-                continue
-            has_enabled_rotation = any(
-                (user.get('rotation_settings') or {}).get('enabled')
-                == FeatureMode.ON.value
-                for user in resource.get('users') or []
-            )
-            options['rotation'] = (
-                FeatureMode.ON.value
-                if has_enabled_rotation
-                else FeatureMode.OFF.value
-            )
+            _apply_merged_rotation(resource)
         return list(merged.values())
+
+    def _absorb_resource(
+        self,
+        merged: Dict[Tuple[Any, ...], Dict[str, Any]],
+        seen_titles: Dict[Tuple[Any, ...], Set[str]],
+        resource: Dict[str, Any],
+    ) -> None:
+        merge_key = _resource_merge_key(resource)
+        if merge_key not in merged:
+            cloned = copy.deepcopy(resource)
+            merged[merge_key] = cloned
+            seen_titles[merge_key].update(_user_title_keys(cloned))
+            return
+        existing = merged[merge_key]
+        self._record_admin_conflict(existing, resource)
+        _append_new_users(existing, resource, seen_titles[merge_key])
 
     @staticmethod
     def get_item_value(
@@ -241,12 +360,11 @@ class SecretMapper:
         slugs: frozenset[str],
     ) -> str:
         """Return the first non-empty ``itemValue`` matching any slug."""
-        for item in secret.get('items') or []:
-            if not isinstance(item, dict):
-                continue
-            if item.get('slug') in slugs and item.get('itemValue'):
-                return str(item['itemValue'])
-        return ''
+        values = (
+            _item_value_for_slugs(item, slugs)
+            for item in secret.get('items') or []
+        )
+        return next((value for value in values if value), '')
 
     @staticmethod
     def normalize_domain_username(
@@ -254,31 +372,10 @@ class SecretMapper:
         username: str,
     ) -> Tuple[str, str]:
         """Split ``DOMAIN\\user`` packed into either the domain or username."""
-        clean_domain = (domain or '').strip()
-        clean_user = (username or '').strip()
-        if '\\' in clean_domain:
-            left, right = (
-                part.strip() for part in clean_domain.split('\\', 1)
-            )
-            if left and right:
-                matches_right = clean_user.casefold() in (
-                    '',
-                    clean_domain.casefold(),
-                    right.casefold(),
-                    f'{left}\\{right}'.casefold(),
-                )
-                if matches_right:
-                    clean_user = right
-                clean_domain = left
-        if '\\' in clean_user:
-            left, right = (
-                part.strip() for part in clean_user.split('\\', 1)
-            )
-            if left and right:
-                if not clean_domain:
-                    clean_domain = left
-                clean_user = right
-        return clean_domain, clean_user
+        clean_domain, clean_user = _split_packed_domain(
+            (domain or '').strip(), (username or '').strip(),
+        )
+        return _split_packed_username(clean_domain, clean_user)
 
     @classmethod
     def qualify_username(
@@ -290,22 +387,10 @@ class SecretMapper:
         """Domain-qualify bare usernames for AD, Windows, and reference users."""
         clean_user = (username or '').strip()
         clean_domain = (domain or '').strip()
-        if (
-            not clean_user
-            or not clean_domain
-            or '@' in clean_user
-            or '\\' in clean_user
-        ):
+        if _username_already_qualified(clean_user, clean_domain):
             return clean_user
-        if mapping is not None and (
-            mapping.record_type == RecordType.PAM_DIRECTORY.value
-        ):
-            return f'{clean_user}@{clean_domain}'
-        if mapping is None or cls.is_windows_mapping(mapping):
-            if '.' in clean_domain:
-                return f'{clean_user}@{clean_domain}'
-            return f'{clean_domain}\\{clean_user}'
-        return clean_user
+        qualifier = _username_qualifier(cls, mapping)
+        return qualifier(clean_user, clean_domain) if qualifier else clean_user
 
     @staticmethod
     def is_windows_mapping(mapping: ChangerMapping) -> bool:
@@ -371,30 +456,14 @@ class SecretMapper:
     ) -> MappedSecret:
         secret_id = rotation.secret_id
         secret_name = str(secret.get('name') or secret_id)
-        domain, _ = self.normalize_domain_username(
-            self.get_item_value(secret, DOMAIN_SLUGS),
-            self.get_item_value(secret, LOGIN_SLUGS),
-        )
+        domain = self._secret_domain(secret)
         host = self.get_item_value(secret, HOST_SLUGS)
         secret_port = self.get_item_value(secret, PORT_SLUGS)
-        effective_host = (
-            (domain or host)
-            if mapping.record_type == RecordType.PAM_DIRECTORY.value
-            else host
-        )
-        if not effective_host:
-            self._findings.add(
-                FindingCategory.HOST.value,
-                secret_name,
-                'No host field; the resource cannot be connected',
-            )
-
+        effective_host = _effective_host(mapping, domain, host)
+        self._note_missing_host(effective_host, secret_name)
         pam_user = self._build_pam_user(
-            secret,
-            record_title,
-            mapping=mapping,
-            folder_name=folder_name,
-            rotation=rotation,
+            secret, record_title, mapping=mapping,
+            folder_name=folder_name, rotation=rotation,
         )
         launch_title, reference_ids = self._resolve_launch_credentials(
             secret, secret_id, record_title, settings, policy
@@ -402,12 +471,52 @@ class SecretMapper:
         admin_title, admin_user = self._resolve_admin_credentials(
             secret_id, record_title, folder_name, rotation, mapping
         )
+        resource = self._resource_record(
+            mapping, effective_host, secret_name, secret_port,
+            folder_name, _resource_users(pam_user, admin_user),
+        )
+        connection_mapping = self._customize_resource(
+            resource, mapping, domain, secret_port, secret_name,
+        )
+        self._attach_pam_settings(
+            resource, secret, settings, policy, connection_mapping,
+            rotation, launch_title, admin_title,
+        )
+        return MappedSecret(
+            secret_id=secret_id,
+            title=record_title,
+            rotation=rotation,
+            mapping=mapping,
+            resource=resource,
+            reference_secret_ids=reference_ids,
+        )
 
-        users = [pam_user]
-        if admin_user is not None and admin_user['title'] != pam_user['title']:
-            users.append(admin_user)
+    def _secret_domain(self, secret: Dict[str, Any]) -> str:
+        domain, _username = self.normalize_domain_username(
+            self.get_item_value(secret, DOMAIN_SLUGS),
+            self.get_item_value(secret, LOGIN_SLUGS),
+        )
+        return domain
 
-        resource: Dict[str, Any] = {
+    def _note_missing_host(self, effective_host: str, secret_name: str) -> None:
+        if effective_host:
+            return
+        self._findings.add(
+            FindingCategory.HOST.value,
+            secret_name,
+            'No host field; the resource cannot be connected',
+        )
+
+    def _resource_record(
+        self,
+        mapping: ChangerMapping,
+        effective_host: str,
+        secret_name: str,
+        secret_port: str,
+        folder_name: str,
+        users: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        return {
             'type': mapping.record_type,
             'title': effective_host or secret_name,
             'host': effective_host,
@@ -415,13 +524,31 @@ class SecretMapper:
             'folder_path': build_resources_folder_path(folder_name),
             'users': users,
         }
-        customizer = self._resource_customizers.get(mapping.record_type)
-        connection_mapping = (
-            customizer(resource, mapping, domain, secret_port, secret_name)
-            if customizer is not None
-            else mapping
-        )
 
+    def _customize_resource(
+        self,
+        resource: Dict[str, Any],
+        mapping: ChangerMapping,
+        domain: str,
+        secret_port: str,
+        secret_name: str,
+    ) -> ChangerMapping:
+        customizer = self._resource_customizers.get(mapping.record_type)
+        if customizer is None:
+            return mapping
+        return customizer(resource, mapping, domain, secret_port, secret_name)
+
+    def _attach_pam_settings(
+        self,
+        resource: Dict[str, Any],
+        secret: Dict[str, Any],
+        settings: Optional[Dict[str, Any]],
+        policy: Optional[Dict[str, Any]],
+        connection_mapping: ChangerMapping,
+        rotation: RotationPolicy,
+        launch_title: str,
+        admin_title: str,
+    ) -> None:
         pam_settings = self._launcher_mapper.build_pam_settings(
             secret,
             settings,
@@ -433,15 +560,6 @@ class SecretMapper:
         )
         if pam_settings:
             resource['pam_settings'] = pam_settings
-
-        return MappedSecret(
-            secret_id=secret_id,
-            title=record_title,
-            rotation=rotation,
-            mapping=mapping,
-            resource=resource,
-            reference_secret_ids=reference_ids,
-        )
 
     def _customize_directory_resource(
         self,

@@ -119,14 +119,102 @@ def collect_group_user_ids(
         return []
     visited.add(parsed_group_id)
     group = (groups_by_id or {}).get(parsed_group_id) or {}
-    user_ids = []
-    for raw_id in group.get('users') or []:
-        user_id = parse_positive_int(raw_id)
-        if user_id is not None:
-            user_ids.append(user_id)
+    user_ids = [
+        user_id
+        for user_id in (parse_positive_int(raw_id) for raw_id in group.get('users') or [])
+        if user_id is not None
+    ]
     for child_raw in group.get('groups') or []:
         user_ids.extend(collect_group_user_ids(groups_by_id, child_raw, visited))
     return user_ids
+
+
+def _normalized_member_email(
+    users_by_id: Dict[int, Dict[str, Any]],
+    member_id: int,
+    old_domain: Optional[str],
+    new_domain: Optional[str],
+) -> str:
+    email = (users_by_id.get(member_id) or {}).get('emailAddress')
+    if not email:
+        return ''
+    return replace_email_domain(email, old_domain, new_domain).lower()
+
+
+def _keep_user_role(
+    user_roles: Dict[str, str],
+    users_by_id: Dict[int, Dict[str, Any]],
+    user_id: int,
+    role: str,
+    old_domain: Optional[str],
+    new_domain: Optional[str],
+) -> None:
+    email = _normalized_member_email(users_by_id, user_id, old_domain, new_domain)
+    if email:
+        _keep_highest_role(user_roles, email, role)
+
+
+def _keep_group_member_role(
+    group_roles: Dict[str, str],
+    users_by_id: Dict[int, Dict[str, Any]],
+    member_id: int,
+    role: str,
+    old_domain: Optional[str],
+    new_domain: Optional[str],
+) -> None:
+    email = _normalized_member_email(users_by_id, member_id, old_domain, new_domain)
+    if email:
+        _keep_highest_role(group_roles, email, role)
+
+
+def _keep_group_roles(
+    group_roles: Dict[str, str],
+    groups_by_id: Dict[int, Dict[str, Any]],
+    users_by_id: Dict[int, Dict[str, Any]],
+    group_id: int,
+    role: str,
+    group_filter: Optional[Callable[[Dict[str, Any]], bool]],
+    old_domain: Optional[str],
+    new_domain: Optional[str],
+) -> None:
+    if group_id not in groups_by_id:
+        return
+    group = groups_by_id[group_id]
+    if group_filter is not None and not group_filter(group):
+        return
+    for member_id in collect_group_user_ids(groups_by_id, group_id):
+        _keep_group_member_role(
+            group_roles, users_by_id, member_id, role, old_domain, new_domain,
+        )
+
+
+def _apply_permission_row(
+    row: Dict[str, Any],
+    role_of: Callable[[Dict[str, Any]], Optional[str]],
+    user_roles: Dict[str, str],
+    group_roles: Dict[str, str],
+    users_by_id: Dict[int, Dict[str, Any]],
+    groups_by_id: Dict[int, Dict[str, Any]],
+    group_filter: Optional[Callable[[Dict[str, Any]], bool]],
+    old_domain: Optional[str],
+    new_domain: Optional[str],
+) -> None:
+    from .pam.parsers import parse_positive_int
+
+    role = role_of(row)
+    if not role:
+        return
+    user_id = parse_positive_int(row.get('userId'))
+    group_id = parse_positive_int(row.get('groupId'))
+    if user_id is not None:
+        _keep_user_role(user_roles, users_by_id, user_id, role, old_domain, new_domain)
+        return
+    if group_id is None:
+        return
+    _keep_group_roles(
+        group_roles, groups_by_id, users_by_id, group_id, role,
+        group_filter, old_domain, new_domain,
+    )
 
 
 def _roles_by_email(
@@ -138,32 +226,15 @@ def _roles_by_email(
     old_domain: Optional[str] = None,
     new_domain: Optional[str] = None,
 ) -> Dict[str, str]:
-    from .pam.parsers import parse_positive_int
-
-    users_by_id = users_by_id or {}
-    groups_by_id = groups_by_id or {}
+    resolved_users = users_by_id or {}
+    resolved_groups = groups_by_id or {}
     group_roles: Dict[str, str] = {}
     user_roles: Dict[str, str] = {}
     for row in perm_rows or []:
-        role = role_of(row)
-        if not role:
-            continue
-        user_id = parse_positive_int(row.get('userId'))
-        group_id = parse_positive_int(row.get('groupId'))
-        if user_id is not None:
-            email = (users_by_id.get(user_id) or {}).get('emailAddress')
-            if email:
-                email_normalized = replace_email_domain(email, old_domain, new_domain).lower()
-                _keep_highest_role(user_roles, email_normalized, role)
-        elif group_id is not None and group_id in groups_by_id:
-            group = groups_by_id[group_id]
-            if group_filter is not None and not group_filter(group):
-                continue
-            for member_id in collect_group_user_ids(groups_by_id, group_id):
-                email = (users_by_id.get(member_id) or {}).get('emailAddress')
-                if email:
-                    email_normalized = replace_email_domain(email, old_domain, new_domain).lower()
-                    _keep_highest_role(group_roles, email_normalized, role)
+        _apply_permission_row(
+            row, role_of, user_roles, group_roles,
+            resolved_users, resolved_groups, group_filter, old_domain, new_domain,
+        )
     # A direct user row and a group grant for the same email combine into one
     # role that covers both.
     for email, role in user_roles.items():

@@ -408,65 +408,98 @@ def apply_secret_grants(
         api.sync_down(params)
 
     owner = (getattr(params, 'user', None) or '').strip().casefold()
-    applied = 0
     nsf_user_batch: List[Tuple[Dict[str, Any], str]] = []
     nsf_team_batch: List[Tuple[Dict[str, Any], str]] = []
-
-    for target in targets:
-        record_uids = _target_record_uids(params, target)
-        if not record_uids:
-            findings.add(
-                _SECRET_PERMISSION_CATEGORY,
-                target.record_title,
-                'Imported record was not found or title was ambiguous',
-            )
-            continue
-        for grant in target.grants:
-            identifier, kind = _resolve_principal_identity(resolve_principal, grant.principal)
-            clean_id = (identifier or '').strip()
-            label = f'{target.record_title}/{grant.principal.name or clean_id or grant.role}'
-            if kind is PrincipalKind.TEAM:
-                _queue_team_grant(
-                    params,
-                    record_uids,
-                    clean_id,
-                    grant.role,
-                    use_nsf=use_nsf,
-                    label=label,
-                    nsf_team_batch=nsf_team_batch,
-                    findings=findings,
-                )
-            else:
-                applied += _queue_or_apply_user_grant(
-                    params,
-                    record_uids,
-                    target.record_title,
-                    clean_id,
-                    grant.role,
-                    owner=owner,
-                    use_nsf=use_nsf,
-                    label=label,
-                    nsf_user_batch=nsf_user_batch,
-                    findings=findings,
-                )
-
-    if nsf_user_batch:
-        applied += _execute_nsf_share_batch(
-            'NSF record permission batch',
-            batch_create_record_shares_v3,
-            params,
-            nsf_user_batch,
-            findings,
+    applied = sum(
+        _queue_target_grants(
+            params, target, use_nsf, resolve_principal, findings,
+            owner, nsf_user_batch, nsf_team_batch,
         )
-    if nsf_team_batch:
-        applied += _execute_nsf_share_batch(
-            'NSF team record permission batch',
-            batch_upsert_record_accesses_v3,
-            params,
-            nsf_team_batch,
-            findings,
+        for target in targets
+    )
+    return applied + _flush_nsf_grant_batches(
+        params, nsf_user_batch, nsf_team_batch, findings,
+    )
+
+
+def _queue_target_grants(
+    params,
+    target: SecretGrantTarget,
+    use_nsf: bool,
+    resolve_principal: Callable[[Principal], PrincipalResolution],
+    findings: FindingCollector,
+    owner: str,
+    nsf_user_batch: List[Tuple[Dict[str, Any], str]],
+    nsf_team_batch: List[Tuple[Dict[str, Any], str]],
+) -> int:
+    record_uids = _target_record_uids(params, target)
+    if not record_uids:
+        findings.add(
+            _SECRET_PERMISSION_CATEGORY,
+            target.record_title,
+            'Imported record was not found or title was ambiguous',
         )
-    return applied
+        return 0
+    return sum(
+        _queue_one_grant(
+            params, target, grant, record_uids, use_nsf, resolve_principal,
+            findings, owner, nsf_user_batch, nsf_team_batch,
+        )
+        for grant in target.grants
+    )
+
+
+def _queue_one_grant(
+    params,
+    target: SecretGrantTarget,
+    grant,
+    record_uids: List[str],
+    use_nsf: bool,
+    resolve_principal: Callable[[Principal], PrincipalResolution],
+    findings: FindingCollector,
+    owner: str,
+    nsf_user_batch: List[Tuple[Dict[str, Any], str]],
+    nsf_team_batch: List[Tuple[Dict[str, Any], str]],
+) -> int:
+    identifier, kind = _resolve_principal_identity(resolve_principal, grant.principal)
+    clean_id = (identifier or '').strip()
+    label = f'{target.record_title}/{grant.principal.name or clean_id or grant.role}'
+    if kind is PrincipalKind.TEAM:
+        _queue_team_grant(
+            params, record_uids, clean_id, grant.role,
+            use_nsf=use_nsf, label=label, nsf_team_batch=nsf_team_batch, findings=findings,
+        )
+        return 0
+    return _queue_or_apply_user_grant(
+        params, record_uids, target.record_title, clean_id, grant.role,
+        owner=owner, use_nsf=use_nsf, label=label,
+        nsf_user_batch=nsf_user_batch, findings=findings,
+    )
+
+
+_NSF_GRANT_BATCHES = (
+    ('NSF record permission batch', batch_create_record_shares_v3, 'user'),
+    ('NSF team record permission batch', batch_upsert_record_accesses_v3, 'team'),
+)
+
+
+def _flush_single_nsf_batch(params, description, batch_fn, entries, findings) -> int:
+    if not entries:
+        return 0
+    return _execute_nsf_share_batch(description, batch_fn, params, entries, findings)
+
+
+def _flush_nsf_grant_batches(
+    params,
+    nsf_user_batch: List[Tuple[Dict[str, Any], str]],
+    nsf_team_batch: List[Tuple[Dict[str, Any], str]],
+    findings: FindingCollector,
+) -> int:
+    batches = {'user': nsf_user_batch, 'team': nsf_team_batch}
+    return sum(
+        _flush_single_nsf_batch(params, description, batch_fn, batches[batch_key], findings)
+        for description, batch_fn, batch_key in _NSF_GRANT_BATCHES
+    )
 
 
 def _execute_nsf_share_batch(

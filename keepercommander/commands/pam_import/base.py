@@ -55,6 +55,26 @@ CRON_WEEKDAY_FROM_NUMBER = {
     number: CRON_WEEKDAYS[name] for name, number in CRON_WEEKDAY_NUMBERS.items()
 }
 
+_QUARTZ_WEEKDAY_REGEX = re.compile(
+    r'\b(SUNDAY|MONDAY|TUESDAY|WEDNESDAY|THURSDAY|FRIDAY|SATURDAY'
+    r'|SUN|MON|TUE|WED|THU|FRI|SAT)(?=#|L\b|\b)',
+    re.IGNORECASE,
+)
+_NTH_WEEKDAY_REGEX = re.compile(r'^([1-7])(?:#([1-4])|L)$', re.IGNORECASE)
+_WEEKDAY_OCCURRENCE = {
+    '1': 'FIRST',
+    '2': 'SECOND',
+    '3': 'THIRD',
+    '4': 'FOURTH',
+    'L': 'LAST',
+}
+
+_CRON_UNSPECIFIED_VALUES = (CRON_NO_SPECIFIC_VALUE, CRON_ANY_VALUE)
+_CRON_STEP_PREFIXES = (CRON_STEP_PREFIX, '1/')
+_BARE_WEEKDAY_LAST = {'L': '7'}
+_DOM_SPECIAL_CHARACTERS = frozenset('WL-/')
+_DOW_SPECIAL_CHARACTERS = frozenset('#L-W/')
+
 # Rotation schedule types
 ROTATION_SCHEDULE_TYPES = ("on-demand", "cron")
 
@@ -486,23 +506,33 @@ class PamAttachmentObject():
     # def to_json(self): pass  # File upload will create the JSON format
 
 
-_QUARTZ_WEEKDAY_REGEX = re.compile(
-    r'\b(SUNDAY|MONDAY|TUESDAY|WEDNESDAY|THURSDAY|FRIDAY|SATURDAY'
-    r'|SUN|MON|TUE|WED|THU|FRI|SAT)(?=#|L\b|\b)',
-    re.IGNORECASE,
-)
-_NTH_WEEKDAY_REGEX = re.compile(r'^([1-7])(?:#([1-4])|L)$', re.IGNORECASE)
-_WEEKDAY_OCCURRENCE = {
-    '1': 'FIRST',
-    '2': 'SECOND',
-    '3': 'THIRD',
-    '4': 'FOURTH',
-    'L': 'LAST',
-}
 
 
 class UnsupportedCronError(ValueError):
     """Raised when a Quartz cron expression uses tokens Keeper schedules cannot store."""
+
+
+def _cron_step_text(field_expr: str) -> Optional[str]:
+    """Return the numeric step of ``*``, ``*/N``, or ``1/N``."""
+    if field_expr == CRON_ANY_VALUE:
+        return '1'
+    prefix = next(
+        (item for item in _CRON_STEP_PREFIXES if field_expr.startswith(item)),
+        None,
+    )
+    if prefix is None or len(field_expr) < 3:
+        return None
+    return field_expr[2:]
+
+
+def _positive_step(step_text: Optional[str]) -> Optional[int]:
+    if step_text is None:
+        return None
+    try:
+        interval = int(step_text, 10)
+    except ValueError:
+        return None
+    return interval if interval > 0 else None
 
 
 def _parse_cron_step(field_expr: str) -> Optional[int]:
@@ -513,19 +543,14 @@ def _parse_cron_step(field_expr: str) -> Optional[int]:
     ``*/N`` is the same interval. A different start such as ``3/5`` is not a
     plain interval and stays unmapped.
     """
-    if field_expr == CRON_ANY_VALUE:
-        return 1
-    if field_expr.startswith(CRON_STEP_PREFIX) and len(field_expr) >= 3:
-        step_str = field_expr[2:]
-    elif field_expr.startswith('1/') and len(field_expr) >= 3:
-        step_str = field_expr[2:]
-    else:
-        return None
-    try:
-        interval = int(step_str, 10)
-    except ValueError:
-        return None
-    return interval if interval > 0 else None
+    return _positive_step(_cron_step_text(field_expr))
+
+
+def _quartz_one_based_step(field_expr: str) -> str:
+    """Rewrite ``*/N`` as ``1/N`` when N is an integer."""
+    if field_expr.startswith(CRON_STEP_PREFIX) and field_expr[2:].isdigit():
+        return f'1/{field_expr[2:]}'
+    return field_expr
 
 
 def normalize_quartz_step_fields(cron: Optional[str]) -> Optional[str]:
@@ -537,65 +562,227 @@ def normalize_quartz_step_fields(cron: Optional[str]) -> Optional[str]:
     parts = str(cron or '').split()
     if len(parts) not in (6, 7):
         return cron
-    for idx in (3, 4):
-        field = parts[idx]
-        if field.startswith(CRON_STEP_PREFIX) and field[2:].isdigit():
-            parts[idx] = f'1/{field[2:]}'
+    parts[3] = _quartz_one_based_step(parts[3])
+    parts[4] = _quartz_one_based_step(parts[4])
     return ' '.join(parts)
+
+
+def _weekday_number_token(match: re.Match) -> str:
+    return CRON_WEEKDAY_NUMBERS[match.group(1).upper()[:3]]
+
+
+def _day_of_week_tokens_present(day_of_week: str) -> bool:
+    if not day_of_week or day_of_week.startswith(',') or day_of_week.endswith(','):
+        return False
+    return all(token.strip() for token in day_of_week.split(','))
+
 
 def normalize_quartz_weekday_names(cron: Optional[str]) -> Optional[str]:
     """Replace Quartz weekday names with 1-7 across tokens, lists, and #N/L.
 
     ``FRIL`` becomes ``6L`` and ``MON#2`` becomes ``2#2``. A bare ``L`` is left
     alone so it still means Saturday.
-
-    Args:
-        cron: Six-field Quartz cron string (or None).
-
-    Returns:
-        Normalized 6-field Quartz cron string, or the input unchanged if it
-        does not have 6 fields or has malformed comma delimiters.
     """
     parts = str(cron or '').split()
-    if len(parts) != 6:
+    if len(parts) != 6 or not _day_of_week_tokens_present(parts[5]):
         return cron
-    dow_field = parts[5]
-    if not dow_field or dow_field.startswith(',') or dow_field.endswith(','):
-        return cron
-    if any(not token.strip() for token in dow_field.split(',')):
-        return cron
-
-    def _replace_day(match: re.Match) -> str:
-        return CRON_WEEKDAY_NUMBERS[match.group(1).upper()[:3]]
-
-    parts[5] = _QUARTZ_WEEKDAY_REGEX.sub(_replace_day, dow_field)
+    parts[5] = _QUARTZ_WEEKDAY_REGEX.sub(_weekday_number_token, parts[5])
     return ' '.join(parts)
+
+
+def _clock_rejection_reason(second: str, minute_text: str, hour_text: str) -> Optional[str]:
+    if not second.isdigit() or not 0 <= int(second) <= 59:
+        return f'unsupported seconds field {second!r}'
+    if not minute_text.isdigit() or not hour_text.isdigit():
+        return (
+            f'unsupported time expression {minute_text!r} {hour_text!r} '
+            '(fixed minute/hour required)'
+        )
+    minute = int(minute_text, 10)
+    hour = int(hour_text, 10)
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return None
+    return f'out-of-range hour/minute {hour}:{minute}'
+
+
+def _field_contains_special(field_expr: str, specials: frozenset) -> bool:
+    return any(character in specials for character in field_expr)
+
+
+def _calendar_rejection_reason(day_of_month: str, month: str, day_of_week: str) -> str:
+    if _parse_cron_step(month) is None:
+        return f'month expression {month!r} requires raw Quartz cron'
+    dom_is_special = _field_contains_special(day_of_month, _DOM_SPECIAL_CHARACTERS)
+    if dom_is_special and _parse_cron_step(day_of_month) is None:
+        return f'unsupported day-of-month token {day_of_month!r}'
+    if _field_contains_special(day_of_week, _DOW_SPECIAL_CHARACTERS):
+        return f'unsupported day-of-week token {day_of_week!r}'
+    return f'unsupported Quartz cron combination ({day_of_month} {month} {day_of_week})'
 
 
 def _describe_unsupported_quartz_cron(
     second: str,
-    minute_str: str,
-    hour_str: str,
-    dom: str,
+    minute_text: str,
+    hour_text: str,
+    day_of_month: str,
     month: str,
-    dow: str,
+    day_of_week: str,
 ) -> str:
     """Return a concise explanation naming the unsupported Quartz cron token."""
-    if not second.isdigit() or not 0 <= int(second) <= 59:
-        return f'unsupported seconds field {second!r}'
-    if not minute_str.isdigit() or not hour_str.isdigit():
-        return f'unsupported time expression {minute_str!r} {hour_str!r} (fixed minute/hour required)'
-    minute = int(minute_str, 10)
-    hour = int(hour_str, 10)
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        return f'out-of-range hour/minute {hour}:{minute}'
-    if _parse_cron_step(month) is None:
-        return f'month expression {month!r} requires raw Quartz cron'
-    if any(ch in dom for ch in ('W', 'L', '-', '/')) and _parse_cron_step(dom) is None:
-        return f'unsupported day-of-month token {dom!r}'
-    if any(ch in dow for ch in ('#', 'L', '-', 'W', '/')):
-        return f'unsupported day-of-week token {dow!r}'
-    return f'unsupported Quartz cron combination ({dom} {month} {dow})'
+    clock_reason = _clock_rejection_reason(second, minute_text, hour_text)
+    if clock_reason:
+        return clock_reason
+    return _calendar_rejection_reason(day_of_month, month, day_of_week)
+
+
+def _reject_unsupported_quartz(raise_on_unsupported: bool, reason: str) -> List[Dict[str, Any]]:
+    if raise_on_unsupported:
+        raise UnsupportedCronError(reason)
+    return []
+
+
+def _parse_fixed_clock(
+    second: str,
+    minute_text: str,
+    hour_text: str,
+) -> Optional[tuple]:
+    if not (second.isdigit() and minute_text.isdigit() and hour_text.isdigit()):
+        return None
+    second_value = int(second)
+    minute = int(minute_text, 10)
+    hour = int(hour_text, 10)
+    clock_in_range = 0 <= second_value <= 59 and 0 <= hour <= 23 and 0 <= minute <= 59
+    return (hour, minute) if clock_in_range else None
+
+
+def _keeper_schedule(
+    schedule_type: str,
+    utc_time: str,
+    interval_count: int,
+    **extra: Any,
+) -> Dict[str, Any]:
+    schedule = {
+        'type': schedule_type,
+        'utcTime': utc_time,
+        'intervalCount': interval_count,
+        'tz': 'Etc/UTC',
+    }
+    schedule.update(extra)
+    return schedule
+
+
+def _daily_keeper_schedule(
+    day_of_month: str,
+    month: str,
+    day_of_week: str,
+    utc_time: str,
+) -> Optional[List[Dict[str, Any]]]:
+    if month != CRON_ANY_VALUE or day_of_week not in _CRON_UNSPECIFIED_VALUES:
+        return None
+    interval = _parse_cron_step(day_of_month)
+    if interval is None:
+        return None
+    return [_keeper_schedule('DAILY', utc_time, interval)]
+
+
+def _weekly_day_token(part: str) -> str:
+    return _BARE_WEEKDAY_LAST.get(part.upper(), part)
+
+
+def _weekly_keeper_schedules(
+    day_of_month: str,
+    month: str,
+    day_of_week: str,
+    utc_time: str,
+) -> Optional[List[Dict[str, Any]]]:
+    if day_of_month not in _CRON_UNSPECIFIED_VALUES or month != CRON_ANY_VALUE:
+        return None
+    raw_days = day_of_week.split(',')
+    if not all(raw_days):
+        return None
+    days = list(dict.fromkeys(_weekly_day_token(part) for part in raw_days))
+    if not days or any(day not in CRON_WEEKDAY_FROM_NUMBER for day in days):
+        return None
+    return [
+        _keeper_schedule(
+            'WEEKLY', utc_time, 1, weekday=CRON_WEEKDAY_FROM_NUMBER[day],
+        )
+        for day in days
+    ]
+
+
+def _monthly_by_day_keeper_schedule(
+    day_of_month: str,
+    month: str,
+    day_of_week: str,
+    utc_time: str,
+) -> Optional[List[Dict[str, Any]]]:
+    if day_of_week not in _CRON_UNSPECIFIED_VALUES or not day_of_month.isdigit():
+        return None
+    month_interval = _parse_cron_step(month)
+    day_number = int(day_of_month, 10)
+    if month_interval is None or not 1 <= day_number <= 31:
+        return None
+    return [_keeper_schedule(
+        'MONTHLY_BY_DAY', utc_time, month_interval, monthDay=day_number,
+    )]
+
+
+def _weekday_occurrence_name(occurrence_number: Optional[str]) -> str:
+    occurrence_key = 'L' if occurrence_number is None else occurrence_number
+    return _WEEKDAY_OCCURRENCE[occurrence_key]
+
+
+def _monthly_by_weekday_keeper_schedule(
+    day_of_month: str,
+    month: str,
+    day_of_week: str,
+    utc_time: str,
+) -> Optional[List[Dict[str, Any]]]:
+    if day_of_month not in _CRON_UNSPECIFIED_VALUES:
+        return None
+    month_interval = _parse_cron_step(month)
+    nth_match = _NTH_WEEKDAY_REGEX.fullmatch(day_of_week)
+    if month_interval is None or nth_match is None:
+        return None
+    return [_keeper_schedule(
+        'MONTHLY_BY_WEEKDAY',
+        utc_time,
+        month_interval,
+        weekday=CRON_WEEKDAY_FROM_NUMBER[nth_match.group(1)],
+        occurrence=_weekday_occurrence_name(nth_match.group(2)),
+    )]
+
+
+_QUARTZ_SCHEDULE_BUILDERS = (
+    _daily_keeper_schedule,
+    _weekly_keeper_schedules,
+    _monthly_by_day_keeper_schedule,
+    _monthly_by_weekday_keeper_schedule,
+)
+
+
+def _first_keeper_schedules(
+    day_of_month: str,
+    month: str,
+    day_of_week: str,
+    utc_time: str,
+) -> Optional[List[Dict[str, Any]]]:
+    candidates = (
+        builder(day_of_month, month, day_of_week, utc_time)
+        for builder in _QUARTZ_SCHEDULE_BUILDERS
+    )
+    return next((schedules for schedules in candidates if schedules is not None), None)
+
+
+def _schedules_for_quartz_parts(
+    parts: List[str],
+) -> Optional[List[Dict[str, Any]]]:
+    clock = _parse_fixed_clock(parts[0], parts[1], parts[2])
+    if clock is None:
+        return None
+    hour, minute = clock
+    return _first_keeper_schedules(parts[3], parts[4], parts[5], f'{hour:02d}:{minute:02d}')
 
 
 def quartz_cron_to_keeper_schedules(
@@ -605,102 +792,20 @@ def quartz_cron_to_keeper_schedules(
 ) -> List[Dict[str, Any]]:
     """Convert a 6-field Quartz cron expression into Keeper schedule dicts.
 
-    Supports ``DAILY`` (``*``, ``*/N``, or ``1/N`` day-of-month with ``*``
-    month and ``?``/``*`` day-of-week), ``WEEKLY`` (comma-separated 1-7 or
-    named weekdays with ``?``/``*`` day-of-month and ``*`` month),
-    ``MONTHLY_BY_DAY`` (integer 1-31 day-of-month with ``*``, ``*/N``, or
-    ``1/N`` month and ``?``/``*`` day-of-week), and ``MONTHLY_BY_WEEKDAY``
-    (``DOW#1``-``DOW#4`` or ``DOWL`` with ``*``, ``*/N``, or ``1/N`` month and
-    ``?``/``*`` day-of-month). The month step becomes ``intervalCount``.
-    ``1/N`` is the Quartz form for 1-based fields; ``*/N`` is accepted as the
-    same interval.
+    Supports ``DAILY``, ``WEEKLY``, ``MONTHLY_BY_DAY``, and
+    ``MONTHLY_BY_WEEKDAY``. ``1/N`` and ``*/N`` both become ``intervalCount``.
     """
-    def _unsupported(reason: str) -> List[Dict[str, Any]]:
-        if raise_on_unsupported:
-            raise UnsupportedCronError(reason)
-        return []
-
-    normalized = normalize_quartz_weekday_names(cron)
-    parts = str(normalized or '').split()
+    parts = str(normalize_quartz_weekday_names(cron) or '').split()
     if len(parts) != 6:
-        return _unsupported(f'expected 6 Quartz fields, got {len(parts)} ({cron!r})')
-    second, minute_str, hour_str, dom, month, dow = parts
-    if (
-        not second.isdigit()
-        or not minute_str.isdigit()
-        or not hour_str.isdigit()
-        or not 0 <= int(second) <= 59
-    ):
-        return _unsupported(_describe_unsupported_quartz_cron(second, minute_str, hour_str, dom, month, dow))
-    minute = int(minute_str, 10)
-    hour = int(hour_str, 10)
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        return _unsupported(_describe_unsupported_quartz_cron(second, minute_str, hour_str, dom, month, dow))
-    utc_time = f'{hour:02d}:{minute:02d}'
-
-    if month == CRON_ANY_VALUE and dow in (
-        CRON_NO_SPECIFIC_VALUE, CRON_ANY_VALUE
-    ):
-        interval = _parse_cron_step(dom)
-        if interval is not None:
-            return [{
-                'type': 'DAILY',
-                'utcTime': utc_time,
-                'intervalCount': interval,
-                'tz': 'Etc/UTC',
-            }]
-
-    if dom in (CRON_NO_SPECIFIC_VALUE, CRON_ANY_VALUE) and (
-        month == CRON_ANY_VALUE
-    ):
-        raw_days = dow.split(',')
-        days = (
-            list(dict.fromkeys('7' if part.upper() == 'L' else part for part in raw_days))
-            if all(raw_days)
-            else []
-        )
-        if days and all(day in CRON_WEEKDAY_FROM_NUMBER for day in days):
-            return [
-                {
-                    'type': 'WEEKLY',
-                    'utcTime': utc_time,
-                    'weekday': CRON_WEEKDAY_FROM_NUMBER[day],
-                    'intervalCount': 1,
-                    'tz': 'Etc/UTC',
-                }
-                for day in days
-            ]
-
-    if dow in (CRON_NO_SPECIFIC_VALUE, CRON_ANY_VALUE) and dom.isdigit():
-        month_interval = _parse_cron_step(month)
-        day = int(dom, 10)
-        if month_interval is not None and 1 <= day <= 31:
-            return [{
-                'type': 'MONTHLY_BY_DAY',
-                'utcTime': utc_time,
-                'monthDay': day,
-                'intervalCount': month_interval,
-                'tz': 'Etc/UTC',
-            }]
-
-    if dom in (CRON_NO_SPECIFIC_VALUE, CRON_ANY_VALUE):
-        month_interval = _parse_cron_step(month)
-        nth_match = _NTH_WEEKDAY_REGEX.fullmatch(dow)
-        if month_interval is not None and nth_match is not None:
-            weekday_number, occurrence_number = nth_match.group(1), nth_match.group(2)
-            occurrence = _WEEKDAY_OCCURRENCE[
-                'L' if occurrence_number is None else occurrence_number
-            ]
-            return [{
-                'type': 'MONTHLY_BY_WEEKDAY',
-                'utcTime': utc_time,
-                'weekday': CRON_WEEKDAY_FROM_NUMBER[weekday_number],
-                'occurrence': occurrence,
-                'intervalCount': month_interval,
-                'tz': 'Etc/UTC',
-            }]
-
-    return _unsupported(_describe_unsupported_quartz_cron(second, minute_str, hour_str, dom, month, dow))
+        reason = f'expected 6 Quartz fields, got {len(parts)} ({cron!r})'
+        return _reject_unsupported_quartz(raise_on_unsupported, reason)
+    schedules = _schedules_for_quartz_parts(parts)
+    if schedules is not None:
+        return schedules
+    return _reject_unsupported_quartz(
+        raise_on_unsupported,
+        _describe_unsupported_quartz_cron(*parts),
+    )
 
 
 class PamRotationScheduleObject():

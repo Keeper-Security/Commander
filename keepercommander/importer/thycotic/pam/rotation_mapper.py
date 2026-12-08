@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from ...cyberark.pam.master_policy_mapper import MasterPolicyMapper
 from .client import SecretServerClient
@@ -76,6 +76,56 @@ _MONTHLY_NTH_WEEKDAY_KINDS = frozenset((
     'dayofweekmonth',
     'weekdayofmonth',
 ))
+_CALENDAR_SCHEDULE_TYPES = frozenset(('weekly', 'monthly'))
+_PASSWORD_TYPE_NAME_KEYS = (
+    'friendlyName', 'displayName', 'passwordTypeName', 'name',
+)
+_GENERAL_OVERLAY_KEYS = (
+    'autoChangeEnabled', 'passwordTypeId', 'passwordTypeName',
+)
+
+
+def _schedule_type_name(schedule: Dict[str, Any]) -> str:
+    return (
+        str(schedule.get('scheduleType') or schedule.get('changeType') or '')
+        .strip()
+        .casefold()
+    )
+
+
+def _kept_calendar_shift(schedule_type: str, day_shift: int) -> int:
+    """Weekly and monthly keep the local day; a UTC shift would fire a week early."""
+    return 0 if schedule_type in _CALENDAR_SCHEDULE_TYPES else day_shift
+
+
+def _daily_schedule_cron(mapper_cls, schedule, minute, hour, _day_shift):
+    return mapper_cls._build_daily_cron(schedule, minute, hour)
+
+
+def _weekly_schedule_cron(mapper_cls, schedule, minute, hour, day_shift):
+    return mapper_cls._build_weekly_cron(schedule, minute, hour, day_shift)
+
+
+def _monthly_schedule_cron(mapper_cls, schedule, minute, hour, day_shift):
+    return mapper_cls._build_monthly_cron(schedule, minute, hour, day_shift)
+
+
+_SCHEDULE_CRON_BUILDERS = {
+    'days': _daily_schedule_cron,
+    'daily': _daily_schedule_cron,
+    'weekly': _weekly_schedule_cron,
+    'monthly': _monthly_schedule_cron,
+}
+
+
+def _cron_for_schedule_type(mapper_cls, schedule, minute, hour, day_shift, schedule_type):
+    builder = _SCHEDULE_CRON_BUILDERS.get(schedule_type)
+    if builder is None:
+        return None
+    return builder(
+        mapper_cls, schedule, minute, hour,
+        _kept_calendar_shift(schedule_type, day_shift),
+    )
 
 
 class RotationMapper:
@@ -206,30 +256,10 @@ class RotationMapper:
         schedule = _coerce_schedule_dict(raw_schedule)
         if not isinstance(schedule, dict) or not schedule:
             return None
-
-        minute, hour, day_shift = parse_iso_utc_clock(
-            schedule.get('startingOn')
+        minute, hour, day_shift = parse_iso_utc_clock(schedule.get('startingOn'))
+        return _cron_for_schedule_type(
+            cls, schedule, minute, hour, day_shift, _schedule_type_name(schedule),
         )
-        schedule_type = (
-            str(
-                schedule.get('scheduleType')
-                or schedule.get('changeType')
-                or ''
-            )
-            .strip()
-            .casefold()
-        )
-        if schedule_type in ('days', 'daily'):
-            return cls._build_daily_cron(schedule, minute, hour)
-        # A non-zero day shift would turn "1st Sunday 22:00 -05:00" into
-        # Monday#1 UTC, which fires a week early. Keep the local day and
-        # let the caller record a finding.
-        calendar_shift = 0 if schedule_type in ('weekly', 'monthly') else day_shift
-        if schedule_type == 'weekly':
-            return cls._build_weekly_cron(schedule, minute, hour, calendar_shift)
-        if schedule_type == 'monthly':
-            return cls._build_monthly_cron(schedule, minute, hour, calendar_shift)
-        return None
 
     @staticmethod
     def build_password_complexity_from_requirement(
@@ -250,36 +280,9 @@ class RotationMapper:
         min_length = parse_positive_int(requirement.get('minPasswordLength'))
         if min_length is None:
             return None
-
         counts = {'upper': 0, 'lower': 0, 'digits': 0, 'symbols': 0}
-        rules = requirement.get('passwordRequirementRules')
-        if not isinstance(rules, list):
-            rules = requirement.get('rules')
-        for rule in rules if isinstance(rules, list) else []:
-            if not isinstance(rule, dict):
-                continue
-            rule_type = str(rule.get('passwordRequirementType') or '').casefold()
-            if rule_type != 'minimumof':
-                continue
-            required_count = (
-                parse_positive_int(rule.get('minCharactersRequired')) or 0
-            )
-            if required_count <= 0:
-                continue
-            bucket = _resolve_character_bucket(rule.get('characterSet'))
-            if bucket is None:
-                if findings is not None:
-                    label = (
-                        _extract_character_label(rule.get('characterSet'))
-                        or 'unknown'
-                    )
-                    findings.add(
-                        FindingCategory.PASSWORD_COMPLEXITY.value,
-                        label,
-                        'Character set has no Keeper equivalent and was ignored',
-                    )
-                continue
-            counts[bucket] += required_count
+        for rule in _requirement_rules(requirement):
+            _add_character_rule(counts, rule, findings)
         return PasswordComplexity(length=min_length, **counts)
 
     @staticmethod
@@ -306,33 +309,18 @@ class RotationMapper:
         is kept so an empty ``{}`` stub does not clobber the other endpoint or
         shadow a Secret Policy ``Default`` schedule.
         """
-        script = self._client.get_secret_rpc(secret_id)
-        if not isinstance(script, dict):
-            script = {}
+        script = _dict_payload(self._client.get_secret_rpc(secret_id))
         getter = getattr(self._client, 'get_secret_detail_general', None)
-        general = getter(secret_id) if getter is not None else None
-        if not isinstance(general, dict):
-            general = {}
-
+        general = _dict_payload(getter(secret_id) if getter is not None else None)
         merged = dict(script)
-        for key in ('autoChangeEnabled', 'passwordTypeId', 'passwordTypeName'):
-            val = general.get(key)
-            if val is not None and (key == 'autoChangeEnabled' or val not in ('', 0)):
-                merged[key] = val
-        if (
-            merged.get('privilegedAccountSecretId') is None
-            and general.get('privilegedAccountSecretId') is not None
-        ):
-            merged['privilegedAccountSecretId'] = general['privilegedAccountSecretId']
-
-        general_schedule = general.get('autoChangeSchedule')
-        script_schedule = script.get('autoChangeSchedule')
-        if _has_configured_schedule(general_schedule):
-            merged['autoChangeSchedule'] = general_schedule
-        elif _has_configured_schedule(script_schedule):
-            merged['autoChangeSchedule'] = script_schedule
-        else:
-            merged.pop('autoChangeSchedule', None)
+        for key in _GENERAL_OVERLAY_KEYS:
+            _overlay_general_value(merged, key, general.get(key))
+        _overlay_privileged_account(merged, general)
+        _apply_auto_change_schedule(
+            merged,
+            general.get('autoChangeSchedule'),
+            script.get('autoChangeSchedule'),
+        )
         return merged
 
     def _get_template(self, secret: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -346,57 +334,43 @@ class RotationMapper:
         rpc: Dict[str, Any],
         template: Optional[Dict[str, Any]],
     ) -> Tuple[Optional[int], str, Optional[ChangerMapping]]:
-        changer_id = parse_positive_int(rpc.get('passwordTypeId'))
-        if changer_id is None and isinstance(template, dict):
-            changer_id = parse_positive_int(template.get('passwordTypeId'))
-
+        changer_id = _changer_id_from_sources(rpc, template)
         detail = (
             self._client.get_password_type(changer_id)
             if changer_id is not None
             else None
         )
-
-        candidates: List[str] = []
-
-        def _add(value: Any) -> None:
-            text = str(value or '').strip()
-            if text and text not in candidates:
-                candidates.append(text)
-
-        _add(rpc.get('passwordTypeName'))
-        if isinstance(template, dict):
-            _add(template.get('passwordTypeName'))
-        if isinstance(detail, dict):
-            for key in ('friendlyName', 'displayName', 'passwordTypeName', 'name'):
-                _add(detail.get(key))
-
-        for name in candidates:
-            mapping = self._crosswalk.resolve(name, detail)
-            if mapping is not None:
-                return changer_id, name, mapping
-
+        candidates = _changer_name_candidates(rpc, template, detail)
+        found = self._mapping_for_names(candidates, detail)
+        if found is not None:
+            name, mapping = found
+            return changer_id, name, mapping
         if changer_id is not None:
-            try:
-                summary = (self._client.list_password_types() or {}).get(changer_id)
-            except Exception:  # pylint: disable=broad-except
-                summary = None
-            if isinstance(summary, dict):
-                summary_candidates: List[str] = []
-                for key in ('friendlyName', 'displayName', 'passwordTypeName', 'name'):
-                    text = str(summary.get(key) or '').strip()
-                    if text and text not in candidates:
-                        candidates.append(text)
-                        summary_candidates.append(text)
-                for name in summary_candidates:
-                    mapping = self._crosswalk.resolve(name, detail)
-                    if mapping is not None:
-                        return changer_id, name, mapping
+            added = self._summary_name_candidates(changer_id, candidates)
+            found = self._mapping_for_names(added, detail)
+            if found is not None:
+                name, mapping = found
+                return changer_id, name, mapping
+        return changer_id, _fallback_changer_name(candidates), None
 
-        changer_name = next(
-            (name for name in candidates if not name.startswith('Thycotic.')),
-            candidates[0] if candidates else '',
-        )
-        return changer_id, changer_name, None
+    def _mapping_for_names(self, names: List[str], detail: Optional[Dict[str, Any]]):
+        resolved = (self._resolved_changer_name(name, detail) for name in names)
+        return next((item for item in resolved if item is not None), None)
+
+    def _resolved_changer_name(self, name: str, detail: Optional[Dict[str, Any]]):
+        mapping = self._crosswalk.resolve(name, detail)
+        if mapping is None:
+            return None
+        return name, mapping
+
+    def _summary_name_candidates(self, changer_id: int, candidates: List[str]) -> List[str]:
+        summary = _password_type_summary(self._client, changer_id)
+        if not isinstance(summary, dict):
+            return []
+        added: List[str] = []
+        for key in _PASSWORD_TYPE_NAME_KEYS:
+            _remember_candidate(candidates, added, str(summary.get(key) or '').strip())
+        return added
 
     @staticmethod
     def _resolve_rotation_state(
@@ -430,49 +404,26 @@ class RotationMapper:
         if not _has_configured_schedule(raw_secret_schedule):
             raw_secret_schedule = None
         schedule_value, _ = SecretPolicyResolver.resolve_policy_group_item(
-            raw_secret_schedule,
-            policy,
-            'rpcItems',
-            'autoChangeSchedule',
+            raw_secret_schedule, policy, 'rpcItems', 'autoChangeSchedule',
         )
         schedule_cron = self.convert_schedule_to_cron(schedule_value)
+        self._note_schedule_findings(
+            secret_id, changer_name, schedule_value, schedule_cron,
+        )
+        cron = schedule_cron or _expiration_interval_cron(self, settings)
+        return _keeper_schedule_mapping(schedule_value, schedule_cron, cron)
+
+    def _note_schedule_findings(
+        self,
+        secret_id: int,
+        changer_name: str,
+        schedule_value: Any,
+        schedule_cron: Optional[str],
+    ) -> None:
         coerced = _coerce_schedule_dict(schedule_value)
-        if isinstance(coerced, dict) and schedule_cron:
-            _, _, day_shift = parse_iso_utc_clock(coerced.get('startingOn'))
-            schedule_type = str(
-                coerced.get('scheduleType') or coerced.get('changeType') or ''
-            ).strip().casefold()
-            if day_shift and schedule_type in ('weekly', 'monthly'):
-                self._findings.add(
-                    FindingCategory.ROTATION_SCHEDULE.value,
-                    changer_name or str(secret_id),
-                    'UTC conversion would move this schedule onto another '
-                    'calendar day; the original weekday or day-of-month was kept',
-                )
-        if (
-            isinstance(coerced, dict)
-            and not schedule_cron
-            and (coerced.get('scheduleType') or coerced.get('changeType'))
-        ):
-            self._findings.add(
-                FindingCategory.ROTATION_SCHEDULE.value,
-                changer_name or str(secret_id),
-                'Schedule type has no Keeper equivalent; using the expiration '
-                'interval or on-demand',
-            )
-        cron = schedule_cron
-        if not cron and isinstance(settings, dict):
-            cron = self.days_to_cron(settings.get('expirationDayInterval'))
-        if cron:
-            mapped = {'type': ScheduleType.CRON.value, 'cron': cron}
-            # Quartz has no "every N weeks" field. Keep that interval beside
-            # the cron that came from the weekly schedule itself.
-            if schedule_cron:
-                week_interval = _weekly_repeat_interval(schedule_value)
-                if week_interval is not None and week_interval > 1:
-                    mapped['intervalCount'] = week_interval
-            return mapped
-        return {'type': ScheduleType.ON_DEMAND.value}
+        subject = changer_name or str(secret_id)
+        _note_shifted_calendar_day(self._findings, subject, coerced, schedule_cron)
+        _note_unmapped_schedule(self._findings, subject, coerced, schedule_cron)
 
     def _resolve_site(
         self,
@@ -579,32 +530,10 @@ class RotationMapper:
         hour: int,
         day_shift: int,
     ) -> Optional[str]:
-        raw_kind = (
-            schedule.get('monthScheduleType')
-            or schedule.get('monthlyScheduleType')
-            or ''
-        )
-        kind = (
-            str(raw_kind)
-            .strip()
-            .casefold()
-            .replace('_', '')
-            .replace('-', '')
-            .replace(' ', '')
-        )
-        if kind in _MONTHLY_NTH_WEEKDAY_KINDS:
-            return cls._build_monthly_by_weekday_cron(
-                schedule, minute, hour, day_shift
-            )
-        if kind in ('', 'day') and _has_weekday_occurrence(schedule):
-            return cls._build_monthly_by_weekday_cron(
-                schedule, minute, hour, day_shift
-            )
-        if not kind or kind in _MONTHLY_DAY_OF_MONTH_KINDS:
-            return cls._build_monthly_by_date_cron(
-                schedule, minute, hour, day_shift
-            )
-        return None
+        builder = _monthly_cron_builder(schedule)
+        if builder is None:
+            return None
+        return builder(schedule, minute, hour, day_shift)
 
     @staticmethod
     def _build_monthly_by_date_cron(
@@ -629,13 +558,7 @@ class RotationMapper:
         )
         if months is None or day_of_month is None or day_of_month > 31:
             return None
-        shifted_day = day_of_month + day_shift
-        if shifted_day < 1:
-            dom_field = 'L'
-        elif shifted_day > 31:
-            dom_field = '1'
-        else:
-            dom_field = str(shifted_day)
+        dom_field = _shifted_day_of_month(day_of_month, day_shift)
         month_field = '*' if months == 1 else f'1/{months}'
         return f'0 {minute} {hour} {dom_field} {month_field} ?'
 
@@ -665,23 +588,313 @@ class RotationMapper:
     @staticmethod
     def _extract_weekdays(schedule: Dict[str, Any]) -> List[str]:
         lowered = {str(key).casefold(): value for key, value in schedule.items()}
-        listed = schedule.get('weeklyDays') or schedule.get('daysOfWeek') or []
-        listed_prefixes = (
-            {str(day).strip().casefold()[:3] for day in listed}
-            if isinstance(listed, list)
-            else set()
-        )
-        selected: List[str] = []
-        for full_lower, short in _WEEKDAY_FIELD_PAIRS:
-            raw_flag = lowered.get(full_lower)
-            is_flagged = (
-                raw_flag.strip().casefold() == 'true'
-                if isinstance(raw_flag, str)
-                else bool(raw_flag)
-            )
-            if is_flagged or full_lower[:3] in listed_prefixes:
-                selected.append(short)
-        return selected
+        listed_prefixes = _listed_weekday_prefixes(schedule)
+        return [
+            short
+            for full_lower, short in _WEEKDAY_FIELD_PAIRS
+            if _weekday_selected(lowered, listed_prefixes, full_lower)
+        ]
+
+
+def _dict_payload(payload: Any) -> Dict[str, Any]:
+    return payload if isinstance(payload, dict) else {}
+
+
+def _overlay_general_value(merged: Dict[str, Any], key: str, value: Any) -> None:
+    if value is None:
+        return
+    if key != 'autoChangeEnabled' and value in ('', 0):
+        return
+    merged[key] = value
+
+
+def _overlay_privileged_account(merged: Dict[str, Any], general: Dict[str, Any]) -> None:
+    if merged.get('privilegedAccountSecretId') is not None:
+        return
+    privileged = general.get('privilegedAccountSecretId')
+    if privileged is None:
+        return
+    merged['privilegedAccountSecretId'] = privileged
+
+
+def _apply_auto_change_schedule(
+    merged: Dict[str, Any],
+    general_schedule: Any,
+    script_schedule: Any,
+) -> None:
+    if _has_configured_schedule(general_schedule):
+        merged['autoChangeSchedule'] = general_schedule
+        return
+    if _has_configured_schedule(script_schedule):
+        merged['autoChangeSchedule'] = script_schedule
+        return
+    merged.pop('autoChangeSchedule', None)
+
+
+def _append_candidate(candidates: List[str], value: Any) -> None:
+    text = str(value or '').strip()
+    if text and text not in candidates:
+        candidates.append(text)
+
+
+def _changer_id_from_sources(
+    rpc: Dict[str, Any],
+    template: Optional[Dict[str, Any]],
+) -> Optional[int]:
+    changer_id = parse_positive_int(rpc.get('passwordTypeId'))
+    if changer_id is not None or not isinstance(template, dict):
+        return changer_id
+    return parse_positive_int(template.get('passwordTypeId'))
+
+
+def _changer_name_candidates(
+    rpc: Dict[str, Any],
+    template: Optional[Dict[str, Any]],
+    detail: Optional[Dict[str, Any]],
+) -> List[str]:
+    candidates: List[str] = []
+    _append_candidate(candidates, rpc.get('passwordTypeName'))
+    if isinstance(template, dict):
+        _append_candidate(candidates, template.get('passwordTypeName'))
+    if isinstance(detail, dict):
+        for key in _PASSWORD_TYPE_NAME_KEYS:
+            _append_candidate(candidates, detail.get(key))
+    return candidates
+
+
+def _remember_candidate(candidates: List[str], added: List[str], text: str) -> None:
+    if not text or text in candidates:
+        return
+    candidates.append(text)
+    added.append(text)
+
+
+def _password_type_summary(client: SecretServerClient, changer_id: int) -> Any:
+    try:
+        return (client.list_password_types() or {}).get(changer_id)
+    except Exception:  # pylint: disable=broad-except
+        return None
+
+
+def _fallback_changer_name(candidates: List[str]) -> str:
+    preferred = next(
+        (name for name in candidates if not name.startswith('Thycotic.')),
+        None,
+    )
+    if preferred is not None:
+        return preferred
+    return candidates[0] if candidates else ''
+
+
+def _expiration_interval_cron(mapper: 'RotationMapper', settings: Optional[Dict[str, Any]]) -> Optional[str]:
+    if not isinstance(settings, dict):
+        return None
+    return mapper.days_to_cron(settings.get('expirationDayInterval'))
+
+
+def _note_shifted_calendar_day(
+    findings: FindingCollector,
+    subject: str,
+    coerced: Any,
+    schedule_cron: Optional[str],
+) -> None:
+    if not isinstance(coerced, dict) or not schedule_cron:
+        return
+    _, _, day_shift = parse_iso_utc_clock(coerced.get('startingOn'))
+    if not day_shift or _schedule_type_name(coerced) not in _CALENDAR_SCHEDULE_TYPES:
+        return
+    findings.add(
+        FindingCategory.ROTATION_SCHEDULE.value,
+        subject,
+        'UTC conversion would move this schedule onto another '
+        'calendar day; the original weekday or day-of-month was kept',
+    )
+
+
+def _note_unmapped_schedule(
+    findings: FindingCollector,
+    subject: str,
+    coerced: Any,
+    schedule_cron: Optional[str],
+) -> None:
+    if not isinstance(coerced, dict) or schedule_cron:
+        return
+    if not (coerced.get('scheduleType') or coerced.get('changeType')):
+        return
+    findings.add(
+        FindingCategory.ROTATION_SCHEDULE.value,
+        subject,
+        'Schedule type has no Keeper equivalent; using the expiration '
+        'interval or on-demand',
+    )
+
+
+def _keeper_schedule_mapping(
+    schedule_value: Any,
+    schedule_cron: Optional[str],
+    cron: Optional[str],
+) -> Dict[str, Any]:
+    if not cron:
+        return {'type': ScheduleType.ON_DEMAND.value}
+    mapped: Dict[str, Any] = {'type': ScheduleType.CRON.value, 'cron': cron}
+    if not schedule_cron:
+        return mapped
+    week_interval = _weekly_repeat_interval(schedule_value)
+    if week_interval is not None and week_interval > 1:
+        mapped['intervalCount'] = week_interval
+    return mapped
+
+
+def _monthly_kind(schedule: Dict[str, Any]) -> str:
+    raw_kind = (
+        schedule.get('monthScheduleType')
+        or schedule.get('monthlyScheduleType')
+        or ''
+    )
+    return (
+        str(raw_kind).strip().casefold()
+        .replace('_', '').replace('-', '').replace(' ', '')
+    )
+
+
+def _monthly_cron_builder(schedule: Dict[str, Any]):
+    kind = _monthly_kind(schedule)
+    if kind in _MONTHLY_NTH_WEEKDAY_KINDS:
+        return RotationMapper._build_monthly_by_weekday_cron
+    blank_or_day = kind in ('', 'day')
+    if blank_or_day and _has_weekday_occurrence(schedule):
+        return RotationMapper._build_monthly_by_weekday_cron
+    if not kind or kind in _MONTHLY_DAY_OF_MONTH_KINDS:
+        return RotationMapper._build_monthly_by_date_cron
+    return None
+
+
+def _shifted_day_of_month(day_of_month: int, day_shift: int) -> str:
+    shifted_day = day_of_month + day_shift
+    if shifted_day < 1:
+        return 'L'
+    if shifted_day > 31:
+        return '1'
+    return str(shifted_day)
+
+
+def _listed_weekday_prefixes(schedule: Dict[str, Any]) -> Set[str]:
+    listed = schedule.get('weeklyDays') or schedule.get('daysOfWeek') or []
+    if not isinstance(listed, list):
+        return set()
+    return {str(day).strip().casefold()[:3] for day in listed}
+
+
+def _weekday_flag_selected(raw_flag: Any) -> bool:
+    if isinstance(raw_flag, str):
+        return raw_flag.strip().casefold() == 'true'
+    return bool(raw_flag)
+
+
+def _weekday_selected(
+    lowered: Dict[str, Any],
+    listed_prefixes: Set[str],
+    full_lower: str,
+) -> bool:
+    flagged = _weekday_flag_selected(lowered.get(full_lower))
+    return flagged or full_lower[:3] in listed_prefixes
+
+
+def _requirement_rules(requirement: Dict[str, Any]) -> List[Any]:
+    rules = requirement.get('passwordRequirementRules')
+    if isinstance(rules, list):
+        return rules
+    alternate = requirement.get('rules')
+    return alternate if isinstance(alternate, list) else []
+
+
+def _minimum_character_count(rule: Any) -> int:
+    if not isinstance(rule, dict):
+        return 0
+    rule_type = str(rule.get('passwordRequirementType') or '').casefold()
+    if rule_type != 'minimumof':
+        return 0
+    return parse_positive_int(rule.get('minCharactersRequired')) or 0
+
+
+def _note_unknown_character_set(findings: Optional[FindingCollector], rule: Dict[str, Any]) -> None:
+    if findings is None:
+        return
+    label = _extract_character_label(rule.get('characterSet')) or 'unknown'
+    findings.add(
+        FindingCategory.PASSWORD_COMPLEXITY.value,
+        label,
+        'Character set has no Keeper equivalent and was ignored',
+    )
+
+
+def _add_character_rule(
+    counts: Dict[str, int],
+    rule: Any,
+    findings: Optional[FindingCollector],
+) -> None:
+    required_count = _minimum_character_count(rule)
+    if required_count <= 0 or not isinstance(rule, dict):
+        return
+    bucket = _resolve_character_bucket(rule.get('characterSet'))
+    if bucket is None:
+        _note_unknown_character_set(findings, rule)
+        return
+    counts[bucket] += required_count
+
+
+def _template_field_list(template: Dict[str, Any]) -> List[Any]:
+    fields = template.get('fields')
+    if isinstance(fields, list):
+        return fields
+    alternate = template.get('items')
+    return alternate if isinstance(alternate, list) else []
+
+
+def _is_password_field(field_item: Dict[str, Any]) -> bool:
+    slug = str(field_item.get('slugName') or field_item.get('slug') or '').casefold()
+    return slug == 'password' or bool(field_item.get('isPassword'))
+
+
+def _requirement_id_from_field(field_item: Any) -> Optional[int]:
+    if not isinstance(field_item, dict) or not _is_password_field(field_item):
+        return None
+    return parse_positive_int(
+        field_item.get('passwordRequirement')
+        or field_item.get('passwordRequirementId')
+    )
+
+
+def _explicit_month_interval(raw_change: Any) -> Optional[int]:
+    if raw_change in (None, ''):
+        return None
+    return parse_positive_int(raw_change)
+
+
+def _recurrence_value(schedule: Dict[str, Any], key: str) -> Optional[int]:
+    if key not in schedule:
+        return None
+    value = schedule.get(key)
+    if value in (None, ''):
+        return None
+    return parse_positive_int(value)
+
+
+def _recurrence_month_interval(
+    schedule: Dict[str, Any],
+    recurrence_keys: Tuple[str, ...],
+) -> Optional[int]:
+    found = (_recurrence_value(schedule, key) for key in recurrence_keys)
+    return next((number for number in found if number is not None), None)
+
+
+def _present_positive(mapping: Dict[str, Any], key: str) -> Tuple[bool, Optional[int]]:
+    if key not in mapping:
+        return False, None
+    value = mapping.get(key)
+    if value in (None, ''):
+        return False, None
+    return True, parse_positive_int(value)
 
 
 def _coerce_schedule_dict(raw_schedule: Any) -> Any:
@@ -723,11 +936,8 @@ def _weekly_repeat_interval(raw_schedule: Any) -> Optional[int]:
 
 
 def _first_present(mapping: Dict[str, Any], keys: Iterable[str]) -> Any:
-    for key in keys:
-        value = mapping.get(key)
-        if value not in (None, ''):
-            return value
-    return None
+    present = (mapping.get(key) for key in keys)
+    return next((value for value in present if value not in (None, '')), None)
 
 def _has_weekday_occurrence(schedule: Dict[str, Any]) -> bool:
     raw_dow = _first_present(schedule, _MONTHLY_DOW_KEYS)
@@ -751,19 +961,12 @@ def _month_interval(
     and store 0 in the monthly recurrence fields to mean every month.
     """
     raw_change = schedule.get('changeEveryMonths')
-    if raw_change not in (None, ''):
-        positive = parse_positive_int(raw_change)
-        if positive is not None:
-            return positive
-    for key in recurrence_keys:
-        if key not in schedule:
-            continue
-        value = schedule.get(key)
-        if value in (None, ''):
-            continue
-        number = parse_positive_int(value)
-        if number is not None:
-            return number
+    explicit = _explicit_month_interval(raw_change)
+    if explicit is not None:
+        return explicit
+    recurrence = _recurrence_month_interval(schedule, recurrence_keys)
+    if recurrence is not None:
+        return recurrence
     if 'changeEveryMonths' in schedule and raw_change not in (None, ''):
         return None
     return 1
@@ -779,20 +982,12 @@ def _first_positive(
     so an unused Secret Server placeholder does not hide ``numberMonthlyDay``.
     When every present value is non-positive, the field is rejected.
     """
-    saw_present = False
-    for key in keys:
-        if key not in mapping:
-            continue
-        value = mapping.get(key)
-        if value in (None, ''):
-            continue
-        saw_present = True
-        number = parse_positive_int(value)
-        if number is not None:
-            return number
-    if saw_present:
-        return None
-    return default
+    present = [_present_positive(mapping, key) for key in keys]
+    positives = [number for seen, number in present if seen and number is not None]
+    if positives:
+        return positives[0]
+    saw_present = any(seen for seen, _number in present)
+    return None if saw_present else default
 
 
 def _shift_weekday(day: str, shift: int) -> str:
@@ -815,10 +1010,10 @@ def _resolve_character_bucket(character_set: Any) -> Optional[str]:
     label = _extract_character_label(character_set).casefold()
     if not label:
         return None
-    for needle, bucket in _CHARACTER_SET_BUCKETS:
-        if needle in label:
-            return bucket
-    return None
+    return next(
+        (bucket for needle, bucket in _CHARACTER_SET_BUCKETS if needle in label),
+        None,
+    )
 
 
 def _extract_password_requirement_id(
@@ -826,21 +1021,8 @@ def _extract_password_requirement_id(
 ) -> Optional[int]:
     if not isinstance(template, dict):
         return None
-    fields = template.get('fields')
-    if not isinstance(fields, list):
-        fields = template.get('items')
-    for field_item in fields if isinstance(fields, list) else []:
-        if not isinstance(field_item, dict):
-            continue
-        slug = str(
-            field_item.get('slugName') or field_item.get('slug') or ''
-        ).casefold()
-        if slug != 'password' and not field_item.get('isPassword'):
-            continue
-        requirement_id = parse_positive_int(
-            field_item.get('passwordRequirement')
-            or field_item.get('passwordRequirementId')
-        )
-        if requirement_id is not None:
-            return requirement_id
-    return None
+    found = (
+        _requirement_id_from_field(field_item)
+        for field_item in _template_field_list(template)
+    )
+    return next((requirement_id for requirement_id in found if requirement_id is not None), None)

@@ -116,6 +116,77 @@ class SecretServerClient(Protocol):
         """Return distributed engine sites keyed by ``siteId``."""
 
 
+def _response_entity(response: Any, unwrap: bool) -> Optional[Dict[str, Any]]:
+    if not isinstance(response.data, dict):
+        return None
+    if not unwrap:
+        return response.data
+    unwrapped = unwrap_view_model(response.data)
+    return unwrapped if unwrapped is not None else response.data
+
+
+def _decode_key_field(secret_id: int, slug: str, response: Any) -> Optional[str]:
+    if response.status_code != HTTP_OK:
+        logging.warning(
+            'Secret %s field %s returned HTTP %s',
+            secret_id, slug, response.status_code,
+        )
+        return None
+    content = response.content
+    if len(content) > _MAX_KEY_FIELD_BYTES:
+        logging.warning(
+            'Secret %s field %s is %s bytes; skipped',
+            secret_id, slug, len(content),
+        )
+        return None
+    return content.decode('utf-8')
+
+
+def _copy_present(target: Dict[str, Any], source: Dict[str, Any], key: str) -> None:
+    if source.get(key) is not None:
+        target[key] = source[key]
+
+
+def _copy_password_type_fields(assembled: Dict[str, Any], password_type: Any) -> None:
+    if not isinstance(password_type, dict):
+        return
+    _copy_present(assembled, password_type, 'passwordTypeId')
+    password_type_name = (
+        password_type.get('passwordTypeName')
+        or password_type.get('friendlyName')
+        or password_type.get('displayName')
+    )
+    if password_type_name:
+        assembled['passwordTypeName'] = str(password_type_name).strip()
+    legacy_ids = password_type.get('legacyPasswordTypeIds')
+    if isinstance(legacy_ids, list):
+        assembled['passwordTypeIds'] = legacy_ids
+    _copy_present(assembled, password_type, 'defaultPrivilegedSecretId')
+
+
+def _fill_password_type_from_summary(
+    assembled: Dict[str, Any],
+    summary: Optional[Dict[str, Any]],
+) -> None:
+    if summary is None:
+        return
+    if assembled.get('passwordTypeId') is None:
+        summary_id = parse_positive_int(summary.get('passwordTypeId'))
+        if summary_id is not None:
+            assembled['passwordTypeId'] = summary_id
+    if not assembled.get('passwordTypeName') and summary.get('passwordTypeName'):
+        assembled['passwordTypeName'] = str(summary['passwordTypeName']).strip()
+
+
+_SECRET_MISS_KEYS = {HTTP_FORBIDDEN: 'secret:forbidden'}
+
+
+def _summary_is_password_field(summary: Dict[str, Any]) -> bool:
+    slug = str(summary.get('slugName') or summary.get('slug') or '')
+    field_type = str(summary.get('type') or '').casefold()
+    return slug.casefold() == 'password' or field_type == 'password'
+
+
 class DelineaPamClient:
     """Read-only Secret Server REST client with memoization and miss tracking.
 
@@ -202,21 +273,24 @@ class DelineaPamClient:
         candidates = self._candidate_endpoints(resource_key, id=entity_id)
         if not candidates:
             return None, HTTP_NOT_FOUND
+        data, last_status = self._first_entity_payload(candidates, unwrap)
+        if data is None and last_status not in ignored_statuses:
+            self._record_unreadable(resource_key, entity_id)
+        return data, last_status
 
+    def _entity_attempt(self, endpoint: str, unwrap: bool):
+        response = self._auth.read_entity(endpoint)
+        status = response.status
+        payload = _response_entity(response, unwrap)
+        stop = payload is None and status not in PERMANENT_MISS_HTTP_STATUSES
+        return payload, status, stop
+
+    def _first_entity_payload(self, candidates: List[str], unwrap: bool):
         last_status = HTTP_NOT_FOUND
         for endpoint in candidates:
-            response = self._auth.read_entity(endpoint)
-            last_status = response.status
-            if isinstance(response.data, dict):
-                if unwrap:
-                    unwrapped = unwrap_view_model(response.data)
-                    return (unwrapped if unwrapped is not None else response.data), last_status
-                return response.data, last_status
-            if last_status not in PERMANENT_MISS_HTTP_STATUSES:
-                break
-
-        if last_status not in ignored_statuses:
-            self._record_unreadable(resource_key, entity_id)
+            payload, last_status, stop = self._entity_attempt(endpoint, unwrap)
+            if payload is not None or stop:
+                return payload, last_status
         return None, last_status
 
     def _get_cached_entity(
@@ -340,12 +414,7 @@ class DelineaPamClient:
                 result.error.status,
                 result.error.message,
             )
-            if result.error.status == HTTP_FORBIDDEN:
-                self._record_unreadable('secret:forbidden', secret_id)
-            else:
-                self._record_unreadable('secret', secret_id)
-            if result.error.status in PERMANENT_MISS_HTTP_STATUSES:
-                self._secret_cache[secret_id] = None
+            self._remember_secret_miss(secret_id, result.error.status)
             return None
 
         secret = result.secret if isinstance(result.secret, dict) else None
@@ -354,6 +423,12 @@ class DelineaPamClient:
             self._secret_cache[secret_id] = secret
         return secret
 
+    def _remember_secret_miss(self, secret_id: int, status: int) -> None:
+        resource_key = _SECRET_MISS_KEYS.get(status, 'secret')
+        self._record_unreadable(resource_key, secret_id)
+        if status in PERMANENT_MISS_HTTP_STATUSES:
+            self._secret_cache[secret_id] = None
+
     def _hydrate_key_file_fields(
         self,
         secret_id: int,
@@ -361,16 +436,17 @@ class DelineaPamClient:
     ) -> None:
         """Download file-backed SSH key items that are omitted inline."""
         for item in secret.get('items') or []:
-            if not isinstance(item, dict):
-                continue
-            slug = item.get('slug')
-            if slug not in KEY_FILE_SLUGS:
-                continue
-            if not self._needs_file_download(item):
-                continue
-            downloaded = self._download_text_field(secret_id, str(slug))
-            if downloaded is not None:
-                item['itemValue'] = downloaded
+            self._hydrate_key_item(secret_id, item)
+
+    def _hydrate_key_item(self, secret_id: int, item: Any) -> None:
+        if not isinstance(item, dict):
+            return
+        slug = item.get('slug')
+        if slug not in KEY_FILE_SLUGS or not self._needs_file_download(item):
+            return
+        downloaded = self._download_text_field(secret_id, str(slug))
+        if downloaded is not None:
+            item['itemValue'] = downloaded
 
     @staticmethod
     def _needs_file_download(item: Dict[str, Any]) -> bool:
@@ -391,22 +467,7 @@ class DelineaPamClient:
         """Download a UTF-8 key attachment without silently corrupting bytes."""
         try:
             with self._auth.read_secret_field(secret_id, slug) as response:
-                if response.status_code != HTTP_OK:
-                    logging.warning(
-                        'Secret %s field %s returned HTTP %s',
-                        secret_id,
-                        slug,
-                        response.status_code,
-                    )
-                    return None
-                content = response.content
-                if len(content) > _MAX_KEY_FIELD_BYTES:
-                    logging.warning(
-                        'Secret %s field %s is %s bytes; skipped',
-                        secret_id, slug, len(content),
-                    )
-                    return None
-                return content.decode('utf-8')
+                return _decode_key_field(secret_id, slug, response)
         except UnicodeDecodeError:
             logging.warning(
                 'Secret %s field %s contains non-UTF-8 binary data; skipped',
@@ -527,73 +588,56 @@ class DelineaPamClient:
             return None
 
         assembled = dict(detail)
-        pwd_type = self._get_cached_entity(
-            'secret_template_password_type',
-            template_id,
-            ignored_statuses=(HTTP_NOT_FOUND,),
+        _copy_password_type_fields(
+            assembled,
+            self._get_cached_entity(
+                'secret_template_password_type',
+                template_id,
+                ignored_statuses=(HTTP_NOT_FOUND,),
+            ),
         )
-        if isinstance(pwd_type, dict):
-            if pwd_type.get('passwordTypeId') is not None:
-                assembled['passwordTypeId'] = pwd_type['passwordTypeId']
-            pwd_type_name = (
-                pwd_type.get('passwordTypeName')
-                or pwd_type.get('friendlyName')
-                or pwd_type.get('displayName')
-            )
-            if pwd_type_name:
-                assembled['passwordTypeName'] = str(pwd_type_name).strip()
-            if isinstance(pwd_type.get('legacyPasswordTypeIds'), list):
-                assembled['passwordTypeIds'] = pwd_type['legacyPasswordTypeIds']
-            if pwd_type.get('defaultPrivilegedSecretId') is not None:
-                assembled['defaultPrivilegedSecretId'] = pwd_type[
-                    'defaultPrivilegedSecretId'
-                ]
-
         if assembled.get('passwordTypeId') is None or not assembled.get('passwordTypeName'):
-            for summary in self.list_secret_templates() or []:
-                if parse_positive_int(summary.get('id')) != template_id:
-                    continue
-                if assembled.get('passwordTypeId') is None:
-                    summary_id = parse_positive_int(summary.get('passwordTypeId'))
-                    if summary_id is not None:
-                        assembled['passwordTypeId'] = summary_id
-                if not assembled.get('passwordTypeName') and summary.get('passwordTypeName'):
-                    assembled['passwordTypeName'] = str(
-                        summary['passwordTypeName']
-                    ).strip()
-                break
-
+            _fill_password_type_from_summary(
+                assembled, self._summary_for_template(template_id),
+            )
         assembled['fields'] = self._load_template_fields(template_id)
         self._template_cache[template_id] = assembled
         return assembled
+
+    def _summary_for_template(self, template_id: int) -> Optional[Dict[str, Any]]:
+        summaries = self.list_secret_templates() or []
+        return next(
+            (
+                summary for summary in summaries
+                if parse_positive_int(summary.get('id')) == template_id
+            ),
+            None,
+        )
 
     def _load_template_fields(self, template_id: int) -> List[Dict[str, Any]]:
         """Load template field summaries and hydrate password field details."""
         summaries = self._search_records(
             'secret_template_fields_search', template_id=template_id
         )
-        hydrated: List[Dict[str, Any]] = []
-        for summary in summaries:
-            slug = str(summary.get('slugName') or summary.get('slug') or '')
-            field_type = str(summary.get('type') or '').casefold()
-            is_password = (
-                slug.casefold() == 'password' or field_type == 'password'
-            )
-            field_id = parse_positive_int(summary.get('id'))
-            if is_password and field_id is not None:
-                full_field = self._get_cached_entity(
-                    'secret_template_field',
-                    field_id,
-                    ignored_statuses=(HTTP_NOT_FOUND,),
-                )
-                if isinstance(full_field, dict):
-                    merged = dict(summary)
-                    merged.update(full_field)
-                    merged['isPassword'] = True
-                    hydrated.append(merged)
-                    continue
-            hydrated.append(summary)
-        return hydrated
+        return [self._hydrated_template_field(summary) for summary in summaries]
+
+    def _hydrated_template_field(self, summary: Dict[str, Any]) -> Dict[str, Any]:
+        if not _summary_is_password_field(summary):
+            return summary
+        field_id = parse_positive_int(summary.get('id'))
+        if field_id is None:
+            return summary
+        full_field = self._get_cached_entity(
+            'secret_template_field',
+            field_id,
+            ignored_statuses=(HTTP_NOT_FOUND,),
+        )
+        if not isinstance(full_field, dict):
+            return summary
+        merged = dict(summary)
+        merged.update(full_field)
+        merged['isPassword'] = True
+        return merged
 
     def list_secrets_by_template(
         self,

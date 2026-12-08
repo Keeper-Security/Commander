@@ -82,6 +82,131 @@ from ...recordv3 import RecordV3
 from ...subfolder import BaseFolderNode, NestedShareFolderNode
 
 
+_ROTATION_ENABLED_ARGS = {"on": "enable", "off": "disable"}
+
+
+def _base_user_rotation_args(
+    pam_config_uid: str,
+    machine_uid: str,
+    user: PamUserObject,
+    admin_uid: str,
+) -> dict:
+    return {
+        "force": True,
+        "config": pam_config_uid,
+        "record_name": user.uid,
+        "admin": admin_uid,
+        "resource": machine_uid,
+    }
+
+
+def _apply_rotation_enabled_flag(args: dict, user: PamUserObject) -> None:
+    enabled_arg = _ROTATION_ENABLED_ARGS.get(user.rotation_settings.enabled, "")
+    if enabled_arg:
+        args[enabled_arg] = True
+
+
+def _normalized_schedule_type(schedule) -> str:
+    raw_type = schedule.type if schedule and schedule.type else ""
+    return (raw_type or "").lower().replace("_", "-")
+
+
+def _rotation_subject(user: PamUserObject):
+    return getattr(user, 'title', None) or user.uid
+
+
+def _weekly_interval_override(schedule) -> Optional[int]:
+    week_interval = getattr(schedule, 'interval_count', None)
+    if isinstance(week_interval, int) and week_interval > 1:
+        return week_interval
+    return None
+
+
+def _stamp_weekly_interval(item: dict, week_interval: int) -> None:
+    if item.get('type') == 'WEEKLY':
+        item['intervalCount'] = week_interval
+
+
+def _apply_weekly_interval(keeper_schedules: list, schedule) -> None:
+    week_interval = _weekly_interval_override(schedule)
+    if week_interval is None:
+        return
+    for item in keeper_schedules:
+        _stamp_weekly_interval(item, week_interval)
+
+
+def _apply_converted_keeper_schedules(args: dict, user: PamUserObject, raw_cron) -> None:
+    keeper_schedules = quartz_cron_to_keeper_schedules(
+        raw_cron, raise_on_unsupported=True,
+    )
+    _apply_weekly_interval(keeper_schedules, user.rotation_settings.schedule)
+    args["schedule_json_data"] = [json.dumps(item) for item in keeper_schedules]
+
+
+def _warn_empty_cron() -> None:
+    logging.warning(
+        '%sschedule.type=cron but schedule.cron is empty (skipped)%s',
+        bcolors.WARNING, bcolors.ENDC,
+    )
+
+
+def _apply_validated_raw_cron(args: dict, user: PamUserObject, cron_expr, unsupported_exc) -> None:
+    from ..discoveryrotation import validate_cron_expression
+
+    subject = _rotation_subject(user)
+    valid, err = validate_cron_expression(cron_expr, for_rotation=True)
+    if valid:
+        logging.warning(
+            'Rotation schedule for %s could not be converted to a Keeper '
+            'schedule (%s: %s); sending the cron as-is',
+            subject, cron_expr, unsupported_exc,
+        )
+        args["schedule_cron_data"] = [cron_expr]
+        return
+    logging.warning(
+        'Rotation schedule for %s was not applied (%s): %s',
+        subject, cron_expr, err,
+    )
+
+
+def _apply_raw_cron_fallback(args: dict, user: PamUserObject, raw_cron, unsupported_exc) -> None:
+    cron_expr = normalize_quartz_step_fields(normalize_quartz_weekday_names(raw_cron))
+    if not cron_expr:
+        _warn_empty_cron()
+        return
+    _apply_validated_raw_cron(args, user, cron_expr, unsupported_exc)
+
+
+def _apply_cron_rotation(args: dict, user: PamUserObject) -> None:
+    raw_cron = user.rotation_settings.schedule.cron
+    try:
+        _apply_converted_keeper_schedules(args, user, raw_cron)
+    except UnsupportedCronError as unsupported_exc:
+        _apply_raw_cron_fallback(args, user, raw_cron, unsupported_exc)
+
+
+def _apply_on_demand_rotation(args: dict, _user: PamUserObject) -> None:
+    args["on_demand"] = True
+
+
+_SCHEDULE_ROTATION_APPLIERS = {
+    "on-demand": _apply_on_demand_rotation,
+    "cron": _apply_cron_rotation,
+}
+
+
+def _apply_schedule_rotation(args: dict, user: PamUserObject) -> None:
+    schedule = user.rotation_settings.schedule
+    applier = _SCHEDULE_ROTATION_APPLIERS.get(_normalized_schedule_type(schedule))
+    if applier:
+        applier(args, user)
+
+
+def _apply_password_complexity_arg(args: dict, user: PamUserObject) -> None:
+    complexity = user.rotation_settings.password_complexity
+    if complexity:
+        args["pwd_complexity"] = complexity
+
 
 class PAMProjectImportCommand(Command):
     parser = argparse.ArgumentParser(
@@ -1405,53 +1530,10 @@ class PAMProjectImportCommand(Command):
     @staticmethod
     def _build_user_rotation_args(pam_cfg_uid: str, mach_uid: str, user: PamUserObject, admin_uid: str) -> dict:
         """Build argument dict for ``PAMCreateRecordRotationCommand.execute``."""
-        args = {"force": True, "config": pam_cfg_uid, "record_name": user.uid, "admin": admin_uid, "resource": mach_uid}
-        enabled = user.rotation_settings.enabled  # on|off|default
-        key = {"on": "enable", "off": "disable"}.get(enabled, "")
-        if key:
-            args[key] = True
-        # Schedule type is case-insensitive; CyberArk emits "CRON", older paths use "cron".
-        schedule = user.rotation_settings.schedule
-        schedule_type = schedule.type if schedule and schedule.type else ""
-        schedule_type_lc = (schedule_type or "").lower().replace("_", "-")
-        if schedule_type_lc == "on-demand":
-            args["on_demand"] = True
-        elif schedule_type_lc == "cron":
-            raw_cron = schedule.cron
-            who = getattr(user, 'title', None) or user.uid
-            try:
-                keeper_schedules = quartz_cron_to_keeper_schedules(
-                    raw_cron, raise_on_unsupported=True,
-                )
-                week_interval = getattr(schedule, 'interval_count', None)
-                if isinstance(week_interval, int) and week_interval > 1:
-                    for item in keeper_schedules:
-                        if item.get('type') == 'WEEKLY':
-                            item['intervalCount'] = week_interval
-                args["schedule_json_data"] = [json.dumps(item) for item in keeper_schedules]
-            except UnsupportedCronError as unsupported_exc:
-                cron_expr = normalize_quartz_step_fields(
-                    normalize_quartz_weekday_names(raw_cron)
-                )
-                if cron_expr:
-                    from ..discoveryrotation import validate_cron_expression
-                    valid, err = validate_cron_expression(cron_expr, for_rotation=True)
-                    if valid:
-                        logging.warning(
-                            'Rotation schedule for %s could not be converted to a Keeper '
-                            'schedule (%s: %s); sending the cron as-is',
-                            who, cron_expr, unsupported_exc)
-                        args["schedule_cron_data"] = [cron_expr]
-                    else:
-                        logging.warning(
-                            'Rotation schedule for %s was not applied (%s): %s',
-                            who, cron_expr, err)
-                else:
-                    logging.warning(
-                        '%sschedule.type=cron but schedule.cron is empty (skipped)%s',
-                        bcolors.WARNING, bcolors.ENDC)
-        if user.rotation_settings.password_complexity:
-            args["pwd_complexity"] = user.rotation_settings.password_complexity
+        args = _base_user_rotation_args(pam_cfg_uid, mach_uid, user, admin_uid)
+        _apply_rotation_enabled_flag(args, user)
+        _apply_schedule_rotation(args, user)
+        _apply_password_complexity_arg(args, user)
         return args
 
     def process_data(self, params, project):

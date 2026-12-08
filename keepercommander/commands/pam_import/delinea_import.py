@@ -60,7 +60,15 @@ _temp_store = SecureTempFileStore()
 DEFAULT_IMPORT_JSON = 'delinea_import.json'
 DEFAULT_PROJECT_NAME = 'Delinea Migration'
 DEFAULT_FOLDER_NAME = 'Folder'
+_FOLDER_NAME_UNSAFE_RE = re.compile(r'[^\w\s\-]')
+_FOLDER_NAME_SPACE_RE = re.compile(r'\s+')
 DEFAULT_PAM_ENVIRONMENT = 'local'
+_NSF_FOLDER_DEFAULTS = {
+    'manage_users': False,
+    'manage_records': False,
+    'can_edit': False,
+    'can_share': False,
+}
 
 _EXACT_CREDENTIAL_KEYS = frozenset((
     'password',
@@ -192,8 +200,8 @@ class DelineaFolderNameMapper:
 
     def allocate_folder_name(self, raw_name: str) -> str:
         """Return a unique, sanitized Keeper shared-folder name for one Delinea folder ID."""
-        sanitized = re.sub(r'[^\w\s\-]', '', raw_name or '')
-        sanitized = re.sub(r'\s+', ' ', sanitized).strip() or DEFAULT_FOLDER_NAME
+        sanitized = _FOLDER_NAME_UNSAFE_RE.sub('', raw_name or '')
+        sanitized = _FOLDER_NAME_SPACE_RE.sub(' ', sanitized).strip() or DEFAULT_FOLDER_NAME
         base = sanitized[:MAX_SAFE_NAME_LENGTH]
         key = base.casefold()
         count = self._seen.get(key, 0) + 1
@@ -553,64 +561,68 @@ class ImportDocumentBuilder:
 
     def build(self, mapped: DelineaImportPlan, use_nsf: bool) -> dict:
         """Build a fresh ``pam project import`` document from *mapped* without mutating it."""
-        opts = self._options
-        on = FeatureMode.ON.value
-        off = FeatureMode.OFF.value
-        pam_configuration = {
-            'environment': DEFAULT_PAM_ENVIRONMENT,
-            'title': f'{opts.project_name} Configuration',
-            'connections': on,
-            'rotation': on,
-            'tunneling': off,
-            'graphical_session_recording': on,
-            'text_session_recording': on,
-            'remote_browser_isolation': off,
-            'default_rotation_schedule': {'type': ScheduleType.ON_DEMAND.value},
-        }
-        if opts.gateway:
-            pam_configuration['gateway_name'] = opts.gateway
-
-        folders = []
-        for name, grants in mapped.folder_grants.items():
-            entries = []
-            for grant in grants:
-                keeper_name = self._resolve_name(grant.principal)
-                if not keeper_name:
-                    label = grant.principal.name or grant.principal.source_id
-                    self._findings.add(
-                        FindingCategory.FOLDER_PERMISSIONS.value,
-                        f'{name}/{label}',
-                        'No Keeper user or team matched this principal; access not migrated',
-                    )
-                    continue
-                entry = self._permissions.build_folder_permission_entry(grant, keeper_name, use_nsf)
-                if entry:
-                    entries.append(entry)
-            defaults = (
-                {
-                    'manage_users': False,
-                    'manage_records': False,
-                    'can_edit': False,
-                    'can_share': False,
-                }
-                if use_nsf
-                else self._permissions.build_classic_folder_defaults(name, grants)
-            )
-            folders.append({
-                'name': name,
-                'permissions': entries,
-                **defaults,
-            })
-
+        folders = [
+            self._safe_folder(name, grants, use_nsf)
+            for name, grants in mapped.folder_grants.items()
+        ]
         return {
-            'project': opts.project_name,
-            'pam_configuration': pam_configuration,
+            'project': self._options.project_name,
+            'pam_configuration': self._pam_configuration(),
             'pam_data': {
                 'resources': copy.deepcopy(mapped.resources),
                 'users': copy.deepcopy(mapped.users),
             },
             'safe_folders': folders,
         }
+
+    def _pam_configuration(self) -> dict:
+        enabled = FeatureMode.ON.value
+        disabled = FeatureMode.OFF.value
+        configuration = {
+            'environment': DEFAULT_PAM_ENVIRONMENT,
+            'title': f'{self._options.project_name} Configuration',
+            'connections': enabled,
+            'rotation': enabled,
+            'tunneling': disabled,
+            'graphical_session_recording': enabled,
+            'text_session_recording': enabled,
+            'remote_browser_isolation': disabled,
+            'default_rotation_schedule': {'type': ScheduleType.ON_DEMAND.value},
+        }
+        if self._options.gateway:
+            configuration['gateway_name'] = self._options.gateway
+        return configuration
+
+    def _safe_folder(self, folder_name: str, grants, use_nsf: bool) -> dict:
+        defaults = (
+            _NSF_FOLDER_DEFAULTS
+            if use_nsf
+            else self._permissions.build_classic_folder_defaults(folder_name, grants)
+        )
+        return {
+            'name': folder_name,
+            'permissions': self._folder_permission_entries(folder_name, grants, use_nsf),
+            **defaults,
+        }
+
+    def _folder_permission_entries(self, folder_name: str, grants, use_nsf: bool) -> list:
+        entries = (
+            self._folder_permission_entry(folder_name, grant, use_nsf)
+            for grant in grants
+        )
+        return [entry for entry in entries if entry]
+
+    def _folder_permission_entry(self, folder_name: str, grant, use_nsf: bool):
+        keeper_name = self._resolve_name(grant.principal)
+        if not keeper_name:
+            label = grant.principal.name or grant.principal.source_id
+            self._findings.add(
+                FindingCategory.FOLDER_PERMISSIONS.value,
+                f'{folder_name}/{label}',
+                'No Keeper user or team matched this principal; access not migrated',
+            )
+            return None
+        return self._permissions.build_folder_permission_entry(grant, keeper_name, use_nsf)
 
 
 class DelineaOutputWriter:
@@ -715,112 +727,161 @@ class DelineaImportOrchestrator:
 
     def run(self) -> None:
         """Execute the full Delinea PAM import workflow."""
-        opts = self.options
-        try:
-            crosswalk = Crosswalk.load(opts.crosswalk_file) if opts.crosswalk_file else Crosswalk()
-        except (OSError, ValueError) as exc:
-            raise CommandError(COMMAND, str(exc)) from exc
-        if opts.crosswalk_out or opts.crosswalk_check:
+        crosswalk = self._load_crosswalk()
+        if self.options.crosswalk_out or self.options.crosswalk_check:
             self.run_crosswalk(crosswalk)
             return
-
-        use_nsf = choose_nsf(self.params, opts.use_nsf, self.findings)
+        use_nsf = choose_nsf(self.params, self.options.use_nsf, self.findings)
         mapped = self.map(crosswalk)
-        users = mapped.all_users()
+        self._warn_import_validation(mapped)
+        if self._exit_after_preview(mapped, use_nsf):
+            return
+        if not self._confirm_import(mapped):
+            self._drop_secret_cache()
+            return
+        self._provision_directory()
+        self._import_and_report(mapped, use_nsf)
+
+    def _load_crosswalk(self) -> Crosswalk:
+        try:
+            if self.options.crosswalk_file:
+                return Crosswalk.load(self.options.crosswalk_file)
+            return Crosswalk()
+        except (OSError, ValueError) as exc:
+            raise CommandError(COMMAND, str(exc)) from exc
+
+    def _warn_import_validation(self, mapped: DelineaImportPlan) -> None:
         for warning in validate_import_data(mapped.resources, mapped.users):
             logging.warning('%s', warning)
 
-        if opts.dry_run or opts.output_file:
-            document = self.build_import_json(mapped, use_nsf)
-            self.write_output(document)
-            if opts.dry_run:
-                self.print_dry_run(mapped, document)
-                if opts.add_users or opts.add_teams:
-                    importer = ThycoticImporter()
-                    if opts.add_users:
-                        importer.preview_users(self.client.auth)
-                    if opts.add_teams:
-                        importer.preview_teams(self.client.auth)
-            clear_secrets = getattr(self.client, 'clear_secret_cache', None)
-            if callable(clear_secrets):
-                clear_secrets()
-            return
+    def _drop_secret_cache(self) -> None:
+        clear_secrets = getattr(self.client, 'clear_secret_cache', None)
+        if callable(clear_secrets):
+            clear_secrets()
 
-        provision = [
+    def _exit_after_preview(self, mapped: DelineaImportPlan, use_nsf: bool) -> bool:
+        if not (self.options.dry_run or self.options.output_file):
+            return False
+        document = self.build_import_json(mapped, use_nsf)
+        self.write_output(document)
+        if self.options.dry_run:
+            self.print_dry_run(mapped, document)
+            self._preview_directory()
+        self._drop_secret_cache()
+        return True
+
+    def _preview_directory(self) -> None:
+        if not (self.options.add_users or self.options.add_teams):
+            return
+        importer = ThycoticImporter()
+        if self.options.add_users:
+            importer.preview_users(self.client.auth)
+        if self.options.add_teams:
+            importer.preview_teams(self.client.auth)
+
+    def _provision_note(self) -> str:
+        labels = [
             label
-            for flag, label in ((opts.add_users, 'Keeper users'), (opts.add_teams, 'Keeper teams'))
+            for flag, label in (
+                (self.options.add_users, 'Keeper users'),
+                (self.options.add_teams, 'Keeper teams'),
+            )
             if flag
         ]
-        provision_note = f' and create {" and ".join(provision)}' if provision else ''
-        if not opts.yes and user_choice(
+        return f' and create {" and ".join(labels)}' if labels else ''
+
+    def _confirm_import(self, mapped: DelineaImportPlan) -> bool:
+        if self.options.yes:
+            return True
+        users = mapped.all_users()
+        answer = user_choice(
             f'Import {len(mapped.resources)} resources and {len(users)} users '
-            f'into "{opts.project_name}"{provision_note}?',
+            f'into "{self.options.project_name}"{self._provision_note()}?',
             'yn',
             'n',
-        ).lower() != 'y':
-            clear_secrets = getattr(self.client, 'clear_secret_cache', None)
-            if callable(clear_secrets):
-                clear_secrets()
+        )
+        return answer.lower() == 'y'
+
+    def _refresh_enterprise_directory(self) -> None:
+        try:
+            api.query_enterprise(self.params)
+        except Exception as exc:
+            logging.warning('Enterprise users could not be refreshed: %s', exc)
+        try:
+            api.load_available_teams(self.params)
+        except Exception as exc:
+            logging.warning('Available teams could not be refreshed: %s', exc)
+
+    def _provision_directory(self) -> None:
+        if not (self.options.add_users or self.options.add_teams):
             return
+        importer = ThycoticImporter()
+        if self.options.add_users:
+            importer.migrate_users(self.client.auth, self.params)
+        if self.options.add_teams:
+            importer.migrate_teams(self.client.auth, self.params)
+        self._refresh_enterprise_directory()
+        if not self.options.skip_permissions:
+            self.matcher = self.build_matcher()
 
-        if opts.add_users or opts.add_teams:
-            importer = ThycoticImporter()
-            if opts.add_users:
-                importer.migrate_users(self.client.auth, self.params)
-            if opts.add_teams:
-                importer.migrate_teams(self.client.auth, self.params)
-            try:
-                api.query_enterprise(self.params)
-            except Exception as exc:
-                logging.warning('Enterprise users could not be refreshed: %s', exc)
-            try:
-                api.load_available_teams(self.params)
-            except Exception as exc:
-                logging.warning('Available teams could not be refreshed: %s', exc)
-            if not opts.skip_permissions:
-                self.matcher = self.build_matcher()
+    def _record_rotation_failure(self, failure: Any) -> None:
+        who = failure.get('user') if isinstance(failure, dict) else failure
+        err = failure.get('error') if isinstance(failure, dict) else ''
+        self.findings.add(
+            FindingCategory.ROTATION_SCHEDULE.value,
+            str(who or 'rotation'),
+            str(err or 'Rotation setup failed'),
+        )
 
+    def _execute_import_attempt(
+        self,
+        mapped: DelineaImportPlan,
+        document: dict,
+        planned_nsf: bool,
+        use_nsf: bool,
+        last_import_result: Dict[str, Any],
+    ) -> None:
+        payload = document if use_nsf == planned_nsf else self.build_import_json(mapped, use_nsf)
+        result = self.import_project(payload, use_nsf)
+        if not isinstance(result, dict):
+            raise CommandError(COMMAND, 'PAM project import did not complete')
+        last_import_result.clear()
+        last_import_result.update(result)
+        for failure in result.get('rotation_failures') or []:
+            self._record_rotation_failure(failure)
+
+    def _import_and_report(self, mapped: DelineaImportPlan, use_nsf: bool) -> None:
         document = self.build_import_json(mapped, use_nsf)
         last_import_result: Dict[str, Any] = {}
 
         def _run_attempt(nsf: bool) -> None:
-            payload = document if nsf == use_nsf else self.build_import_json(mapped, nsf)
-            result = self.import_project(payload, nsf)
-            if not isinstance(result, dict):
-                raise CommandError(COMMAND, 'PAM project import did not complete')
-            last_import_result.clear()
-            last_import_result.update(result)
-            failures = result.get('rotation_failures') or []
-            for failure in failures:
-                who = failure.get('user') if isinstance(failure, dict) else failure
-                err = failure.get('error') if isinstance(failure, dict) else ''
-                self.findings.add(
-                    FindingCategory.ROTATION_SCHEDULE.value,
-                    str(who or 'rotation'),
-                    str(err or 'Rotation setup failed'),
-                )
+            self._execute_import_attempt(
+                mapped, document, use_nsf, nsf, last_import_result,
+            )
 
         used_nsf = run_with_classic_fallback(
             self.params,
-            opts.project_name,
+            self.options.project_name,
             use_nsf,
             _run_attempt,
             self.findings,
         )
         self._populate_grant_target_uids(mapped.secret_grants, last_import_result)
-        if mapped.secret_grants and not opts.skip_permissions:
-            applied = apply_secret_grants(
-                self.params,
-                mapped.secret_grants,
-                used_nsf,
-                self.resolve_principal,
-                self.findings,
-            )
-            print(f'Secret permissions applied: {applied}')
+        self._apply_secret_permissions(mapped, used_nsf)
         self.report(mapped, used_nsf=used_nsf)
-        clear_secrets = getattr(self.client, 'clear_secret_cache', None)
-        if callable(clear_secrets):
-            clear_secrets()
+        self._drop_secret_cache()
+
+    def _apply_secret_permissions(self, mapped: DelineaImportPlan, used_nsf: bool) -> None:
+        if not mapped.secret_grants or self.options.skip_permissions:
+            return
+        applied = apply_secret_grants(
+            self.params,
+            mapped.secret_grants,
+            used_nsf,
+            self.resolve_principal,
+            self.findings,
+        )
+        print(f'Secret permissions applied: {applied}')
 
     @staticmethod
     def _populate_grant_target_uids(
