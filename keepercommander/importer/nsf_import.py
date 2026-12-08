@@ -15,7 +15,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 import time
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
+from keepercommander.constants import EMAIL_PATTERN
+import re
 
 from .importer import (
     Folder as ImportFolder,
@@ -41,6 +43,7 @@ from ..nested_share_folder.common import (
 from ..params import KeeperParams
 from ..subfolder import BaseFolderNode
 
+_EMAIL_RE = re.compile(EMAIL_PATTERN)
 
 def classic_perms_to_nsf_role(manage_users=False, manage_records=False,
                               can_edit=False, can_share=False):
@@ -54,6 +57,19 @@ def classic_perms_to_nsf_role(manage_users=False, manage_records=False,
     if can_share:
         return 'share-manager'
     return 'viewer'
+
+def _classify_team_uid(name: str, uid: str) -> tuple[str, bool]:
+    """Return (recipient, as_team). Prefer explicit uid + email validation."""
+    name = (name or "").strip()
+    uid = (uid or "").strip()
+    if name and _EMAIL_RE.fullmatch(name):
+        return name, False
+    if uid and not _EMAIL_RE.fullmatch(uid):
+        return uid, True  # team uid / team name path
+    if name:
+        # Ambiguous non-email name without team uid, fail closed
+        raise ValueError(f"Ambiguous NSF principal {name!r}; expected email or team uid")
+    raise ValueError("NSF permission missing recipient")
 
 
 def is_nsf_folder(params, folder_uid):  # type: (KeeperParams, Optional[str]) -> bool
@@ -584,9 +600,8 @@ def apply_nsf_folder_permissions(
                 uid_str = ''
             else:
                 uid_str = str(raw_uid).strip()
-            is_email = '@' in (name or '')
-            as_team = not is_email and bool(uid_str or name)
-            recipient = uid_str if (as_team and uid_str) else (name or uid_str)
+
+            recipient, as_team = _classify_team_uid(name, uid_str)
             if not recipient:
                 continue
 
@@ -682,9 +697,14 @@ def apply_nsf_record_permissions(
 
             try:
                 role_pb = resolve_role_name(role)
-            except Exception:
-                logging.warning('Invalid NSF role for record "%s": "%s"', record_uid, role)
+            except ValueError as exc:
+                logging.warning(
+                    'Invalid NSF role for record "%s": "%s" (%s)',
+                    record_uid, role, exc,
+                )
+                failed += 1
                 continue
+
 
             if (recipient.lower(), role_pb) in existing_shares or (
                 recipient.lower(), role.lower()

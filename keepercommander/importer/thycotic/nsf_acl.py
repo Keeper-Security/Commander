@@ -252,7 +252,7 @@ def folder_roles_by_email(
 ) -> Dict[str, str]:
     """{email: NSF folder role} from Delinea folder permission rows (folderAccessRoleName only)."""
     return _roles_by_email(
-        perm_rows, lambda r: thycotic_folder_role_to_nsf_role(r.get('folderAccessRoleName')),
+        perm_rows, lambda permission_row: thycotic_folder_role_to_nsf_role(permission_row.get('folderAccessRoleName')),
         users_by_id, groups_by_id, group_filter, old_domain, new_domain)
 
 
@@ -266,7 +266,7 @@ def record_roles_by_email(
 ) -> Dict[str, str]:
     """{email: NSF record role} from Delinea permission rows (secretAccessRoleName only)."""
     return _roles_by_email(
-        perm_rows, lambda r: thycotic_secret_role_to_nsf_role(r.get('secretAccessRoleName')),
+        perm_rows, lambda permission_row: thycotic_secret_role_to_nsf_role(permission_row.get('secretAccessRoleName')),
         users_by_id, groups_by_id, group_filter, old_domain, new_domain)
 
 
@@ -286,14 +286,14 @@ def permission_grant_signature(
     perm_rows: Optional[List[Dict[str, Any]]],
 ) -> Set[Tuple[Tuple[str, int], str]]:
     """Stable set of (principal, secretAccessRoleName) for ACL comparison."""
-    sig: Set[Tuple[Tuple[str, int], str]] = set()
+    signature: Set[Tuple[Tuple[str, int], str]] = set()
     for row in perm_rows or []:
         principal = _permission_principal_key(row)
         secret_role = row.get('secretAccessRoleName')
         if not principal or not secret_role:
             continue
-        sig.add((principal, secret_role.strip().lower()))
-    return sig
+        signature.add((principal, secret_role.strip().lower()))
+    return signature
 
 
 def secret_acl_differs_from_folder_rows(
@@ -310,6 +310,7 @@ def secret_acl_differs_from_folder_rows(
 
 def parse_secret_inherit_permissions(
     secret: Dict[str, Any],
+    *,
     default: bool = True,
 ) -> bool:
     """Return whether the secret inherits folder permissions.

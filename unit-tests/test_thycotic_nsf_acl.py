@@ -297,7 +297,7 @@ class TestFolderOnlyRoleMapping(unittest.TestCase):
 
     def test_folder_group_filtered_when_team_missing(self):
         rows = [{'groupId': 10, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'}]
-        roles = folder_roles_by_email(rows, USERS, GROUPS, group_filter=lambda g: False)
+        roles = folder_roles_by_email(rows, USERS, GROUPS, group_filter=lambda group: False)
         self.assertEqual(roles, {})
 
     def test_broken_folder_permission_rows_skipped(self):
@@ -403,7 +403,7 @@ class TestRecordRolesAndShares(unittest.TestCase):
 
     def test_import_user_excluded_before_diff(self):
         record_roles = {'sarah@example.com': 'full-manager', 'priya@example.com': 'viewer'}
-        filtered = {e: r for e, r in record_roles.items() if e != 'sarah@example.com'}
+        filtered = {email: role for email, role in record_roles.items() if email != 'sarah@example.com'}
         shares = nsf_record_shares_for_secret_acl(filtered, {})
         self.assertEqual(shares, [('priya@example.com', 'viewer')])
 
@@ -555,10 +555,10 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         params = MagicMock()
         params.user = 'importer@example.com'
         # Missing Keeper team → group excluded from folder_baseline only.
-        self.importer._nsf_team_granted = lambda group, p: False
+        self.importer._nsf_team_granted = lambda group, _params: False
 
         record = self._apply(secret, 10, folders, secret_rows, params=params)
-        shares = {(s.recipient_email, s.role) for s in (record.nsf_record_shares or [])}
+        shares = {(share.recipient_email, share.role) for share in (record.nsf_record_shares or [])}
         # secret_rows used (Owner share for priya); group_filter=None so david from
         # secret user row is shared even though team is missing from folder baseline.
         self.assertIn(('priya@example.com', 'full-manager'), shares)
@@ -584,7 +584,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         }
         params = MagicMock()
         params.user = ''
-        self.importer._nsf_team_granted = lambda group, p: False
+        self.importer._nsf_team_granted = lambda group, _params: False
 
         # Inherit ON: record roles from folder rows with team filter → group members omitted.
         inherit_on = {'id': 1, 'name': 'Inherits', 'enableInheritPermissions': True}
@@ -601,7 +601,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
             {'userId': 3, 'secretAccessRoleName': 'Edit'},
         ]
         record_off = self._apply(inherit_off, 2, folders, secret_rows, params=params)
-        shares = {(s.recipient_email, s.role) for s in (record_off.nsf_record_shares or [])}
+        shares = {(share.recipient_email, share.role) for share in (record_off.nsf_record_shares or [])}
         # david has folder role only via missing team → baseline lacks david → direct share.
         self.assertIn(('david@example.com', 'content-manager'), shares)
         self.assertEqual(self.importer._nsf_revoked_access, [])
@@ -625,7 +625,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         # Secret inherits; folder_rows empty (no custom-ACL ancestor) → uses secret_rows.
         secret_rows = [{'userId': 2, 'secretAccessRoleName': 'Owner'}]
         record = self._apply(secret, 1, folders, secret_rows)
-        shares = {(s.recipient_email, s.role) for s in (record.nsf_record_shares or [])}
+        shares = {(share.recipient_email, share.role) for share in (record.nsf_record_shares or [])}
         # No folder baseline (matches yield) → every secret principal gets a direct share.
         self.assertEqual(shares, {('priya@example.com', 'full-manager')})
         self.assertEqual(self.importer._nsf_revoked_access, [])
@@ -678,7 +678,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         groups.assert_not_called()
         self.auth.thycotic_search.assert_called_once()
         self.assertIn('secretId=5', self.auth.thycotic_search.call_args[0][0])
-        shares = {(s.recipient_email, s.role) for s in (record.nsf_record_shares or [])}
+        shares = {(share.recipient_email, share.role) for share in (record.nsf_record_shares or [])}
         self.assertEqual(shares, {('priya@example.com', 'viewer')})
 
     def test_folder_yield_keeps_group_grant_and_highest_role(self):

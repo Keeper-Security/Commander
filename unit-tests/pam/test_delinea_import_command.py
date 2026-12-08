@@ -55,7 +55,7 @@ class FakeClient:
         self.secret_permission_rows = {}
         self.unreadable_entities = []
         self.list_folder_permissions = mock.Mock(
-            side_effect=lambda fid: self.folder_permission_rows.get(fid, [])
+            side_effect=lambda folder_id: self.folder_permission_rows.get(folder_id, [])
         )
 
     def list_folders(self):
@@ -68,7 +68,7 @@ class FakeClient:
         return {}
 
     def list_secret_ids(self, folder_ids):
-        return [sid for sid, row in self.secrets.items() if row['folderId'] in folder_ids]
+        return [secret_id for secret_id, row in self.secrets.items() if row['folderId'] in folder_ids]
 
     def get_secret(self, secret_id):
         return self.secrets.get(secret_id)
@@ -143,11 +143,11 @@ class TestFolderMatches(unittest.TestCase):
             {'folderName': 'Prod', 'folderPath': '\\TeamB\\Prod'},
         ]
         self.assertEqual(
-            [f['folderPath'] for f in tree if _folder_matches(f, [normalize_folder_path('TeamA\\Prod')])],
+            [folder['folderPath'] for folder in tree if _folder_matches(folder, [normalize_folder_path('TeamA\\Prod')])],
             ['\\TeamA\\Prod'],
         )
         self.assertEqual(
-            [f['folderPath'] for f in tree if _folder_matches(f, [normalize_folder_path('Prod')])],
+            [folder['folderPath'] for folder in tree if _folder_matches(folder, [normalize_folder_path('Prod')])],
             [],
         )
 
@@ -174,10 +174,10 @@ class TestOptionsParsing(unittest.TestCase):
 
 class TestDelineaImportOrchestrator(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
         self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(tmp.name)
+        os.chdir(temp_dir.name)
         self.client = FakeClient()
         self.params = mock.Mock(enterprise={'users': [{'username': 'alice@example.com'}]}, available_team_cache=[])
 
@@ -193,8 +193,8 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
 
     @staticmethod
     def read(path):
-        with open(path, encoding='utf-8') as fh:
-            return json.load(fh)
+        with open(path, encoding='utf-8') as json_file:
+            return json.load(json_file)
 
     def test_privileged_account_is_added_to_the_resource_users(self):
         self.client.secrets[3] = secret(
@@ -230,7 +230,7 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
     def test_map(self):
         orchestrator = self.orchestrator(project_name='Proj', gateway='GW1', folders=['Servers'])
         mapped = orchestrator.map(Crosswalk())
-        self.assertEqual([r['title'] for r in mapped.resources], ['web01'])
+        self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
         self.assertEqual(list(mapped.folder_grants), ['Servers'])
         self.assertEqual(mapped.resources[0]['type'], 'pamMachine')
         document = orchestrator.build_import_json(mapped, False)
@@ -349,7 +349,7 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         orchestrator = self.orchestrator(folders=['Servers'])
         mapped = orchestrator.map(Crosswalk())
         self.assertEqual(mapped.resources, [])
-        findings = {(f.category, f.item, f.action) for f in orchestrator.findings}
+        findings = {(finding.category, finding.item, finding.action) for finding in orchestrator.findings}
         self.assertIn(('Secret', '1', 'Could not be read'), findings)
 
     def test_map_records_finding_when_folder_id_is_invalid(self):
@@ -359,8 +359,8 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         mapped = orchestrator.map(Crosswalk())
         self.assertEqual(mapped.resources, [])
         self.assertTrue(any(
-            f.category == 'Secret' and f.item == '1' and 'folderId' in f.action
-            for f in orchestrator.findings
+            finding.category == 'Secret' and finding.item == '1' and 'folderId' in finding.action
+            for finding in orchestrator.findings
         ))
 
     def test_map_continues_when_folder_permissions_fail(self):
@@ -368,11 +368,11 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.client.list_folder_permissions = mock.Mock(side_effect=RuntimeError('denied'))
         orchestrator = self.orchestrator(folders=['Servers'])
         mapped = orchestrator.map(Crosswalk())
-        self.assertEqual([r['title'] for r in mapped.resources], ['web01'])
+        self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
         self.assertEqual(mapped.folder_grants.get('Servers'), [])
         self.assertTrue(any(
-            f.category == 'Folder permissions' and f.item == '5'
-            for f in orchestrator.findings))
+            finding.category == 'Folder permissions' and finding.item == '5'
+            for finding in orchestrator.findings))
 
     def test_map_continues_when_map_secret_raises(self):
         """A single map_secret failure skips that secret and keeps going (M-5)."""
@@ -391,10 +391,10 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
 
         with mock.patch.object(sm.SecretMapper, 'map_secret', map_secret):
             mapped = orchestrator.map(Crosswalk())
-        self.assertEqual([r['title'] for r in mapped.resources], ['web03'])
+        self.assertEqual([resource['title'] for resource in mapped.resources], ['web03'])
         self.assertTrue(any(
-            f.category == 'Secret' and f.item == '1' and 'Could not be mapped' in f.action
-            for f in orchestrator.findings))
+            finding.category == 'Secret' and finding.item == '1' and 'Could not be mapped' in finding.action
+            for finding in orchestrator.findings))
 
     def test_nested_inheriting_folder_keeps_its_own_shared_folder(self):
         """A secret stays in its own folder even when that folder inherits permissions."""
@@ -418,7 +418,7 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
                       items=items(machine='res3', username='user3', password='p3')),
         }
         mapped = self.orchestrator().map(Crosswalk())
-        self.assertEqual(sorted(r['folder_path'] for r in mapped.resources), [
+        self.assertEqual(sorted(mapped_resource['folder_path'] for mapped_resource in mapped.resources), [
             'Level3/Level3 - Resources',
             'Level3/Level3 - Resources',
             'Level5/Level5 - Resources',
@@ -429,7 +429,7 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
             'Level5/Level5 - Users',
         ])
         self.assertEqual(sorted(mapped.folder_grants), ['Level3', 'Level5'])
-        self.assertEqual(sorted(c.args[0] for c in self.client.list_folder_permissions.call_args_list), [3, 5])
+        self.assertEqual(sorted(call.args[0] for call in self.client.list_folder_permissions.call_args_list), [3, 5])
 
     def test_same_name_folders_with_different_ids_stay_separate(self):
         """Two folders named alike under different parents get distinct shared folders and grants."""
@@ -446,12 +446,12 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
                       items=items(machine='res3', username='user3', password='p3')),
         }
         mapped = self.orchestrator().map(Crosswalk())
-        paths = {r['title']: r['folder_path'] for r in mapped.resources}
+        paths = {resource['title']: resource['folder_path'] for resource in mapped.resources}
         self.assertEqual(paths['res1'], 'Prod/Prod - Resources')
         self.assertEqual(paths['res3'], 'Prod/Prod - Resources')
         self.assertEqual(paths['res2'], 'Prod #2/Prod #2 - Resources')
         self.assertEqual(sorted(mapped.folder_grants), ['Prod', 'Prod #2'])
-        self.assertEqual(sorted(c.args[0] for c in self.client.list_folder_permissions.call_args_list), [1, 2])
+        self.assertEqual(sorted(call.args[0] for call in self.client.list_folder_permissions.call_args_list), [1, 2])
 
     def test_folder_permissions_read_once_per_folder(self):
         self.client.secrets[3] = secret(3, 'root2', 6007, folderId=5, autoChangeEnabled=False,
@@ -460,8 +460,8 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.client.folder_permission_rows = {5: [row]}
         self.client.secret_permission_rows = {1: [dict(row, secretAccessRoleName='Owner')], 3: [row]}
         mapped = self.orchestrator().map(Crosswalk())
-        self.assertEqual(sorted(c.args[0] for c in self.client.list_folder_permissions.call_args_list), [5, 6])
-        self.assertEqual([t.secret_id for t in mapped.secret_grants], [1])
+        self.assertEqual(sorted(call.args[0] for call in self.client.list_folder_permissions.call_args_list), [5, 6])
+        self.assertEqual([grant.secret_id for grant in mapped.secret_grants], [1])
         self.assertEqual(len(mapped.folder_grants['Servers']), 1)
 
     def test_skip_permissions_reads_no_permissions(self):
@@ -473,7 +473,7 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.client.unreadable_entities.append(('secret_policy', 12))
         orchestrator = self.orchestrator(folders=['Servers'])
         orchestrator.map(Crosswalk())
-        found = [f for f in orchestrator.findings if f.category == 'Secret Server read']
+        found = [finding for finding in orchestrator.findings if finding.category == 'Secret Server read']
         self.assertEqual(found[0].item, 'secret_policy 12')
         self.assertIn('imported with defaults', found[0].action)
 
@@ -493,8 +493,8 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.assertFalse(os.path.exists(DEFAULT_IMPORT_JSON))
 
     def test_output_writes_owner_only_file_and_exits(self):
-        with open('review.json', 'w', encoding='utf-8') as fh:
-            fh.write('x' * 10000)
+        with open('review.json', 'w', encoding='utf-8') as review_file:
+            review_file.write('x' * 10000)
         with mock.patch(f'{DELINEA_IMPORT}.user_choice') as prompt, \
                 mock.patch(f'{DELINEA_IMPORT}.run_with_classic_fallback') as fallback:
             output = self.run_quiet(self.orchestrator(output_file='review.json'))
@@ -575,11 +575,11 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         grants.assert_not_called()
 
     def test_crosswalk_options_and_run_crosswalk(self):
-        with open('cw.csv', 'w', encoding='utf-8') as fh:
-            fh.write('changer_name,record_type,protocol,port\nUnix Account (SSH),login,,\n')
+        with open('cw.csv', 'w', encoding='utf-8') as csv_file:
+            csv_file.write('changer_name,record_type,protocol,port\nUnix Account (SSH),login,,\n')
         mapped = []
         orchestrator = self.orchestrator(dry_run=True, crosswalk_file='cw.csv')
-        with mock.patch.object(orchestrator, 'map', side_effect=lambda cw: mapped.append(cw) or DelineaImportPlan()):
+        with mock.patch.object(orchestrator, 'map', side_effect=lambda crosswalk: mapped.append(crosswalk) or DelineaImportPlan()):
             self.run_quiet(orchestrator)
         self.assertEqual(mapped[0].resolve('unix account (ssh)').record_type, 'login')
 
@@ -589,7 +589,7 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         os.remove(DEFAULT_IMPORT_JSON)
         self.client.list_password_types = lambda: {9: {'passwordTypeId': 9, 'name': 'Unix Account (SSH)'}}
         self.client.list_secret_templates = lambda: [{'id': 6007, 'name': 'Unix Account (SSH)', 'secretCount': 1}]
-        self.client.get_secret_template = lambda tid: {'id': tid, 'name': 'Unix Account (SSH)', 'passwordTypeId': 9}
+        self.client.get_secret_template = lambda template_id: {'id': template_id, 'name': 'Unix Account (SSH)', 'passwordTypeId': 9}
         self.client.get_password_type = lambda _tid: {'name': 'Unix Account (SSH)', 'customPort': 22}
         self.client.list_secrets_by_template = lambda _tid, _lim: [{'id': 1, 'name': 'root'}]
         orchestrator = self.orchestrator(crosswalk_out='out.csv', crosswalk_check=1)
@@ -670,10 +670,10 @@ class TestFolderGrantFindings(unittest.TestCase):
         document = orchestrator.build_import_json(mapped, use_nsf=True)
         self.assertEqual(document['safe_folders'][0]['permissions'], [])
         self.assertTrue(any(
-            f.category == 'Folder permissions'
-            and f.item == 'Servers/nobody'
-            and 'access not migrated' in f.action
-            for f in orchestrator.findings))
+            finding.category == 'Folder permissions'
+            and finding.item == 'Servers/nobody'
+            and 'access not migrated' in finding.action
+            for finding in orchestrator.findings))
 
 
 class TestRoleMapperOwnerEdit(unittest.TestCase):
@@ -701,10 +701,10 @@ class TestNsfVsClassicFindings(unittest.TestCase):
         ]
         plan = DelineaImportPlan(resources=[], users=[], folder_grants={'Servers': grants})
         orchestrator.build_import_json(plan, use_nsf=True)
-        self.assertFalse(any(f.category == 'Folder permissions' for f in orchestrator.findings))
+        self.assertFalse(any(finding.category == 'Folder permissions' for finding in orchestrator.findings))
 
         orchestrator.build_import_json(plan, use_nsf=False)
-        self.assertTrue(any(f.category == 'Folder permissions' for f in orchestrator.findings))
+        self.assertTrue(any(finding.category == 'Folder permissions' for finding in orchestrator.findings))
 
     def test_inheriting_secret_with_empty_secret_rows_is_not_override(self):
         inheriting = {'id': 1, 'enableInheritPermissions': True}

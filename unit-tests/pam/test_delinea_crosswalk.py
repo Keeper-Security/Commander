@@ -57,7 +57,7 @@ class _Client:
 
     def list_secrets_by_template(self, template_id, limit):
         self.sample_calls.append((template_id, limit))
-        return [{'id': sid, 'name': row['name']} for sid, row in self.secrets.items()][:limit]
+        return [{'id': secret_id, 'name': row['name']} for secret_id, row in self.secrets.items()][:limit]
 
     def get_secret(self, secret_id):
         return self.secrets.get(secret_id)
@@ -65,17 +65,17 @@ class _Client:
 
 class TestCrosswalk(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.path = os.path.join(tmp.name, 'cw.csv')
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.path = os.path.join(temp_dir.name, 'cw.csv')
 
     def write(self, text):
-        with open(self.path, 'w', encoding='utf-8') as fh:
-            fh.write(text)
+        with open(self.path, 'w', encoding='utf-8') as csv_file:
+            csv_file.write(text)
 
     def test_discover_uses_custom_port_and_template_usage(self):
         rows = CrosswalkAuditor(_Client(), Crosswalk()).discover_changers()
-        self.assertEqual([r.changer_name for r in rows], ['=Custom Changer', 'Unix Account (SSH)'])
+        self.assertEqual([row.changer_name for row in rows], ['=Custom Changer', 'Unix Account (SSH)'])
         ssh = rows[1]
         self.assertEqual((ssh.templates, ssh.secret_count, ssh.mapping.port), (['Unix Account (SSH)'], 2, '2222'))
         self.assertIsNone(rows[0].mapping)
@@ -83,8 +83,8 @@ class TestCrosswalk(unittest.TestCase):
     def test_template_round_trip_escapes_formulas(self):
         rows = CrosswalkAuditor(_Client(), Crosswalk()).discover_changers()
         Crosswalk.write_crosswalk_csv(rows, self.path)
-        with open(self.path, encoding='utf-8') as fh:
-            text = fh.read()
+        with open(self.path, encoding='utf-8') as csv_file:
+            text = csv_file.read()
         self.assertIn("'=Custom Changer", text)
         loaded = Crosswalk.load(self.path)
         self.assertNotIn('=custom changer', loaded._mappings)
@@ -157,7 +157,7 @@ class TestCrosswalk(unittest.TestCase):
         rows = auditor.discover_changers()
         checks = auditor.validate_samples(rows, 5)
         self.assertEqual(client.sample_calls, [(6007, 5)])
-        by_name = {c.secret_name: c for c in checks}
+        by_name = {check.secret_name: check for check in checks}
         self.assertTrue(by_name['ok'].is_valid)
         self.assertEqual(
             set(by_name['bad'].problems),
@@ -176,8 +176,8 @@ class TestCrosswalk(unittest.TestCase):
         row = CrosswalkRow(3, 'Windows Account', templates=['Windows Account'], secret_count=1,
                            mapping=DEFAULT_CROSSWALK['windows account'])
         Crosswalk.write_crosswalk_csv([row], self.path)
-        with open(self.path, encoding='utf-8') as fh:
-            header = fh.readline()
+        with open(self.path, encoding='utf-8') as csv_file:
+            header = csv_file.readline()
         self.assertIn('connection_port', header)
         loaded = Crosswalk.load(self.path).resolve('Windows Account')
         self.assertEqual((loaded.port, loaded.connection_port), ('5986', '3389'))
@@ -220,7 +220,7 @@ class TestProjectConfigUids(unittest.TestCase):
             'f': mock.Mock(version=6, title='Proj Configuration'),
         }
         with mock.patch.object(delinea_access, 'iter_accessible_record_uids', return_value=iter(records)), \
-                mock.patch.object(delinea_access, 'load_pam_record', side_effect=lambda _p, uid: records[uid]):
+                mock.patch.object(delinea_access, 'load_pam_record', side_effect=lambda _params, uid: records[uid]):
             self.assertEqual(delinea_access.project_config_uids(mock.Mock(), 'Proj'), {'a', 'b'})
 
     def test_skips_non_v6_cached_records_without_decrypting(self):
@@ -232,8 +232,8 @@ class TestProjectConfigUids(unittest.TestCase):
             nested_share_records={},
             nested_share_record_data={},
         )
-        cfg = self.typed(6, 'Proj Configuration')
-        with mock.patch.object(delinea_access, 'load_pam_record', return_value=cfg) as loader:
+        config_record = self.typed(6, 'Proj Configuration')
+        with mock.patch.object(delinea_access, 'load_pam_record', return_value=config_record) as loader:
             found = delinea_access.project_config_uids(params, 'Proj')
         self.assertEqual(found, {'pam_cfg'})
         loader.assert_called_once_with(params, 'pam_cfg')
@@ -305,13 +305,13 @@ class TestDelineaAccessGrantsAndFallback(unittest.TestCase):
 
         with mock.patch.object(delinea_access.api, 'sync_down'), \
                 mock.patch.object(delinea_access, 'batch_create_record_shares_v3',
-                                  side_effect=lambda _p, items: [(item, {'success': True}) for item in items]) as batch, \
+                                  side_effect=lambda _params, items: [(item, {'success': True}) for item in items]) as batch, \
                 mock.patch.object(delinea_access, 'resolve_team_identifier', return_value=('team_uid', b'team')), \
                 mock.patch.object(delinea_access, 'batch_upsert_record_accesses_v3',
-                                  side_effect=lambda _p, items: [(item, {'success': True}) for item in items]) as team_batch:
+                                  side_effect=lambda _params, items: [(item, {'success': True}) for item in items]) as team_batch:
             applied = delinea_access.apply_secret_grants(
                 params, [target], True,
-                lambda p: ('alice@example.com' if p.kind is PrincipalKind.USER else 'Ops'),
+                lambda principal: ('alice@example.com' if principal.kind is PrincipalKind.USER else 'Ops'),
                 findings,
             )
         self.assertEqual(applied, 2)
@@ -327,11 +327,11 @@ class TestDelineaAccessGrantsAndFallback(unittest.TestCase):
                     grants=[AccessGrant(Principal(PrincipalKind.TEAM, 20, 'Ops'), 'viewer')],
                 )],
                 False,
-                lambda _p: 'Ops',
+                lambda _params: 'Ops',
                 classic_findings,
             )
         self.assertEqual(applied_classic, 0)
-        self.assertTrue(any('classic mode' in f.action for f in classic_findings))
+        self.assertTrue(any('classic mode' in finding.action for finding in classic_findings))
 
     def test_run_with_classic_fallback_narrows_exceptions(self):
         params = mock.Mock(record_cache={}, nested_share_records={}, nested_share_record_data={})
@@ -446,7 +446,7 @@ class TestUnmappedSchedule(unittest.TestCase):
         policy = RotationMapper(client, resolver, Crosswalk(), findings).resolve_policy(
             secret(4, 'acct', folderId=5), {'expirationDayInterval': 0})
         self.assertEqual(policy.schedule, {'type': 'on-demand'})
-        self.assertEqual([f.category for f in findings], ['Rotation schedule'])
+        self.assertEqual([finding.category for finding in findings], ['Rotation schedule'])
 
 
 if __name__ == '__main__':

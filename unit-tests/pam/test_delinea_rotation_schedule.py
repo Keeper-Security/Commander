@@ -2,7 +2,7 @@
 
 import unittest
 
-from keepercommander.commands.pam_import.base import (
+from keepercommander.commands.pam_import.rotation_schedule import (
     UnsupportedCronError,
     quartz_cron_to_keeper_schedules,
 )
@@ -52,12 +52,12 @@ class TestQuartzCronToKeeperSchedules(unittest.TestCase):
                 self.assertEqual(quartz_cron_to_keeper_schedules(cron), expected)
 
     def test_every_weekday_name(self):
-        for dow, name in (
+        for day_abbreviation, name in (
             ('SUN', 'SUNDAY'), ('MON', 'MONDAY'), ('TUE', 'TUESDAY'), ('WED', 'WEDNESDAY'),
             ('THU', 'THURSDAY'), ('FRI', 'FRIDAY'), ('SAT', 'SATURDAY'),
         ):
-            with self.subTest(dow=dow):
-                self.assertEqual(quartz_cron_to_keeper_schedules(f'0 0 9 ? * {dow}')[0]['weekday'], name)
+            with self.subTest(day_abbreviation=day_abbreviation):
+                self.assertEqual(quartz_cron_to_keeper_schedules(f'0 0 9 ? * {day_abbreviation}')[0]['weekday'], name)
 
     def test_unmapped_shapes_return_empty_and_raise_when_requested(self):
         for cron in (
@@ -357,3 +357,59 @@ class TestConvertScheduleToCron(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestWeeklyIntervalPreservation(unittest.TestCase):
+    """Secret Server "every N weeks" must be kept, or warned about when it can't be."""
+
+    def _user(self, cron, interval):
+        from types import SimpleNamespace
+
+        from keepercommander.commands.pam_import.base import PamRotationScheduleObject
+
+        schedule = PamRotationScheduleObject.load({'type': 'cron', 'cron': cron, 'intervalCount': interval})
+        return SimpleNamespace(title='svc-user', uid='uid1',
+                               rotation_settings=SimpleNamespace(schedule=schedule))
+
+    def test_weekly_interval_is_stamped(self):
+        from keepercommander.commands.pam_import import edit
+
+        args = {}
+        edit._apply_cron_rotation(args, self._user('0 0 9 ? * MON', 3))
+        import json
+        self.assertEqual(json.loads(args['schedule_json_data'][0])['intervalCount'], 3)
+
+    def test_non_weekly_conversion_warns(self):
+        from keepercommander.commands.pam_import import edit
+
+        with self.assertLogs(level='WARNING') as logs:
+            edit._apply_cron_rotation({}, self._user('0 30 2 * * ?', 3))
+        self.assertTrue(any('every 3 weeks' in line for line in logs.output))
+
+    def test_raw_cron_fallback_warns(self):
+        from keepercommander.commands.pam_import import edit
+
+        args = {}
+        with self.assertLogs(level='WARNING') as logs:
+            edit._apply_cron_rotation(args, self._user('0 0 0 L * ?', 3))
+        self.assertEqual(args['schedule_cron_data'], ['0 0 0 L * ?'])
+        self.assertTrue(any('every 3 weeks' in line and 'raw cron fallback' in line for line in logs.output))
+
+    def test_interval_one_does_not_warn(self):
+        from keepercommander.commands.pam_import import edit
+
+        with mock_no_warnings(self):
+            edit._apply_weekly_interval([{'type': 'DAILY'}], self._user('0 30 2 * * ?', 1).rotation_settings.schedule,
+                                        self._user('0 30 2 * * ?', 1))
+
+
+class mock_no_warnings:
+    def __init__(self, test):
+        self.test = test
+
+    def __enter__(self):
+        self.ctx = self.test.assertNoLogs(level='WARNING') if hasattr(self.test, 'assertNoLogs') else None
+        return self.ctx.__enter__() if self.ctx else None
+
+    def __exit__(self, *exc):
+        return self.ctx.__exit__(*exc) if self.ctx else False

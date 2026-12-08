@@ -2768,15 +2768,15 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             NsfRecordShare(recipient_email=email, role=nsf_role)
             for email, nsf_role in shares
         ]
-        for nsr in record.nsf_record_shares:
+        for record_share in record.nsf_record_shares:
             nsf_acl_log(
                 'secret id=%s title=%r: ATTACH direct share email=%s role=%s',
-                secret_id, record.title, nsr.recipient_email, nsr.role)
+                secret_id, record.title, record_share.recipient_email, record_share.role)
 
         nsf_acl_log(
             'secret id=%s title=%r: queued %d record share(s) on record.nsf_record_shares: %s',
             secret_id, record.title, len(shares),
-            ', '.join(f'{e}={r}' for e, r in shares))
+            ', '.join(f'{share_email}={share_role}' for share_email, share_role in shares))
 
 class ThycoticAuth:
     max_throttle_retries = 3
@@ -3051,15 +3051,15 @@ class ThycoticAuth:
             'Accept': 'application/json',
             'Authorization': 'Bearer {0}'.format(self.access_token),
         }
-        rs = self._get(self.api_url(DELINEA_API_ROUTES['version'][0].format()), headers=headers)
+        response = self._get(self.api_url(DELINEA_API_ROUTES['version'][0].format()), headers=headers)
         # Transient failures are retried on later reads. 403, 404, and unreadable 200 fall back and cache.
-        if rs.status_code in (401, 408, 429) or rs.status_code >= 500:
-            raise requests.exceptions.HTTPError('HTTP {0} from /v1/version'.format(rs.status_code))
-        if rs.status_code != 200:
-            logging.info('"/v1/version" error: %s', self._error_message(rs))
+        if response.status_code in (401, 408, 429) or response.status_code >= 500:
+            raise requests.exceptions.HTTPError('HTTP {0} from /v1/version'.format(response.status_code))
+        if response.status_code != 200:
+            logging.info('"/v1/version" error: %s', self._error_message(response))
             return None
         try:
-            payload = rs.json()
+            payload = response.json()
         except ValueError:
             payload = None
         raw_version = None
@@ -3072,7 +3072,7 @@ class ThycoticAuth:
         version = self.parse_secret_server_version(raw_version)
         if version is None:
             logging.info('Could not read the Secret Server version from /v1/version: %s',
-                         (rs.text or '').strip()[:300])
+                         (response.text or '').strip()[:300])
         return version
 
     def _resolve_server_version(self):  # type: () -> Optional[Tuple[int, int]]

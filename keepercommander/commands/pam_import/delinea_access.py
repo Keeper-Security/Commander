@@ -477,9 +477,11 @@ def _queue_one_grant(
     )
 
 
+# Attribute names (not bound callables) so tests can patch
+# ``delinea_access.batch_*`` and production still picks up the live functions.
 _NSF_GRANT_BATCHES = (
-    ('NSF record permission batch', batch_create_record_shares_v3, 'user'),
-    ('NSF team record permission batch', batch_upsert_record_accesses_v3, 'team'),
+    ('NSF record permission batch', 'batch_create_record_shares_v3', 'user'),
+    ('NSF team record permission batch', 'batch_upsert_record_accesses_v3', 'team'),
 )
 
 
@@ -497,8 +499,10 @@ def _flush_nsf_grant_batches(
 ) -> int:
     batches = {'user': nsf_user_batch, 'team': nsf_team_batch}
     return sum(
-        _flush_single_nsf_batch(params, description, batch_fn, batches[batch_key], findings)
-        for description, batch_fn, batch_key in _NSF_GRANT_BATCHES
+        _flush_single_nsf_batch(
+            params, description, globals()[batch_attr], batches[batch_key], findings,
+        )
+        for description, batch_attr, batch_key in _NSF_GRANT_BATCHES
     )
 
 
@@ -595,12 +599,12 @@ def _grant_classic(
     if request is None:
         findings.add(_SECRET_PERMISSION_CATEGORY, label, 'Keeper could not prepare the share')
         return False
-    rs = api.communicate_rest(
+    response = api.communicate_rest(
         params, request, _SHARE_UPDATE_ENDPOINT, rs_type=record_pb2.RecordShareUpdateResponse
     )
     statuses: List[Any] = []
     for attr in ('addSharedRecordStatus', 'updateSharedRecordStatus'):
-        entries = getattr(rs, attr, None)
+        entries = getattr(response, attr, None)
         if entries:
             statuses.extend(entries)
     if not statuses:
