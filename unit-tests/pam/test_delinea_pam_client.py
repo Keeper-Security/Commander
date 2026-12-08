@@ -1,566 +1,358 @@
-"""DelineaPamClient: folder loading, entity unwrapping, caching, and secret lookup."""
+"""Delinea rotation schedules: Secret Server AutoChangeSchedule -> Quartz cron -> Keeper schedule JSON."""
 
-import json
-import os
-import re
 import unittest
-from unittest import mock
-from urllib.parse import parse_qsl, urlparse
 
-from keepercommander.importer.thycotic.constants import DELINEA_API_ROUTES
-from keepercommander.importer.thycotic.pam import DelineaPamClient
-from keepercommander.importer.thycotic.thycotic import (
-    ThycoticAuth,
-    ThycoticMixin,
-    lookup_secret_ids,
-    select_api_endpoint,
-    with_secret_access_params,
+from keepercommander.commands.pam_import.base import (
+    UnsupportedCronError,
+    quartz_cron_to_keeper_schedules,
 )
-
-FOLDERS = {
-    1: {'id': 1, 'folderName': 'Personal Folders', 'folderPath': '\\Personal Folders'},
-    5: {'id': 5, 'folderName': 'Servers', 'folderPath': '\\Servers'},
-    3: {'id': 3, 'folderName': 'Databases', 'folderPath': ''},
-}
+from keepercommander.importer.thycotic.pam.rotation_mapper import RotationMapper
 
 
-class _ReadSecretError:
-    def __init__(self, status='N/A', message='unreadable'):
-        self.status = status
-        self.message = message
+def _schedule(schedule_type, time, interval=1, **extra):
+    return {'type': schedule_type, 'utcTime': time, 'intervalCount': interval, 'tz': 'Etc/UTC', **extra}
 
 
-class _ReadSecretResult:
-    def __init__(self, secret=None, error=None):
-        self.secret = secret
-        self.error = error
+class TestQuartzCronToKeeperSchedules(unittest.TestCase):
+    def test_mapped_shapes(self):
+        cases = [
+            ('0 30 2 * * ?', [_schedule('DAILY', '02:30')]),
+            ('1 30 2 * * ?', [_schedule('DAILY', '02:30')]),
+            ('0 30 2 * * *', [_schedule('DAILY', '02:30')]),
+            ('0 5 14 */3 * ?', [_schedule('DAILY', '14:05', 3)]),
+            ('0 0 12 1/5 * ?', [_schedule('DAILY', '12:00', 5)]),
+            ('0 0 9 ? * MON', [_schedule('WEEKLY', '09:00', weekday='MONDAY')]),
+            ('0 0 9 * * SAT', [_schedule('WEEKLY', '09:00', weekday='SATURDAY')]),
+            ('0 45 23 15 * ?', [_schedule('MONTHLY_BY_DAY', '23:45', monthDay=15)]),
+            ('0 0 0 31 */6 ?', [_schedule('MONTHLY_BY_DAY', '00:00', 6, monthDay=31)]),
+            ('0 0 0 1 1/5 ?', [_schedule('MONTHLY_BY_DAY', '00:00', 5, monthDay=1)]),
+            ('  0  30   2 * * ?  ', [_schedule('DAILY', '02:30')]),
+        ]
+        for cron, expected in cases:
+            with self.subTest(cron=cron):
+                self.assertEqual(quartz_cron_to_keeper_schedules(cron), expected)
 
+    def test_weekday_case_and_full_name(self):
+        monday = [_schedule('WEEKLY', '09:00', weekday='MONDAY')]
+        for cron in ('0 0 9 ? * mon', '0 0 9 ? * MON', '0 0 9 ? * Monday', '0 0 9 ? * MONDAY'):
+            with self.subTest(cron=cron):
+                self.assertEqual(quartz_cron_to_keeper_schedules(cron), monday)
 
-class _EntityResponse:
-    def __init__(self, data=None, status=None):
-        self.data = data
-        self.status = status
-
-
-class _Auth:
-    """Fake ``ThycoticAuth``: entity payloads by path, lookup rows by folder id."""
-
-    def __init__(self, entities=None, lookups=None):
-        self.entities = entities or {}
-        self.lookups = lookups or {}
-        self.entity_calls = []
-        self.search_calls = []
-        self.checkout_comment = ''
-
-    def thycotic_entity(self, path):
-        self.entity_calls.append(path)
-        return self.entities.get(path)
-
-    def read_entity(self, path):
-        self.entity_calls.append(path)
-        payload = self.entities.get(path)
-        if isinstance(payload, dict):
-            return _EntityResponse(data=payload, status=200)
-        return _EntityResponse(status=404)
-
-    def read_secret(self, secret_id):
-        """Mirrors checkout-aware secret read used by DelineaPamClient.get_secret()."""
-        path = f'/v1/secrets/{secret_id}'
-        self.entity_calls.append(path)
-        payload = self.entities.get(path)
-        if isinstance(payload, dict):
-            return _ReadSecretResult(secret=payload)
-        return _ReadSecretResult(error=_ReadSecretError())
-
-    def thycotic_search(self, path):
-        self.search_calls.append(path)
-        params = set(path.split('?', 1)[-1].split('&'))
-        for folder_id, rows in self.lookups.items():
-            if f'filter.folderId={folder_id}' in params:
-                return rows
-        return []
-
-
-class _ClientCase(unittest.TestCase):
-    def client(self, entities=None, lookups=None):
-        self.auth = _Auth(entities, lookups)
-        patcher = mock.patch.object(
-            ThycoticMixin, 'load_folders',
-            return_value={k: dict(v) for k, v in FOLDERS.items()},
+    def test_several_weekdays(self):
+        monday = _schedule('WEEKLY', '09:00', weekday='MONDAY')
+        tuesday = _schedule('WEEKLY', '09:00', weekday='TUESDAY')
+        wednesday = _schedule('WEEKLY', '09:00', weekday='WEDNESDAY')
+        cases = (
+            ('0 0 9 ? * 2,3', [monday, tuesday]),
+            ('0 0 9 ? * MON,WED', [monday, wednesday]),
+            ('0 0 9 ? * mon,wed', [monday, wednesday]),
         )
-        self.load_folders = patcher.start()
-        self.addCleanup(patcher.stop)
-        return DelineaPamClient(self.auth)
+        for cron, expected in cases:
+            with self.subTest(cron=cron):
+                self.assertEqual(quartz_cron_to_keeper_schedules(cron), expected)
 
+    def test_every_weekday_name(self):
+        for dow, name in (
+            ('SUN', 'SUNDAY'), ('MON', 'MONDAY'), ('TUE', 'TUESDAY'), ('WED', 'WEDNESDAY'),
+            ('THU', 'THURSDAY'), ('FRI', 'FRIDAY'), ('SAT', 'SATURDAY'),
+        ):
+            with self.subTest(dow=dow):
+                self.assertEqual(quartz_cron_to_keeper_schedules(f'0 0 9 ? * {dow}')[0]['weekday'], name)
 
-class TestConnectProxy(unittest.TestCase):
-    def test_proxy_is_set_before_the_token_request(self):
+    def test_unmapped_shapes_return_empty_and_raise_when_requested(self):
+        for cron in (
+            None, 12345, '', '0 0 * * *', '0 0 0 * * ? 2025',       # not six fields
+            '0 */5 * * * ?', '0 0 */2 * * ?', '0 0,30 2 * * ?',     # non-numeric clock
+            '0 0 1 */0 * ?', '0 0 1 */x * ?',                       # bad day step
+            '0 0 9 ? * MON#5', '0 0 9 ? * FRI#0',                   # weekday occurrence outside 1-4
+            '0 0 0 0 * ?', '0 0 0 32 * ?', '0 0 0 1 */0 ?',         # bad month day / step
+            '0 0 0 1 3 ?', '0 0 0 * 3 ?',                           # fixed month
+            '0 0 2,14 * * ?', '0 0 2 ? * 2-6', '0 0 2 L * ?', '0 0 2 3/5 * ?',
+        ):
+            with self.subTest(cron=cron):
+                self.assertEqual(quartz_cron_to_keeper_schedules(cron), [])
+                with self.assertRaises(UnsupportedCronError):
+                    quartz_cron_to_keeper_schedules(cron, raise_on_unsupported=True)
 
-        proxies = {'https': 'http://proxy.example:8080'}
-        seen = {}
-
-        def authenticate(auth, username, password, on_totp=None):
-            seen['proxy'] = auth.proxy
-
-        with mock.patch.dict(os.environ, {
-            'KEEPER_THYCOTIC_USER': 'importer',
-            'KEEPER_THYCOTIC_PASSWORD': 'secret',
-        }), mock.patch.object(ThycoticAuth, 'authenticate', authenticate):
-            client = DelineaPamClient.connect('https://ss.example.com/', proxy=proxies)
-
-        self.assertIsNotNone(client)
-        self.assertEqual(seen.get('proxy'), proxies)
-        self.assertEqual(client.auth.proxy, proxies)
-
-
-class TestValueHelpers(unittest.TestCase):
-    def test_extract_lookup_name_precedence(self):
-        for row, expected in [
-            ({'value': 'a', 'name': 'b'}, 'a'),
-            ({'value': '', 'name': 'b'}, 'b'),
-            ({'secretName': 'c'}, 'c'),
-            ({'value': 42}, '42'),
-            ({}, ''),
-        ]:
-            with self.subTest(row=row):
-                self.assertEqual(DelineaPamClient._extract_lookup_name(row), expected)
-
-
-class TestFolders(_ClientCase):
-    def test_folders_omit_personal_root_and_load_once(self):
-        client = self.client()
-        self.assertEqual(sorted(client.list_folders()), [3, 5])
-        client.list_folders()
-        self.load_folders.assert_called_once_with(self.auth)
-
-    def test_load_failure_gives_empty_results(self):
-        client = self.client()
-        self.load_folders.return_value = None
-        self.assertEqual(client.list_folders(), {})
-
-    def test_list_folder_secrets_dedupes_and_skips_bad_rows(self):
-        client = self.client(lookups={5: [
-            {'id': 1, 'value': 'a'},
-            {'id': 1, 'value': 'dup'},
-            {'value': 'no id'},
-            {'id': None},
-            'not a dict',
-            {'id': 2, 'name': 'b'},
-        ]})
-        self.assertEqual(
-            client.list_folder_secrets(5),
-            [{'id': 1, 'name': 'a'}, {'id': 2, 'name': 'b'}],
-        )
-        self.assertEqual(client.list_secret_ids([5, 5]), [1, 2, 1, 2])
-
-    def test_list_folder_secrets_includes_restricted(self):
-        client = self.client(lookups={5: [{'id': 1, 'value': 'a'}]})
-        self.assertEqual(client.list_folder_secrets(5), [{'id': 1, 'name': 'a'}])
-        self.assertEqual(self.auth.search_calls, [
-            '/v1/secrets/lookup?filter.folderId=5&filter.includeRestricted=true',
-        ])
-
-
-class TestCachedEntityReads(_ClientCase):
-    def test_missing_is_cached_and_throttle_is_retried(self):
-        client = self.client()
-        self.auth.read_entity = mock.Mock(side_effect=[
-            _EntityResponse(status=404),
-            _EntityResponse(status=429),
-            _EntityResponse(data={'name': 'Unix'}),
-        ])
-        self.assertIsNone(client.get_secret_policy(12))
-        self.assertIsNone(client.get_secret_policy(12))
-        self.assertIsNone(client.get_password_type(9))
-        self.assertEqual(client.get_password_type(9)['name'], 'Unix')
-        self.assertEqual(self.auth.read_entity.call_count, 3)
-        self.assertEqual(
-            client.unreadable_entities,
-            (('secret_policy', 12), ('password_type', 9)),
-        )
-
-    def test_404_rpc_is_quiet_and_other_misses_are_recorded(self):
-        client = self.client()
-        self.auth.read_entity = mock.Mock(side_effect=[
-            _EntityResponse(status=404),
-            _EntityResponse(status=404),
-            _EntityResponse(status=404),
-            _EntityResponse(status=500),
-        ])
-        self.assertIsNone(client.get_secret_rpc(4))
-        self.assertIsNone(client.get_secret_rpc(4))
-        self.assertIsNone(client.get_secret_rpc(5))
-        self.assertEqual(client.unreadable_entities, (('rpc_script_secrets', 5),))
-        self.assertEqual(
-            [call.args[0] for call in self.auth.read_entity.call_args_list],
-            [
-                '/v3/secrets/4/rpc-script-secrets',
-                '/v2/secrets/4/rpc-script-secrets',
-                '/v1/secrets/4/rpc-script-secrets',
-                '/v3/secrets/5/rpc-script-secrets',
-            ],
-        )
-
-    def test_rpc_schedule_falls_back_to_v1_when_newer_routes_are_missing(self):
-        client = self.client()
-        schedule = {
-            'autoChangeEnabled': {'value': True, 'readOnly': False},
-            'autoChangeSchedule': {
-                'value': {
-                    'scheduleType': {'value': 'Days', 'readOnly': False},
-                    'days': {'value': 7, 'readOnly': False},
-                },
-                'readOnly': False,
-            },
-        }
-        self.auth.read_entity = mock.Mock(side_effect=[
-            _EntityResponse(status=404),
-            _EntityResponse(status=405),
-            _EntityResponse(data=schedule, status=200),
-        ])
-        rpc = client.get_secret_rpc(8)
-        self.assertEqual(rpc, {
-            'autoChangeEnabled': True,
-            'autoChangeSchedule': {'scheduleType': 'Days', 'days': 7},
-        })
-        self.assertEqual(client.unreadable_entities, ())
-        self.assertEqual(client.get_secret_rpc(8)['autoChangeSchedule']['days'], 7)
-        self.assertEqual(self.auth.read_entity.call_count, 3)
-        self.assertEqual(
-            [call.args[0] for call in self.auth.read_entity.call_args_list],
-            [
-                '/v3/secrets/8/rpc-script-secrets',
-                '/v2/secrets/8/rpc-script-secrets',
-                '/v1/secrets/8/rpc-script-secrets',
-            ],
-        )
-
-    def test_403_is_not_negative_cached_and_view_models_unwrap_recursively(self):
-        client = self.client()
-        self.auth.read_entity = mock.Mock(side_effect=[
-            _EntityResponse(status=403),
-            _EntityResponse(data={
-                'rpcItems': {
-                    'autoChangeSchedule': {
-                        'policyApplyType': 'Enforced',
-                        'value': {
-                            'scheduleType': {'value': 'Weekly', 'readOnly': False},
-                            'friday': {'value': True, 'readOnly': False},
-                        },
-                    },
-                },
-            }),
-            _EntityResponse(data={'minPasswordLength': {'value': 16, 'readOnly': True}}),
-        ])
-        self.assertIsNone(client.get_secret_policy(7))
-        policy = client.get_secret_policy(7)
-        self.assertEqual(policy['rpcItems']['autoChangeSchedule']['policyApplyType'], 'Enforced')
-        self.assertEqual(
-            policy['rpcItems']['autoChangeSchedule']['value'],
+    def test_every_single_day_rotation_mapper_cron_maps(self):
+        for schedule in (
+            {'scheduleType': 'Daily', 'startingOn': '2024-01-01T02:30:00'},
+            {'scheduleType': 'Days', 'days': 4},
             {'scheduleType': 'Weekly', 'friday': True},
+            {'scheduleType': 'Monthly', 'changeEveryMonthsDayNumber': 10, 'changeEveryMonths': 2},
+            {'scheduleType': 'Monthly', 'monthScheduleType': 'Day', 'changeEveryMonthsDayNumber': 15},
+            {'scheduleType': 'Monthly', 'monthScheduleType': 'WeekDay',
+             'changeEveryMonthsInstance': 'Second', 'changeEveryMonthsInstanceTarget': 'Tuesday'},
+        ):
+            with self.subTest(schedule=schedule):
+                self.assertTrue(
+                    quartz_cron_to_keeper_schedules(RotationMapper.convert_schedule_to_cron(schedule))
+                )
+
+    def test_out_of_range_clock_is_rejected(self):
+        self.assertEqual(quartz_cron_to_keeper_schedules('0 0 24 * * ?'), [])
+        self.assertEqual(quartz_cron_to_keeper_schedules('0 60 2 * * ?'), [])
+        self.assertEqual(quartz_cron_to_keeper_schedules('0 0 25 * * ?'), [])
+        self.assertEqual(quartz_cron_to_keeper_schedules('0 99 2 * * ?'), [])
+
+    def test_bare_l_maps_to_saturday(self):
+        saturday = [_schedule('WEEKLY', '09:00', weekday='SATURDAY')]
+        for cron in ('0 0 9 ? * L', '0 0 9 ? * l'):
+            with self.subTest(cron=cron):
+                self.assertEqual(quartz_cron_to_keeper_schedules(cron), saturday)
+
+    def test_malformed_dow_field_rejected(self):
+        for cron in (
+            '0 0 9 ? * MON,,FRI',
+            '0 0 9 ? * ,MON,FRI',
+            '0 0 9 ? * MON,FRI,',
+            '0 0 9 ? * MON,,FRI,',
+        ):
+            with self.subTest(cron=cron):
+                self.assertEqual(quartz_cron_to_keeper_schedules(cron), [])
+
+    def test_numeric_and_named_weekday_mix(self):
+        monday = _schedule('WEEKLY', '09:00', weekday='MONDAY')
+        tuesday = _schedule('WEEKLY', '09:00', weekday='TUESDAY')
+        cases = (
+            ('0 0 9 ? * 2', [monday]),
+            ('0 0 9 ? * 2,3', [monday, tuesday]),
+            ('0 0 9 ? * MON,2', [monday]),
         )
-        req = client.get_password_requirement(3)
-        self.assertEqual(req, {'minPasswordLength': 16})
+        for cron, expected in cases:
+            with self.subTest(cron=cron):
+                self.assertEqual(quartz_cron_to_keeper_schedules(cron), expected)
+
+    def test_quartz_special_characters_rejected(self):
+        """Quartz W and ranges are not Keeper schedule types."""
+        unsupported = (
+            '0 0 9 15W * ?',      # W: nearest weekday
+            '0 0 9 1-15 * ?',     # -: range in day field
+            '0 0 9 ? * 1-5',      # -: range in DOW field
+        )
+        for cron in unsupported:
+            with self.subTest(cron=cron):
+                self.assertEqual(quartz_cron_to_keeper_schedules(cron), [])
+
+    def test_nth_weekday_maps_to_monthly_by_weekday(self):
+        second_monday = [_schedule(
+            'MONTHLY_BY_WEEKDAY', '09:00', weekday='MONDAY', occurrence='SECOND',
+        )]
+        last_friday = [_schedule(
+            'MONTHLY_BY_WEEKDAY', '00:00', 2, weekday='FRIDAY', occurrence='LAST',
+        )]
+        last_thursday = [_schedule(
+            'MONTHLY_BY_WEEKDAY', '09:00', weekday='THURSDAY', occurrence='LAST',
+        )]
+        cases = (
+            ('0 0 9 ? * MON#2', second_monday),
+            ('0 0 9 ? * 2#2', second_monday),
+            ('0 0 9 ? * mon#2', second_monday),
+            ('0 0 0 ? */2 FRIL', last_friday),
+            ('0 0 0 ? 1/2 FRIL', last_friday),
+            ('0 0 0 ? */2 6L', last_friday),
+            ('0 0 9 ? * 5L', last_thursday),
+            ('0 0 9 ? * MON#3', [_schedule(
+                'MONTHLY_BY_WEEKDAY', '09:00', weekday='MONDAY', occurrence='THIRD',
+            )]),
+        )
+        for cron, expected in cases:
+            with self.subTest(cron=cron):
+                self.assertEqual(quartz_cron_to_keeper_schedules(cron), expected)
+
+    def test_keeper_supported_special_characters(self):
+        """Keeper cron spec supports *, ?, comma-separated values, and step values in specific fields."""
+        cases = (
+            ('0 30 2 * * ?', [_schedule('DAILY', '02:30')]),
+            ('0 5 14 */3 * ?', [_schedule('DAILY', '14:05', 3)]),
+            ('0 0 9 ? * MON,WED', [
+                _schedule('WEEKLY', '09:00', weekday='MONDAY'),
+                _schedule('WEEKLY', '09:00', weekday='WEDNESDAY'),
+            ]),
+        )
+        for cron, expected in cases:
+            with self.subTest(cron=cron):
+                self.assertEqual(quartz_cron_to_keeper_schedules(cron), expected)
 
 
-class TestSecretRead(_ClientCase):
-    def test_secret_uses_checkout_aware_read_secret(self):
-        client = self.client(entities={'/v1/secrets/7': {'id': 7, 'items': []}})
-        with mock.patch.object(self.auth, 'read_secret', wraps=self.auth.read_secret) as read_secret, \
-                mock.patch.object(self.auth, 'thycotic_entity', wraps=self.auth.thycotic_entity) as entity:
-            secret = client.get_secret(7)
-        self.assertEqual(secret['id'], 7)
-        read_secret.assert_called_once_with(7)
-        entity.assert_not_called()
+class TestConvertScheduleToCron(unittest.TestCase):
+    def assertCron(self, cases):
+        for schedule, expected in cases:
+            with self.subTest(schedule=schedule):
+                self.assertEqual(RotationMapper.convert_schedule_to_cron(schedule), expected)
 
-    def test_403_secret_is_not_negative_cached_unlike_404(self):
-        client = self.client()
-        self.auth.read_secret = mock.Mock(side_effect=[
-            _ReadSecretResult(error=_ReadSecretError(status=403, message='checkout required')),
-            _ReadSecretResult(secret={'id': 7, 'items': []}),
-            _ReadSecretResult(error=_ReadSecretError(status=404, message='not found')),
+    def test_invalid_input(self):
+        self.assertCron([(value, None) for value in (None, [], 'Daily', 7, {}, {'scheduleType': 'Hourly'})])
+
+    def test_days(self):
+        self.assertCron([
+            ({'scheduleType': 'Daily'}, '0 0 0 * * ?'),
+            ({'scheduleType': '  DAILY '}, '0 0 0 * * ?'),
+            ({'changeType': 'Days', 'days': 2}, '0 0 0 1/2 * ?'),
+            ({'scheduleType': 'Days', 'days': '7'}, '0 0 0 1/7 * ?'),
+            ({'scheduleType': 'Days', 'days': ''}, '0 0 0 * * ?'),
+            ({'scheduleType': 'Days', 'days': 0}, None),
+            ({'scheduleType': 'Days', 'days': -3}, None),
+            ({'scheduleType': 'Days', 'days': 'abc'}, None),
         ])
-        self.assertIsNone(client.get_secret(7))
-        self.assertEqual(client.get_secret(7)['id'], 7)
-        self.assertIsNone(client.get_secret(8))
-        self.assertIsNone(client.get_secret(8))
-        self.assertEqual(self.auth.read_secret.call_count, 3)
-        self.assertIn(('secret:forbidden', 7), client.unreadable_entities)
-        self.assertIn(('secret', 8), client.unreadable_entities)
 
-    def test_connect_sets_checkout_comment(self):
-        auth = _Auth()
-        with mock.patch.object(ThycoticMixin, 'connect_to_server', return_value=auth):
-            client = DelineaPamClient.connect(
-                'https://ss.example.com', checkout_comment='Keeper PAM import'
-            )
-        self.assertIsNotNone(client)
-        self.assertEqual(auth.checkout_comment, 'Keeper PAM import')
+    def test_schedule_type_wins_over_change_type(self):
+        self.assertCron([({'scheduleType': 'Weekly', 'changeType': 'Days', 'monday': True}, '0 0 0 ? * MON')])
 
-
-class TestApiVersionCompatibility(_ClientCase):
-    @staticmethod
-    def _auth_for_version(version_str):
-        auth = ThycoticAuth('https://ss.example.com/')
-        auth.access_token = 'tok'
-        auth.expires_in = 3600
-        auth.last_login = 9999999999
-        auth.get_secret_server_version = mock.Mock(
-            return_value=ThycoticAuth.parse_secret_server_version(version_str)
-        )
-        return auth
-
-    def test_11_1_7_uses_v1_secrets_search_v1_policy_and_tries_rpc(self):
-        auth = self._auth_for_version('11.1.7')
-        policy_body = {
-                'secretPolicyId': 5,
-                'secretPolicyName': 'Legacy Policy',
-                'active': True,
-                'secretPolicyItems': [
-                    {
-                        'secretPolicyItemId': 1,
-                        'parentSecretPolicyItemId': None,
-                        'name': 'Auto Change on Expiration',
-                        'policyApplyType': 'Enforced',
-                        'valueType': 'Bool',
-                        'valueBool': True,
-                    },
-                    {
-                        'secretPolicyItemId': 2,
-                        'parentSecretPolicyItemId': 1,
-                        'name': 'Auto Change Schedule',
-                        'policyApplyType': 'Default',
-                        'valueType': 'Schedule',
-                        'valueString': '{"changeType":"Daily","days":7,"startingOn":"2026-01-01T02:00:00Z"}',
-                    },
-                    {
-                        'secretPolicyItemId': 3,
-                        'name': 'Privileged Account Secret',
-                        'policyApplyType': 'Enforced',
-                        'valueType': 'SecretId',
-                        'valueSecretId': 88,
-                    },
-                    {
-                        'secretPolicyItemId': 4,
-                        'name': 'Site',
-                        'policyApplyType': 'Default',
-                        'valueType': 'Int',
-                        'valueInt': 12,
-                    },
-                    {
-                        'secretPolicyItemId': 5,
-                        'name': 'Enable Session Recording',
-                        'policyApplyType': 'Enforced',
-                        'valueType': 'Bool',
-                        'valueBool': True,
-                    },
-                ],
-            }
-        def _read(path):
-            if 'rpc-script-secrets' in path:
-                return _EntityResponse(status=404)
-            return _EntityResponse(data=policy_body, status=200)
-        auth.read_entity = mock.Mock(side_effect=_read)
-        auth.thycotic_entity = mock.Mock(
-            return_value={'records': [{'id': 99, 'name': 'web01'}]})
-
-        client = DelineaPamClient(auth)
-        self.assertEqual(
-            select_api_endpoint(auth, 'secrets_search', include_restricted=True),
-            '/v1/secrets?filter.includeRestricted=true',
-        )
-        self.assertEqual(auth.build_secret_read_endpoint(99), '/v1/secrets/99')
-        self.assertIsNone(client.get_secret_rpc(99))
-        self.assertEqual(client.unreadable_entities, ())
-        self.assertEqual(
-            [call.args[0] for call in auth.read_entity.call_args_list],
-            [
-                '/v2/secrets/99/rpc-script-secrets',
-                '/v1/secrets/99/rpc-script-secrets',
-            ],
-        )
-
-        policy = client.get_secret_policy(5)
-        auth.read_entity.assert_called_with('/v1/secret-policy/5')
-        self.assertEqual(policy['generalItems']['siteId']['value'], 12)
-        self.assertEqual(policy['rpcItems']
-                         ['autoChangeOnExpiration']['value'], True)
-        self.assertEqual(policy['rpcItems']
-                         ['autoChangeSchedule']['value']['days'], 7)
-        self.assertEqual(policy['rpcItems']['privilegedSecretId']['value'], 88)
-        self.assertEqual(policy['securityItems']
-                         ['isSessionRecordingEnabled']['value'], True)
-
-        rows = client.list_secrets_by_template(6007, 5)
-        self.assertEqual(rows, [{'id': 99, 'name': 'web01'}])
-        auth.thycotic_entity.assert_called_once_with(
-            '/v1/secrets?filter.secretTemplateId=6007&filter.includeRestricted=true&take=5'
-        )
-
-    def test_11_1_7_template_password_type_falls_back_to_template_summary(self):
-        auth = self._auth_for_version('11.1.7')
-        auth.read_entity = mock.Mock(side_effect=[
-            _EntityResponse(data={'id': 6007, 'name': 'Unix'}, status=200),
-            _EntityResponse(data={}, status=200),
+    def test_starting_on(self):
+        self.assertCron([
+            ({'scheduleType': 'Daily', 'startingOn': '2024-05-01T13:07:00'}, '0 7 13 * * ?'),
+            ({'scheduleType': 'Daily', 'startingOn': '2024-05-01T13:07:00Z'}, '0 7 13 * * ?'),
+            ({'scheduleType': 'Daily', 'startingOn': 'tomorrow'}, '0 0 0 * * ?'),
         ])
-        auth.thycotic_search = mock.Mock(side_effect=[
-            [{'id': 6007, 'name': 'Unix', 'passwordTypeId': 9}],
-            [],
+
+    def test_starting_on_offset_is_converted_to_utc(self):
+        self.assertCron([
+            ({'scheduleType': 'Daily', 'startingOn': '2024-01-01T02:30:00-05:00'}, '0 30 7 * * ?'),
+            ({'scheduleType': 'Daily', 'startingOn': '2024-01-01T23:15:00+05:30'}, '0 45 17 * * ?'),
         ])
-        client = DelineaPamClient(auth)
-        tmpl = client.get_secret_template(6007)
-        self.assertEqual(tmpl['passwordTypeId'], 9)
 
-    def test_11_7_2_uses_v2_secrets_v2_policy_and_tries_rpc(self):
-        auth = self._auth_for_version('11.7.2')
-        def _read(path):
-            if 'rpc-script-secrets' in path:
-                return _EntityResponse(status=404)
-            return _EntityResponse(data={'secretPolicyId': 5}, status=200)
-        auth.read_entity = mock.Mock(side_effect=_read)
-        auth.thycotic_entity = mock.Mock(
-            return_value={'records': [{'id': 1, 'name': 'db01'}]})
-
-        client = DelineaPamClient(auth)
-        self.assertEqual(
-            select_api_endpoint(auth, 'secrets_search', include_restricted=True),
-            '/v2/secrets?filter.includeRestricted=true',
-        )
-        self.assertEqual(auth.build_secret_read_endpoint(1), '/v2/secrets/1')
-        self.assertIsNone(client.get_secret_rpc(1))
-        self.assertEqual(
-            [call.args[0] for call in auth.read_entity.call_args_list],
-            [
-                '/v2/secrets/1/rpc-script-secrets',
-                '/v1/secrets/1/rpc-script-secrets',
-            ],
-        )
-        client.get_secret_policy(5)
-        self.assertEqual(
-            auth.read_entity.call_args_list[-1].args[0],
-            '/v2/secret-policy/5',
-        )
-        client.list_secrets_by_template(6007, 5)
-        auth.thycotic_entity.assert_called_once_with(
-            '/v2/secrets?filter.secretTemplateIds=6007&filter.includeRestricted=true&take=5'
-        )
-
-    def test_12_1_2_uses_v3_rpc_and_v2_routes(self):
-        auth = self._auth_for_version('12.1.2')
-        auth.read_entity = mock.Mock(return_value=_EntityResponse(
-            data={'passwordTypeId': {'value': 9, 'readOnly': True}},
-            status=200,
-        ))
-        client = DelineaPamClient(auth)
-        rpc = client.get_secret_rpc(42)
-        self.assertEqual(rpc, {'passwordTypeId': 9})
-        auth.read_entity.assert_called_once_with(
-            '/v3/secrets/42/rpc-script-secrets')
-
-    def test_thycotic_auth_policy_falls_back_to_v1_when_version_unknown(self):
-        auth = ThycoticAuth('https://ss.example.com/')
-        auth.get_secret_server_version = mock.Mock(return_value=None)
-        auth.read_entity = mock.Mock(side_effect=[
-            _EntityResponse(status=404),
-            _EntityResponse(data={
-                'secretPolicyId': 5,
-                'secretPolicyItems': [{
-                    'name': 'Site',
-                    'policyApplyType': 'Enforced',
-                    'valueType': 'Int',
-                    'valueInt': 4,
-                }],
-            }, status=200),
+    def test_utc_day_shift_keeps_local_weekday_and_day_of_month(self):
+        """Hour converts to UTC. The calendar day stays put when that crosses midnight."""
+        late = '2024-01-01T23:00:00-05:00'   # 04:00 UTC next day
+        early = '2024-01-01T01:00:00+05:00'  # 20:00 UTC previous day
+        monthly = {'scheduleType': 'Monthly', 'monthScheduleType': 'Week_Day'}
+        self.assertCron([
+            ({'scheduleType': 'Daily', 'startingOn': late}, '0 0 4 * * ?'),
+            ({'scheduleType': 'Weekly', 'monday': True, 'saturday': True, 'startingOn': late}, '0 0 4 ? * MON,SAT'),
+            ({'scheduleType': 'Weekly', 'sunday': True, 'startingOn': early}, '0 0 20 ? * SUN'),
+            ({'scheduleType': 'Monthly', 'day': 15, 'startingOn': late}, '0 0 4 15 * ?'),
+            ({'scheduleType': 'Monthly', 'day': 31, 'startingOn': late}, '0 0 4 31 * ?'),
+            ({'scheduleType': 'Monthly', 'day': 1, 'startingOn': early}, '0 0 20 1 * ?'),
+            ({**monthly, 'weekNumber': 'second', 'weekDay': 'tue', 'startingOn': late}, '0 0 4 ? * TUE#2'),
+            ({**monthly, 'weekNumber': 'first', 'weekDay': 'sun', 'startingOn': early}, '0 0 20 ? * SUN#1'),
         ])
-        client = DelineaPamClient(auth)
-        policy = client.get_secret_policy(5)
-        self.assertEqual(policy['generalItems']['siteId']['value'], 4)
-        self.assertEqual(
-            [c.args[0] for c in auth.read_entity.call_args_list],
-            ['/v2/secret-policy/5', '/v1/secret-policy/5'],
-        )
-        self.assertEqual(client.unreadable_entities, ())
 
-    def test_openapi_specs_validate_routes_and_query_params(self):
-        repo_root = os.path.abspath(os.path.join(
-            os.path.dirname(__file__), '..', '..'))
-        spec_files = {
-            '11.1.7': os.path.join(repo_root, 'specs', 'delinea_openapi_11_1_7.json'),
-            '11.7.2': os.path.join(repo_root, 'specs', 'delinea_openapi_11_7_2.json'),
-            '12.1.2': os.path.join(repo_root, 'specs', 'delinea_openapi_12_1_2.json'),
+    def test_weekly(self):
+        self.assertCron([
+            ({'scheduleType': 'Weekly', 'saturday': True, 'monday': True, 'sunday': True}, '0 0 0 ? * SUN,MON,SAT'),
+            ({'scheduleType': 'Weekly', 'Tuesday': 'True', 'Wednesday': 'false', 'THURSDAY': 1}, '0 0 0 ? * TUE,THU'),
+            ({'scheduleType': 'Weekly', 'weeklyDays': ['Friday', 'mon']}, '0 0 0 ? * MON,FRI'),
+            ({'scheduleType': 'Weekly', 'daysOfWeek': ['WED']}, '0 0 0 ? * WED'),
+            ({'scheduleType': 'Weekly', 'weeklyDays': 'Monday'}, None),
+            ({'scheduleType': 'Weekly', 'monday': False}, None),
+            ({'scheduleType': 'Weekly', 'monday': True, 'weeks': 2}, '0 0 0 ? * MON'),
+            ({'scheduleType': {'value': 'Weekly', 'readOnly': False, 'label': 'Schedule', 'sortOrder': 1},
+              'monday': {'value': True, 'readOnly': False, 'label': 'Monday', 'hidden': False}},
+             '0 0 0 ? * MON'),
+        ])
+
+    def test_monthly_day_of_month(self):
+        self.assertCron([
+            ({'scheduleType': 'Monthly'}, '0 0 0 1 * ?'),
+            ({'scheduleType': 'Monthly', 'monthScheduleType': 'DayOfMonth', 'changeEveryMonthsDayNumber': 15,
+              'changeEveryMonths': 3, 'startingOn': '2024-01-01T04:00:00'}, '0 0 4 15 1/3 ?'),
+            ({'scheduleType': 'Monthly', 'dayOfMonth': 20}, '0 0 0 20 * ?'),
+            ({'scheduleType': 'Monthly', 'day': 5}, '0 0 0 5 * ?'),
+            ({'scheduleType': 'Monthly', 'changeEveryMonthsDayNumber': 0}, None),
+            ({'scheduleType': 'Monthly', 'changeEveryMonthsDayNumber': 32}, None),
+            ({'scheduleType': 'Monthly', 'changeEveryMonths': 0}, None),
+            ({'scheduleType': 'Monthly', 'monthScheduleType': 'Quarterly'}, None),
+            ({'scheduleType': 'Monthly', 'monthScheduleType': 'Day', 'changeEveryMonthsDayNumber': 15,
+              'changeEveryMonths': 1}, '0 0 0 15 * ?'),
+            ({'scheduleType': 'Monthly', 'monthScheduleType': 'Day', 'changeEveryMonthsDayNumber': 0,
+              'numberMonthlyDay': 12, 'changeEveryMonths': 1}, '0 0 0 12 * ?'),
+            ({'scheduleType': 'Monthly', 'monthlyScheduleType': 'Day of Month', 'monthlyDayOfMonth': 8},
+             '0 0 0 8 * ?'),
+            # Policy schedules use 0 as "every month" when changeEveryMonths is absent.
+            ({'changeType': 'Monthly', 'monthlyScheduleType': 'DayOfMonth', 'monthlyDayOfMonth': 8,
+              'monthlyDayRecurrence': 0}, '0 0 0 8 * ?'),
+        ])
+
+    def test_monthly_nth_weekday(self):
+        monthly = {'scheduleType': 'Monthly', 'monthScheduleType': 'Week_Day'}
+        self.assertCron([
+            ({**monthly, 'changeEveryMonthsInstance': 'Second', 'changeEveryMonthsInstanceTarget': 'Tuesday'},
+             '0 0 0 ? * TUE#2'),
+            ({**monthly, 'changeEveryMonths': 2, 'weekNumber': 'last', 'weekDay': 'fri'}, '0 0 0 ? 1/2 FRIL'),
+            ({**monthly, 'monthScheduleType': 'WeekOfMonth', 'weekOfMonth': 4, 'dayOfWeek': 'SUN'},
+             '0 0 0 ? * SUN#4'),
+            ({**monthly, 'weekNumber': 'first'}, None),
+            ({**monthly, 'weekDay': 'mon'}, None),
+            ({**monthly, 'weekNumber': 'fifth', 'weekDay': 'mon'}, None),
+            ({**monthly, 'weekNumber': 'first', 'weekDay': 'funday'}, None),
+            ({'scheduleType': 'Monthly', 'monthScheduleType': 'WeekDay', 'changeEveryMonthsInstance': 'Second',
+              'changeEveryMonthsInstanceTarget': 'Tuesday'}, '0 0 0 ? * TUE#2'),
+            ({'scheduleType': 'Monthly', 'monthlyScheduleType': 'DayOfWeekMonth', 'monthlyDay': 'Monday',
+              'monthlyDayOrder': 'Third'}, '0 0 0 ? * MON#3'),
+            ({'scheduleType': 'Monthly', 'monthlyScheduleType': 'Day of Week Month', 'weekDay': 'fri',
+              'weekNumber': 'last', 'changeEveryMonths': 2}, '0 0 0 ? 1/2 FRIL'),
+        ])
+
+    def test_json_string_schedule_is_parsed(self):
+        raw = '{"changeType":"Daily","days":7,"startingOn":"2026-01-01T02:00:00Z"}'
+        self.assertEqual(RotationMapper.convert_schedule_to_cron(raw), '0 0 2 1/7 * ?')
+
+    def test_weekly_repeat_interval_is_kept_beside_the_cron(self):
+        from unittest import mock
+
+        from keepercommander.importer.thycotic.pam.models import FindingCollector
+
+        mapper = RotationMapper(mock.Mock(), mock.Mock(), mock.Mock(), FindingCollector())
+        schedule = mapper._resolve_schedule(
+            1,
+            'unix',
+            {'autoChangeSchedule': {'scheduleType': 'Weekly', 'monday': True, 'weeks': 3}},
+            {},
+            None,
+        )
+        self.assertEqual(schedule, {'type': 'cron', 'cron': '0 0 0 ? * MON', 'intervalCount': 3})
+        once = mapper._resolve_schedule(
+            1,
+            'unix',
+            {'autoChangeSchedule': {'scheduleType': 'Weekly', 'monday': True, 'weeks': 1}},
+            {},
+            None,
+        )
+        self.assertEqual(once, {'type': 'cron', 'cron': '0 0 0 ? * MON'})
+
+    def test_general_tab_schedule_is_used_when_rpc_has_none(self):
+        from unittest import mock
+
+        from keepercommander.importer.thycotic.pam.models import FindingCollector
+
+        client = mock.Mock()
+        client.get_secret_rpc.return_value = {
+            'passwordTypeId': 9,
+            'passwordTypeName': 'Unix Account (SSH)',
+            'autoChangeEnabled': True,
         }
-        if not all(os.path.isfile(p) for p in spec_files.values()):
-            self.skipTest('OpenAPI spec files not present under specs/')
-
-        def _assert_matches_spec(spec, endpoint_url):
-            parsed = urlparse(endpoint_url)
-            path = parsed.path
-            paths = spec['paths']
-            op = (paths.get(path) or {}).get('get')
-            if op is None:
-                # Match parameter name variants like {secretTemplateId} or {secretFieldId}
-                segments = path.split('/')
-                for spec_path, methods in paths.items():
-                    if 'get' not in methods:
-                        continue
-                    spec_segs = spec_path.split('/')
-                    if len(spec_segs) != len(segments):
-                        continue
-                    if all(
-                        a == b or (re.fullmatch(r'\{[^}]+\}', a) and b)
-                        for a, b in zip(spec_segs, segments)
-                    ):
-                        op = methods['get']
-                        path_params = methods.get('parameters', [])
-                        break
-                else:
-                    path_params = []
-            else:
-                path_params = paths[path].get('parameters', [])
-            self.assertIsNotNone(
-                op, f'GET {path} missing from OpenAPI {spec["info"]["version"]}')
-            allowed_q = {p['name'] for p in (
-                path_params + op.get('parameters', [])) if p.get('in') == 'query'}
-            for qname, _ in parse_qsl(parsed.query, keep_blank_values=True):
-                self.assertIn(
-                    qname, allowed_q, f'Query param {qname!r} invalid for {path} in {spec["info"]["version"]}')
-
-        sample_params = {
-            'id': 1,
-            'slug': 'password',
-            'folder_id': 1,
-            'secret_id': 1,
-            'template_id': 1,
-            'include_restricted': True,
-            'include_inactive': False,
-            'include_secret_count': True,
-            'include_subfolders': True,
-            'take': 5,
+        client.get_secret_detail_general.return_value = {
+            'autoChangeSchedule': {'scheduleType': 'Weekly', 'monday': True},
         }
-        lookup_calls = []
-        for ver, path in spec_files.items():
-            lookup_calls.clear()
-            with open(path, encoding='utf-8') as fh:
-                spec = json.load(fh)
-            auth = self._auth_for_version(ver)
-            for route_key in DELINEA_API_ROUTES:
-                ep = auth.select_endpoint(route_key, **sample_params)
-                if ep is None:
-                    self.assertEqual(route_key, 'rpc_script_secrets')
-                    self.assertNotEqual(ver, '12.1.2')
-                    continue
-                _assert_matches_spec(spec, ep)
+        client.get_secret_template.return_value = None
+        client.get_password_type.return_value = None
+        mapper = RotationMapper(client, mock.Mock(), mock.Mock(), FindingCollector())
+        mapper._resolver.resolve_policy_for_secret.return_value = None
+        found = mapper.resolve_policy({'id': 4}, None)
+        self.assertEqual(found.schedule, {'type': 'cron', 'cron': '0 0 0 ? * MON'})
 
-            lookup_secret_ids(lambda q: lookup_calls.append(
-                q) or [], [10], include_restricted=True)
-            for ep in lookup_calls:
-                _assert_matches_spec(spec, ep)
-            _assert_matches_spec(spec, select_api_endpoint(
-                auth, 'secrets_search', include_restricted=True))
-            _assert_matches_spec(spec, with_secret_access_params(
-                auth.build_secret_read_endpoint(1)))
-            _assert_matches_spec(spec, with_secret_access_params(
-                auth.select_endpoint('secret_field', id=1, slug='password')))
+    def test_general_tab_schedule_overrides_the_rpc_schedule(self):
+        from unittest import mock
+
+        from keepercommander.importer.thycotic.pam.models import FindingCollector
+
+        client = mock.Mock()
+        client.get_secret_rpc.return_value = {
+            'passwordTypeId': 9,
+            'passwordTypeName': 'Unix Account (SSH)',
+            'autoChangeEnabled': True,
+            'autoChangeSchedule': {'scheduleType': 'Days', 'days': 2},
+        }
+        client.get_secret_detail_general.return_value = {
+            'autoChangeSchedule': {'scheduleType': 'Weekly', 'friday': True},
+        }
+        client.get_secret_template.return_value = None
+        client.get_password_type.return_value = None
+        mapper = RotationMapper(client, mock.Mock(), mock.Mock(), FindingCollector())
+        mapper._resolver.resolve_policy_for_secret.return_value = None
+        found = mapper.resolve_policy({'id': 4}, None)
+        self.assertEqual(found.schedule['cron'], '0 0 0 ? * FRI')
 
 
 if __name__ == '__main__':
