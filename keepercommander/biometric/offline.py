@@ -35,6 +35,7 @@ trust boundary.
 
 import base64
 import ctypes
+import getpass
 import hashlib
 import json
 import logging
@@ -54,6 +55,10 @@ SNAPSHOT_VERSION = 2
 AUTH_TIMEOUT_SECONDS = 60
 _KDF_INFO = b'keeper-commander-offline-vault-v1'
 _SUPPORTED_PLATFORMS = ('Darwin', 'Windows')
+_KDF_INFO_PASSWORD = b'keeper-commander-offline-vault-password-v1'
+_KEYRING_SERVICE = 'keeper-commander-offline-vault'
+PASSWORD_MAX_AGE_SECONDS = 30 * 24 * 3600     # refuse to unlock an older copy with the master password
+PASSWORD_MAX_ATTEMPTS = 3
 _RESTRICTED_MESSAGE = 'Offline access is restricted by your administrator (RESTRICT_OFFLINE_ACCESS enforcement).'
 
 # KeeperParams attributes that make up the vault.
@@ -347,71 +352,137 @@ def snapshot_age(params):   # type: (Any) -> Optional[int]
     return int(os.path.getmtime(path)) if os.path.isfile(path) else None
 
 
+def password_snapshot_path(params, user=None):   # type: (Any, Optional[str]) -> str
+    return snapshot_path(params, user)[:-len('.json')] + '.pw.json'
+
+
+def _device_secret(user, create):   # type: (str, bool) -> Optional[bytes]
+    """Random per-device secret in the OS credential store. It never leaves this device, so a copied
+    vault file cannot be attacked with password guesses."""
+    import keyring
+    name = hashlib.sha256(user.lower().encode('utf-8')).hexdigest()[:16]
+    value = keyring.get_password(_KEYRING_SERVICE, name)
+    if value:
+        return base64.b64decode(value)
+    if not create:
+        return None
+    secret = os.urandom(32)
+    keyring.set_password(_KEYRING_SERVICE, name, base64.b64encode(secret).decode('ascii'))
+    return secret
+
+
+def _password_file_key(data_key, device_secret):   # type: (bytes, bytes) -> bytes
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=device_secret, info=_KDF_INFO_PASSWORD).derive(data_key)
+
+
+def _is_marker(path):   # type: (str) -> bool
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            return bool(json.load(f).get('restricted'))
+    except Exception:
+        return False
+
+
+def _refresh_biometric_snapshot(params):   # type: (Any) -> None
+    if platform.system() not in _SUPPORTED_PLATFORMS or not _biometric_is_set(params.user):
+        return
+    path = snapshot_path(params)
+    existing = {}   # type: Dict[str, Any]
+    if os.path.isfile(path):
+        try:
+            existing = _read_snapshot_file(path)
+        except Exception:
+            existing = {}
+    doc = {'version': SNAPSHOT_VERSION, 'user': params.user.lower()}
+    if platform.system() == 'Windows':
+        key, wrapped = _windows_key(existing.get('wrapped_key'))
+        doc['platform'] = 'windows'
+        doc['wrapped_key'] = wrapped
+    else:
+        location = None
+        if 'rp_id' in existing and 'credential_id' in existing:
+            location = {'rp_id': existing['rp_id'], 'credential_id': existing['credential_id']}
+        if location is None:
+            location = _find_local_passkey(params)
+        if location is None:
+            logging.debug('Offline vault: no biometric passkey for this account in the local Keychain')
+            return
+        key = _load_passkey_key(location['credential_id'], location['rp_id'])
+        doc['rp_id'] = location['rp_id']
+        doc['credential_id'] = location['credential_id']
+    doc['data'] = base64.b64encode(crypto.encrypt_aes_v2(_build_payload(params), key)).decode('ascii')
+    _write_private_file(path, json.dumps(doc).encode('utf-8'))
+    logging.debug('Offline vault updated')
+
+
+def _refresh_password_snapshot(params):   # type: (Any) -> None
+    """Master-password copy. The data key is wrapped by the master password exactly as Keeper does
+    (``params._offline_password_blob``, captured at password login), so no password is stored."""
+    path = password_snapshot_path(params)
+    blob = getattr(params, '_offline_password_blob', None)
+    if not blob and os.path.isfile(path):
+        try:
+            blob = base64.b64decode(_read_snapshot_file(path)['params'])
+        except Exception:
+            blob = None
+    if not blob:
+        return
+    secret = _device_secret(params.user, True)
+    key = _password_file_key(params.data_key, secret)
+    doc = {
+        'version': SNAPSHOT_VERSION,
+        'user': params.user.lower(),
+        'method': 'password',
+        'params': base64.b64encode(blob).decode('ascii'),
+        'data': base64.b64encode(crypto.encrypt_aes_v2(_build_payload(params), key)).decode('ascii'),
+    }
+    _write_private_file(path, json.dumps(doc).encode('utf-8'))
+    logging.debug('Offline vault (master password) updated')
+
+
 def refresh_snapshot(params):   # type: (Any) -> None
-    """After an online sync, update the offline copy. Silent no-op unless the account has biometric
-    login with its passkey in this Mac's Keychain. Never raises."""
+    """After an online sync, update the offline copies: one unlocked by the biometric passkey (when the
+    account has biometric login on this device) and one unlocked by the master password (when the user
+    logged in with it). Silent otherwise. Never raises."""
     try:
         if getattr(params, 'offline', False) or not params.user or not params.data_key:
             return
-        path = snapshot_path(params)
+        paths = (snapshot_path(params), password_snapshot_path(params))
         if _restricted_by_enforcement(params.enforcements):
             # Checked online, where the enforcement is authoritative: never keep vault data. Leave a
             # data-less marker so `login --offline` can explain why there is no offline vault.
-            if platform.system() in _SUPPORTED_PLATFORMS:
-                marker = {'version': SNAPSHOT_VERSION, 'user': params.user.lower(), 'restricted': True}
+            marker = {'version': SNAPSHOT_VERSION, 'user': params.user.lower(), 'restricted': True}
+            for path in paths:
                 _write_private_file(path, json.dumps(marker).encode('utf-8'))
-                logging.debug('Offline vault removed: RESTRICT_OFFLINE_ACCESS enforcement is set')
+            logging.debug('Offline vault removed: RESTRICT_OFFLINE_ACCESS enforcement is set')
             return
-        if platform.system() not in _SUPPORTED_PLATFORMS or not _biometric_is_set(params.user):
-            return
-        existing = {}   # type: Dict[str, Any]
-        if os.path.isfile(path):
-            try:
-                existing = _read_snapshot_file(path)
-            except Exception:
-                existing = {}
-        doc = {'version': SNAPSHOT_VERSION, 'user': params.user.lower()}
-        if platform.system() == 'Windows':
-            key, wrapped = _windows_key(existing.get('wrapped_key'))
-            doc['platform'] = 'windows'
-            doc['wrapped_key'] = wrapped
-        else:
-            location = None
-            if 'rp_id' in existing and 'credential_id' in existing:
-                location = {'rp_id': existing['rp_id'], 'credential_id': existing['credential_id']}
-            if location is None:
-                location = _find_local_passkey(params)
-            if location is None:
-                logging.debug('Offline vault: no biometric passkey for this account in the local Keychain')
-                return
-            key = _load_passkey_key(location['credential_id'], location['rp_id'])
-            doc['rp_id'] = location['rp_id']
-            doc['credential_id'] = location['credential_id']
-        doc['data'] = base64.b64encode(crypto.encrypt_aes_v2(_build_payload(params), key)).decode('ascii')
-        _write_private_file(path, json.dumps(doc).encode('utf-8'))
-        logging.debug('Offline vault updated')
+        for path in paths:      # the policy was lifted: drop stale markers
+            if _is_marker(path):
+                os.remove(path)
     except Exception as e:
         logging.debug('Could not update the offline vault: %s', e)
+        return
+    for refresh in (_refresh_biometric_snapshot, _refresh_password_snapshot):
+        try:
+            refresh(params)
+        except Exception as e:
+            logging.debug('Could not update the offline vault: %s', e)
 
 
-def delete_snapshot(params, user=None):   # type: (Any, Optional[str]) -> None
-    path = snapshot_path(params, user)
-    if os.path.isfile(path):
-        os.remove(path)
+def delete_snapshot(params, user=None, include_password=False):   # type: (Any, Optional[str], bool) -> None
+    paths = [snapshot_path(params, user)]
+    if include_password:
+        paths.append(password_snapshot_path(params, user))
+    for path in paths:
+        if os.path.isfile(path):
+            os.remove(path)
 
 
-def load_offline_session(params, user):   # type: (Any, str) -> None
-    """Validate the Keychain passkey and load the vault copy into ``params``. No network access."""
-    from ..sync_down import prepare_folder_tree
-
-    user = user.lower()
-    path = snapshot_path(params, user)
+def _open_biometric_payload(user, path):   # type: (str, str) -> Dict[str, Any]
     if not os.path.isfile(path):
         raise OfflineError('No offline vault found for {0}. Log in online once (with biometric login set up) '
                            'to create it.'.format(user))
     doc = _read_snapshot_file(path)
-    if doc.get('restricted'):
-        raise OfflineError(_RESTRICTED_MESSAGE)
     if not _biometric_is_set(user):
         raise OfflineError('Biometric login is not set for {0}.'.format(user))
     if doc.get('user') != user:
@@ -431,10 +502,68 @@ def load_offline_session(params, user):   # type: (Any, str) -> None
         verify_touch_id('unlock the Keeper vault offline')
         key = _load_passkey_key(doc['credential_id'], doc['rp_id'])
     try:
-        payload = json.loads(crypto.decrypt_aes_v2(base64.b64decode(doc['data']), key).decode('utf-8'))
+        return json.loads(crypto.decrypt_aes_v2(base64.b64decode(doc['data']), key).decode('utf-8'))
     except Exception:
         raise OfflineError('Passkey validation failed: the Keychain passkey does not match the one that '
                            'protects the offline vault, or the vault is corrupted.')
+
+
+def _open_password_payload(user, path):   # type: (str, str) -> Dict[str, Any]
+    doc = _read_snapshot_file(path)
+    if doc.get('user') != user:
+        raise OfflineError('The offline vault belongs to a different account.')
+    try:
+        secret = _device_secret(user, False)
+    except Exception as e:
+        raise OfflineError('The OS credential store is not available: {0}'.format(e))
+    if secret is None:
+        raise OfflineError('The device key for this offline vault is missing, so it cannot be opened on this '
+                           'device. Log in online with your master password to recreate it.')
+    blob = base64.b64decode(doc['params'])
+    data_key = None
+    for _ in range(PASSWORD_MAX_ATTEMPTS):
+        password = getpass.getpass('Master Password: ')
+        try:
+            data_key = utils.decrypt_encryption_params(blob, password)
+            break
+        except Exception:
+            print('Invalid master password.')
+    if data_key is None:
+        raise OfflineError('Too many invalid master password attempts.')
+    try:
+        payload = json.loads(crypto.decrypt_aes_v2(base64.b64decode(doc['data']),
+                                                   _password_file_key(data_key, secret)).decode('utf-8'))
+    except Exception:
+        raise OfflineError('The offline vault could not be decrypted. It may be corrupted, or your master password '
+                           'changed since the last sync. Log in online to recreate it.')
+    if time.time() - payload.get('saved_at', 0) > PASSWORD_MAX_AGE_SECONDS:
+        raise OfflineError('The offline vault is older than {0} days. Log in online to refresh it.'
+                           .format(PASSWORD_MAX_AGE_SECONDS // 86400))
+    return payload
+
+
+def load_offline_session(params, user):   # type: (Any, str) -> None
+    """Unlock a vault copy and load it into ``params``. No network access. Biometric login registered for the
+    account -> Touch ID / Windows Hello copy; otherwise -> master-password copy."""
+    from ..sync_down import prepare_folder_tree
+
+    user = user.lower()
+    bio_path = snapshot_path(params, user)
+    pw_path = password_snapshot_path(params, user)
+    if _is_marker(bio_path) or _is_marker(pw_path):
+        raise OfflineError(_RESTRICTED_MESSAGE)
+    biometric_set = _biometric_is_set(user)
+    if biometric_set and os.path.isfile(bio_path):
+        payload = _open_biometric_payload(user, bio_path)
+    elif os.path.isfile(pw_path):
+        # Biometric not registered, or registered but without a copy on this device (for example the passkey
+        # lives on another device): fall back to the master password.
+        payload = _open_password_payload(user, pw_path)
+    elif biometric_set:
+        payload = _open_biometric_payload(user, bio_path)      # raises the 'log in online once' error
+    else:
+        raise OfflineError('No master-password offline vault found for {0}. Log in online once with your '
+                           'master password to create it.'.format(user))
     if payload.get('user') != user:
         raise OfflineError('The offline vault belongs to a different account.')
     # Offline we cannot ask the server, so honour the enforcement as of the last online sync.

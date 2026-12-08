@@ -284,6 +284,7 @@ class KeeperParams:
         self.iterations = 0
         self.biometric = None
         self.offline = False  # Session loaded from the local offline vault: read-only, no network
+        self._offline_password_blob = None  # data key wrapped by the master password (BY_PASSWORD login only)
         self.service_mode = False  # Flag to indicate if running in service mode
         self.thread_local = threading.local()
         self._pedm_plugin = None    # type:
@@ -376,6 +377,7 @@ class KeeperParams:
         self.forbid_rsa = False
         self.biometric = None
         self.offline = False
+        self._offline_password_blob = None
         self.rest_context.offline = False
         self._pedm_plugin = None
 
