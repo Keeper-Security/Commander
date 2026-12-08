@@ -135,10 +135,13 @@ class TestServiceConfig(unittest.TestCase):
   Vault Commands
     ls (list)      List vault records
     get (info)     Display record details
+  Other Commands
+    server         Sets or displays current Keeper region
         """
         params = MagicMock(spec=KeeperParams)
         result = self.service_config.validate_command_list("ls, get", params)
         self.assertEqual(result, "ls,get")
+        self.assertEqual(self.service_config.validate_command_list("server", params), "server")
 
     @patch.object(ServiceConfig, 'cli_handler')
     def test_validate_command_list_invalid(self, mock_cli_handler):
@@ -155,7 +158,7 @@ class TestServiceConfig(unittest.TestCase):
     def test_validate_command_list_rejects_shell_and_session_commands(self):
         """Interactive shell/session controls must not be grantable to Service Mode keys."""
         params = KeeperParams()
-        for command in ('clear', 'c', 'history', 'h', 'quit', 'q', 'server'):
+        for command in ('clear', 'c', 'history', 'h', 'quit', 'q'):
             with self.subTest(command=command):
                 with self.assertRaises(ValidationError):
                     self.service_config.validate_command_list(command, params)

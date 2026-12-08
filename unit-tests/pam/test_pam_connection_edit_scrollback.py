@@ -504,5 +504,99 @@ class TestPamConnectionEditCloudResource(unittest.TestCase):
         self.assertIn('--connections-override-port must be used with --connections=on', str(ctx.exception))
 
 
+@unittest.skipIf(skip_tests, skip_reason)
+class TestPamConnectionEditCloudResourceKeyEvents(unittest.TestCase):
+    @staticmethod
+    def _cloud_resource(settings=None):
+        record = mock.MagicMock(spec=vault.TypedRecord)
+        record.record_uid = 'cloud-resource-uid'
+        record.record_type = 'pamCloudResource'
+        record.version = 6
+        record.fields = []
+        record.custom = []
+        if settings is not None:
+            record.fields.append(vault.TypedField.new_field(
+                'pamRemoteBrowserSettings', settings, ''))
+        record.get_record_type.return_value = 'pamCloudResource'
+        record.get_typed_field.side_effect = (
+            lambda name: next((f for f in record.fields + record.custom
+                               if f.type == name), None)
+        )
+        return record
+
+    def _execute(self, record, **kwargs):
+        with mock.patch('keepercommander.commands.tunnel_and_connections.sync_down_preserving_nsf_keys'), \
+                mock.patch('keepercommander.commands.tunnel_and_connections.RecordMixin.resolve_single_record',
+                           side_effect=[record, None]), \
+                mock.patch('keepercommander.commands.tunnel_and_connections.get_keeper_tokens',
+                           return_value=(b'token', b'tkey', b'key')), \
+                mock.patch('keepercommander.commands.tunnel_and_connections.update_pam_record',
+                           return_value=False) as update_record, \
+                mock.patch('keepercommander.commands.tunnel_and_connections.reload_pam_record_if_nsf_updated'):
+            PAMConnectionEditCommand().execute(
+                mock.MagicMock(), record=record.record_uid, **kwargs
+            )
+        return update_record
+
+    def test_key_events_updates_remote_browser_settings_without_connection_fields(self):
+        record = self._cloud_resource({'connection': {'recordingIncludeKeys': True}})
+        update_record = self._execute(record, key_events='off')
+
+        settings = record.get_typed_field('pamRemoteBrowserSettings')
+        self.assertFalse(settings.value[0]['connection']['recordingIncludeKeys'])
+        self.assertEqual([f.type for f in record.fields], ['pamRemoteBrowserSettings'])
+        self.assertEqual(record.custom, [])
+        update_record.assert_called_once()
+
+    def test_key_events_creates_only_remote_browser_settings_when_missing(self):
+        record = self._cloud_resource()
+        update_record = self._execute(record, key_events='on')
+
+        settings = record.get_typed_field('pamRemoteBrowserSettings')
+        self.assertTrue(settings.value[0]['connection']['recordingIncludeKeys'])
+        self.assertEqual([f.type for f in record.fields], ['pamRemoteBrowserSettings'])
+        self.assertEqual(record.custom, [])
+        update_record.assert_called_once()
+
+    def test_unchanged_key_events_does_not_write_or_add_fields(self):
+        record = self._cloud_resource({'connection': {'recordingIncludeKeys': False}})
+        update_record = self._execute(record, key_events='off')
+
+        self.assertEqual([f.type for f in record.fields], ['pamRemoteBrowserSettings'])
+        self.assertEqual(record.custom, [])
+        update_record.assert_not_called()
+
+    def test_key_events_default_removes_value_and_noop_does_not_write(self):
+        record = self._cloud_resource({'connection': {'recordingIncludeKeys': True}})
+        update_record = self._execute(record, key_events='default')
+
+        settings = record.get_typed_field('pamRemoteBrowserSettings')
+        self.assertNotIn('recordingIncludeKeys', settings.value[0]['connection'])
+        update_record.assert_called_once()
+
+        no_op_record = self._cloud_resource()
+        update_record = self._execute(no_op_record, key_events='default')
+        self.assertEqual(no_op_record.fields, [])
+        self.assertEqual(no_op_record.custom, [])
+        update_record.assert_not_called()
+
+    def test_other_connection_options_are_rejected_for_cloud_resources(self):
+        for options in ({'connections': 'on'}, {'protocol': 'ssh'}, {'config': 'config-uid'}):
+            with self.subTest(options=options):
+                record = self._cloud_resource()
+                with mock.patch(
+                        'keepercommander.commands.tunnel_and_connections.sync_down_preserving_nsf_keys'), \
+                        mock.patch('keepercommander.commands.tunnel_and_connections.RecordMixin.resolve_single_record',
+                                   side_effect=[record, None]), \
+                        mock.patch('keepercommander.commands.tunnel_and_connections.get_keeper_tokens') as get_tokens:
+                    with self.assertRaises(CommandError) as ctx:
+                        PAMConnectionEditCommand().execute(
+                            mock.MagicMock(), record=record.record_uid, **options)
+                self.assertIn('only --key-events', str(ctx.exception))
+                self.assertEqual(record.fields, [])
+                self.assertEqual(record.custom, [])
+                get_tokens.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()
