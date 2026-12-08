@@ -16,6 +16,9 @@ from dataclasses import dataclass
 import logging
 import time
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from keepercommander.constants import EMAIL_PATTERN
+import re
+_EMAIL_RE = re.compile(EMAIL_PATTERN)
 
 from .importer import (
     Folder as ImportFolder,
@@ -54,6 +57,19 @@ def classic_perms_to_nsf_role(manage_users=False, manage_records=False,
     if can_share:
         return 'share-manager'
     return 'viewer'
+
+def _classify_principal(name: str, uid: str) -> tuple[str, bool]:
+    """Return (recipient, as_team). Prefer explicit uid + email validation."""
+    name = (name or "").strip()
+    uid = (uid or "").strip()
+    if name and _EMAIL_RE.fullmatch(name):
+        return name, False
+    if uid and not _EMAIL_RE.fullmatch(uid):
+        return uid, True  # team uid / team name path
+    if name:
+        # Ambiguous non-email name without team uid — fail closed
+        raise ValueError(f"Ambiguous NSF principal {name!r}; expected email or team uid")
+    raise ValueError("NSF permission missing recipient")
 
 
 def is_nsf_folder(params, folder_uid):  # type: (KeeperParams, Optional[str]) -> bool
@@ -172,12 +188,12 @@ def _is_throttle_error(exc):  # type: (BaseException) -> bool
     return 'throttl' in text or 'too many' in text or 'rate limit' in text
 
 
-def call_with_throttle_retry(description, request_function, *args, **kwargs):
+def call_with_throttle_retry(description, fn, *args, **kwargs):
     """Retry *fn* with progressive backoff when the API returns throttled."""
     wait = NSF_IMPORT_THROTTLE_BASE_WAIT
     for attempt in range(1, NSF_IMPORT_THROTTLE_MAX_RETRIES + 1):
         try:
-            return request_function(*args, **kwargs)
+            return fn(*args, **kwargs)
         except Exception as exc:
             if not _is_throttle_error(exc) or attempt >= NSF_IMPORT_THROTTLE_MAX_RETRIES:
                 raise
@@ -435,13 +451,13 @@ def execute_nsf_records_add(params, record_adds):
     for start in range(0, len(record_adds), NSF_RECORD_BATCH_SIZE):
         batch = record_adds[start:start + NSF_RECORD_BATCH_SIZE]
         try:
-            response = call_with_throttle_retry(
+            rs = call_with_throttle_retry(
                 'NSF record add',
                 record_add_v3,
                 params,
                 batch,
             )
-            results.extend(list(response.records))
+            results.extend(list(rs.records))
         except Exception as exc:
             logging.warning('NSF record add batch failed: %s', exc)
             for ra in batch:
@@ -502,37 +518,37 @@ def apply_nsf_folder_permissions(
         manage_users, manage_records, can_edit, can_share)
 
     nsf_folders = []
-    for nsf_folder in folders or []:
-        if not nsf_folder.uid or not is_nsf_folder(params, nsf_folder.uid):
-            if not nsf_folder.uid and nsf_folder.path:
-                comps = list(path_components(nsf_folder.path))
+    for fol in folders or []:
+        if not fol.uid or not is_nsf_folder(params, fol.uid):
+            if not fol.uid and fol.path:
+                comps = list(path_components(fol.path))
                 parent = ''
                 for comp in comps:
                     parent = find_nsf_child(params, comp, parent) or ''
                     if not parent:
                         break
-                nsf_folder.uid = parent
-            if not nsf_folder.uid or not is_nsf_folder(params, nsf_folder.uid):
+                fol.uid = parent
+            if not fol.uid or not is_nsf_folder(params, fol.uid):
                 continue
-        nsf_folders.append(nsf_folder)
+        nsf_folders.append(fol)
 
     # Keeper keeps parent grants that already flowed into a subfolder when its
     # inheritance is turned off later, so every break must land before any grant.
     failed_inheritance_uids: Set[str] = set()
     inheritance_failures: List[str] = []
-    for nsf_folder in nsf_folders:
-        if getattr(nsf_folder, 'break_inheritance', False) is True:
-            label = nsf_folder.path or nsf_folder.uid
+    for fol in nsf_folders:
+        if getattr(fol, 'break_inheritance', False) is True:
+            label = fol.path or fol.uid
             try:
                 call_with_throttle_retry(
                     f'NSF folder break inheritance for "{label}"',
                     update_folder_v3,
                     params,
-                    nsf_folder.uid,
+                    fol.uid,
                     inherit_permissions=False,
                 )
             except Exception as exc:
-                failed_inheritance_uids.add(nsf_folder.uid)
+                failed_inheritance_uids.add(fol.uid)
                 inheritance_failures.append(label)
                 logging.error(
                     'Failed to break inheritance on NSF folder "%s": %s',
@@ -544,17 +560,17 @@ def apply_nsf_folder_permissions(
             '; '.join(str(label) for label in inheritance_failures))
 
     granted = 0
-    for nsf_folder in nsf_folders:
-        if nsf_folder.uid in failed_inheritance_uids:
+    for fol in nsf_folders:
+        if fol.uid in failed_inheritance_uids:
             continue
         folder_role = classic_perms_to_nsf_role(
-            nsf_folder.manage_users if nsf_folder.manage_users is not None else manage_users,
-            nsf_folder.manage_records if nsf_folder.manage_records is not None else manage_records,
-            nsf_folder.can_edit if nsf_folder.can_edit is not None else can_edit,
-            nsf_folder.can_share if nsf_folder.can_share is not None else can_share,
+            fol.manage_users if fol.manage_users is not None else manage_users,
+            fol.manage_records if fol.manage_records is not None else manage_records,
+            fol.can_edit if fol.can_edit is not None else can_edit,
+            fol.can_share if fol.can_share is not None else can_share,
         )
 
-        for perm in nsf_folder.permissions or []:
+        for perm in fol.permissions or []:
             perm: ImportPermission = perm
             explicit_role = (getattr(perm, 'role', None) or '').strip()
             if explicit_role:
@@ -563,7 +579,7 @@ def apply_nsf_folder_permissions(
                 except ValueError as exc:
                     logging.warning(
                         'NSF permission for "%s" on "%s": %s',
-                        perm.name or perm.uid, nsf_folder.path or nsf_folder.uid, exc)
+                        perm.name or perm.uid, fol.path or fol.uid, exc)
                     continue
                 role = explicit_role.strip().lower().replace('_', '-')
                 if role == 'shared-manager':
@@ -585,8 +601,7 @@ def apply_nsf_folder_permissions(
             else:
                 uid_str = str(raw_uid).strip()
             is_email = '@' in (name or '')
-            as_team = not is_email and bool(uid_str or name)
-            recipient = uid_str if (as_team and uid_str) else (name or uid_str)
+            recipient, as_team = _classify_principal(name, uid_str)
             if not recipient:
                 continue
 
@@ -594,18 +609,18 @@ def apply_nsf_folder_permissions(
                 result = call_with_throttle_retry(
                     'NSF folder permission',
                     grant_folder_access_v3,
-                    params, nsf_folder.uid, recipient, role=role, as_team=as_team,
+                    params, fol.uid, recipient, role=role, as_team=as_team,
                 )
                 if result.get('success'):
                     granted += 1
                 else:
                     logging.warning(
                         'NSF permission for "%s" on "%s": %s',
-                        recipient, nsf_folder.path or nsf_folder.uid, result.get('message'))
+                        recipient, fol.path or fol.uid, result.get('message'))
             except Exception as exc:
                 logging.warning(
                     'NSF permission for "%s" on "%s" failed: %s',
-                    recipient, nsf_folder.path or nsf_folder.uid, exc)
+                    recipient, fol.path or fol.uid, exc)
 
     if granted:
         logging.info('Granted %d Nested Share Folder permission(s)', granted)
@@ -682,9 +697,14 @@ def apply_nsf_record_permissions(
 
             try:
                 role_pb = resolve_role_name(role)
-            except Exception:
-                logging.warning('Invalid NSF role for record "%s": "%s"', record_uid, role)
+            except ValueError as exc:
+                logging.warning(
+                    'Invalid NSF role for record "%s": "%s" (%s)',
+                    record_uid, role, exc,
+                )
+                failed += 1
                 continue
+
 
             if (recipient.lower(), role_pb) in existing_shares or (
                 recipient.lower(), role.lower()
