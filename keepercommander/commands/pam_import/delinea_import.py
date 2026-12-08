@@ -1,0 +1,1065 @@
+#  _  __
+# | |/ /___ ___ _ __  ___ _ _ ®
+# | ' </ -_) -_) '_ \/ -_) '_|
+# |_|\_\___\___| .__/\___|_|
+#              |_|
+#
+# Keeper Commander — Delinea PAM import
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import logging
+import os
+import re
+import tempfile
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from ..base import Command, user_choice
+from ... import api, utils
+from ...error import CommandError
+from ...importer.cyberark.pam.constants import MAX_SAFE_NAME_LENGTH
+from ...importer.cyberark.pam.import_builder import format_unmapped_section, validate_import_data
+from ...importer.cyberark.pam.user_team_matcher import UserTeamMatcher
+from ...importer.thycotic.pam import (
+    AccessGrant,
+    Crosswalk,
+    CrosswalkAuditor,
+    DelineaImportPlan,
+    DelineaPamClient,
+    FeatureMode,
+    FindingCategory,
+    FindingCollector,
+    LauncherMapper,
+    PermissionMapper,
+    Principal,
+    PrincipalKind,
+    RotationMapper,
+    RotationPolicy,
+    ScheduleType,
+    SecretGrantTarget,
+    SecretMapper,
+    SecretPolicyResolver,
+    SecretServerClient,
+)
+from ...importer.thycotic.pam.constants import PRIVATE_FILE_MODE, REDACTED_SECRET_VALUE
+from ...importer.thycotic.pam.parsers import normalize_folder_path, parse_positive_int
+from ...importer.thycotic.pam.secret_mapper import (
+    build_resources_folder_path,
+    build_users_folder_path,
+)
+from ...importer.thycotic.thycotic import ThycoticImporter
+from .cyberark_import import SecureTempFileStore
+from .delinea_access import COMMAND, apply_secret_grants, choose_nsf, run_with_classic_fallback
+from .edit import PAMProjectImportCommand
+
+_temp_store = SecureTempFileStore()
+DEFAULT_IMPORT_JSON = 'delinea_import.json'
+DEFAULT_PROJECT_NAME = 'Delinea Migration'
+DEFAULT_FOLDER_NAME = 'Folder'
+_FOLDER_NAME_UNSAFE_RE = re.compile(r'[^\w\s\-]')
+_FOLDER_NAME_SPACE_RE = re.compile(r'\s+')
+DEFAULT_PAM_ENVIRONMENT = 'local'
+_NSF_FOLDER_DEFAULTS = {
+    'manage_users': False,
+    'manage_records': False,
+    'can_edit': False,
+    'can_share': False,
+}
+
+_EXACT_CREDENTIAL_KEYS = frozenset((
+    'password',
+    'private_pem_key',
+    'private_key',
+    'passphrase',
+    'secret',
+    'api_key',
+    'token',
+    'access_token',
+    'refresh_token',
+    'checkout_comment',
+))
+_CREDENTIAL_SUFFIXES = ('_password', '_secret', '_token', '_api_key', '_private_key')
+_SENSITIVE_ITEM_SLUGS = frozenset((
+    'password',
+    'private-key',
+    'passphrase',
+    'secret',
+    'token',
+    'api-key',
+))
+
+
+def _folder_matches(folder: dict, wanted: List[str]) -> bool:
+    """Return True when *folder* matches one of the normalized *wanted* prefixes.
+
+    When ``folderPath`` is present, matches only on the normalized path (exact
+    or descendant) so identically named folders under different parents are not
+    over-selected. Falls back to ``folderName`` only when ``folderPath`` is
+    absent or empty. Malformed (non-dict) folder entries never match.
+    """
+    if not isinstance(folder, dict):
+        return False
+    raw_path = folder.get('folderPath')
+    path = normalize_folder_path(raw_path)
+    if path:
+        return any(path == prefix or path.startswith(prefix + '\\') for prefix in wanted)
+    name = normalize_folder_path(folder.get('folderName'))
+    return bool(name) and any(name == prefix for prefix in wanted)
+
+
+@dataclass
+class DelineaImportOptions:
+    """Parsed CLI options for ``pam project delinea-import``."""
+
+    server: str
+    project_name: str = DEFAULT_PROJECT_NAME
+    gateway: str = ''
+    use_nsf: bool = False
+    folders: List[str] = field(default_factory=list)
+    dry_run: bool = False
+    output_file: str = ''
+    include_credentials: bool = False
+    yes: bool = False
+    skip_permissions: bool = False
+    crosswalk_file: str = ''
+    crosswalk_out: str = ''
+    crosswalk_check: int = 0
+    user_map_file: str = ''
+    add_users: bool = False
+    add_teams: bool = False
+    checkout_comment: str = ''
+
+    @classmethod
+    def from_kwargs(cls, kwargs: dict) -> 'DelineaImportOptions':
+        """Validate and normalize command kwargs into ``DelineaImportOptions``."""
+        raw_server = kwargs.get('server')
+        server = raw_server.strip() if isinstance(raw_server, str) else ''
+        if not server:
+            raise CommandError(COMMAND, 'Secret Server host or URL is required')
+
+        raw_check = kwargs.get('crosswalk_check')
+        if raw_check in (None, ''):
+            check = 0
+        elif isinstance(raw_check, bool):
+            raise CommandError(COMMAND, '--crosswalk-check must be a non-negative integer')
+        else:
+            try:
+                check = int(raw_check)
+            except (TypeError, ValueError) as exc:
+                raise CommandError(
+                    COMMAND, f'--crosswalk-check must be an integer: {raw_check!r}'
+                ) from exc
+        if check < 0:
+            raise CommandError(COMMAND, '--crosswalk-check must be >= 0')
+
+        raw_folders = kwargs.get('folders')
+        if raw_folders is None:
+            folders: List[str] = []
+        elif isinstance(raw_folders, str):
+            folders = [folder_name.strip() for folder_name in raw_folders.split(',') if folder_name.strip()]
+        elif isinstance(raw_folders, (list, tuple, set)):
+            folders = [str(folder_name).strip() for folder_name in raw_folders if str(folder_name).strip()]
+        else:
+            raise CommandError(
+                COMMAND,
+                f'--folders must be a comma-separated string or list, got {type(raw_folders).__name__}',
+            )
+
+        project_name = (kwargs.get('project_name') or '').strip() or DEFAULT_PROJECT_NAME
+        return cls(
+            server=server,
+            project_name=project_name,
+            gateway=(kwargs.get('gateway') or '').strip(),
+            use_nsf=kwargs.get('use_nsf') is True,
+            folders=folders,
+            dry_run=kwargs.get('dry_run') is True,
+            output_file=kwargs.get('output') or '',
+            include_credentials=kwargs.get('include_credentials') is True,
+            yes=kwargs.get('yes') is True,
+            skip_permissions=kwargs.get('skip_permissions') is True,
+            crosswalk_file=kwargs.get('crosswalk') or '',
+            crosswalk_out=kwargs.get('crosswalk_out') or '',
+            crosswalk_check=check,
+            user_map_file=kwargs.get('user_map') or '',
+            add_users=kwargs.get('add_users') is True,
+            add_teams=kwargs.get('add_teams') is True,
+            checkout_comment=(kwargs.get('checkout_comment') or '').strip(),
+        )
+
+
+class DelineaFolderNameMapper:
+    """Delinea folder name sanitizer and deduplicator."""
+
+    def __init__(self) -> None:
+        self._seen: Dict[str, int] = {}
+        self._used: Set[str] = set()
+
+    def allocate_folder_name(self, raw_name: str) -> str:
+        """Return a unique, sanitized Keeper shared-folder name for one Delinea folder ID."""
+        sanitized = _FOLDER_NAME_UNSAFE_RE.sub('', raw_name or '')
+        sanitized = _FOLDER_NAME_SPACE_RE.sub(' ', sanitized).strip() or DEFAULT_FOLDER_NAME
+        base = sanitized[:MAX_SAFE_NAME_LENGTH]
+        key = base.casefold()
+        count = self._seen.get(key, 0) + 1
+        while True:
+            if count == 1:
+                candidate = base
+            else:
+                suffix = f' #{count}'
+                candidate = f'{base[:MAX_SAFE_NAME_LENGTH - len(suffix)]}{suffix}'
+            if candidate.casefold() not in self._used:
+                self._seen[key] = count
+                self._used.add(candidate.casefold())
+                return candidate
+            count += 1
+
+@dataclass
+class _MappingState:
+    """Internal mutable accumulator used during ``DelineaMapper.map``."""
+
+    plan: DelineaImportPlan = field(default_factory=DelineaImportPlan)
+    folder_name_mapper: DelineaFolderNameMapper = field(default_factory=DelineaFolderNameMapper)
+    folder_names: Dict[int, str] = field(default_factory=dict)
+    folder_rows: Dict[int, List[dict]] = field(default_factory=dict)
+    references: Set[int] = field(default_factory=set)
+    mapped_ids: Set[int] = field(default_factory=set)
+
+
+class DelineaRedactor:
+    """Schema-specific credential redactor for Delinea PAM import documents."""
+
+    @classmethod
+    def redact(cls, import_data: dict) -> dict:
+        """Return a deep copy of *import_data* with all credential values masked."""
+        data = copy.deepcopy(import_data)
+        cls._redact_value(data)
+        return data
+
+    @classmethod
+    def _redact_value(cls, value: Any) -> None:
+        if isinstance(value, list):
+            for item in value:
+                cls._redact_value(item)
+            return
+        if not isinstance(value, dict):
+            return
+
+        slug = str(value.get('slug') or '').strip().casefold()
+        if slug in _SENSITIVE_ITEM_SLUGS and value.get('itemValue'):
+            value['itemValue'] = REDACTED_SECRET_VALUE
+
+        for key, child in list(value.items()):
+            key_lower = str(key).casefold()
+            if cls._is_credential_key(key_lower):
+                value[key] = cls._redact_credential_value(child)
+            else:
+                cls._redact_value(child)
+
+    @classmethod
+    def _redact_credential_value(cls, value: Any) -> Any:
+        if isinstance(value, list):
+            return [cls._redact_credential_value(item) for item in value]
+        if isinstance(value, dict):
+            cls._redact_value(value)
+            return value
+        return REDACTED_SECRET_VALUE if value else value
+
+    @staticmethod
+    def _is_credential_key(key_lower: str) -> bool:
+        if key_lower in _EXACT_CREDENTIAL_KEYS:
+            return True
+        return any(key_lower.endswith(suffix) for suffix in _CREDENTIAL_SUFFIXES)
+
+
+class DelineaMapper:
+    """Reads Delinea Secret Server entities and maps them into ``DelineaImportPlan``."""
+
+    def __init__(
+        self,
+        params,
+        client: SecretServerClient,
+        options: DelineaImportOptions,
+        findings: FindingCollector,
+    ) -> None:
+        self.params = params
+        self.client = client
+        self.options = options
+        self.findings = findings
+        self.permissions = PermissionMapper({}, {}, findings)
+        self.matcher: Optional[UserTeamMatcher] = None
+
+    def map(self, crosswalk: Crosswalk) -> DelineaImportPlan:
+        """Read Secret Server and map resources, users, and permissions without vault writes."""
+        folders = self.client.list_folders() or {}
+        selected = self._selected_folders(folders)
+        self.permissions = PermissionMapper(
+            self.client.list_users() or {},
+            self.client.list_groups() or {},
+            self.findings,
+        )
+        if not self.options.skip_permissions:
+            self.matcher = self.build_matcher()
+
+        resolver = SecretPolicyResolver(self.client)
+        rotation_mapper = RotationMapper(self.client, resolver, crosswalk, self.findings)
+        secret_mapper = SecretMapper(
+            self.client,
+            resolver,
+            crosswalk,
+            rotation_mapper,
+            LauncherMapper(self.findings),
+            self.findings,
+        )
+        state = _MappingState()
+
+        for secret_id in self._secret_ids(selected):
+            if secret_id in state.mapped_ids:
+                continue
+            secret = self._read_secret(secret_id, selected)
+            if secret is None:
+                continue
+            folder_id = parse_positive_int(secret.get('folderId'))
+            if folder_id is None:
+                continue
+            folder_name = self._ensure_folder_context(folder_id, folders, state)
+            self._map_single_secret(secret, folder_id, folder_name, secret_mapper, state)
+
+        self._map_reference_secrets(state, secret_mapper)
+        self._record_post_map_findings(state.plan.rotations)
+        state.plan.resources = secret_mapper.merge_resources(state.plan.resources)
+        return state.plan
+
+    def _ensure_folder_context(
+        self,
+        folder_id: int,
+        folders: Dict[int, dict],
+        state: _MappingState,
+    ) -> str:
+        if folder_id in state.folder_names:
+            return state.folder_names[folder_id]
+        folder = folders.get(folder_id) or {}
+        raw_name = str(folder.get('folderName') or folder.get('folderPath') or folder_id)
+        folder_name = state.folder_name_mapper.allocate_folder_name(raw_name)
+        state.folder_names[folder_id] = folder_name
+        rows = self._folder_permission_rows(folder_id)
+        state.folder_rows[folder_id] = rows
+        state.plan.folder_grants[folder_name] = self.permissions.map_folder_grants(rows)
+        return folder_name
+
+    def _map_single_secret(
+        self,
+        secret: dict,
+        folder_id: int,
+        folder_name: str,
+        secret_mapper: SecretMapper,
+        state: _MappingState,
+    ) -> None:
+        secret_id = parse_positive_int(secret.get('id')) or 0
+        try:
+            mapped = secret_mapper.map_secret(secret, folder_name)
+        except Exception as exc:
+            logging.debug('map_secret failed for %s', secret_id, exc_info=True)
+            self.findings.add(
+                FindingCategory.SECRET.value, str(secret_id), f'Could not be mapped: {exc}'
+            )
+            return
+        state.mapped_ids.add(secret_id)
+        state.plan.rotations.append(mapped.rotation)
+        state.references.update(mapped.reference_secret_ids)
+        if mapped.resource:
+            state.plan.resources.append(mapped.resource)
+            if len(mapped.resource.get('users') or []) > 1 and mapped.rotation.admin_secret_id:
+                state.mapped_ids.add(mapped.rotation.admin_secret_id)
+        if mapped.login_record:
+            state.plan.users.append(mapped.login_record)
+        if self.options.skip_permissions:
+            return
+        try:
+            secret_rows = self.client.list_secret_permissions(secret_id)
+        except Exception as exc:
+            self.findings.add(
+                FindingCategory.SECRET_PERMISSION.value,
+                str(secret_id),
+                f'Could not be read: {exc}',
+            )
+            return
+        baseline = state.folder_rows.get(folder_id, [])
+        if not PermissionMapper.is_permission_override(secret, secret_rows, baseline):
+            return
+        self.permissions.record_revoked_overrides(baseline, secret_rows, mapped.title)
+        grants = self.permissions.map_secret_grants(secret_rows)
+        if not grants:
+            return
+        resource_title = str(mapped.resource.get('title') or '') if mapped.resource else ''
+        if resource_title.casefold() == mapped.title.casefold():
+            resource_title = ''
+        state.plan.secret_grants.append(SecretGrantTarget(
+            secret_id, mapped.title, folder_name, grants, resource_title
+        ))
+
+    def _fetch_secret_or_record_finding(self, secret_id: int) -> Optional[dict]:
+        """Fetch one secret by ID, recording a Finding when unreadable."""
+        try:
+            secret = self.client.get_secret(secret_id)
+        except Exception as exc:
+            self.findings.add(
+                FindingCategory.SECRET.value, str(secret_id), f'Could not be read: {exc}'
+            )
+            return None
+        if not isinstance(secret, dict):
+            self.findings.add(FindingCategory.SECRET.value, str(secret_id), 'Could not be read')
+            return None
+        return secret
+
+    def _map_reference_secrets(
+        self,
+        state: _MappingState,
+        secret_mapper: SecretMapper,
+    ) -> None:
+        for ref_id in sorted(state.references):
+            if ref_id in state.mapped_ids:
+                continue
+            secret = self._fetch_secret_or_record_finding(ref_id)
+            if secret is None:
+                continue
+            state.plan.users.append(secret_mapper.map_reference_user(secret))
+            state.mapped_ids.add(ref_id)
+
+    def _record_post_map_findings(self, rotations: List[RotationPolicy]) -> None:
+        sites = sorted({policy.site_name for policy in rotations if policy.site_name})
+        if len(sites) > 1:
+            self.findings.add(
+                FindingCategory.GATEWAY.value,
+                ', '.join(sites),
+                'More than one Delinea site; Keeper uses one gateway per PAM configuration',
+            )
+        for key, entity_id in self.client.unreadable_entities:
+            self.findings.add(
+                FindingCategory.SECRET_SERVER_READ.value,
+                f'{key} {entity_id}',
+                'Could not be read; related settings were imported with defaults',
+            )
+
+    def _secret_ids(self, selected: Set[int]) -> List[int]:
+        """Secret IDs under *selected* folders; one failed folder lookup does not abort the run."""
+        ids: List[int] = []
+        for folder_id in sorted(selected):
+            try:
+                ids.extend(self.client.list_secret_ids([folder_id]))
+            except Exception as exc:
+                self.findings.add(
+                    FindingCategory.FOLDER.value, str(folder_id), f'Could not list secrets: {exc}'
+                )
+        return ids
+
+    def _read_secret(self, secret_id: int, selected: Set[int]) -> Optional[dict]:
+        """Load one secret in scope, or None with a Finding when unreadable or malformed."""
+        secret = self._fetch_secret_or_record_finding(secret_id)
+        if secret is None:
+            return None
+        folder_id = parse_positive_int(secret.get('folderId'))
+        if folder_id is None:
+            self.findings.add(
+                FindingCategory.SECRET.value,
+                str(secret_id),
+                'Missing or invalid folderId; skipped',
+            )
+            return None
+        if folder_id not in selected:
+            return None
+        return secret
+
+    def _folder_permission_rows(self, folder_id: int) -> List[dict]:
+        """Folder ACL rows, or [] with a Finding when the read fails (fail closed)."""
+        if self.options.skip_permissions:
+            return []
+        try:
+            return self.client.list_folder_permissions(folder_id) or []
+        except Exception as exc:
+            self.findings.add(
+                FindingCategory.FOLDER_PERMISSIONS.value,
+                str(folder_id),
+                f'Could not be read: {exc}',
+            )
+            return []
+
+    def _selected_folders(self, folders: Dict[int, dict]) -> Set[int]:
+        """IDs of the folders chosen by ``--folders`` (all when the filter is empty)."""
+        wanted = [normalize_folder_path(prefix) for prefix in self.options.folders if prefix.strip()]
+        selected = {
+            folder_id
+            for folder_id, folder in folders.items()
+            if not wanted or _folder_matches(folder, wanted)
+        }
+        if wanted and not selected:
+            logging.warning(
+                'No Secret Server folders matched --folders %s',
+                ', '.join(self.options.folders),
+            )
+        return selected
+
+    def build_matcher(self) -> UserTeamMatcher:
+        """Build ``UserTeamMatcher`` over enterprise users/teams and ``--user-map`` JSON."""
+        override = None
+        path = self.options.user_map_file
+        if path:
+            try:
+                with open(path, encoding='utf-8') as handle:
+                    override = json.load(handle)
+            except (OSError, ValueError) as exc:
+                raise CommandError(COMMAND, f'Failed to load --user-map file: {exc}') from exc
+            if not isinstance(override, dict):
+                raise CommandError(COMMAND, '--user-map file must contain a JSON object')
+        params = self.params
+        if params is not None and getattr(params, 'enterprise', None) is None:
+            try:
+                api.query_enterprise(params)
+            except Exception as exc:
+                logging.warning('Enterprise users could not be loaded: %s', exc)
+        keeper_users = []
+        enterprise = getattr(params, 'enterprise', None) or {}
+        for user in enterprise.get('users') or []:
+            username = user.get('username') or ''
+            keeper_users.append({'email': username, 'username': username})
+        keeper_teams = []
+        for team in getattr(params, 'available_team_cache', None) or []:
+            keeper_teams.append({'name': team.get('team_name') or team.get('name') or ''})
+        return UserTeamMatcher(keeper_users, keeper_teams, override)
+
+    def resolve_principal(self, principal: Principal) -> Tuple[Optional[str], PrincipalKind]:
+        """Resolve a Delinea ``Principal`` to ``(keeper_identifier, PrincipalKind)``."""
+        if not self.matcher:
+            return None, principal.kind
+        if principal.kind is PrincipalKind.TEAM:
+            return self.matcher.match_team(principal.name), PrincipalKind.TEAM
+        return self.matcher.match_user(principal.name, principal.email), PrincipalKind.USER
+
+    def keeper_name(self, principal: Principal) -> Optional[str]:
+        """Return the matched Keeper email or team name for *principal*."""
+        identifier, _ = self.resolve_principal(principal)
+        return identifier
+
+
+class ImportDocumentBuilder:
+    """Pure builder converting ``DelineaImportPlan`` into ``pam project import`` JSON."""
+
+    def __init__(
+        self,
+        options: DelineaImportOptions,
+        permissions: PermissionMapper,
+        findings: FindingCollector,
+        resolve_name: Any,
+    ) -> None:
+        self._options = options
+        self._permissions = permissions
+        self._findings = findings
+        self._resolve_name = resolve_name
+
+    def build(self, mapped: DelineaImportPlan, use_nsf: bool) -> dict:
+        """Build a fresh ``pam project import`` document from *mapped* without mutating it."""
+        folders = [
+            self._safe_folder(name, grants, use_nsf)
+            for name, grants in mapped.folder_grants.items()
+        ]
+        return {
+            'project': self._options.project_name,
+            'pam_configuration': self._pam_configuration(),
+            'pam_data': {
+                'resources': copy.deepcopy(mapped.resources),
+                'users': copy.deepcopy(mapped.users),
+            },
+            'safe_folders': folders,
+        }
+
+    def _pam_configuration(self) -> dict:
+        enabled = FeatureMode.ON.value
+        disabled = FeatureMode.OFF.value
+        configuration = {
+            'environment': DEFAULT_PAM_ENVIRONMENT,
+            'title': f'{self._options.project_name} Configuration',
+            'connections': enabled,
+            'rotation': enabled,
+            'tunneling': disabled,
+            'graphical_session_recording': enabled,
+            'text_session_recording': enabled,
+            'remote_browser_isolation': disabled,
+            'default_rotation_schedule': {'type': ScheduleType.ON_DEMAND.value},
+        }
+        if self._options.gateway:
+            configuration['gateway_name'] = self._options.gateway
+        return configuration
+
+    def _safe_folder(self, folder_name: str, grants, use_nsf: bool) -> dict:
+        defaults = (
+            _NSF_FOLDER_DEFAULTS
+            if use_nsf
+            else self._permissions.build_classic_folder_defaults(folder_name, grants)
+        )
+        return {
+            'name': folder_name,
+            'permissions': self._folder_permission_entries(folder_name, grants, use_nsf),
+            **defaults,
+        }
+
+    def _folder_permission_entries(self, folder_name: str, grants, use_nsf: bool) -> list:
+        entries = (
+            self._folder_permission_entry(folder_name, grant, use_nsf)
+            for grant in grants
+        )
+        return [entry for entry in entries if entry]
+
+    def _folder_permission_entry(self, folder_name: str, grant, use_nsf: bool):
+        keeper_name = self._resolve_name(grant.principal)
+        if not keeper_name:
+            label = grant.principal.name or grant.principal.source_id
+            self._findings.add(
+                FindingCategory.FOLDER_PERMISSIONS.value,
+                f'{folder_name}/{label}',
+                'No Keeper user or team matched this principal; access not migrated',
+            )
+            return None
+        return self._permissions.build_folder_permission_entry(grant, keeper_name, use_nsf)
+
+
+class DelineaOutputWriter:
+    """Handles atomic output file writes, dry-run previews, and summary reporting."""
+
+    def __init__(self, options: DelineaImportOptions, findings: FindingCollector) -> None:
+        self._options = options
+        self._findings = findings
+
+    def redacted_document(self, import_data: dict) -> dict:
+        """Return *import_data* redacted unless ``--include-credentials`` is enabled."""
+        if self._options.include_credentials:
+            return copy.deepcopy(import_data)
+        return DelineaRedactor.redact(import_data)
+
+    def write_output(self, import_data: dict, path: str = '') -> None:
+        """Atomically save the redacted import document with owner-only permissions."""
+        target = path or self._options.output_file or DEFAULT_IMPORT_JSON
+        data = self.redacted_document(import_data)
+        directory = os.path.dirname(os.path.abspath(target)) or '.'
+        file_descriptor, tmp_path = tempfile.mkstemp(dir=directory, prefix='.delinea-', suffix='.json')
+        try:
+            if hasattr(os, 'fchmod'):
+                os.fchmod(file_descriptor, PRIVATE_FILE_MODE)
+            with os.fdopen(file_descriptor, 'w', encoding='utf-8') as temp_file:
+                file_descriptor = -1
+                json.dump(data, temp_file, indent=2)
+                temp_file.write('\n')
+            os.replace(tmp_path, target)
+            utils.set_file_permissions(target)
+        finally:
+            if file_descriptor >= 0:
+                os.close(file_descriptor)
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        print(f'Import JSON saved to: {target}')
+
+    def print_dry_run(self, mapped: DelineaImportPlan, import_data: dict) -> None:
+        """Print the redacted import document without writing to the vault."""
+        users = mapped.all_users()
+        print('[DRY RUN] No changes will be made to the vault.\n')
+        print(json.dumps(self.redacted_document(import_data), indent=2))
+        print()
+        print(
+            f'[DRY RUN COMPLETE] {len(mapped.resources)} resources, '
+            f'{len(users)} users would be imported.'
+        )
+        section = format_unmapped_section([finding.to_dict() for finding in self._findings])
+        if section:
+            print(section)
+
+    def report(self, mapped: DelineaImportPlan, used_nsf: bool) -> None:
+        """Print the post-import summary and any manual-action findings."""
+        mode = 'Nested Share Folders' if used_nsf else 'classic shared folders'
+        users = mapped.all_users()
+        print(
+            f'\nDelinea import ({mode}): {len(mapped.resources)} resources, {len(users)} users, '
+            f'{len(mapped.folder_grants)} folders, {len(mapped.secret_grants)} secrets with own permissions'
+        )
+        if mapped.rotations:
+            rotation = RotationMapper.summarize_policies(mapped.rotations)
+            print('Rotation: ' + ', '.join(f'{rotation_state} {policy_count}' for rotation_state, policy_count in sorted(rotation.items())))
+        else:
+            enabled = sum(
+                1 for user in users
+                if (user.get('rotation_settings') or {}).get('enabled') == FeatureMode.ON.value
+            )
+            print(f'Rotation: enabled {enabled}, disabled {len(users) - enabled}')
+        section = format_unmapped_section([finding.to_dict() for finding in self._findings])
+        if section:
+            print(section)
+
+
+class DelineaImportOrchestrator:
+    """Coordinates ``pam project delinea-import`` across mapping, import, grants, and reporting."""
+
+    def __init__(self, params, client: DelineaPamClient, options: DelineaImportOptions):
+        self.params = params
+        self.client = client
+        self.options = options
+        self.findings = FindingCollector()
+        self._mapper = DelineaMapper(params, client, options, self.findings)
+        self._writer = DelineaOutputWriter(options, self.findings)
+
+    @property
+    def permissions(self) -> PermissionMapper:
+        """Active ``PermissionMapper`` used by the mapper."""
+        return self._mapper.permissions
+
+    @permissions.setter
+    def permissions(self, value: PermissionMapper) -> None:
+        self._mapper.permissions = value
+
+    @property
+    def matcher(self) -> Optional[UserTeamMatcher]:
+        """Active ``UserTeamMatcher`` used to match Keeper users and teams."""
+        return self._mapper.matcher
+
+    @matcher.setter
+    def matcher(self, value: Optional[UserTeamMatcher]) -> None:
+        self._mapper.matcher = value
+
+    def run(self) -> None:
+        """Execute the full Delinea PAM import workflow."""
+        crosswalk = self._load_crosswalk()
+        if self.options.crosswalk_out or self.options.crosswalk_check:
+            self.run_crosswalk(crosswalk)
+            return
+        use_nsf = choose_nsf(self.params, self.options.use_nsf, self.findings)
+        mapped = self.map(crosswalk)
+        self._warn_import_validation(mapped)
+        if self._exit_after_preview(mapped, use_nsf):
+            return
+        if not self._confirm_import(mapped):
+            self._drop_secret_cache()
+            return
+        self._provision_directory()
+        self._import_and_report(mapped, use_nsf)
+
+    def _load_crosswalk(self) -> Crosswalk:
+        try:
+            if self.options.crosswalk_file:
+                return Crosswalk.load(self.options.crosswalk_file)
+            return Crosswalk()
+        except (OSError, ValueError) as exc:
+            raise CommandError(COMMAND, str(exc)) from exc
+
+    def _warn_import_validation(self, mapped: DelineaImportPlan) -> None:
+        for warning in validate_import_data(mapped.resources, mapped.users):
+            logging.warning('%s', warning)
+
+    def _drop_secret_cache(self) -> None:
+        clear_secrets = getattr(self.client, 'clear_secret_cache', None)
+        if callable(clear_secrets):
+            clear_secrets()
+
+    def _exit_after_preview(self, mapped: DelineaImportPlan, use_nsf: bool) -> bool:
+        if not (self.options.dry_run or self.options.output_file):
+            return False
+        document = self.build_import_json(mapped, use_nsf)
+        self.write_output(document)
+        if self.options.dry_run:
+            self.print_dry_run(mapped, document)
+            self._preview_directory()
+        self._drop_secret_cache()
+        return True
+
+    def _preview_directory(self) -> None:
+        if not (self.options.add_users or self.options.add_teams):
+            return
+        importer = ThycoticImporter()
+        if self.options.add_users:
+            importer.preview_users(self.client.auth)
+        if self.options.add_teams:
+            importer.preview_teams(self.client.auth)
+
+    def _provision_note(self) -> str:
+        labels = [
+            label
+            for flag, label in (
+                (self.options.add_users, 'Keeper users'),
+                (self.options.add_teams, 'Keeper teams'),
+            )
+            if flag
+        ]
+        return f' and create {" and ".join(labels)}' if labels else ''
+
+    def _confirm_import(self, mapped: DelineaImportPlan) -> bool:
+        if self.options.yes:
+            return True
+        users = mapped.all_users()
+        answer = user_choice(
+            f'Import {len(mapped.resources)} resources and {len(users)} users '
+            f'into "{self.options.project_name}"{self._provision_note()}?',
+            'yn',
+            'n',
+        )
+        return answer.lower() == 'y'
+
+    def _refresh_enterprise_directory(self) -> None:
+        try:
+            api.query_enterprise(self.params)
+        except Exception as exc:
+            logging.warning('Enterprise users could not be refreshed: %s', exc)
+        try:
+            api.load_available_teams(self.params)
+        except Exception as exc:
+            logging.warning('Available teams could not be refreshed: %s', exc)
+
+    def _provision_directory(self) -> None:
+        if not (self.options.add_users or self.options.add_teams):
+            return
+        importer = ThycoticImporter()
+        if self.options.add_users:
+            importer.migrate_users(self.client.auth, self.params)
+        if self.options.add_teams:
+            importer.migrate_teams(self.client.auth, self.params)
+        self._refresh_enterprise_directory()
+        if not self.options.skip_permissions:
+            self.matcher = self.build_matcher()
+
+    def _record_rotation_failure(self, failure: Any) -> None:
+        who = failure.get('user') if isinstance(failure, dict) else failure
+        err = failure.get('error') if isinstance(failure, dict) else ''
+        self.findings.add(
+            FindingCategory.ROTATION_SCHEDULE.value,
+            str(who or 'rotation'),
+            str(err or 'Rotation setup failed'),
+        )
+
+    def _execute_import_attempt(
+        self,
+        mapped: DelineaImportPlan,
+        document: dict,
+        planned_nsf: bool,
+        use_nsf: bool,
+        last_import_result: Dict[str, Any],
+    ) -> None:
+        payload = document if use_nsf == planned_nsf else self.build_import_json(mapped, use_nsf)
+        result = self.import_project(payload, use_nsf)
+        if not isinstance(result, dict):
+            raise CommandError(COMMAND, 'PAM project import did not complete')
+        last_import_result.clear()
+        last_import_result.update(result)
+        for failure in result.get('rotation_failures') or []:
+            self._record_rotation_failure(failure)
+
+    def _import_and_report(self, mapped: DelineaImportPlan, use_nsf: bool) -> None:
+        document = self.build_import_json(mapped, use_nsf)
+        last_import_result: Dict[str, Any] = {}
+
+        def _run_attempt(nsf: bool) -> None:
+            self._execute_import_attempt(
+                mapped, document, use_nsf, nsf, last_import_result,
+            )
+
+        used_nsf = run_with_classic_fallback(
+            self.params,
+            self.options.project_name,
+            use_nsf,
+            _run_attempt,
+            self.findings,
+        )
+        self._populate_grant_target_uids(mapped.secret_grants, last_import_result)
+        self._apply_secret_permissions(mapped, used_nsf)
+        self.report(mapped, used_nsf=used_nsf)
+        self._drop_secret_cache()
+
+    def _apply_secret_permissions(self, mapped: DelineaImportPlan, used_nsf: bool) -> None:
+        if not mapped.secret_grants or self.options.skip_permissions:
+            return
+        applied = apply_secret_grants(
+            self.params,
+            mapped.secret_grants,
+            used_nsf,
+            self.resolve_principal,
+            self.findings,
+        )
+        print(f'Secret permissions applied: {applied}')
+
+    @staticmethod
+    def _populate_grant_target_uids(
+        targets: List[SecretGrantTarget],
+        import_result: Dict[str, Any],
+    ) -> None:
+        if not targets or not import_result:
+            return
+        folder_map = import_result.get('folder_map') or {}
+        record_uids = import_result.get('record_uids') or {}
+        for target in targets:
+            users_path = build_users_folder_path(target.folder_name)
+            resources_path = build_resources_folder_path(target.folder_name)
+            target_folder_uid = folder_map.get(target.folder_name) or ''
+            users_uid = folder_map.get(users_path) or ''
+            resources_uid = folder_map.get(resources_path) or ''
+            if target_folder_uid and not target.folder_uid:
+                target.folder_uid = target_folder_uid
+            if users_uid and target.record_title and not target.record_uid:
+                target.record_uid = record_uids.get(
+                    (users_uid, target.record_title.strip().casefold()), ''
+                )
+            if resources_uid and target.resource_title and not target.resource_uid:
+                target.resource_uid = record_uids.get(
+                    (resources_uid, target.resource_title.strip().casefold()), ''
+                )
+
+    def map(self, crosswalk: Crosswalk) -> DelineaImportPlan:
+        """Read Secret Server and map everything without vault writes."""
+        return self._mapper.map(crosswalk)
+
+    def build_matcher(self) -> UserTeamMatcher:
+        """Build ``UserTeamMatcher`` over enterprise users/teams and ``--user-map`` JSON."""
+        return self._mapper.build_matcher()
+
+    def resolve_principal(self, principal: Principal) -> Tuple[Optional[str], PrincipalKind]:
+        """Resolve a Delinea ``Principal`` to ``(keeper_identifier, PrincipalKind)``."""
+        return self._mapper.resolve_principal(principal)
+
+    def keeper_name(self, principal: Principal) -> Optional[str]:
+        """Return the matched Keeper email or team name for *principal*."""
+        return self._mapper.keeper_name(principal)
+
+    def run_crosswalk(self, crosswalk: Crosswalk) -> None:
+        """``--crosswalk-out``: discover and write CSV. ``--crosswalk-check N``: validate."""
+        opts = self.options
+        auditor = CrosswalkAuditor(self.client, crosswalk)
+        rows = auditor.discover_changers()
+        mapped = [row for row in rows if row.mapping]
+        unmapped = [row.changer_name for row in rows if not row.mapping]
+        logging.info(
+            'Password changers: %d (%d mapped, %d unmapped)',
+            len(rows), len(mapped), len(unmapped),
+        )
+        for name in unmapped:
+            logging.info('  unmapped: %s', name)
+        if opts.crosswalk_out:
+            Crosswalk.write_crosswalk_csv(rows, opts.crosswalk_out)
+            utils.set_file_permissions(opts.crosswalk_out)
+            logging.info('Wrote %s', opts.crosswalk_out)
+        if opts.crosswalk_check:
+            checks = auditor.validate_samples(rows, opts.crosswalk_check)
+            failed = [check for check in checks if not check.is_valid]
+            logging.info(
+                'Crosswalk check: %d ok, %d with problems',
+                len(checks) - len(failed), len(failed),
+            )
+            for item in failed:
+                logging.info('  %s / %s (#%d)', item.changer_name, item.secret_name, item.secret_id)
+                for problem in item.problems:
+                    logging.info('    - %s', problem)
+
+    def build_import_json(self, mapped: DelineaImportPlan, use_nsf: bool) -> dict:
+        """Build a fresh ``pam project import`` document from *mapped*."""
+        return ImportDocumentBuilder(
+            self.options, self._mapper.permissions, self.findings, self.keeper_name
+        ).build(mapped, use_nsf)
+
+    def import_project(self, import_data: dict, use_nsf: bool) -> Optional[Dict[str, Any]]:
+        """Execute ``pam project import`` with the document kept in memory."""
+        return PAMProjectImportCommand().run_import(
+            self.params,
+            project_name=self.options.project_name,
+            data=import_data,
+            dry_run=False,
+            use_nsf=use_nsf,
+        )
+
+    def write_output(self, import_data: dict, path: str = '') -> None:
+        """Save the redacted import document (default ``delinea_import.json``)."""
+        self._writer.write_output(import_data, path)
+
+    def print_dry_run(self, mapped: DelineaImportPlan, import_data: dict) -> None:
+        """Print the redacted import document without writing to the vault."""
+        self._writer.print_dry_run(mapped, import_data)
+
+    def redacted_document(self, import_data: dict) -> dict:
+        """Return *import_data* redacted unless ``--include-credentials`` is enabled."""
+        return self._writer.redacted_document(import_data)
+
+    def report(self, mapped: DelineaImportPlan, used_nsf: bool) -> None:
+        """Print the post-import summary and any manual-action findings."""
+        self._writer.report(mapped, used_nsf)
+
+
+class DelineaPAMImportCommand(Command):
+    """CLI command ``pam project delinea-import``."""
+
+    parser = argparse.ArgumentParser(
+        prog=COMMAND,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description='Import Delinea PAM (Secret Server) resources and users into Keeper.',
+        epilog='''
+Examples:
+  # Write the password changer crosswalk template, edit it, then validate it
+  pam project delinea-import ss.example.com --crosswalk-out crosswalk.csv
+  pam project delinea-import ss.example.com --crosswalk crosswalk.csv --crosswalk-check 3
+
+  # Write delinea_import.json and print it. Nothing is imported.
+  pam project delinea-import ss.example.com --dry-run
+
+  # Write review.json and exit
+  pam project delinea-import ss.example.com --output review.json
+
+  # Import into Nested Share Folders (falls back to classic if NSF is unavailable)
+  pam project delinea-import ss.example.com --name "PAM Migration" --gateway "GW1" --nsf
+
+  # Pre-activate Secret Server users, then create teams from groups
+  pam project delinea-import ss.example.com --add-users --add-teams
+        ''')
+    parser.add_argument('server', action='store',
+                        help='Secret Server host or URL')
+    parser.add_argument('--name', '-n', dest='project_name', action='store', default='',
+                        help=f'PAM project name (default: {DEFAULT_PROJECT_NAME})')
+    parser.add_argument('--gateway', '-g', dest='gateway', action='store', default='',
+                        help='Keeper Gateway name for the PAM configuration')
+    parser.add_argument('--nsf', dest='use_nsf', action='store_true',
+                        help='Create folders as Nested Share Folders; falls back to classic when unavailable')
+    parser.add_argument('--folders', dest='folders', action='store', default='',
+                        help='Comma-separated Secret Server folder paths to import (default: all)')
+    parser.add_argument('--dry-run', '-d', dest='dry_run', action='store_true',
+                        help='Preview the import JSON without modifying the vault')
+    parser.add_argument('--output', '-o', dest='output', action='store', default='',
+                        help='Save the import JSON to this file and exit '
+                             '(also written by --dry-run unless overridden; default: delinea_import.json)')
+    parser.add_argument('--include-credentials', dest='include_credentials', action='store_true',
+                        help='Include passwords in --output or --dry-run display')
+    parser.add_argument('--yes', '-y', dest='yes',
+                        action='store_true', help='Skip the confirmation prompt')
+    parser.add_argument('--skip-permissions', dest='skip_permissions', action='store_true',
+                        help='Do not migrate folder or secret permissions')
+    parser.add_argument('--user-map', dest='user_map', action='store', default='',
+                        help='JSON object mapping Secret Server user/group names to Keeper emails/teams')
+    parser.add_argument('--crosswalk', dest='crosswalk', action='store', default='',
+                        help='Password changer crosswalk CSV (overrides the built-in map)')
+    parser.add_argument('--crosswalk-out', dest='crosswalk_out', action='store', default='',
+                        help='Write every password changer, protocol and port to this CSV and exit')
+    parser.add_argument('--crosswalk-check', dest='crosswalk_check', action='store', type=int, default=0,
+                        help='Validate the crosswalk against N sample secrets per changer and exit')
+    parser.add_argument('--add-users', dest='add_users', action='store_true',
+                        help='Provision source users as pre-activated Keeper enterprise users')
+    parser.add_argument('--add-teams', dest='add_teams', action='store_true',
+                        help='Create Keeper teams from source groups and add members '
+                             'who already exist as Keeper users')
+    parser.add_argument('--checkout-comment', dest='checkout_comment', action='store', default='',
+                        help='Comment sent with Secret Server checkout when a restricted '
+                             'secret requires checkout (applies to delinea-import and import --format=thycotic)')
+
+    def get_parser(self):
+        return DelineaPAMImportCommand.parser
+
+    def execute(self, params, **kwargs):
+        options = DelineaImportOptions.from_kwargs(kwargs)
+        client = DelineaPamClient.connect(
+            options.server,
+            proxy=params.rest_context.proxies,
+            checkout_comment=options.checkout_comment or None,
+        )
+        if not client:
+            raise CommandError(COMMAND, 'Could not connect to Secret Server')
+        DelineaImportOrchestrator(params, client, options).run()

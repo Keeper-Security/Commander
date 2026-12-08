@@ -29,6 +29,7 @@ from ... import api, attachment, utils, vault, vault_extensions, \
 from ...display import bcolors
 from ...error import CommandError
 from ...recordv3 import RecordV3
+from .rotation_schedule import cron_schedule_error
 
 
 PAM_RECORD_TYPES = ("pamDatabase", "pamDirectory", "pamMachine", "pamUser", "pamRemoteBrowser")
@@ -75,14 +76,115 @@ _BARE_WEEKDAY_LAST = {'L': '7'}
 _DOM_SPECIAL_CHARACTERS = frozenset('WL-/')
 _DOW_SPECIAL_CHARACTERS = frozenset('#L-W/')
 
-# Rotation schedule types
-ROTATION_SCHEDULE_TYPES = ("on-demand", "cron")
+# str-mixin enums (StrEnum needs Python 3.11; Commander supports 3.9+).
+class RotationScheduleType(str, Enum):
+    """Rotation schedule discriminator (``rotation_settings.schedule.type``)."""
+    ON_DEMAND = "on-demand"
+    CRON = "cron"
 
-# Rotation configuration modes
-ROTATION_MODES = ("general", "iam_user", "scripts_only")
 
-# PAM three-state configuration modes (on / off / default)
-FEATURE_MODE_CHOICES = ("on", "off", "default")
+class RotationMode(str, Enum):
+    """pamUser rotation engine (``rotation_settings.rotation``)."""
+    GENERAL = "general"
+    IAM_USER = "iam_user"
+    SCRIPTS_ONLY = "scripts_only"
+
+
+class FeatureMode(str, Enum):
+    """PAM three-state configuration mode (on / off / default)."""
+    ON = "on"
+    OFF = "off"
+    DEFAULT = "default"
+
+
+def _enum_values(enum_cls) -> tuple:
+    return tuple(member.value for member in enum_cls)
+
+
+# Tuple views kept for existing callers and error messages.
+ROTATION_SCHEDULE_TYPES = _enum_values(RotationScheduleType)
+ROTATION_MODES = _enum_values(RotationMode)
+FEATURE_MODE_CHOICES = _enum_values(FeatureMode)
+
+# Three-state fields read from "pam_configuration" and "pam_settings.options".
+PAM_CONFIG_MODE_FIELDS = (
+    "connections", "rotation", "tunneling", "remote_browser_isolation",
+    "graphical_session_recording", "text_session_recording",
+    "ai_threat_detection", "ai_terminate_session_on_detection",
+)
+
+
+def _check_enum_value(errors: list, path: str, value: Any, allowed: tuple, normalize) -> None:
+    if value is None or value == "":
+        return  # unset - loaders apply defaults
+    if isinstance(value, str) and normalize(value) in allowed:
+        return
+    errors.append(f'{path}: invalid value {str(value)[:80]!r} - must be one of {allowed}')
+
+
+def _check_rotation_settings(errors: list, path: str, settings: Any) -> None:
+    if not isinstance(settings, dict):
+        return  # profile name (str) is validated via rotation_profiles
+    _check_enum_value(errors, f'{path}.rotation', settings.get("rotation"),
+                      ROTATION_MODES, lambda v: v.strip().lower())
+    _check_enum_value(errors, f'{path}.enabled', settings.get("enabled"),
+                      FEATURE_MODE_CHOICES, lambda v: v.strip().lower())
+    schedule = settings.get("schedule")
+    if isinstance(schedule, dict):
+        _check_enum_value(errors, f'{path}.schedule.type', schedule.get("type"),
+                          ROTATION_SCHEDULE_TYPES, lambda v: v.strip().lower().replace("_", "-"))
+        schedule_type = schedule.get("type")
+        if isinstance(schedule_type, str) and schedule_type.strip().lower() == RotationScheduleType.CRON.value:
+            cron = schedule.get("cron")
+            cron_error = cron_schedule_error(cron.strip() if isinstance(cron, str) else None)
+            if cron_error:
+                errors.append(f'{path}.schedule.cron: {str(cron)[:80]!r} - {cron_error}')
+
+
+def _check_pam_settings_options(errors: list, path: str, resource: dict) -> None:
+    pam_settings = resource.get("pam_settings")
+    options = pam_settings.get("options") if isinstance(pam_settings, dict) else None
+    if not isinstance(options, dict):
+        return
+    for field in PAM_CONFIG_MODE_FIELDS:
+        _check_enum_value(errors, f'{path}.pam_settings.options.{field}', options.get(field),
+                          FEATURE_MODE_CHOICES, lambda v: v.lower())
+
+
+def _dict_items(container: Any, key: str) -> list:
+    value = container.get(key) if isinstance(container, dict) else None
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def find_invalid_import_values(data: Any) -> List[str]:
+    """Return every invalid enum-like value or cron schedule in ``pam project import`` JSON.
+
+    Matches the normalization each loader applies, so a value reported here is
+    exactly one the loader would otherwise log and silently replace with a default.
+    """
+    errors: List[str] = []
+    if not isinstance(data, dict):
+        return errors
+    pam_cfg = data.get("pam_configuration")
+    if isinstance(pam_cfg, dict):
+        for field in PAM_CONFIG_MODE_FIELDS:
+            _check_enum_value(errors, f'pam_configuration.{field}', pam_cfg.get(field),
+                              FEATURE_MODE_CHOICES, lambda v: v)
+    pam_data = data.get("pam_data")
+    if not isinstance(pam_data, dict):
+        return errors
+    profiles = pam_data.get("rotation_profiles")
+    if isinstance(profiles, dict):
+        for name, profile in profiles.items():
+            _check_rotation_settings(errors, f'pam_data.rotation_profiles.{name}', profile)
+    for i, user in enumerate(_dict_items(pam_data, "users")):
+        _check_rotation_settings(errors, f'pam_data.users[{i}].rotation_settings', user.get("rotation_settings"))
+    for i, resource in enumerate(_dict_items(pam_data, "resources")):
+        path = f'pam_data.resources[{i}]'
+        _check_pam_settings_options(errors, path, resource)
+        for j, user in enumerate(_dict_items(resource, "users")):
+            _check_rotation_settings(errors, f'{path}.users[{j}].rotation_settings', user.get("rotation_settings"))
+    return errors
 
 PROJECT_IMPORT_MIN_JSON_TEMPLATE = """{ "project": "Project 1" }"""
 PROJECT_IMPORT_JSON_TEMPLATE = """
@@ -250,20 +352,15 @@ class PamConfigEnvironment():
 
         # gateway_name, ksm_app_name used externally during gw creation, use controllerUid here
 
-        mode_fields = (
-            "connections",
-            "rotation",
-            "tunneling",
-            "remote_browser_isolation",
-            "graphical_session_recording",
-            "text_session_recording",
-            "ai_threat_detection",
-            "ai_terminate_session_on_detection",
-        )
-        for field_name in mode_fields:
+        for field_name in PAM_CONFIG_MODE_FIELDS:
             mode_val = settings.get(field_name)
             if isinstance(mode_val, str) and mode_val in FEATURE_MODE_CHOICES:
                 setattr(self, field_name, mode_val)
+            elif mode_val not in (None, ""):
+                logging.error(
+                    'pam_configuration.%s "%.80s" is unknown - must be one of %s (ignored)',
+                    field_name, mode_val, FEATURE_MODE_CHOICES,
+                )
 
         val = settings.get("port_mapping", None) # multiline
         if isinstance(val, str): val = [val]
@@ -506,308 +603,6 @@ class PamAttachmentObject():
     # def to_json(self): pass  # File upload will create the JSON format
 
 
-
-
-class UnsupportedCronError(ValueError):
-    """Raised when a Quartz cron expression uses tokens Keeper schedules cannot store."""
-
-
-def _cron_step_text(field_expr: str) -> Optional[str]:
-    """Return the numeric step of ``*``, ``*/N``, or ``1/N``."""
-    if field_expr == CRON_ANY_VALUE:
-        return '1'
-    prefix = next(
-        (item for item in _CRON_STEP_PREFIXES if field_expr.startswith(item)),
-        None,
-    )
-    if prefix is None or len(field_expr) < 3:
-        return None
-    return field_expr[2:]
-
-
-def _positive_step(step_text: Optional[str]) -> Optional[int]:
-    if step_text is None:
-        return None
-    try:
-        interval = int(step_text, 10)
-    except ValueError:
-        return None
-    return interval if interval > 0 else None
-
-
-def _parse_cron_step(field_expr: str) -> Optional[int]:
-    """Parse ``*``, ``*/N``, or ``1/N`` into a positive step interval.
-
-    Keeper's scheduler is Quartz. In a 1-based field, ``1/5`` means every 5
-    units starting at 1 (``0 0 0 1 1/5 ?`` is the 1st day of every 5th month).
-    ``*/N`` is the same interval. A different start such as ``3/5`` is not a
-    plain interval and stays unmapped.
-    """
-    return _positive_step(_cron_step_text(field_expr))
-
-
-def _quartz_one_based_step(field_expr: str) -> str:
-    """Rewrite ``*/N`` as ``1/N`` when N is an integer."""
-    if field_expr.startswith(CRON_STEP_PREFIX) and field_expr[2:].isdigit():
-        return f'1/{field_expr[2:]}'
-    return field_expr
-
-
-def normalize_quartz_step_fields(cron: Optional[str]) -> Optional[str]:
-    """Convert ``*/N`` to ``1/N`` in 1-based Quartz fields (day-of-month, month).
-
-    Quartz treats ``*/N`` as ``0/N``, which is out of range for day-of-month
-    (1-31) and month (1-12).
-    """
-    parts = str(cron or '').split()
-    if len(parts) not in (6, 7):
-        return cron
-    parts[3] = _quartz_one_based_step(parts[3])
-    parts[4] = _quartz_one_based_step(parts[4])
-    return ' '.join(parts)
-
-
-def _weekday_number_token(match: re.Match) -> str:
-    return CRON_WEEKDAY_NUMBERS[match.group(1).upper()[:3]]
-
-
-def _day_of_week_tokens_present(day_of_week: str) -> bool:
-    if not day_of_week or day_of_week.startswith(',') or day_of_week.endswith(','):
-        return False
-    return all(token.strip() for token in day_of_week.split(','))
-
-
-def normalize_quartz_weekday_names(cron: Optional[str]) -> Optional[str]:
-    """Replace Quartz weekday names with 1-7 across tokens, lists, and #N/L.
-
-    ``FRIL`` becomes ``6L`` and ``MON#2`` becomes ``2#2``. A bare ``L`` is left
-    alone so it still means Saturday.
-    """
-    parts = str(cron or '').split()
-    if len(parts) != 6 or not _day_of_week_tokens_present(parts[5]):
-        return cron
-    parts[5] = _QUARTZ_WEEKDAY_REGEX.sub(_weekday_number_token, parts[5])
-    return ' '.join(parts)
-
-
-def _clock_rejection_reason(second: str, minute_text: str, hour_text: str) -> Optional[str]:
-    if not second.isdigit() or not 0 <= int(second) <= 59:
-        return f'unsupported seconds field {second!r}'
-    if not minute_text.isdigit() or not hour_text.isdigit():
-        return (
-            f'unsupported time expression {minute_text!r} {hour_text!r} '
-            '(fixed minute/hour required)'
-        )
-    minute = int(minute_text, 10)
-    hour = int(hour_text, 10)
-    if 0 <= hour <= 23 and 0 <= minute <= 59:
-        return None
-    return f'out-of-range hour/minute {hour}:{minute}'
-
-
-def _field_contains_special(field_expr: str, specials: frozenset) -> bool:
-    return any(character in specials for character in field_expr)
-
-
-def _calendar_rejection_reason(day_of_month: str, month: str, day_of_week: str) -> str:
-    if _parse_cron_step(month) is None:
-        return f'month expression {month!r} requires raw Quartz cron'
-    dom_is_special = _field_contains_special(day_of_month, _DOM_SPECIAL_CHARACTERS)
-    if dom_is_special and _parse_cron_step(day_of_month) is None:
-        return f'unsupported day-of-month token {day_of_month!r}'
-    if _field_contains_special(day_of_week, _DOW_SPECIAL_CHARACTERS):
-        return f'unsupported day-of-week token {day_of_week!r}'
-    return f'unsupported Quartz cron combination ({day_of_month} {month} {day_of_week})'
-
-
-def _describe_unsupported_quartz_cron(
-    second: str,
-    minute_text: str,
-    hour_text: str,
-    day_of_month: str,
-    month: str,
-    day_of_week: str,
-) -> str:
-    """Return a concise explanation naming the unsupported Quartz cron token."""
-    clock_reason = _clock_rejection_reason(second, minute_text, hour_text)
-    if clock_reason:
-        return clock_reason
-    return _calendar_rejection_reason(day_of_month, month, day_of_week)
-
-
-def _reject_unsupported_quartz(raise_on_unsupported: bool, reason: str) -> List[Dict[str, Any]]:
-    if raise_on_unsupported:
-        raise UnsupportedCronError(reason)
-    return []
-
-
-def _parse_fixed_clock(
-    second: str,
-    minute_text: str,
-    hour_text: str,
-) -> Optional[tuple]:
-    if not (second.isdigit() and minute_text.isdigit() and hour_text.isdigit()):
-        return None
-    second_value = int(second)
-    minute = int(minute_text, 10)
-    hour = int(hour_text, 10)
-    clock_in_range = 0 <= second_value <= 59 and 0 <= hour <= 23 and 0 <= minute <= 59
-    return (hour, minute) if clock_in_range else None
-
-
-def _keeper_schedule(
-    schedule_type: str,
-    utc_time: str,
-    interval_count: int,
-    **extra: Any,
-) -> Dict[str, Any]:
-    schedule = {
-        'type': schedule_type,
-        'utcTime': utc_time,
-        'intervalCount': interval_count,
-        'tz': 'Etc/UTC',
-    }
-    schedule.update(extra)
-    return schedule
-
-
-def _daily_keeper_schedule(
-    day_of_month: str,
-    month: str,
-    day_of_week: str,
-    utc_time: str,
-) -> Optional[List[Dict[str, Any]]]:
-    if month != CRON_ANY_VALUE or day_of_week not in _CRON_UNSPECIFIED_VALUES:
-        return None
-    interval = _parse_cron_step(day_of_month)
-    if interval is None:
-        return None
-    return [_keeper_schedule('DAILY', utc_time, interval)]
-
-
-def _weekly_day_token(part: str) -> str:
-    return _BARE_WEEKDAY_LAST.get(part.upper(), part)
-
-
-def _weekly_keeper_schedules(
-    day_of_month: str,
-    month: str,
-    day_of_week: str,
-    utc_time: str,
-) -> Optional[List[Dict[str, Any]]]:
-    if day_of_month not in _CRON_UNSPECIFIED_VALUES or month != CRON_ANY_VALUE:
-        return None
-    raw_days = day_of_week.split(',')
-    if not all(raw_days):
-        return None
-    days = list(dict.fromkeys(_weekly_day_token(part) for part in raw_days))
-    if not days or any(day not in CRON_WEEKDAY_FROM_NUMBER for day in days):
-        return None
-    return [
-        _keeper_schedule(
-            'WEEKLY', utc_time, 1, weekday=CRON_WEEKDAY_FROM_NUMBER[day],
-        )
-        for day in days
-    ]
-
-
-def _monthly_by_day_keeper_schedule(
-    day_of_month: str,
-    month: str,
-    day_of_week: str,
-    utc_time: str,
-) -> Optional[List[Dict[str, Any]]]:
-    if day_of_week not in _CRON_UNSPECIFIED_VALUES or not day_of_month.isdigit():
-        return None
-    month_interval = _parse_cron_step(month)
-    day_number = int(day_of_month, 10)
-    if month_interval is None or not 1 <= day_number <= 31:
-        return None
-    return [_keeper_schedule(
-        'MONTHLY_BY_DAY', utc_time, month_interval, monthDay=day_number,
-    )]
-
-
-def _weekday_occurrence_name(occurrence_number: Optional[str]) -> str:
-    occurrence_key = 'L' if occurrence_number is None else occurrence_number
-    return _WEEKDAY_OCCURRENCE[occurrence_key]
-
-
-def _monthly_by_weekday_keeper_schedule(
-    day_of_month: str,
-    month: str,
-    day_of_week: str,
-    utc_time: str,
-) -> Optional[List[Dict[str, Any]]]:
-    if day_of_month not in _CRON_UNSPECIFIED_VALUES:
-        return None
-    month_interval = _parse_cron_step(month)
-    nth_match = _NTH_WEEKDAY_REGEX.fullmatch(day_of_week)
-    if month_interval is None or nth_match is None:
-        return None
-    return [_keeper_schedule(
-        'MONTHLY_BY_WEEKDAY',
-        utc_time,
-        month_interval,
-        weekday=CRON_WEEKDAY_FROM_NUMBER[nth_match.group(1)],
-        occurrence=_weekday_occurrence_name(nth_match.group(2)),
-    )]
-
-
-_QUARTZ_SCHEDULE_BUILDERS = (
-    _daily_keeper_schedule,
-    _weekly_keeper_schedules,
-    _monthly_by_day_keeper_schedule,
-    _monthly_by_weekday_keeper_schedule,
-)
-
-
-def _first_keeper_schedules(
-    day_of_month: str,
-    month: str,
-    day_of_week: str,
-    utc_time: str,
-) -> Optional[List[Dict[str, Any]]]:
-    candidates = (
-        builder(day_of_month, month, day_of_week, utc_time)
-        for builder in _QUARTZ_SCHEDULE_BUILDERS
-    )
-    return next((schedules for schedules in candidates if schedules is not None), None)
-
-
-def _schedules_for_quartz_parts(
-    parts: List[str],
-) -> Optional[List[Dict[str, Any]]]:
-    clock = _parse_fixed_clock(parts[0], parts[1], parts[2])
-    if clock is None:
-        return None
-    hour, minute = clock
-    return _first_keeper_schedules(parts[3], parts[4], parts[5], f'{hour:02d}:{minute:02d}')
-
-
-def quartz_cron_to_keeper_schedules(
-    cron: Optional[str],
-    *,
-    raise_on_unsupported: bool = False,
-) -> List[Dict[str, Any]]:
-    """Convert a 6-field Quartz cron expression into Keeper schedule dicts.
-
-    Supports ``DAILY``, ``WEEKLY``, ``MONTHLY_BY_DAY``, and
-    ``MONTHLY_BY_WEEKDAY``. ``1/N`` and ``*/N`` both become ``intervalCount``.
-    """
-    parts = str(normalize_quartz_weekday_names(cron) or '').split()
-    if len(parts) != 6:
-        reason = f'expected 6 Quartz fields, got {len(parts)} ({cron!r})'
-        return _reject_unsupported_quartz(raise_on_unsupported, reason)
-    schedules = _schedules_for_quartz_parts(parts)
-    if schedules is not None:
-        return schedules
-    return _reject_unsupported_quartz(
-        raise_on_unsupported,
-        _describe_unsupported_quartz_cron(*parts),
-    )
-
-
 class PamRotationScheduleObject():
     def __init__(self):
         self.type: str = ""  # on-demand|CRON
@@ -815,6 +610,8 @@ class PamRotationScheduleObject():
         self.tz: str = ""    # timezone - default = "Etc/UTC"
         # Secret Server "every N weeks" has no Quartz field. Kept beside cron.
         self.interval_count: Optional[int] = None
+        # Why a cron schedule cannot be applied (None when valid or not cron).
+        self.error: Optional[str] = None
         # {"type": "on-demand"}|{"type": "CRON", "cron": "30 18 * * *"}
         # http://www.quartz-scheduler.org/documentation/quartz-2.3.0/tutorials/crontrigger.html#examples
 
@@ -842,13 +639,9 @@ class PamRotationScheduleObject():
             cron = data.get("cron", None)
             if isinstance(cron, str) and cron.strip() != "":
                 obj.cron = cron.strip()
-            if obj.cron:  # validate
-                try:
-                    parsed_cron = vault.TypedField.import_schedule_field(obj.cron)
-                except Exception:
-                    parsed_cron = {}
-                if not (parsed_cron and parsed_cron.get("time", "")):
-                    logging.error('Failed to load CRON from: %s', obj.cron)
+            obj.error = cron_schedule_error(obj.cron)
+            if obj.error:
+                logging.error('Failed to load CRON from %r: %s', obj.cron, obj.error)
             tz = data.get("tz", None)
             if isinstance(tz, str) and tz.strip() != "":
                 obj.tz = tz.strip()

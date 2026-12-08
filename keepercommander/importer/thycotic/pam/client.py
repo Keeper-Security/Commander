@@ -38,6 +38,29 @@ _MAX_KEY_FIELD_BYTES = 1024 * 1024 # 1 MB
 from .parsers import normalize_secret_policy, parse_positive_int, unwrap_view_model
 
 
+def _rpc_script_endpoints(auth: Any, secret_id: int) -> Tuple[str, ...]:
+    """RPC routes to try, version-supported ones first.
+
+    GET ``/v1`` and ``/v2`` ``rpc-script-secrets`` are PUT-only on Secret
+    Server 11.x, so they answer 405. The auto-change schedule is on GET
+    ``/v3/secrets/{id}/rpc-script-secrets``. Some 11.10 servers expose that
+    GET while still reporting a version below 12, so a miss on the supported
+    routes still tries the version-gated one.
+    """
+    specs = DELINEA_API_ROUTES['rpc_script_secrets']
+    formatted = [spec.format(id=secret_id) for spec in specs]
+    if not isinstance(auth, ThycoticAuth):
+        return tuple(formatted)
+    supported = []
+    deferred = []
+    for spec, endpoint in zip(specs, formatted):
+        version_ok = (
+            spec.min_version is None or auth.supports_api_version(spec.min_version)
+        )
+        (supported if version_ok else deferred).append(endpoint)
+    return tuple(supported + deferred)
+
+
 class SecretServerClient(Protocol):
     """Protocol defining the Secret Server read operations needed by mappers."""
 
@@ -490,26 +513,12 @@ class DelineaPamClient:
         return self._get_cached_entity('secret_settings', secret_id)
 
     def get_secret_rpc(self, secret_id: int) -> Optional[Dict[str, Any]]:
-        """Fetch and unwrap the secret's RPC payload, including ``autoChangeSchedule``.
-
-        Secret Server 11.x has no v3 route. The version gate skips it so every
-        secret does not start with a guaranteed 404.
-        """
-        specs = DELINEA_API_ROUTES['rpc_script_secrets']
-        if isinstance(self._auth, ThycoticAuth):
-            endpoints = tuple(
-                spec.format(id=secret_id)
-                for spec in specs
-                if spec.min_version is None or self._auth.supports_api_version(spec.min_version)
-            )
-        else:
-            endpoints = tuple(spec.format(id=secret_id) for spec in specs)
-        if not endpoints:
-            endpoints = (
-                f'/v2/secrets/{secret_id}/rpc-script-secrets',
-                f'/v1/secrets/{secret_id}/rpc-script-secrets',
-            )
-        return self._get_cached_first_dict('rpc_script_secrets', secret_id, endpoints)
+        """Fetch and unwrap the secret's RPC payload, including ``autoChangeSchedule``."""
+        return self._get_cached_first_dict(
+            'rpc_script_secrets',
+            secret_id,
+            _rpc_script_endpoints(self._auth, secret_id),
+        )
         
     
     def get_secret_detail_general(self, secret_id: int) -> Optional[Dict[str, Any]]:

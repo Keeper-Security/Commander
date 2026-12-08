@@ -97,8 +97,14 @@ class PrincipalKind(Enum):
     TEAM = 'team'
 
 
-class NsfRole(Enum):
-    """Keeper Nested Share Folder role names."""
+class NsfRole(str, Enum):
+    """Keeper Nested Share Folder role names.
+
+    ``(str, Enum)`` instead of ``StrEnum`` (Python 3.11+); Commander supports 3.9+.
+    """
+
+    def __str__(self) -> str:  # match StrEnum: str(member) is the value
+        return self.value
 
     FULL_MANAGER = 'full-manager'
     CONTENT_SHARE_MANAGER = 'content-share-manager'

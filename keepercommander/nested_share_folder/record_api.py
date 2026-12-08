@@ -984,32 +984,32 @@ def batch_update_record_shares_v3(params, updates, expiration_timestamp=None, ch
             chunk = updates[i:i + chunk_size]
             rq = record_sharing_pb2.Request()
             built = []
-            for u in chunk:
+            for share_update in chunk:
                 try:
                     rq.revokeSharingPermissions.append(
-                        _build_revoke_permission(params, u['record_uid'], u['email']))
-                    built.append(u)
+                        _build_revoke_permission(params, share_update['record_uid'], share_update['email']))
+                    built.append(share_update)
                 except Exception as exc:
-                    outcomes.append((u, {'success': False, 'skipped': True,
+                    outcomes.append((share_update, {'success': False, 'skipped': True,
                                           'message': str(exc)}))
             if not built:
                 continue
             try:
-                rs = _communicate_share(params, rq)
-                statuses = [parse_sharing_status(x) for x in rs.revokedSharingStatus]
+                response = _communicate_share(params, rq)
+                statuses = [parse_sharing_status(x) for x in response.revokedSharingStatus]
                 if statuses:
                     revoked = {s['record_uid'] for s in statuses if s['success']}
                 else:
-                    revoked = {u['record_uid'] for u in built}
-                for u in built:
-                    if u['record_uid'] not in revoked:
-                        outcomes.append((u, {'success': False,
+                    revoked = {share_update['record_uid'] for share_update in built}
+                for share_update in built:
+                    if share_update['record_uid'] not in revoked:
+                        outcomes.append((share_update, {'success': False,
                                               'message': 'Revoke failed'}))
             except Exception as exc:
-                for u in built:
-                    outcomes.append((u, {'success': False, 'message': str(exc)}))
-        failed_uids = {u['record_uid'] for u, r in outcomes if not r.get('success')}
-        create_updates = [u for u in updates if u['record_uid'] not in failed_uids]
+                for share_update in built:
+                    outcomes.append((share_update, {'success': False, 'message': str(exc)}))
+        failed_uids = {share_update['record_uid'] for share_update, r in outcomes if not r.get('success')}
+        create_updates = [share_update for share_update in updates if share_update['record_uid'] not in failed_uids]
         if create_updates:
             create_outcomes = batch_create_record_shares_v3(
                 params, create_updates, expiration_timestamp, chunk_size)
@@ -1020,32 +1020,32 @@ def batch_update_record_shares_v3(params, updates, expiration_timestamp=None, ch
         chunk = updates[i:i + chunk_size]
         rq = record_sharing_pb2.Request()
         built = []
-        for u in chunk:
+        for share_update in chunk:
             try:
                 perm = _build_share_permissions(
-                    params, u['record_uid'], u['email'],
-                    u['access_role_type'], expiration_timestamp,
+                    params, share_update['record_uid'], share_update['email'],
+                    share_update['access_role_type'], expiration_timestamp,
                     include_role=True, skip_sync=True,
                 )
                 rq.updateSharingPermissions.append(perm)
-                built.append((u, utils.base64_url_encode(perm.recipientUid)))
+                built.append((share_update, utils.base64_url_encode(perm.recipientUid)))
             except Exception as exc:
-                outcomes.append((u, {'success': False, 'skipped': True,
+                outcomes.append((share_update, {'success': False, 'skipped': True,
                                       'message': str(exc)}))
 
         if not built:
             continue
 
         try:
-            rs = _communicate_share(params, rq)
-            statuses = [parse_sharing_status(s) for s in rs.updatedSharingStatus]
+            response = _communicate_share(params, rq)
+            statuses = [parse_sharing_status(s) for s in response.updatedSharingStatus]
             status_lookup = _build_sharing_status_lookup(statuses)
-            for u, recipient_uid in built:
-                outcomes.append((u, _sharing_status_for_recipient(
-                    status_lookup, u['record_uid'], recipient_uid)))
+            for share_update, recipient_uid in built:
+                outcomes.append((share_update, _sharing_status_for_recipient(
+                    status_lookup, share_update['record_uid'], recipient_uid)))
         except Exception as exc:
-            for u, _recipient_uid in built:
-                outcomes.append((u, {'success': False, 'message': str(exc)}))
+            for share_update, _recipient_uid in built:
+                outcomes.append((share_update, {'success': False, 'message': str(exc)}))
 
     return outcomes
 
@@ -1074,32 +1074,32 @@ def batch_create_record_shares_v3(params, creates, expiration_timestamp=None, ch
         chunk = creates[i:i + chunk_size]
         rq = record_sharing_pb2.Request()
         built = []
-        for c in chunk:
+        for share_create in chunk:
             try:
                 perm = _build_share_permissions(
-                    params, c['record_uid'], c['email'],
-                    c['access_role_type'], expiration_timestamp,
+                    params, share_create['record_uid'], share_create['email'],
+                    share_create['access_role_type'], expiration_timestamp,
                     include_role=True, skip_sync=True,
                 )
                 rq.createSharingPermissions.append(perm)
-                built.append((c, utils.base64_url_encode(perm.recipientUid)))
+                built.append((share_create, utils.base64_url_encode(perm.recipientUid)))
             except Exception as exc:
-                outcomes.append((c, {'success': False, 'skipped': True,
+                outcomes.append((share_create, {'success': False, 'skipped': True,
                                       'message': str(exc)}))
 
         if not built:
             continue
 
         try:
-            rs = _communicate_share(params, rq)
-            statuses = [parse_sharing_status(s) for s in rs.createdSharingStatus]
+            response = _communicate_share(params, rq)
+            statuses = [parse_sharing_status(s) for s in response.createdSharingStatus]
             status_lookup = _build_sharing_status_lookup(statuses)
-            for c, recipient_uid in built:
-                outcomes.append((c, _sharing_status_for_recipient(
-                    status_lookup, c['record_uid'], recipient_uid)))
+            for share_create, recipient_uid in built:
+                outcomes.append((share_create, _sharing_status_for_recipient(
+                    status_lookup, share_create['record_uid'], recipient_uid)))
         except Exception as exc:
-            for c, _recipient_uid in built:
-                outcomes.append((c, {'success': False, 'message': str(exc)}))
+            for share_create, _recipient_uid in built:
+                outcomes.append((share_create, {'success': False, 'message': str(exc)}))
 
     return outcomes
 
@@ -1245,16 +1245,16 @@ def batch_unshare_records_v3(params, revokes, chunk_size=_SHARE_BATCH_SIZE):
         chunk = revokes[i:i + chunk_size]
         rq = record_sharing_pb2.Request()
         built = []
-        for r in chunk:
+        for share_removal in chunk:
             try:
-                rec = get_record_from_cache(params, r['record_uid'])
+                rec = get_record_from_cache(params, share_removal['record_uid'])
                 if not rec:
-                    raise ValueError(f"Record {r['record_uid']} not found in cache")
-                _, _, uid_bytes, _ = get_user_public_key(params, r['email'])
+                    raise ValueError(f"Record {share_removal['record_uid']} not found in cache")
+                _, _, uid_bytes, _ = get_user_public_key(params, share_removal['email'])
                 if not uid_bytes:
-                    raise ValueError(f"User {r['email']} not found")
+                    raise ValueError(f"User {share_removal['email']} not found")
 
-                uid_b = utils.base64_url_decode(r['record_uid'])
+                uid_b = utils.base64_url_decode(share_removal['record_uid'])
                 perm = record_sharing_pb2.Permissions()
                 perm.recipientUid = uid_bytes
                 perm.recordUid = uid_b
@@ -1263,24 +1263,24 @@ def batch_unshare_records_v3(params, revokes, chunk_size=_SHARE_BATCH_SIZE):
                 perm.rules.recordUid = uid_b
 
                 rq.revokeSharingPermissions.append(perm)
-                built.append((r, utils.base64_url_encode(uid_bytes)))
+                built.append((share_removal, utils.base64_url_encode(uid_bytes)))
             except Exception as exc:
-                outcomes.append((r, {'success': False, 'skipped': True,
+                outcomes.append((share_removal, {'success': False, 'skipped': True,
                                       'message': str(exc)}))
 
         if not built:
             continue
 
         try:
-            rs = _communicate_share(params, rq)
-            statuses = [parse_sharing_status(s) for s in rs.revokedSharingStatus]
+            response = _communicate_share(params, rq)
+            statuses = [parse_sharing_status(s) for s in response.revokedSharingStatus]
             status_lookup = _build_sharing_status_lookup(statuses)
-            for r, recipient_uid in built:
-                outcomes.append((r, _sharing_status_for_recipient(
-                    status_lookup, r['record_uid'], recipient_uid)))
+            for share_removal, recipient_uid in built:
+                outcomes.append((share_removal, _sharing_status_for_recipient(
+                    status_lookup, share_removal['record_uid'], recipient_uid)))
         except Exception as exc:
-            for r, _recipient_uid in built:
-                outcomes.append((r, {'success': False, 'message': str(exc)}))
+            for share_removal, _recipient_uid in built:
+                outcomes.append((share_removal, {'success': False, 'message': str(exc)}))
 
     return outcomes
 

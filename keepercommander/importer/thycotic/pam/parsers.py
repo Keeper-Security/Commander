@@ -100,7 +100,12 @@ def _fit_iso_fraction(text: str) -> str:
 
 
 def parse_iso_utc_clock(value: Any) -> Tuple[int, int, int]:
-    """Return ``(minute, hour, day_shift)`` for an ISO timestamp in UTC."""
+    """Return ``(minute, hour, day_shift)`` for an ISO timestamp in UTC.
+
+    Naive timestamps are treated as UTC. An offset that crosses midnight sets
+    ``day_shift`` to +1 or -1 so weekly and monthly cron fields move with the
+    clock. Unparseable values return midnight with no shift.
+    """
     if not isinstance(value, str) or not value.strip():
         return 0, 0, 0
     text = value.strip()
