@@ -1885,17 +1885,17 @@ class LoginCommand(Command):
                     Fore.YELLOW, Fore.RESET
                 )
 
-        login_succeeded = False
+        previous_session_token = params.session_token
         try:
             api.login(params, new_login=new_login)
-            login_succeeded = True
         except Exception as exc:
             logging.warning(str(exc))
 
-        # A failed login can leave an earlier session token in params. Do not
-        # use that token for post-login sync after an unsuccessful login
-        # attempt (especially if a previous server selection changed).
-        if login_succeeded and params.session_token and not skip_sync:
+        # A failed or cancelled login can leave an earlier session token in
+        # params. Only sync when the login produced a new session token; this
+        # prevents a stale token from being used after an unsuccessful login.
+        login_succeeded = bool(params.session_token) and params.session_token != previous_session_token
+        if login_succeeded and not skip_sync:
             params.enterprise = None
             params.enterprise_loader = None
             params._pedm_plugin = None
