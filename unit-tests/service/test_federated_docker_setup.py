@@ -8,6 +8,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -45,6 +46,13 @@ def _jwt(claims):
 
 
 class TestFederatedSetup(unittest.TestCase):
+    def setUp(self):
+        interactive_patch = mock.patch.object(
+            DockerSetupBase, '_is_interactive', return_value=True
+        )
+        interactive_patch.start()
+        self.addCleanup(interactive_patch.stop)
+
     def test_keeper_token_audience_matches_registered_client_audience(self):
         self.assertEqual(
             keeper_token_audience('keepersecurity.com'),
@@ -105,11 +113,19 @@ class TestFederatedSetup(unittest.TestCase):
                     '--oidc-token-file', '/tmp/provider.jwt',
                     '--oidc-issuer', 'https://id.example.test/',
                     '--oidc-subject', 'client-123@clients',
+                    '--oidc-token-source', 'mounted',
+                    '--generate-kubernetes-manifest',
+                    '--kubernetes-namespace', 'keeper-oidc',
+                    '--kubernetes-service-account', 'commander',
                 ])
                 self.assertEqual(args.login_flow, 'oidc')
                 self.assertEqual(args.oidc_token_file, '/tmp/provider.jwt')
                 self.assertEqual(args.oidc_issuer, 'https://id.example.test/')
                 self.assertEqual(args.oidc_subject, 'client-123@clients')
+                self.assertEqual(args.oidc_token_source, 'mounted')
+                self.assertTrue(args.generate_kubernetes_manifest)
+                self.assertEqual(args.kubernetes_namespace, 'keeper-oidc')
+                self.assertEqual(args.kubernetes_service_account, 'commander')
 
                 mounted_args = command.get_parser().parse_args([
                     '--login-flow', 'oidc',
@@ -194,9 +210,6 @@ class TestFederatedSetup(unittest.TestCase):
         from keepercommander.service.commands.integrations.slack_app_setup import (
             SlackAppSetupCommand,
         )
-        from keepercommander.service.commands.service_docker_setup import (
-            ServiceDockerSetupCommand,
-        )
 
         command = SlackAppSetupCommand()
         options = FederatedSetupOptions(
@@ -234,8 +247,7 @@ class TestFederatedSetup(unittest.TestCase):
                 return_value=compose_builder,
             ),
             mock.patch.object(
-                ServiceDockerSetupCommand, '_generate_kubernetes_manifest_if_requested',
-                autospec=True,
+                command, '_generate_kubernetes_manifest_if_requested',
                 side_effect=lambda *_args, **_kwargs: events.append('manifest'),
             ),
             mock.patch.object(
@@ -405,6 +417,77 @@ class TestFederatedSetup(unittest.TestCase):
         self.assertEqual(mock_input.call_count, 1)
         self.assertIn('already expired', output.getvalue())
 
+    def test_noninteractive_oidc_uses_supplied_options_without_prompting(self):
+        token = _jwt({
+            'iss': 'https://cluster.example.test/',
+            'sub': 'system:serviceaccount:keeper-oidc:commander',
+            'aud': 'https://keepersecurity.com',
+        })
+        with tempfile.NamedTemporaryFile(mode='w', delete=False) as token_file:
+            token_file.write(token)
+            token_path = token_file.name
+        try:
+            os.chmod(token_path, 0o600)
+            with (
+                mock.patch.object(DockerSetupBase, '_is_interactive', return_value=False),
+                mock.patch('builtins.input') as mock_input,
+            ):
+                mode, options = DockerSetupBase.collect_login_options(
+                    login_flow='oidc',
+                    oidc_token_file=token_path,
+                    oidc_token_source='mounted',
+                    oidc_jwks_uri='',
+                    generate_kubernetes_manifest=True,
+                    kubernetes_namespace='keeper-oidc',
+                    kubernetes_service_account='commander',
+                    command_name='test-setup',
+                    keeper_server='keepersecurity.com',
+                )
+        finally:
+            os.unlink(token_path)
+
+        self.assertEqual(mode, DockerLoginMode.OIDC)
+        self.assertTrue(options.generate_kubernetes_manifest)
+        self.assertEqual(options.kubernetes_namespace, 'keeper-oidc')
+        self.assertEqual(options.kubernetes_service_account, 'commander')
+        mock_input.assert_not_called()
+
+    def test_noninteractive_oidc_reports_missing_or_expired_jwt_without_prompting(self):
+        expired_token = _jwt({
+            'iss': 'https://id.example.test/',
+            'sub': 'client-123@clients',
+            'exp': int(time.time()) - 60,
+        })
+        with tempfile.NamedTemporaryFile(mode='w', delete=False) as token_file:
+            token_file.write(expired_token)
+            token_path = token_file.name
+        try:
+            os.chmod(token_path, 0o600)
+            with (
+                mock.patch.object(DockerSetupBase, '_is_interactive', return_value=False),
+                mock.patch('builtins.input') as mock_input,
+                self.assertRaisesRegex(CommandError, 'already expired'),
+            ):
+                DockerSetupBase.collect_login_options(
+                    login_flow='oidc',
+                    oidc_token_file=token_path,
+                    command_name='test-setup',
+                )
+            mock_input.assert_not_called()
+
+            with (
+                mock.patch.object(DockerSetupBase, '_is_interactive', return_value=False),
+                mock.patch('builtins.input') as mock_input,
+                self.assertRaisesRegex(CommandError, '--oidc-token-file'),
+            ):
+                DockerSetupBase.collect_login_options(
+                    login_flow='oidc',
+                    command_name='test-setup',
+                )
+            mock_input.assert_not_called()
+        finally:
+            os.unlink(token_path)
+
     def test_read_jwt_claims_rejects_missing_or_invalid_audience(self):
         for audience in (None, 42, ['https://keepersecurity.com', 42]):
             claims = {
@@ -538,6 +621,84 @@ class TestFederatedSetup(unittest.TestCase):
                 os.unlink(config_path)
 
     @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.remove_client')
+    @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.add_federated_client')
+    @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.get_app_info')
+    def test_rerun_replaces_only_matching_federated_client_before_create(
+        self, mock_get_app_info, mock_add_client, mock_remove_client
+    ):
+        client_name = DockerSetupConstants.DEFAULT_FEDERATED_CLIENT_NAME
+        matching_client = SimpleNamespace(
+            id=client_name,
+            authType=APIRequest_pb2.APP_CLIENT_AUTH_OAUTH,
+            allowedAccessType=APIRequest_pb2.APP_CLIENT_ACCESS_VAULT_SESSION,
+            appClientType=enterprise_pb2.GENERAL,
+            oauthBinding=SimpleNamespace(
+                issuer='https://id.example.test/',
+                subject='client-123@clients',
+            ),
+        )
+        mock_get_app_info.side_effect = [
+            [SimpleNamespace(clients=[matching_client])],
+            [SimpleNamespace(clients=[])],
+        ]
+        mock_add_client.side_effect = lambda **kwargs: Path(kwargs['config_file']).write_text(
+            '{"authType":"oauth"}',
+            encoding='utf-8',
+        )
+        with tempfile.TemporaryDirectory() as config_dir:
+            with mock.patch(
+                'keepercommander.service.docker.federated_setup.utils.get_default_path',
+                return_value=config_dir,
+            ):
+                config_path, generated_name = create_federated_config(
+                    mock.Mock(),
+                    'app-uid',
+                    FederatedSetupOptions(
+                        token_path='/tmp/provider.jwt',
+                        issuer='https://id.example.test/',
+                        subject='client-123@clients',
+                    ),
+                    'test-setup',
+                )
+            os.unlink(config_path)
+
+        self.assertEqual(generated_name, client_name)
+        mock_remove_client.assert_called_once_with(
+            mock.ANY, 'app-uid', [client_name], force=True
+        )
+        mock_add_client.assert_called_once()
+
+    @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.remove_client')
+    @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.get_app_info')
+    def test_does_not_revoke_same_named_federated_client_with_other_binding(
+        self, mock_get_app_info, mock_remove_client
+    ):
+        client_name = DockerSetupConstants.DEFAULT_FEDERATED_CLIENT_NAME
+        mock_get_app_info.return_value = [SimpleNamespace(clients=[SimpleNamespace(
+            id=client_name,
+            authType=APIRequest_pb2.APP_CLIENT_AUTH_OAUTH,
+            allowedAccessType=APIRequest_pb2.APP_CLIENT_ACCESS_VAULT_SESSION,
+            appClientType=enterprise_pb2.GENERAL,
+            oauthBinding=SimpleNamespace(
+                issuer='https://other.example.test/',
+                subject='other-client@clients',
+            ),
+        )])]
+
+        from keepercommander.service.docker.federated_setup import _prepare_federated_client_name
+
+        with self.assertRaisesRegex(CommandError, 'different OIDC binding'):
+            _prepare_federated_client_name(
+                mock.Mock(),
+                'app-uid',
+                'https://id.example.test/',
+                'client-123@clients',
+                'test-setup',
+            )
+
+        mock_remove_client.assert_not_called()
+
+    @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.remove_client')
     @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.get_app_info')
     @mock.patch(
         'keepercommander.service.docker.federated_setup.KSMCommand.add_federated_client',
@@ -552,8 +713,13 @@ class TestFederatedSetup(unittest.TestCase):
             authType=APIRequest_pb2.APP_CLIENT_AUTH_OAUTH,
             allowedAccessType=APIRequest_pb2.APP_CLIENT_ACCESS_VAULT_SESSION,
             appClientType=enterprise_pb2.GENERAL,
+            oauthBinding=SimpleNamespace(
+                issuer='https://id.example.test/',
+                subject='client-123@clients',
+            ),
         )
         mock_get_app_info.side_effect = [
+            [SimpleNamespace(clients=[])],
             [SimpleNamespace(clients=[])],
             [SimpleNamespace(clients=[managed_client])],
         ]
@@ -586,12 +752,15 @@ class TestFederatedSetup(unittest.TestCase):
     ):
         def client(name, auth_type=APIRequest_pb2.APP_CLIENT_AUTH_OAUTH,
                    access_type=APIRequest_pb2.APP_CLIENT_ACCESS_VAULT_SESSION,
-                   client_type=enterprise_pb2.GENERAL):
+                   client_type=enterprise_pb2.GENERAL,
+                   issuer='https://id.example.test/',
+                   subject='client-123@clients'):
             return SimpleNamespace(
                 id=name,
                 authType=auth_type,
                 allowedAccessType=access_type,
                 appClientType=client_type,
+                oauthBinding=SimpleNamespace(issuer=issuer, subject=subject),
             )
 
         managed_name = DockerSetupConstants.DEFAULT_FEDERATED_CLIENT_NAME
@@ -600,17 +769,20 @@ class TestFederatedSetup(unittest.TestCase):
             client(managed_name),
             client(suffixed_name),
             client('User-created client'),
+            client(f'{managed_name} cafebabe', issuer='https://other.example.test/'),
             client(f'{managed_name} not-a-hex-suffix'),
             client(f'{managed_name} deadbeef', access_type=APIRequest_pb2.APP_CLIENT_ACCESS_SECRETS_MANAGER),
         ])]
 
         remove_managed_federated_clients(
-            mock.Mock(), 'app-uid', keep_client_name=suffixed_name
+            mock.Mock(),
+            'app-uid',
+            keep_client_name=suffixed_name,
+            issuer='https://id.example.test/',
+            subject='client-123@clients',
         )
 
-        mock_remove_client.assert_called_once_with(
-            mock.ANY, 'app-uid', [managed_name], force=True
-        )
+        mock_remove_client.assert_called_once_with(mock.ANY, 'app-uid', [managed_name], force=True)
 
     @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.remove_client')
     @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.get_app_info')
@@ -623,9 +795,19 @@ class TestFederatedSetup(unittest.TestCase):
             authType=APIRequest_pb2.APP_CLIENT_AUTH_OAUTH,
             allowedAccessType=APIRequest_pb2.APP_CLIENT_ACCESS_VAULT_SESSION,
             appClientType=enterprise_pb2.GENERAL,
+            oauthBinding=SimpleNamespace(
+                issuer='https://id.example.test/',
+                subject='client-123@clients',
+            ),
         )])]
 
-        remove_managed_federated_client(mock.Mock(), 'app-uid', name)
+        remove_managed_federated_client(
+            mock.Mock(),
+            'app-uid',
+            name,
+            'https://id.example.test/',
+            'client-123@clients',
+        )
 
         mock_remove_client.assert_called_once_with(mock.ANY, 'app-uid', [name], force=True)
 
@@ -660,9 +842,10 @@ class TestFederatedSetup(unittest.TestCase):
             )
 
     def test_config_setup_defaults_to_ksm_without_interactive_stdin(self):
-        stdin = mock.Mock()
-        stdin.isatty.return_value = False
-        with mock.patch('sys.stdin', stdin), mock.patch('builtins.input') as mock_input:
+        with (
+            mock.patch.object(DockerSetupBase, '_is_interactive', return_value=False),
+            mock.patch('builtins.input') as mock_input,
+        ):
             self.assertEqual(
                 DockerSetupBase._select_login_mode(None, 'test-setup'),
                 DockerLoginMode.KSM,
@@ -1025,6 +1208,8 @@ class TestFederatedSetup(unittest.TestCase):
         mock_remove_clients.assert_called_once_with(
             mock.ANY, 'app-uid',
             keep_client_name='Commander Service Mode - Federated Client',
+            issuer='https://id.example.test/',
+            subject='client-123@clients',
         )
         self.assertEqual(result.login_mode, DockerLoginMode.OIDC)
         self.assertEqual(result.cleanup_paths, ['/tmp/provider.jwt'])
@@ -1142,7 +1327,11 @@ class TestFederatedSetup(unittest.TestCase):
 
             self.assertFalse(os.path.exists(federated_config_path))
             mock_remove_client.assert_called_once_with(
-                mock.ANY, 'app-uid', 'Commander Service Mode - Federated Client'
+                mock.ANY,
+                'app-uid',
+                'Commander Service Mode - Federated Client',
+                'https://id.example.test/',
+                'client-123@clients',
             )
 
     @mock.patch('keepercommander.service.docker.setup_base.RecordHandler.has_file_storage',
@@ -1176,7 +1365,7 @@ class TestFederatedSetup(unittest.TestCase):
                 command_name='test-setup',
             )
 
-        self.assertEqual(events, ['upload', 'revoke'])
+        self.assertEqual(events, ['upload'])
 
 
 class TestFederatedDockerCompose(unittest.TestCase):
@@ -1240,6 +1429,10 @@ class TestFederatedDockerCompose(unittest.TestCase):
             commander_env[DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV],
             OidcTokenSource.KEEPER_RECORD.value,
         )
+        self.assertEqual(
+            commander_env[DockerSetupConstants.LOGIN_MODE_ENV],
+            DockerLoginMode.OIDC.value,
+        )
         self.assertEqual(sidecar_env['KSM_CONFIG'], KSM_CONFIG_PLACEHOLDER)
         self.assertEqual(sidecar_env['COMMANDER_RECORD'], 'docker-record')
         self.assertNotIn(DockerSetupConstants.FEDERATED_CONFIG_ENV, sidecar_env)
@@ -1253,6 +1446,10 @@ class TestFederatedDockerCompose(unittest.TestCase):
         self.assertNotIn(DockerSetupConstants.FEDERATED_CONFIG_ENV, environment)
         self.assertNotIn(DockerSetupConstants.OIDC_TOKEN_ENV, environment)
         self.assertNotIn(DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV, environment)
+        self.assertEqual(
+            environment[DockerSetupConstants.LOGIN_MODE_ENV],
+            DockerLoginMode.KSM.value,
+        )
         self.assertIn(
             f'--ksm-config {KSM_CONFIG_PLACEHOLDER}',
             result['services']['commander']['command'],
@@ -1270,10 +1467,14 @@ class TestFederatedDockerCompose(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             try:
                 os.chdir(directory)
-                path = command.generate_and_save_docker_compose(
-                    setup_result,
-                    ServiceConfig(**self._config()),
-                )
+                with mock.patch(
+                    'keepercommander.service.docker.setup_base.utils.get_default_path',
+                    return_value=os.path.join(directory, '.keeper'),
+                ):
+                    path = command.generate_and_save_docker_compose(
+                        setup_result,
+                        ServiceConfig(**self._config()),
+                    )
             finally:
                 os.chdir(original_directory)
 
@@ -1298,11 +1499,15 @@ class TestFederatedDockerCompose(unittest.TestCase):
 
         self.assertEqual(
             environment[DockerSetupConstants.OIDC_TOKEN_ENV],
-            DockerSetupConstants.OIDC_MOUNTED_TOKEN_CONTAINER_PATH,
+            DockerSetupConstants.OIDC_TOKEN_CONTAINER_PATH,
         )
         self.assertEqual(
             environment[DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV],
             OidcTokenSource.RUNTIME_MOUNT.value,
+        )
+        self.assertEqual(
+            environment[DockerSetupConstants.LOGIN_MODE_ENV],
+            DockerLoginMode.OIDC.value,
         )
         self.assertEqual(
             result['services']['commander']['volumes'],

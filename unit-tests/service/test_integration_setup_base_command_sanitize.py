@@ -14,6 +14,7 @@ import re
 import stat
 import tempfile
 import unittest
+from unittest import mock
 
 from keepercommander.service.commands.integrations.gchat_app_setup import GChatAppSetupCommand
 from keepercommander.service.commands.integrations.sailpoint_app_setup import SailPointAppSetupCommand
@@ -90,9 +91,13 @@ class TestIntegrationSetupBaseCommandSanitize(unittest.TestCase):
                     f.write('gchat-app: stale\n')
                 if os.name == 'posix':
                     os.chmod(compose_path, 0o644)
-                cmd._update_docker_compose(
-                    setup_result, service_config, 'integration-record-uid'
-                )
+                with mock.patch(
+                    'keepercommander.service.docker.setup_base.utils.get_default_path',
+                    return_value=os.path.join(tmp_dir, '.keeper'),
+                ):
+                    cmd._update_docker_compose(
+                        setup_result, service_config, 'integration-record-uid'
+                    )
                 with open(compose_path) as f:
                     yaml_content = f.read()
                 if os.name == 'posix':
