@@ -347,6 +347,16 @@ class TestPropertyFileRecordAdd(TestCase):
             record = self._run_add([], force=True, key_value_pairs=kvp)
             self.assertEqual(self._ui_pairs(record), expected, kvp)
 
+    def test_key_value_file_option(self):
+        path = self.files.write('app.env', 'DB_HOST=localhost\n')
+        args = record_edit.record_add_parser.parse_args(['-t', 'T', '-rt', 'propertyFile', '--key-value-file', path])
+        self.assertEqual(record_edit.get_field_specs(vars(args)), [f'keyValuePairs=@{path}'])
+        self.assertEqual(record_edit.record_update_parser.parse_args(['-kvf', path]).key_value_file, path)
+        with mock.patch('sys.stderr'), self.assertRaises(SystemExit):
+            record_edit.record_add_parser.parse_args(['-kv', 'a=1', '-kvf', path])
+        record = self._run_add([], force=True, key_value_file=path)
+        self.assertEqual(self._ui_pairs(record), [_pair('DB_HOST', 'localhost')])
+
     def test_no_auto_mask_option(self):
         self.assertTrue(record_edit.record_add_parser.parse_args(['--no-auto-mask']).no_auto_mask)
         self.assertFalse(record_edit.record_update_parser.parse_args([]).no_auto_mask)
@@ -409,6 +419,10 @@ class TestPropertyFileNsfRecordAdd(TestCase):
         self.assertEqual(args.key_value_pairs, 'a=1;b=2')
         self.assertEqual(nested_share_record_update_parser.parse_args(
             ['-r', 'x', '--key-value-pairs', 'c=3']).key_value_pairs, 'c=3')
+        self.assertEqual(nested_share_record_add_parser.parse_args(
+            ['-t', 'T', '--key-value-file', 'example.json']).key_value_file, 'example.json')
+        self.assertEqual(nested_share_record_update_parser.parse_args(
+            ['-r', 'x', '-kvf', 'app.env']).key_value_file, 'app.env')
 
         with mock.patch('keepercommander.commands.nested_share_folder.record_commands._nsf.create_record_v3') \
                 as mock_create, \

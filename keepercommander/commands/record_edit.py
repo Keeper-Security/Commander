@@ -38,20 +38,25 @@ from ..recordv3 import RecordV3
 
 
 def add_key_value_pairs_argument(parser):   # type: (argparse.ArgumentParser) -> None
-    parser.add_argument('-kv', '--key-value-pairs', dest='key_value_pairs', action='store', metavar='PAIRS',
-                        help='propertyFile key/value pairs: "KEY=VALUE; KEY2=VALUE2", $JSON:<json> or '
-                             '@<file> (.env, .properties, .json, .yaml, .yml, .toml). '
-                             'Same as the field "keyValuePairs=<PAIRS>"')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('-kv', '--key-value-pairs', dest='key_value_pairs', action='store', metavar='PAIRS',
+                       help='propertyFile key/value pairs: "KEY=VALUE; KEY2=VALUE2" or $JSON:<json>. '
+                            'Same as the field "keyValuePairs=<PAIRS>"')
+    group.add_argument('-kvf', '--key-value-file', dest='key_value_file', action='store', metavar='FILE',
+                       help='load propertyFile key/value pairs from a .env, .properties, .json, .yaml, .yml '
+                            'or .toml file. Same as the field "keyValuePairs=@<FILE>"')
     parser.add_argument('--no-auto-mask', dest='no_auto_mask', action='store_true',
                         help='keep keys such as password, secret, token as plain key/value pairs instead of '
                              'masked password fields. Mask a value explicitly with "c.password.<KEY>=<VALUE>"')
 
 
 def get_field_specs(kwargs):   # type: (dict) -> List[str]
-    """Positional field specs plus the --key-value-pairs option as a "keyValuePairs=" spec."""
+    """Positional field specs plus the --key-value-pairs / --key-value-file options as a "keyValuePairs=" spec."""
     fields = list(kwargs.get('fields') or [])
     if kwargs.get('key_value_pairs') is not None:
         fields.append(f'keyValuePairs={kwargs["key_value_pairs"]}')
+    if kwargs.get('key_value_file'):
+        fields.append(f'keyValuePairs=@{kwargs["key_value_file"]}')
     return fields
 
 
