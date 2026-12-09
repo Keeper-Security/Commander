@@ -52,6 +52,17 @@ class DockerSetupPrinter:
     def print_completion(message: str) -> None:
         """Print a completion message"""
         print(f"\n{bcolors.OKGREEN}{bcolors.BOLD}✓ {message}{bcolors.ENDC}")
+
+    @staticmethod
+    def _print_deployment_section(title: str) -> None:
+        """Print a section heading for deployment instructions."""
+        print(f"\n{bcolors.BOLD}{title}{bcolors.ENDC}")
+        print(f"{bcolors.OKBLUE}{'─' * len(title)}{bcolors.ENDC}")
+
+    @staticmethod
+    def _print_deployment_step(step_num: int, title: str) -> None:
+        """Print a numbered deployment instruction."""
+        print(f"\n{bcolors.BOLD}Step {step_num}: {title}{bcolors.ENDC}")
     
     @staticmethod
     def print_phase1_resources(setup_result: SetupResult, indent: str = "  ") -> None:
@@ -78,15 +89,16 @@ class DockerSetupPrinter:
         ksm_config_base64_path: str = None,
         ksm_secret_directory: str = None,
     ) -> None:
-        """Print common deployment steps (header + steps 1-5)"""
+        """Print shared setup guidance and separate deployment instructions."""
         DockerSetupPrinter.print_header("Next Steps to Deploy")
-        
-        print(f"\n{bcolors.BOLD}Step 1: Quit from this session{bcolors.ENDC}")
+
+        DockerSetupPrinter._print_deployment_section("Before deployment")
+        DockerSetupPrinter._print_deployment_step(1, "Exit Commander")
         print(f"  {bcolors.OKGREEN}quit{bcolors.ENDC}")
-        
+
         if login_mode == DockerLoginMode.OIDC:
             if oidc_token_source is OidcTokenSource.RUNTIME_MOUNT:
-                print(f"\n{bcolors.BOLD}Step 2: Use the mounted JWT{bcolors.ENDC}")
+                DockerSetupPrinter._print_deployment_step(2, "Use the mounted JWT")
                 mounted_jwt = os.path.join(
                     oidc_token_mount_source or '',
                     DockerSetupConstants.OIDC_MOUNTED_TOKEN_FILENAME,
@@ -97,7 +109,7 @@ class DockerSetupPrinter:
                 )
             else:
                 paths = cleanup_paths or []
-                print(f"\n{bcolors.BOLD}Step 2: Remove the local JWT file{bcolors.ENDC}")
+                DockerSetupPrinter._print_deployment_step(2, "Remove the local JWT file")
                 if paths:
                     quoted_paths = ' '.join(shlex.quote(path) for path in paths)
                     print(f"  {bcolors.OKGREEN}rm {quoted_paths}{bcolors.ENDC}")
@@ -106,30 +118,18 @@ class DockerSetupPrinter:
         else:
             from ... import utils
             config_file = config_path if config_path else str(utils.get_default_path() / 'config.json')
-            print(f"\n{bcolors.BOLD}Step 2: Delete the local config.json file{bcolors.ENDC}")
+            DockerSetupPrinter._print_deployment_step(2, "Delete the local config.json file")
             print(f"  {bcolors.OKGREEN}rm {shlex.quote(config_file)}{bcolors.ENDC}")
             print(f"  Why? Prevents device token conflicts - Docker will download its own config.")
-        
-        step_3_title = (
-            "Step 3: Review deployment files"
-            if kubernetes_setup
-            else "Step 3: Review docker-compose.yml"
-        )
+
         compose_path = shlex.quote(os.path.abspath('docker-compose.yml'))
-        print(f"\n{bcolors.BOLD}{step_3_title}{bcolors.ENDC}")
-        print(f"  {bcolors.OKGREEN}cat {compose_path}{bcolors.ENDC}")
         if kubernetes_setup:
-            print(
-                f"  {bcolors.OKGREEN}cat "
-                f"{shlex.quote(kubernetes_setup['manifest_path'])}{bcolors.ENDC}"
-            )
-        
-        step_4_title = (
-            "Step 4: Start the services (choose one)"
-            if kubernetes_setup
-            else "Step 4: Start the services"
-        )
-        print(f"\n{bcolors.BOLD}{step_4_title}{bcolors.ENDC}")
+            print(f"\n{bcolors.BOLD}Choose one deployment method below.{bcolors.ENDC}")
+
+        DockerSetupPrinter._print_deployment_section("Docker Compose")
+        DockerSetupPrinter._print_deployment_step(3, "Review the Compose file")
+        print(f"  {bcolors.OKGREEN}cat {compose_path}{bcolors.ENDC}")
+        DockerSetupPrinter._print_deployment_step(4, "Start the services")
         compose_up = f"docker compose -f {compose_path} up -d"
         if ksm_config_base64_path:
             config_path = shlex.quote(ksm_config_base64_path)
@@ -137,34 +137,7 @@ class DockerSetupPrinter:
                 f'export KSM_CONFIG="$(cat {config_path})" && {compose_up}'
             )
         print(f"  {bcolors.OKGREEN}{compose_up}{bcolors.ENDC}")
-        if kubernetes_setup:
-            print(
-                f"  Namespace '{kubernetes_setup['namespace']}' and ServiceAccount "
-                f"'{kubernetes_setup['service_account']}' must exist."
-            )
-            secret_files = kubernetes_setup.get('secret_file_paths') or {}
-            if secret_files:
-                namespace = shlex.quote(kubernetes_setup['namespace'])
-                secret_name = shlex.quote(kubernetes_setup['secret_name'])
-                secret_files_args = ' '.join(
-                    shlex.quote(f'--from-file={key}={path}')
-                    for key, path in secret_files.items()
-                )
-                print(
-                    f"  {bcolors.OKGREEN}kubectl create secret generic {secret_name} "
-                    f"--namespace {namespace} {secret_files_args} "
-                    f"--dry-run=client -o yaml | kubectl apply "
-                    f"--namespace {namespace} -f -{bcolors.ENDC}"
-                )
-            manifest_path = shlex.quote(kubernetes_setup['manifest_path'])
-            print(f"  {bcolors.OKGREEN}kubectl apply -f {manifest_path}{bcolors.ENDC}")
-        
-        step_5_title = (
-            "Step 5: Check deployment status"
-            if kubernetes_setup
-            else "Step 5: Check services health"
-        )
-        print(f"\n{bcolors.BOLD}{step_5_title}{bcolors.ENDC}")
+        DockerSetupPrinter._print_deployment_step(5, "Check Docker services")
         print(f"  {bcolors.OKGREEN}docker ps{bcolors.ENDC} - View container status")
         print(f"  {bcolors.OKGREEN}docker logs {container_name}{bcolors.ENDC} - View Commander logs")
         if integration_container_name:
@@ -173,12 +146,52 @@ class DockerSetupPrinter:
                 "- View integration logs"
             )
         print(f"  {bcolors.OKGREEN}curl http://localhost:{port}/health{bcolors.ENDC} - Test health endpoint")
+
         if kubernetes_setup:
+            DockerSetupPrinter._print_deployment_section("Kubernetes")
+            namespace_value = kubernetes_setup['namespace']
+            service_account = kubernetes_setup['service_account']
+            print(
+                f"  Prerequisites: namespace '{namespace_value}' and ServiceAccount "
+                f"'{service_account}' must exist."
+            )
+
+            DockerSetupPrinter._print_deployment_step(3, "Review the Kubernetes manifest")
+            manifest_path = shlex.quote(kubernetes_setup['manifest_path'])
+            print(f"  {bcolors.OKGREEN}cat {manifest_path}{bcolors.ENDC}")
+
+            DockerSetupPrinter._print_deployment_step(
+                4, "Create or update the bootstrap Secret"
+            )
+            secret_files = kubernetes_setup.get('secret_file_paths') or {}
+            namespace = shlex.quote(namespace_value)
+            secret_name = shlex.quote(kubernetes_setup['secret_name'])
+            secret_args = ['--from-literal=ksm-config="$KSM_CONFIG"']
+            if secret_files:
+                secret_args.extend(
+                    shlex.quote(f'--from-file={key}={path}')
+                    for key, path in secret_files.items()
+                )
+            secret_create = (
+                f"kubectl create secret generic {secret_name} --namespace {namespace} "
+                f"{' '.join(secret_args)} --dry-run=client -o yaml | "
+                f"kubectl apply --namespace {namespace} -f -"
+            )
+            if ksm_config_base64_path:
+                config_path = shlex.quote(ksm_config_base64_path)
+                secret_create = f'export KSM_CONFIG="$(cat {config_path})" && {secret_create}'
+            print(f"  {bcolors.OKGREEN}{secret_create}{bcolors.ENDC}")
+
+            DockerSetupPrinter._print_deployment_step(5, "Apply the Kubernetes manifest")
+            print(f"  {bcolors.OKGREEN}kubectl apply -f {manifest_path}{bcolors.ENDC}")
+
+            DockerSetupPrinter._print_deployment_step(6, "Check Kubernetes status")
             namespace = shlex.quote(kubernetes_setup['namespace'])
             commander_deployment = shlex.quote(
                 kubernetes_setup.get('commander_service_name', 'commander')
             )
             print(f"  {bcolors.OKGREEN}kubectl get pods -n {namespace}{bcolors.ENDC}")
+            print(f"  {bcolors.OKGREEN}kubectl get services -n {namespace}{bcolors.ENDC}")
             print(
                 f"  {bcolors.OKGREEN}kubectl logs deployment/{commander_deployment} "
                 f"-n {namespace}{bcolors.ENDC} - Commander logs"
@@ -190,12 +203,25 @@ class DockerSetupPrinter:
                     f"  {bcolors.OKGREEN}kubectl logs deployment/{integration_deployment} "
                     f"-n {namespace}{bcolors.ENDC} - Integration logs"
                 )
+
+            print(
+                f"  {bcolors.OKGREEN}kubectl port-forward service/{commander_deployment} "
+                f"{port}:{port} -n {namespace}{bcolors.ENDC}"
+            )
+            print(
+                f"  In another terminal, test health: "
+                f"{bcolors.OKGREEN}curl http://localhost:{port}/health{bcolors.ENDC}"
+            )
+
         if ksm_secret_directory:
+            DockerSetupPrinter._print_deployment_section("After deployment starts")
             print(
                 f"  Keep the sensitive local bootstrap files out of source control. "
                 f"After the selected deployment starts, clear the shell variable "
-                f"and remove them: "
-                f"{bcolors.OKGREEN}unset KSM_CONFIG && rm -r "
+                f"and remove them:"
+            )
+            print(
+                f"  {bcolors.OKGREEN}unset KSM_CONFIG && rm -r "
                 f"{shlex.quote(ksm_secret_directory)}{bcolors.ENDC}"
             )
 

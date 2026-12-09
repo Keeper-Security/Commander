@@ -135,13 +135,11 @@ class KubernetesManifestBuilder:
         port = self.config['port']
         name = self.commander_service_name
         labels = {'app': name}
-        self.secret_values['ksm-config'] = self._decode_ksm_config(
+        self.secret_values['ksm-config'] = self._validate_ksm_config(
             self.setup_result.b64_config
         )
         token_volume = 'oidc-token'
-        secret_volume = 'ksm-bootstrap'
         token_directory = DockerSetupConstants.OIDC_MOUNTED_TOKEN_CONTAINER_DIRECTORY
-        secret_directory = '/home/commander/.keeper/ksm-bootstrap'
 
         resources = [
             {
@@ -187,47 +185,27 @@ class KubernetesManifestBuilder:
                                     'httpGet': {'path': '/health', 'port': 'http'},
                                     'timeoutSeconds': 3,
                                 },
-                                'volumeMounts': [
-                                    {
-                                        'name': secret_volume,
-                                        'mountPath': secret_directory,
-                                        'readOnly': True,
-                                    },
-                                    {
-                                        'name': token_volume,
-                                        'mountPath': token_directory,
-                                        'readOnly': True,
-                                    },
-                                ],
-                            }],
-                            'volumes': [
-                                {
-                                    'name': secret_volume,
-                                    'secret': {
-                                        'secretName': self.secret_name,
-                                        'defaultMode': KUBERNETES_SECRET_FILE_MODE,
-                                        'items': [{
-                                            'key': 'ksm-config',
-                                            'path': 'ksm-config',
-                                        }],
-                                    },
-                                },
-                                {
+                                'volumeMounts': [{
                                     'name': token_volume,
-                                    'projected': {
-                                        'defaultMode': KUBERNETES_SECRET_FILE_MODE,
-                                        'sources': [{
-                                            'serviceAccountToken': {
-                                                'audience': self.audience,
-                                                'expirationSeconds':
-                                                    KUBERNETES_TOKEN_EXPIRATION_SECONDS,
-                                                'path':
-                                                    DockerSetupConstants.OIDC_MOUNTED_TOKEN_FILENAME,
-                                            },
-                                        }],
-                                    },
+                                    'mountPath': token_directory,
+                                    'readOnly': True,
+                                }],
+                            }],
+                            'volumes': [{
+                                'name': token_volume,
+                                'projected': {
+                                    'defaultMode': KUBERNETES_SECRET_FILE_MODE,
+                                    'sources': [{
+                                        'serviceAccountToken': {
+                                            'audience': self.audience,
+                                            'expirationSeconds':
+                                                KUBERNETES_TOKEN_EXPIRATION_SECONDS,
+                                            'path':
+                                                DockerSetupConstants.OIDC_MOUNTED_TOKEN_FILENAME,
+                                        },
+                                    }],
                                 },
-                            ],
+                            }],
                         },
                     },
                 },
@@ -255,8 +233,6 @@ class KubernetesManifestBuilder:
                     f'Compose service {self.integration_service_name!r} is missing'
                 )
             integration_environment = integration_service.get('environment') or {}
-            if 'KSM_CONFIG' in integration_environment:
-                self.secret_values['ksm-config-base64'] = self.setup_result.b64_config
             resources.extend(self._build_integration_resources(
                 integration_service, port, commander_service['image']
             ))
@@ -288,21 +264,32 @@ class KubernetesManifestBuilder:
         return args
 
     @staticmethod
-    def _decode_ksm_config(value: str) -> str:
+    def _validate_ksm_config(value: str) -> str:
         try:
             config_bytes = base64.b64decode(value, validate=True)
             config = json.loads(config_bytes)
             if not isinstance(config, dict):
                 raise ValueError('KSM config must be a JSON object')
-            return config_bytes.decode('utf-8')
         except ValueError as error:
-            raise ValueError('KSM bootstrap config is not valid base64-encoded JSON') from error
+            raise ValueError(
+                'KSM bootstrap config is not valid base64-encoded JSON'
+            ) from error
+        return value
 
     def _environment(self, commander_service):
         environment = [
             {
                 'name': 'KSM_CONFIG',
-                'value': '/home/commander/.keeper/ksm-bootstrap/ksm-config',
+                'valueFrom': {
+                    'secretKeyRef': {
+                        'name': self.secret_name,
+                        'key': 'ksm-config',
+                    },
+                },
+            },
+            {
+                'name': DockerSetupConstants.LOGIN_MODE_ENV,
+                'value': DockerLoginMode.OIDC.value,
             },
             {
                 'name': DockerSetupConstants.FEDERATED_CONFIG_ENV,
@@ -310,7 +297,7 @@ class KubernetesManifestBuilder:
             },
             {
                 'name': DockerSetupConstants.OIDC_TOKEN_ENV,
-                'value': DockerSetupConstants.OIDC_MOUNTED_TOKEN_CONTAINER_PATH,
+                'value': DockerSetupConstants.OIDC_TOKEN_CONTAINER_PATH,
             },
             {
                 'name': DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV,
@@ -319,6 +306,7 @@ class KubernetesManifestBuilder:
         ]
         managed_names = {
             'KSM_CONFIG',
+            DockerSetupConstants.LOGIN_MODE_ENV,
             DockerSetupConstants.FEDERATED_CONFIG_ENV,
             DockerSetupConstants.OIDC_TOKEN_ENV,
             DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV,
@@ -359,7 +347,7 @@ class KubernetesManifestBuilder:
                     'valueFrom': {
                         'secretKeyRef': {
                             'name': self.secret_name,
-                            'key': 'ksm-config-base64',
+                            'key': 'ksm-config',
                         },
                     },
                 })

@@ -35,10 +35,11 @@ class DockerSetupConstants:
     FEDERATED_CONFIG_CONTAINER_PATH = '/home/commander/.keeper/federated-config.json'
     OIDC_TOKEN_CONTAINER_PATH = '/home/commander/.keeper/oidc-token/token.jwt'
     OIDC_MOUNTED_TOKEN_CONTAINER_DIRECTORY = '/home/commander/.keeper/oidc-token'
-    OIDC_MOUNTED_TOKEN_CONTAINER_PATH = '/home/commander/.keeper/oidc-token/token.jwt'
     FEDERATED_CONFIG_ENV = 'KEEPER_FEDERATED_CONFIG'
     OIDC_TOKEN_ENV = 'KEEPER_OIDC_TOKEN_FILE'
     OIDC_TOKEN_SOURCE_ENV = 'KEEPER_OIDC_TOKEN_SOURCE'
+    LOGIN_MODE_ENV = 'KEEPER_LOGIN_MODE'
+    SETUP_SECRET_DIRECTORY = 'commander-setup-secrets'
     
     # Default service configuration
     DEFAULT_PORT = 8900
