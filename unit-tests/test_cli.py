@@ -63,11 +63,12 @@ class TestCommandLineInterface(TestCase):
             with mock.patch('keepercommander.cli.display.formatted_history') as mock_history, \
                     mock.patch('keepercommander.cli.server_command') as mock_server_command, \
                     mock.patch('builtins.print'):
-                for command in ('history', 'h', 'clear', 'c', 'quit', 'q', 'server'):
+                for command in ('history', 'h', 'clear', 'c', 'quit', 'q'):
                     with self.subTest(command=command):
                         do_command(params, command)
+                do_command(params, 'server')
                 mock_history.assert_not_called()
-                mock_server_command.assert_not_called()
+                mock_server_command.assert_called_once_with(params, '')
 
             self.assertEqual(cli.stack, [sentinel])
         finally:

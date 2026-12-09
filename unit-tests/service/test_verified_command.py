@@ -21,11 +21,12 @@ class TestServiceModeCommandPolicy(TestCase):
 
     def test_interactive_shell_and_session_commands_are_blocked(self):
         check = Verifycommand.validate_service_mode_restrictions
-        for command in ('clear', 'c', 'history', 'h', 'quit', 'q', 'server'):
+        for command in ('clear', 'c', 'history', 'h', 'quit', 'q'):
             with self.subTest(command=command):
                 error = check(_tokens(command))
                 self.assertIsNotNone(error)
                 self.assertIn('Interactive shell/session commands', error)
+        self.assertIsNone(check(_tokens('server')))
 
     def test_pam_tunnel_blocked_except_edit(self):
         for cmd in (
