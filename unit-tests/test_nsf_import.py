@@ -11,6 +11,8 @@ from keepercommander.importer.csv.csv import KeeperCsvImporter
 from keepercommander.importer.importer import Folder, Record, SharedFolder, Permission
 from keepercommander.importer.json.json import KeeperJsonImporter
 from keepercommander.subfolder import NestedShareFolderNode
+from keepercommander.importer.imp_exp import prepare_record_add_or_update
+from keepercommander.subfolder import BaseFolderNode
 
 SAMPLE = os.path.join(os.path.dirname(__file__), '..', 'sample_data')
 GRANT = 'keepercommander.nested_share_folder.folder_api.grant_folder_access_v3'
@@ -590,15 +592,64 @@ class TestNsfImport(TestCase):
         self.assertEqual(len(records_to_import), 1)
         self.assertEqual(record_exists, [])
 
-    def test_cyberark_import_creates_duplicate_instead_of_shortcut(self):
+    def test_cyberark_reimport_skips_record_already_in_same_folder(self):
         from keepercommander.importer.imp_exp import prepare_record_add_or_update
+        from keepercommander.subfolder import BaseFolderNode
 
         existing_uid = 'classic_rec'
+        parent = BaseFolderNode(BaseFolderNode.SharedFolderType)
+        parent.uid = 'parent_folder'
+        parent.name = 'Acme_Sarah_Wilson'
+        parent.parent_uid = None
+        child = BaseFolderNode(BaseFolderNode.SharedFolderFolderType)
+        child.uid = 'safe_folder'
+        child.name = 'Acme_Sarah_Wilson'
+        child.parent_uid = parent.uid
+
         params = _params()
         params.record_type_cache = {}
         params.record_cache = {existing_uid: _cached_login_record(existing_uid)}
+        params.folder_cache = {parent.uid: parent, child.uid: child}
+        params.subfolder_record_cache = {child.uid: {existing_uid}}
+
+        incoming = _login_record()
+        folder = Folder()
+        folder.domain = 'Acme_Sarah_Wilson'
+        folder.path = 'Acme_Sarah_Wilson'
+        incoming.folders = [folder]
 
         records_to_import, record_exists, _ = prepare_record_add_or_update(
-            False, False, params, [_login_record()], 'cyberark')
+            False, False, params, [incoming], 'cyberark')
+        self.assertEqual(records_to_import, [])
+        self.assertEqual(len(record_exists), 1)
+        self.assertEqual(record_exists[0].uid, existing_uid)
+
+    def test_cyberark_import_same_content_in_another_folder_is_a_new_record(self):
+
+        existing_uid = 'classic_rec'
+        parent = BaseFolderNode(BaseFolderNode.SharedFolderType)
+        parent.uid = 'parent_folder'
+        parent.name = 'Acme_Sarah_Wilson'
+        parent.parent_uid = None
+        child = BaseFolderNode(BaseFolderNode.SharedFolderFolderType)
+        child.uid = 'safe_folder'
+        child.name = 'Acme_Sarah_Wilson'
+        child.parent_uid = parent.uid
+
+        params = _params()
+        params.record_type_cache = {}
+        params.record_cache = {existing_uid: _cached_login_record(existing_uid)}
+        params.folder_cache = {parent.uid: parent, child.uid: child}
+        params.subfolder_record_cache = {child.uid: {existing_uid}}
+
+        incoming = _login_record()
+        folder = Folder()
+        folder.domain = 'ArchiveTest1'
+        folder.path = 'OtherSafe'
+        incoming.folders = [folder]
+
+        records_to_import, record_exists, _ = prepare_record_add_or_update(
+            False, False, params, [incoming], 'cyberark')
         self.assertEqual(len(records_to_import), 1)
         self.assertEqual(record_exists, [])
+        self.assertNotEqual(records_to_import[0].uid, existing_uid)
