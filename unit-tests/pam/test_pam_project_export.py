@@ -942,5 +942,137 @@ class TestExportImportParseContract(unittest.TestCase):
         self.assertEqual({u["uid"] for u in db["users"]}, {USER2_UID})
 
 
+class TestAclCredentialExport(unittest.TestCase):
+    """Admin and launch credentials live on DAG ACL edges, not pamSettings.connection."""
+
+    DIR_UID = "dir-corp-lab"
+    ADMIN_UID = "usr-domain-admin"
+    LAUNCH_UID = "usr-rdp-launch"
+    ORPHAN_UID = "usr-sched-only"
+
+    def setUp(self):
+        from keepercommander.commands.pam_import.export import PAMProjectExportCommand
+
+        self.cmd = PAMProjectExportCommand()
+        directory = vault.TypedRecord(version=3)
+        directory.type_name = "pamDirectory"
+        directory.title = "CORP.LAB"
+        directory.record_uid = self.DIR_UID
+        directory.fields.append(_make_typed_field("pamSettings", [{
+            "connection": {"port": "3389", "protocol": "rdp"},
+        }]))
+
+        self.records = {
+            CONFIG_UID: _make_config_record(
+                CONFIG_UID, "windows-RDP-VM Configuration", resource_uids=[self.DIR_UID]
+            ),
+            self.DIR_UID: directory,
+            self.ADMIN_UID: _make_user_record(self.ADMIN_UID, "Domain Admin", "admin@CORP.LAB"),
+            self.LAUNCH_UID: _make_user_record(self.LAUNCH_UID, "RDP Launch", "launch@CORP.LAB"),
+            self.ORPHAN_UID: _make_user_record(self.ORPHAN_UID, "sched-weekly-self-rotate", "sched@CORP.LAB"),
+        }
+        self.params = MagicMock()
+        self.params.record_cache = {uid: {} for uid in self.records}
+
+    def _execute(self, acl=None, extra_folder_users=None):
+        def _load_dag(_params, _uid):
+            self.cmd._acl_credentials = acl or {}
+            return dict(_DEFAULT_ALLOWED), []
+
+        def _discover(params, facade, config_uid, dag_resource_uids):
+            return [self.DIR_UID], list(extra_folder_users or []), "", ""
+
+        with patch("keepercommander.commands.pam_import.export.load_pam_record",
+                   side_effect=lambda _p, uid: self.records.get(uid)):
+            with patch.object(self.cmd, "_load_dag_context", side_effect=_load_dag):
+                with patch.object(self.cmd, "_discover_project_record_uids", side_effect=_discover):
+                    return json.loads(self.cmd.execute(self.params, project_uid=CONFIG_UID))
+
+    def test_acl_flags_become_admin_and_launch_titles(self):
+        parsed = self._execute(acl={
+            self.DIR_UID: {"admin": [self.ADMIN_UID], "launch": [self.LAUNCH_UID]},
+        })
+        conn = parsed["pam_data"]["resources"][0]["pam_settings"]["connection"]
+        self.assertEqual(conn["protocol"], "rdp")
+        self.assertEqual(conn["port"], "3389")
+        self.assertEqual(conn["administrative_credentials"], "Domain Admin")
+        self.assertEqual(conn["launch_credentials"], "RDP Launch")
+        self.assertNotIn("userRecords", conn)
+        nested = {u["uid"] for u in parsed["pam_data"]["resources"][0]["users"]}
+        self.assertEqual(nested, {self.ADMIN_UID, self.LAUNCH_UID})
+
+    def test_same_user_is_both_admin_and_launch(self):
+        parsed = self._execute(acl={
+            self.DIR_UID: {"admin": [self.ADMIN_UID], "launch": [self.ADMIN_UID]},
+        })
+        conn = parsed["pam_data"]["resources"][0]["pam_settings"]["connection"]
+        self.assertEqual(conn["administrative_credentials"], "Domain Admin")
+        self.assertEqual(conn["launch_credentials"], "Domain Admin")
+        self.assertEqual(
+            [u["uid"] for u in parsed["pam_data"]["resources"][0]["users"]],
+            [self.ADMIN_UID],
+        )
+
+    def test_folder_user_without_acl_stays_unlinked(self):
+        parsed = self._execute(
+            acl={self.DIR_UID: {"admin": [self.ADMIN_UID], "launch": []}},
+            extra_folder_users=[self.ORPHAN_UID, self.ADMIN_UID],
+        )
+        conn = parsed["pam_data"]["resources"][0]["pam_settings"]["connection"]
+        self.assertEqual(conn["administrative_credentials"], "Domain Admin")
+        self.assertNotIn("launch_credentials", conn)
+        self.assertEqual([u["uid"] for u in parsed["pam_data"]["users"]], [self.ORPHAN_UID])
+
+    def test_acl_admin_not_duplicated_when_userrecords_already_names_them(self):
+        machine = self.records[self.DIR_UID]
+        machine.get_typed_field("pamSettings").value[0]["connection"]["userRecords"] = [self.ADMIN_UID]
+        parsed = self._execute(acl={
+            self.DIR_UID: {"admin": [self.ADMIN_UID], "launch": [self.LAUNCH_UID]},
+        })
+        conn = parsed["pam_data"]["resources"][0]["pam_settings"]["connection"]
+        self.assertEqual(conn["administrative_credentials"], "Domain Admin")
+        self.assertEqual(conn["launch_credentials"], "RDP Launch")
+
+    def test_graph_reader_keeps_active_admin_and_launch_edges_only(self):
+        from keepercommander.keeper_dag import EdgeType
+
+        class _Edge:
+            def __init__(self, edge_type, head_uid, content, active=True):
+                self.edge_type = edge_type
+                self.head_uid = head_uid
+                self.active = active
+                self._content = content
+
+            @property
+            def content_as_dict(self):
+                if isinstance(self._content, Exception):
+                    raise self._content
+                return self._content
+
+        class _Vertex:
+            def __init__(self, uid, edges):
+                self.uid = uid
+                self.edges = edges
+
+        graph = type("Graph", (), {})()
+        graph.vertices = [
+            _Vertex(self.ADMIN_UID, [
+                _Edge(EdgeType.ACL, self.DIR_UID, {"is_admin": True}),
+                _Edge(EdgeType.ACL, "other-res", {"is_admin": True}, active=False),
+                _Edge(EdgeType.LINK, self.DIR_UID, {"is_admin": True}),
+            ]),
+            _Vertex(self.LAUNCH_UID, [
+                _Edge(EdgeType.ACL, self.DIR_UID, {"is_launch_credential": True, "is_admin": True}),
+            ]),
+            _Vertex("broken-user", [
+                _Edge(EdgeType.ACL, self.DIR_UID, RuntimeError("encrypted")),
+            ]),
+        ]
+        found = self.cmd._acl_credentials_from_graph(graph)
+        self.assertEqual(found[self.DIR_UID]["admin"], [self.ADMIN_UID, self.LAUNCH_UID])
+        self.assertEqual(found[self.DIR_UID]["launch"], [self.LAUNCH_UID])
+        self.assertNotIn("other-res", found)
+
+
 if __name__ == "__main__":
     unittest.main()
