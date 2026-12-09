@@ -159,12 +159,12 @@ class TestRotation(unittest.TestCase):
                      {'type': 'RUN_ONCE', 'time': '2030-01-01T00:00:00'}):
             changes, _ = self.diff(stored(schedule=[item]))
             self.assertEqual([c.path for c in changes], ['rotation.schedule'])
-            self.assertIn('Web Vault schedule', changes[0].old)
+            self.assertIn(item['type'], changes[0].old)
 
     def test_a_different_cron_or_time_zone_is_a_change(self):
         changes, _ = self.diff(stored(), schedule={'type': 'cron', 'cron': '0 0 4 * * ?'})
         self.assertEqual((changes[0].path, changes[0].old, changes[0].new),
-                         ('rotation.schedule', 'cron "0 30 18 * * *" (UTC)', 'cron "0 0 4 * * *" (UTC)'))
+                         ('rotation.schedule', 'cron "0 30 18 * * *" (UTC)', 'DAILY at 04:00 (UTC)'))
         changes, _ = self.diff(stored(), schedule={'type': 'cron', 'cron': '0 30 18 * * ?', 'tz': 'America/Chicago'})
         self.assertEqual(changes[0].new, 'cron "0 30 18 * * *" (America/Chicago)')
 
@@ -327,6 +327,88 @@ STORED_WF = {
     'approvers': [{'user': 'a@x.com', 'escalation': True, 'escalationAfterMs': '3600000'},
                   {'teamUid': 'dGVhbQ+/'}],
 }
+
+
+def _daily(time, interval=1):
+    return {'type': 'DAILY', 'utcTime': time, 'intervalCount': interval, 'tz': 'Etc/UTC'}
+
+
+def _item(kind, time, interval=1, **extra):
+    return {'type': kind, 'utcTime': time, 'intervalCount': interval, 'tz': 'Etc/UTC', **extra}
+
+
+# (key of the F2 harness, the JSON schedule, the list the import stores for it) - what `pam project update` must
+# find equal after an import / extend and must write back
+CONVERTED_SCHEDULES = (
+    ('u01 daily', {'type': 'cron', 'cron': '0 30 18 * * ?'}, [_daily('18:30')]),
+    ('u01 weekly', {'type': 'cron', 'cron': '0 30 18 ? * TUE'}, [_item('WEEKLY', '18:30', weekday='TUESDAY')]),
+    ('u02 every 2 days', {'type': 'cron', 'cron': '0 0 4 */2 * ?'}, [_daily('04:00', 2)]),
+    ('u03 weekly', {'type': 'cron', 'cron': '0 0 9 ? * MON'}, [_item('WEEKLY', '09:00', weekday='MONDAY')]),
+    ('u04 several weekdays', {'type': 'cron', 'cron': '0 0 9 ? * MON,WED,FRI'},
+     [_item('WEEKLY', '09:00', weekday=day) for day in ('MONDAY', 'WEDNESDAY', 'FRIDAY')]),
+    ('u05 every 3 weeks', {'type': 'cron', 'cron': '0 0 9 ? * MON', 'intervalCount': 3},
+     [_item('WEEKLY', '09:00', 3, weekday='MONDAY')]),
+    ('u06 monthly by day', {'type': 'cron', 'cron': '0 0 4 15 * ?'}, [_item('MONTHLY_BY_DAY', '04:00', monthDay=15)]),
+    ('u07 every 3 months', {'type': 'cron', 'cron': '0 0 4 15 1/3 ?'},
+     [_item('MONTHLY_BY_DAY', '04:00', 3, monthDay=15)]),
+    ('u08 nth weekday', {'type': 'cron', 'cron': '0 0 4 ? * 2#2'},
+     [_item('MONTHLY_BY_WEEKDAY', '04:00', weekday='MONDAY', occurrence='SECOND')]),
+    ('u09 last weekday', {'type': 'cron', 'cron': '0 0 4 ? * FRIL'},
+     [_item('MONTHLY_BY_WEEKDAY', '04:00', weekday='FRIDAY', occurrence='LAST')]),
+    ('u10 raw cron', {'type': 'cron', 'cron': '0 0 0 L * ?'}, [{'type': 'CRON', 'cron': '0 0 0 L * ?', 'tz': 'Etc/UTC'}]),
+    ('u11 time zone', {'type': 'cron', 'cron': '0 0 4 * * ?', 'tz': 'America/Chicago'},
+     [{'type': 'CRON', 'cron': '0 0 4 * * ?', 'tz': 'America/Chicago'}]),
+    ('u15 lower-case weekday', {'type': 'cron', 'cron': '0 0 4 ? * mon'}, [_item('WEEKLY', '04:00', weekday='MONDAY')]),
+    ('a03 day 31 every 2 months', {'type': 'cron', 'cron': '0 0 1 31 1/2 ?'},
+     [{'type': 'CRON', 'cron': '0 0 1 31 1/2 ?', 'tz': 'Etc/UTC'}]),
+    ('7-field cron', {'type': 'cron', 'cron': '0 0 0 L * ? 2030'}, [{'type': 'CRON', 'cron': '0 0 0 L * ? 2030', 'tz': 'Etc/UTC'}]),
+)
+
+
+class TestConvertedSchedules(unittest.TestCase):
+    """`update` compares and writes the schedule the import would send (edit.rotation_schedule_items)."""
+
+    def setUp(self):
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+
+    def diff(self, current, schedule):
+        obj, explicit = rotation(schedule=schedule)
+        return uc.diff_rotation(obj, explicit, current, expected_resource_uid='MACH', expected_config_uid='CFG', title='u')
+
+    def test_what_the_import_stored_is_no_change(self):
+        for key, schedule, items in CONVERTED_SCHEDULES:
+            with self.subTest(key):
+                self.assertEqual(self.diff(stored(schedule=items), schedule), ([], []))
+
+    def test_the_stored_list_is_compared_whatever_its_order_and_spelling(self):
+        several = CONVERTED_SCHEDULES[4]
+        self.assertEqual(self.diff(stored(schedule=list(reversed(several[2]))), several[1]), ([], []))
+        spelled = [{'type': 'weekly', 'time': '09:00:00', 'weekday': 'monday', 'tz': 'UTC'}]       # Web Vault spelling
+        self.assertEqual(self.diff(stored(schedule=spelled), CONVERTED_SCHEDULES[3][1]), ([], []))
+
+    def test_a_different_stored_schedule_is_a_change_that_names_both(self):
+        for key, schedule, items in CONVERTED_SCHEDULES:
+            with self.subTest(key):
+                changes, _ = self.diff(stored(schedule=[_daily('01:02', 7)]), schedule)
+                self.assertEqual([c.path for c in changes], ['rotation.schedule'])
+                self.assertEqual(changes[0].old, 'DAILY at 01:02 [every 7] (UTC)')
+                self.assertEqual(changes[0].new, uc.items_text(items))
+
+    def test_the_week_interval_is_part_of_the_comparison(self):
+        weekly = CONVERTED_SCHEDULES[5]
+        self.assertEqual(self.diff(stored(schedule=[_item('WEEKLY', '09:00', 2, weekday='MONDAY')]), weekly[1])[0][0].new,
+                         'WEEKLY at 09:00 [every 3, weekday MONDAY] (UTC)')
+
+    def test_a_raw_cron_kept_by_an_earlier_update_is_not_a_change(self):
+        raw = stored(schedule=[{'type': 'CRON', 'cron': '0 0 4 */2 * ?', 'tz': 'Etc/UTC'}])
+        self.assertEqual(self.diff(raw, {'type': 'cron', 'cron': '0 0 4 */2 * ?'}), ([], []))
+
+    def test_an_invalid_cron_is_reported_not_compared(self):
+        changes, warnings = self.diff(stored(), {'type': 'cron', 'cron': '0 0 25 * * ?'})
+        self.assertEqual(changes, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('rotation schedule is not applied', warnings[0])
 
 
 class TestWorkflow(unittest.TestCase):

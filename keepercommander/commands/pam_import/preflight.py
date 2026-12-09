@@ -180,13 +180,15 @@ def _collect(params, users, resources, pam_cfg_uid, extend_mode, tdag, msgs: Lis
 def rotation_schedule_checks(users, resources, config_obj=None):
     """(errors, warnings) the real run would hit with the rotation schedules, found without any request.
 
-    * a rotation CRON that Commander's own validator rejects (for example a named day such as ``MON-FRI``, or a 5-field
-      cron): the real run logs ``Invalid CRON`` and sets the rotation WITHOUT a schedule - an ERROR;
+    * a rotation CRON the import cannot apply - decided by ``edit.rotation_schedule_items``, the same function the
+      import, extend and update use (so named days such as ``MON,WED,FRI``, ``FRIL`` or ``mon`` are fine; a 5-field
+      cron or an out-of-range value is not): the real run logs ``Invalid CRON`` and sets the rotation WITHOUT a
+      schedule - an ERROR;
     * a PAM configuration ``default_rotation_schedule`` of type CRON: the configuration record keeps it with empty
       ``time`` / ``month`` keys, which the router rejects (``unknown key 'time'``, RRC_BAD_REQUEST) for every rotation
       that falls back to it - a WARNING naming how many rotations have no schedule of their own.
     """
-    from ..discoveryrotation import validate_cron_expression   # lazy: circular import at module level
+    from .edit import rotation_schedule_items, _is_utc_tz   # lazy: edit imports the batch engine, which imports this
     errors: List[str] = []
     no_own_schedule = 0
 
@@ -200,10 +202,12 @@ def rotation_schedule_checks(users, resources, config_obj=None):
         where = f'User "{_title(user)}"' + (f' (on "{machine_title}")' if machine_title else '')
         if stype == 'cron':
             cron = str(getattr(sched, 'cron', '') or '').strip()
-            valid, why = validate_cron_expression(cron, for_rotation=True) if cron else (False, 'CRON: empty')
-            if not valid:
+            items, why = rotation_schedule_items(sched) if cron else (None, 'CRON: empty')
+            if items is None:
+                own_tz = not _is_utc_tz(str(getattr(sched, 'tz', '') or ''))
                 errors.append(f'{where}: rotation cron "{cron}" is invalid ({why}); the rotation would be set without a '
-                              'schedule (use numbers for the days of the week, for example 2-6 for Monday to Friday)')
+                              'schedule' + ('' if not own_tz else ' (a schedule with its own time zone is sent as it is: '
+                                            'use numbers for the days of the week, for example 2-6 for Monday to Friday)'))
         elif stype != 'on-demand':
             no_own_schedule += 1
 

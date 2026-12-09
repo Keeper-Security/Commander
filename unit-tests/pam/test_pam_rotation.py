@@ -1366,6 +1366,32 @@ class TestResolveRecordScheduleData(unittest.TestCase):
         config = self._pam_config_with_schedule(schedule=['On-Demand'])
         self.assertIsNone(schedule_from_pam_config(config))
 
+    def test_schedule_from_pam_config_treats_an_on_demand_default_as_no_schedule(self):
+        """Commander stores the default of a config without a schedule as ON_DEMAND (with empty time / month); the router
+        rejects that type, so the rotation gets the empty (on-demand) schedule instead of the default."""
+        for value in ([{'type': 'ON_DEMAND'}], [{'type': 'ON_DEMAND', 'time': '', 'month': ''}], [{'type': 'on-demand'}]):
+            with self.subTest(value=value):
+                config = self._pam_config_with_schedule(schedule=value)
+                self.assertIsNone(schedule_from_pam_config(config))
+                self.assertIsNone(resolve_record_schedule_data(None, None, False, config))
+                self.assertIsNone(resolve_record_schedule_data(None, {'schedule': ''}, True, config))
+        mixed = self._pam_config_with_schedule(schedule=[{'type': 'ON_DEMAND'}] + self.DEFAULT_SCHEDULE)
+        self.assertEqual(schedule_from_pam_config(mixed), self.DEFAULT_SCHEDULE)
+
+    def test_a_new_configuration_keeps_an_empty_default_schedule(self):
+        """verify_required used to fill a required empty schedule with {"type": "ON_DEMAND"}: the Web Vault then offered it
+        as "Use default rotation schedule" and the router rejected it. On-demand is the empty list."""
+        from keepercommander.commands.discoveryrotation import PAMConfigurationNewCommand
+        schedule = MagicMock(type='schedule', required=True, value=[])
+        record = MagicMock(fields=[schedule], custom=[], record_type='pamLocalConfiguration')
+        PAMConfigurationNewCommand().verify_required(record, command='pam-config-new')
+        self.assertEqual(schedule.value, [])
+        other = MagicMock(type='text', required=True, value=[])
+        other.get_field_name.return_value = 'Network ID'
+        with self.assertRaises(CommandError):
+            PAMConfigurationNewCommand().verify_required(
+                MagicMock(fields=[other], custom=[], record_type='pamLocalConfiguration'), command='pam-config-new')
+
     def test_schedule_from_pam_config_returns_full_schedule_array(self):
         multi = self.DEFAULT_SCHEDULE + [{"type": "CRON", "cron": "0 0 * * *", "tz": "Etc/UTC"}]
         config = self._pam_config_with_schedule(schedule=multi)

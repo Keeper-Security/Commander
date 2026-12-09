@@ -149,6 +149,11 @@ def validate_cron_expression(expr, for_rotation=False):
     if for_rotation is True:
         if len(parts) not in (6, 7):
             return False, f"CRON: Rotation schedules require all 6 or 7 Quartz fields, got {len(parts)}, parts incl. seconds - ex. Daily at 04:00:00 cron: 0 0 4 * * ? got {len(parts)} parts"
+        if len(parts) == 7:
+            # Optional Quartz year field (the Web Vault and KeeperApp accept 1970-2099): checked here, then the
+            # generic 6-field checks below
+            if not validate_cron_field(parts.pop(), 1970, 2099):
+                return False, "CRON: Invalid year field"
         if not (parts[3] == '?' or parts[5] == "?"):
             logging.warning(
                 "CRON: Rotation schedule CRON format - must use ? character in one of these fields: day-of-week, day-of-month")
@@ -244,7 +249,12 @@ def schedule_from_pam_config(record_pam_config):
     schedule_field = record_pam_config.get_typed_field('schedule', 'defaultRotationSchedule')
     if (schedule_field and isinstance(schedule_field.value, list) and len(schedule_field.value) > 0
             and isinstance(schedule_field.value[0], dict)):
-        return list(schedule_field.value)
+        # Commander writes an On-Demand default as {"type": "ON_DEMAND"}; the router has no such schedule type
+        # ("Serializer for subclass 'ON_DEMAND' is not found ... KRepeater"): on-demand is an EMPTY schedule, so
+        # a default that is on-demand means "no schedule", like --on-demand and the Web Vault.
+        schedule = [item for item in schedule_field.value
+                    if not (isinstance(item, dict) and str(item.get('type') or '').upper().replace('-', '_') == 'ON_DEMAND')]
+        return schedule or None
     return None
 
 
@@ -2991,9 +3001,10 @@ class PamConfigurationEditMixin(RecordEditMixin):
             if field.required:
                 if len(field.value) == 0:
                     if field.type == 'schedule':
-                        field.value = [{
-                            'type': 'ON_DEMAND'
-                        }]
+                        # On-demand is an EMPTY schedule (the Web Vault stores [] and KRouter has no ON_DEMAND type):
+                        # an {"type": "ON_DEMAND"} default made every rotation that falls back to it fail in the
+                        # Web Vault and in `pam rotation edit` with "Serializer for subclass 'ON_DEMAND' is not found"
+                        pass
                     elif (record.record_type == 'pamAzureConfiguration'
                           and field.label in self.AZURE_OPTIONAL_FIELDS):
                         pass

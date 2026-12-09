@@ -102,6 +102,24 @@ class TestCronValidation(unittest.TestCase):
         self.assertTrue(bad.error)
         self.assertEqual(resolve_rotation_cron('  ').error, EMPTY_CRON_ERROR)
 
+    def test_seven_field_cron_with_year_is_valid_and_sent_as_is(self):
+        """The optional Quartz year (1970-2099) is valid: the Web Vault sends it and KRouter stores it (live probe)."""
+        from keepercommander.commands.discoveryrotation import validate_cron_expression
+        from keepercommander.commands.pam_import.rotation_schedule import resolve_rotation_cron
+        for cron in ('0 0 0 L * ? 2030', '0 0 4 * * ? *', '0 0 4 ? * 2 2030-2035'):
+            with self.subTest(cron=cron):
+                self.assertEqual(validate_cron_expression(cron, for_rotation=True)[0], True)
+                resolution = resolve_rotation_cron(cron)
+                self.assertIsNone(resolution.keeper_schedules)      # the year cannot become a Keeper schedule
+                self.assertIsNone(resolution.error)
+                self.assertEqual(resolution.raw_cron, cron)
+        named = resolve_rotation_cron('0 0 4 ? * MON 2030')
+        self.assertEqual(named.raw_cron, '0 0 4 ? * 2 2030')        # weekday names are normalized with the year too
+        for cron in ('0 0 0 L * ? 1969', '0 0 0 L * ? 2100', '0 0 0 L * ? abc', '0 0 0 L * ? 2030 1'):
+            with self.subTest(cron=cron):
+                self.assertFalse(validate_cron_expression(cron, for_rotation=True)[0])
+                self.assertTrue(resolve_rotation_cron(cron).error)
+
     def test_import_and_validation_agree(self):
         from types import SimpleNamespace
 
@@ -137,6 +155,14 @@ class TestCronValidation(unittest.TestCase):
             bad = PamRotationScheduleObject.load({'type': 'cron', 'cron': 'garbage'})
         self.assertTrue(bad.error)
         self.assertIsNone(PamRotationScheduleObject.load({'type': 'cron', 'cron': '0 0 0 ? 1/2 FRIL'}).error)
+
+    def test_loader_is_silent_for_a_rotation_without_a_schedule(self):
+        """`data.get("schedule") or ""` gives '' (or None) for every rotation without a schedule: no error to log."""
+        from keepercommander.commands.pam_import.base import PamRotationScheduleObject
+        for empty in ('', '   ', None):
+            with self.subTest(empty=empty), self.assertNoLogs(level='ERROR'):
+                schedule = PamRotationScheduleObject.load(empty)
+            self.assertEqual((schedule.type, schedule.cron, schedule.error), ('', '', None))
 
 
 class TestImportFailsClosed(unittest.TestCase):

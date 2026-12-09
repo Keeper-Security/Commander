@@ -129,7 +129,7 @@ def normalize_quartz_weekday_names(cron: Optional[str]) -> Optional[str]:
     alone so it still means Saturday.
     """
     parts = str(cron or '').split()
-    if len(parts) != 6 or not _day_of_week_tokens_present(parts[5]):
+    if len(parts) not in (6, 7) or not _day_of_week_tokens_present(parts[5]):     # 7 = with the optional year
         return cron
     parts[5] = _QUARTZ_WEEKDAY_REGEX.sub(_weekday_number_token, parts[5])
     return ' '.join(parts)
@@ -266,7 +266,9 @@ def _monthly_by_day_keeper_schedule(
         return None
     month_interval = _parse_cron_step(month)
     day_number = int(day_of_month, 10)
-    if month_interval is None or not 1 <= day_number <= 31:
+    # KRouter (Repeater.kt) takes monthDay 1-28 only: 31 would mean "last day of the month" (not the Quartz meaning) and
+    # 29-30 are rejected, so days 29-31 stay a raw cron.
+    if month_interval is None or not 1 <= day_number <= 28:
         return None
     return [_keeper_schedule(
         'MONTHLY_BY_DAY', utc_time, month_interval, monthDay=day_number,

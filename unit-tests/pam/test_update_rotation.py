@@ -20,7 +20,10 @@ from keepercommander.commands.pam_import import update_rotation as ur  # noqa: E
 from keepercommander.commands.pam_import.import_items import load_items  # noqa: E402
 from keepercommander.commands.pam_import.record_matcher import MatchRecord, RecordIndex  # noqa: E402
 
+import test_update_compare as tc  # noqa: E402
 import test_update_plan as tp  # noqa: E402
+from keepercommander.commands.pam_import import update_compare as uc  # noqa: E402
+from keepercommander.commands.pam_import.base import PamRotationSettingsObject  # noqa: E402
 
 KEY = b'k' * 32
 STORED_SCHEDULE = json.dumps([{'type': 'CRON', 'cron': '0 30 18 * * ?', 'tz': 'Etc/UTC'}])
@@ -92,7 +95,7 @@ class TestApplyRotations(unittest.TestCase):
         self.assertEqual(bytes(rq.recordUid), utils.base64_url_decode(tp.U1))
         self.assertEqual(bytes(rq.configurationUid), utils.base64_url_decode(tp.CFG))
         self.assertEqual(bytes(rq.resourceUid), utils.base64_url_decode(tp.M1))       # the machine stays
-        self.assertEqual(json.loads(rq.schedule), [{'type': 'CRON', 'cron': '0 0 4 * * ?', 'tz': 'Etc/UTC'}])
+        self.assertEqual(json.loads(rq.schedule), [{'type': 'DAILY', 'utcTime': '04:00', 'intervalCount': 1, 'tz': 'Etc/UTC'}])
         rules = json.loads(crypto.decrypt_aes_v2(bytes(rq.pwdComplexity), KEY).decode())
         self.assertEqual(rules, {'length': 24, 'caps': 4, 'lowercase': 4, 'digits': 4, 'special': 4,
                                  'specialChars': '!@#'})                              # the stored special chars stay
@@ -357,6 +360,31 @@ class TestApplyRotations(unittest.TestCase):
         plan, entry = make_plan(dict(SAME, enabled='off'))
         report = ur.apply_rotations(params_for(None), plan, send=Sender(), record_key=lambda uid: KEY)
         self.assertIn('rotation is not in the vault cache', report.errors[0])
+
+
+class TestScheduleIsWrittenAsTheImportStoresIt(unittest.TestCase):
+    """`update -y` writes the list the import stored (one case per schedule type), so a second dry-run shows 0 changes."""
+
+    def test_schedule_json_is_the_import_list(self):
+        for key, schedule, items in tc.CONVERTED_SCHEDULES:
+            with self.subTest(key):
+                obj = PamRotationSettingsObject.load(dict(SAME, schedule=schedule))
+                self.assertEqual(json.loads(ur.schedule_json(obj)), items)
+
+    def test_on_demand_and_nothing_to_write(self):
+        self.assertEqual(ur.schedule_json(PamRotationSettingsObject.load(dict(SAME, schedule={'type': 'on-demand'}))), '')
+        self.assertIsNone(ur.schedule_json(PamRotationSettingsObject.load(dict(SAME, schedule={'type': 'cron'}))))
+        self.assertIsNone(ur.schedule_json(PamRotationSettingsObject.load(dict(SAME, schedule={'type': 'cron', 'cron': '0 0 25 * * ?'}))))
+        self.assertIsNone(ur.schedule_json(PamRotationSettingsObject.load({'rotation': 'general'})))
+
+    def test_what_was_written_compares_equal(self):
+        for key, schedule, _items in tc.CONVERTED_SCHEDULES:
+            with self.subTest(key):
+                obj = PamRotationSettingsObject.load(dict(SAME, schedule=schedule))
+                written = json.loads(ur.schedule_json(obj))
+                changes, _ = uc.diff_rotation(obj, {'schedule'}, tc.stored(schedule=written), expected_resource_uid='MACH',
+                                              expected_config_uid='CFG', title='u')
+                self.assertEqual(changes, [])
 
 
 if __name__ == '__main__':
