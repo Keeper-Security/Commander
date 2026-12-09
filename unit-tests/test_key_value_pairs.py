@@ -12,7 +12,9 @@ from test_nested_share_folder import _make_params
 
 from keepercommander import key_value_pairs, record_types, utils, vault, vault_extensions
 from keepercommander.commands import record_edit
+from keepercommander.importer import imp_exp
 from keepercommander.importer.importer import BaseImporter
+from keepercommander.importer.json.json import KeeperJsonMixin
 from keepercommander.record import Record
 from keepercommander.recordv3 import RecordV3
 
@@ -94,10 +96,13 @@ class TestKeyValuePairParsers(TestCase):
                                 'GREETING="hello # not a comment"\n'
                                 "SINGLE='a b'\n"
                                 'EMPTY=\n'
+                                'TABBED=x\t# tab comment\n'
+                                'HASH=a#b\n'
                                 'not a pair\n')
         self.assertEqual(key_value_pairs.parse_file(path), [
             _pair('DB_HOST', 'localhost'), _pair('DB_PORT', '5432'),
-            _pair('GREETING', 'hello # not a comment'), _pair('SINGLE', 'a b'), _pair('EMPTY', '')])
+            _pair('GREETING', 'hello # not a comment'), _pair('SINGLE', 'a b'), _pair('EMPTY', ''),
+            _pair('TABBED', 'x'), _pair('HASH', 'a#b')])
         dot_env = self.files.write('.env', 'A=1\n')
         self.assertEqual(key_value_pairs.parse_file(dot_env), [_pair('A', '1')])
 
@@ -107,10 +112,16 @@ class TestKeyValuePairParsers(TestCase):
                                 'server.port=8080\n'
                                 'server.host : example.com\n'
                                 'long.value = first \\\n    second\n'
-                                'key\\=with\\=equals=v\n')
+                                'key\\=with\\=equals=v\n'
+                                'path=C:\\\\new\\\\temp\n'
+                                'unicode=caf\\u00e9\n'
+                                'escaped=a\\=b\\:c\\#d\\!e\\tf\\rg\n'
+                                'key\\ with\\ space\\:x = v\n')
         self.assertEqual(key_value_pairs.parse_file(path), [
             _pair('server.port', '8080'), _pair('server.host', 'example.com'),
-            _pair('long.value', 'first second'), _pair('key=with=equals', 'v')])
+            _pair('long.value', 'first second'), _pair('key=with=equals', 'v'),
+            _pair('path', 'C:\\new\\temp'), _pair('unicode', 'caf\u00e9'),
+            _pair('escaped', 'a=b:c#d!e\tf\rg'), _pair('key with space:x', 'v')])
 
     def test_parse_json_file(self):
         path = self.files.write('connections.json', json.dumps({
@@ -185,6 +196,18 @@ class TestKeyValuePairParsers(TestCase):
         self.assertEqual(BaseImporter.import_field('keyValuePairs', 'a=1'), _pair('a', '1'))
         # import data must never be treated as a local file reference
         self.assertEqual(BaseImporter.import_field('keyValuePairs', '@/etc/passwd'), _pair('@/etc/passwd'))
+
+    def test_json_import_stores_pairs_like_vault_ui(self):
+        pairs = [_pair('connections', 'on'), _pair('config', '@/etc/passwd')]
+        record = KeeperJsonMixin.json_to_record({
+            'title': 'PF', '$type': 'propertyFile',
+            'schema': ['$keyValuePairs', '$oneTimeCode', '$fileRef'],
+            'custom_fields': {'$keyValuePairs': pairs, '$keyValuePairs:Extra': [_pair('x', 'y')]}})
+        data = imp_exp._construct_record_v3_data(record)
+        self.assertEqual([(f['type'], f['value']) for f in data['fields']],
+                         [('keyValuePairs', []), ('oneTimeCode', []), ('fileRef', [])])
+        self.assertEqual([(f['type'], f.get('label'), f['value']) for f in data['custom']],
+                         [('keyValuePairs', None, pairs), ('keyValuePairs', 'Extra', [_pair('x', 'y')])])
 
 
 class TestPropertyFileRecordAdd(TestCase):
@@ -309,6 +332,29 @@ class TestPropertyFileRecordAdd(TestCase):
             self.assertEqual('s3cr3t' in text, visible)
             self.assertEqual('abc123' in text, visible)
 
+    def test_key_value_pairs_option(self):
+        args = record_edit.record_add_parser.parse_args(
+            ['-t', 'T', '-rt', 'propertyFile', '--key-value-pairs', 'a=1;b=2', 'text.Owner=ops'])
+        self.assertEqual(record_edit.get_field_specs(vars(args)), ['text.Owner=ops', 'keyValuePairs=a=1;b=2'])
+        self.assertEqual(record_edit.record_update_parser.parse_args(['-kv', '']).key_value_pairs, '')
+        self.assertEqual(record_edit.get_field_specs({'key_value_pairs': ''}), ['keyValuePairs='])
+        self.assertEqual(record_edit.get_field_specs({'fields': ['x=1']}), ['x=1'])
+
+        path = self.files.write('app.env', 'DB_HOST=localhost\n')
+        for kvp, expected in (('connections=on; key-events=on', [_pair('connections', 'on'), _pair('key-events', 'on')]),
+                              ('$JSON:{"name": "John Doe"}', [_pair('name', 'John Doe')]),
+                              (f'@{path}', [_pair('DB_HOST', 'localhost')])):
+            record = self._run_add([], force=True, key_value_pairs=kvp)
+            self.assertEqual(self._ui_pairs(record), expected, kvp)
+
+    def test_no_auto_mask_option(self):
+        self.assertTrue(record_edit.record_add_parser.parse_args(['--no-auto-mask']).no_auto_mask)
+        self.assertFalse(record_edit.record_update_parser.parse_args([]).no_auto_mask)
+        record = self._run_add(['keyValuePairs=DB_PASSWORD=s3cr3t; TOKEN_URL=https://x', 'c.password.API_KEY=k'],
+                               force=True, no_auto_mask=True)
+        self.assertEqual(self._ui_pairs(record), [_pair('DB_PASSWORD', 's3cr3t'), _pair('TOKEN_URL', 'https://x')])
+        self.assertEqual([(f.type, f.label) for f in record.custom if f.type == 'password'], [('password', 'API_KEY')])
+
     def test_missing_file_aborts(self):
         with self.assertLogs(level='WARNING'):
             record = self._run_add(['keyValuePairs=@/nonexistent/dir/app.env'], force=True)
@@ -353,3 +399,28 @@ class TestPropertyFileNsfRecordAdd(TestCase):
              'value': [_pair('connections', 'on'), _pair('connections-recording', 'on')]},
             {'type': 'password', 'label': 'admin_password', 'value': ['pw1']},
             {'type': 'keyValuePairs', 'label': 'Extra', 'value': [_pair('x', 'y')]}])
+
+    def test_nsf_key_value_pairs_option(self):
+        from keepercommander.commands.nested_share_folder import NestedShareRecordAddCommand
+        from keepercommander.commands.nested_share_folder.parsers import (
+            nested_share_record_add_parser, nested_share_record_update_parser)
+        args = nested_share_record_add_parser.parse_args(
+            ['-t', 'T', '-rt', 'propertyFile', '--folder', 'W8I37IrHUBPzKuAyRPYRlQ', '-kv', 'a=1;b=2'])
+        self.assertEqual(args.key_value_pairs, 'a=1;b=2')
+        self.assertEqual(nested_share_record_update_parser.parse_args(
+            ['-r', 'x', '--key-value-pairs', 'c=3']).key_value_pairs, 'c=3')
+
+        with mock.patch('keepercommander.commands.nested_share_folder.record_commands._nsf.create_record_v3') \
+                as mock_create, \
+                mock.patch.object(NestedShareRecordAddCommand, 'get_record_type_fields',
+                                  return_value=list(PROPERTY_FILE_SCHEMA)):
+            mock_create.return_value = {'record_uid': utils.generate_uid(), 'status': 'SUCCESS',
+                                        'message': '', 'success': True, 'revision': 1}
+            NestedShareRecordAddCommand().execute(
+                _make_params(record_type_cache={}), title='T', record_type='propertyFile', force=True,
+                key_value_pairs='name=JohnDoe;email=john.doe@example.com;phone=+1-202-555-0147')
+
+        data = mock_create.call_args.kwargs['record_data']
+        self.assertEqual(data['fields'][0]['value'], [])
+        self.assertEqual(data['custom'], [{'type': 'keyValuePairs', 'label': '', 'value': [
+            _pair('name', 'JohnDoe'), _pair('email', 'john.doe@example.com'), _pair('phone', '+1-202-555-0147')]}])

@@ -21,11 +21,14 @@ Values can be supplied as inline text, as JSON, or loaded from a property file
 
 import json
 import os
+import re
 from typing import Any, Dict, List, Tuple
 
 Pair = Dict[str, str]
 
 _PAIR_PROPERTIES = ('key', 'value', 'notes')
+_ENV_INLINE_COMMENT = re.compile(r'\s#')
+_PROPERTIES_ESCAPES = {'t': '\t', 'n': '\n', 'r': '\r', 'f': '\f'}
 
 _PASSWORD_WORDS = frozenset((
     'password', 'passwd', 'pwd', 'pass', 'passphrase', 'secret', 'token', 'apikey',
@@ -116,7 +119,8 @@ def _unquote(value):   # type: (str) -> str
 
 
 def _parse_env(text):   # type: (str) -> List[Pair]
-    """dotenv: ``KEY=VALUE`` lines, ``#`` comments, optional ``export`` prefix."""
+    """dotenv: ``KEY=VALUE`` lines, ``#`` comments, optional ``export`` prefix.
+    In unquoted values ``#`` starts a comment only after whitespace: ``A=x#y`` -> ``x#y``, ``A=x #y`` -> ``x``."""
     pairs = []
     for line in text.splitlines():
         line = line.strip()
@@ -136,9 +140,9 @@ def _parse_env(text):   # type: (str) -> List[Pair]
             if end > 0:
                 value = _unquote(value[:end + 1])
         else:
-            comment = value.find(' #')
-            if comment >= 0:
-                value = value[:comment].rstrip()
+            comment = _ENV_INLINE_COMMENT.search(value)
+            if comment:
+                value = value[:comment.start()].rstrip()
         pairs.append(_new_pair(key, value))
     return pairs
 
@@ -162,6 +166,27 @@ def _join_continued_lines(text):   # type: (str) -> List[str]
     return lines
 
 
+def _unescape_property(text):   # type: (str) -> str
+    """Decode Java .properties escapes: \\t \\n \\r \\f, \\uXXXX; any other \\X is X."""
+    chars = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch != '\\' or i + 1 >= len(text):
+            chars.append(ch)
+            i += 1
+            continue
+        escaped = text[i + 1]
+        code = text[i + 2:i + 6]
+        if escaped == 'u' and len(code) == 4 and all(c in '0123456789abcdefABCDEF' for c in code):
+            chars.append(chr(int(code, 16)))
+            i += 6
+        else:
+            chars.append(_PROPERTIES_ESCAPES.get(escaped, escaped))
+            i += 2
+    return ''.join(chars)
+
+
 def _parse_properties(text):   # type: (str) -> List[Pair]
     """Java .properties: ``=``, ``:`` or whitespace separators, ``#``/``!`` comments, line continuation."""
     pairs = []
@@ -180,9 +205,9 @@ def _parse_properties(text):   # type: (str) -> List[Pair]
         rest = line[key_end:].lstrip()
         if rest[:1] in ('=', ':'):
             rest = rest[1:].lstrip()
-        key = line[:key_end].replace('\\=', '=').replace('\\:', ':').replace('\\ ', ' ')
+        key = _unescape_property(line[:key_end])
         if key:
-            pairs.append(_new_pair(key, rest.replace('\\n', '\n').replace('\\t', '\t')))
+            pairs.append(_new_pair(key, _unescape_property(rest)))
     return pairs
 
 

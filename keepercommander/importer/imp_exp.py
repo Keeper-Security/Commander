@@ -2480,6 +2480,9 @@ def _construct_record_v3_data(rec_to_import, orig_record=None, map_data_custom_t
         elif field.ref == 'url' and rec_to_import.login_url:
             data['fields'].append(_create_field_v3(field, rec_to_import.login_url))
             rec_to_import.login_url = ''
+        elif field.ref == 'keyValuePairs' and not field.label:
+            # The Vault UI keeps the main keyValuePairs field empty; unlabeled pairs go to custom
+            data['fields'].append(_create_field_v3(field, []))
         else:
             index = -1
             if field.ref.endswith('Ref'):

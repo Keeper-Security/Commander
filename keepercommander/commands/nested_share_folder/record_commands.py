@@ -22,7 +22,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from ..base import Command, GroupCommand
-from ..record_edit import RecordEditMixin, record_fields_description
+from ..record_edit import RecordEditMixin, record_fields_description, get_field_specs
 from ...enforcement import PasswordComplexityEnforcer, RecordTypeEnforcer
 from ...error import CommandError
 from ... import nested_share_folder as _nsf, vault, vault_extensions
@@ -102,7 +102,8 @@ class NestedShareRecordAddCommand(Command, RecordEditMixin):
         self.reset_password_policy(params)
 
         notes = kwargs.get('notes')
-        record_fields, add_attachments = _parse_field_specs(kwargs.get('fields', []), 'nsf-record-add')
+        record_fields, add_attachments = _parse_field_specs(get_field_specs(kwargs), 'nsf-record-add')
+        self.auto_mask_pairs = not kwargs.get('no_auto_mask')
         folder_uid = self._resolve_folder(params, kwargs.get('folder_uid'))
 
         data = self._build_record_data(
@@ -244,7 +245,8 @@ class NestedShareRecordUpdateCommand(Command, RecordEditMixin):
                 raise CommandError('nsf-record-update',
                                    f'Record type "{record_type}" cannot be found.')
 
-        record_fields, attachments = _parse_field_specs(kwargs.get('fields', []), 'nsf-record-update')
+        record_fields, attachments = _parse_field_specs(get_field_specs(kwargs), 'nsf-record-update')
+        self.auto_mask_pairs = not kwargs.get('no_auto_mask')
 
         if attachments:
             _unsupported_attachment_warning(attachments, 'nsf-record-update')

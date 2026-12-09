@@ -37,6 +37,24 @@ from ..proto import APIRequest_pb2
 from ..recordv3 import RecordV3
 
 
+def add_key_value_pairs_argument(parser):   # type: (argparse.ArgumentParser) -> None
+    parser.add_argument('-kv', '--key-value-pairs', dest='key_value_pairs', action='store', metavar='PAIRS',
+                        help='propertyFile key/value pairs: "KEY=VALUE; KEY2=VALUE2", $JSON:<json> or '
+                             '@<file> (.env, .properties, .json, .yaml, .yml, .toml). '
+                             'Same as the field "keyValuePairs=<PAIRS>"')
+    parser.add_argument('--no-auto-mask', dest='no_auto_mask', action='store_true',
+                        help='keep keys such as password, secret, token as plain key/value pairs instead of '
+                             'masked password fields. Mask a value explicitly with "c.password.<KEY>=<VALUE>"')
+
+
+def get_field_specs(kwargs):   # type: (dict) -> List[str]
+    """Positional field specs plus the --key-value-pairs option as a "keyValuePairs=" spec."""
+    fields = list(kwargs.get('fields') or [])
+    if kwargs.get('key_value_pairs') is not None:
+        fields.append(f'keyValuePairs={kwargs["key_value_pairs"]}')
+    return fields
+
+
 record_add_parser = argparse.ArgumentParser(prog='record-add', description='Add a record to folder.', allow_abbrev=False)
 record_add_parser.add_argument('--syntax-help', dest='syntax_help', action='store_true',
                                help='Display help on field parameters.')
@@ -65,6 +83,7 @@ record_add_parser.add_argument('--format', dest='format', action='store', choice
                                default='text', help='output format')
 record_add_parser.add_argument('fields', nargs='*', type=str,
                                help='load record type data from strings with dot notation')
+add_key_value_pairs_argument(record_add_parser)
 
 record_update_parser = argparse.ArgumentParser(prog='record-update', description='Update a record.')
 record_update_parser.add_argument('--syntax-help', dest='syntax_help', action='store_true',
@@ -77,6 +96,7 @@ record_update_parser.add_argument('-r', '--record', dest='record', action='store
                                   help='record path or UID')
 record_update_parser.add_argument('fields', nargs='*', type=str,
                                   help='load record type data from strings with dot notation')
+add_key_value_pairs_argument(record_update_parser)
 
 
 record_duplicate_parser = argparse.ArgumentParser(prog='record-duplicate', description='Duplicate a record.')
@@ -264,6 +284,7 @@ class RecordEditMixin:
         self._password_params = None
         self._manual_password_values = []
         self._generated_password_values = []
+        self.auto_mask_pairs = True
 
     def on_warning(self, message):
         if message:
@@ -873,7 +894,8 @@ class RecordEditMixin:
                 if record_field.type == 'keyValuePairs' and isinstance(value, list):
                     if is_field:
                         record_field = self._key_value_pairs_custom_field(record)
-                    value = self._move_password_pairs(record, value)
+                    if getattr(self, 'auto_mask_pairs', True):
+                        value = self._move_password_pairs(record, value)
                 if value is not None:
                     if record_field.type == 'password' and not generated_value:
                         self._remember_manual_password(value)
@@ -1098,7 +1120,8 @@ class RecordAddCommand(Command, RecordEditMixin):
         RecordTypeEnforcer.enforce(params, record_type, 'record-add')
         self.reset_password_policy(params)
 
-        fields = kwargs.get('fields', [])
+        fields = get_field_specs(kwargs)
+        self.auto_mask_pairs = not kwargs.get('no_auto_mask')
         # Filter out empty strings that might be introduced by copy-paste or line continuation issues
         fields = [field.strip() for field in fields if field.strip()]
 
@@ -1501,7 +1524,8 @@ class RecordUpdateCommand(Command, RecordEditMixin, RecordMixin):
             else:
                 record.notes = notes
 
-        fields = kwargs.get('fields', [])
+        fields = get_field_specs(kwargs)
+        self.auto_mask_pairs = not kwargs.get('no_auto_mask')
         # Filter out empty strings that might be introduced by copy-paste or line continuation issues
         fields = [field.strip() for field in fields if field.strip()]
 
