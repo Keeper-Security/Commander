@@ -24,7 +24,8 @@ class TestQuartzCronToKeeperSchedules(unittest.TestCase):
             ('0 0 9 ? * MON', [_schedule('WEEKLY', '09:00', weekday='MONDAY')]),
             ('0 0 9 * * SAT', [_schedule('WEEKLY', '09:00', weekday='SATURDAY')]),
             ('0 45 23 15 * ?', [_schedule('MONTHLY_BY_DAY', '23:45', monthDay=15)]),
-            ('0 0 0 31 */6 ?', [_schedule('MONTHLY_BY_DAY', '00:00', 6, monthDay=31)]),
+            ('0 0 0 28 */6 ?', [_schedule('MONTHLY_BY_DAY', '00:00', 6, monthDay=28)]),
+            ('0 0 0 28 * ?', [_schedule('MONTHLY_BY_DAY', '00:00', monthDay=28)]),
             ('0 0 0 1 1/5 ?', [_schedule('MONTHLY_BY_DAY', '00:00', 5, monthDay=1)]),
             ('  0  30   2 * * ?  ', [_schedule('DAILY', '02:30')]),
         ]
@@ -66,6 +67,8 @@ class TestQuartzCronToKeeperSchedules(unittest.TestCase):
             '0 0 1 */0 * ?', '0 0 1 */x * ?',                       # bad day step
             '0 0 9 ? * MON#5', '0 0 9 ? * FRI#0',                   # weekday occurrence outside 1-4
             '0 0 0 0 * ?', '0 0 0 32 * ?', '0 0 0 1 */0 ?',         # bad month day / step
+            '0 0 0 29 * ?', '0 0 0 30 * ?', '0 0 0 31 * ?',         # KRouter takes monthDay 1-28 only (31 = last day)
+            '0 0 0 29 1/2 ?', '0 0 0 31 */6 ?',                     # ... and 1-28 whatever the month step
             '0 0 0 1 3 ?', '0 0 0 * 3 ?',                           # fixed month
             '0 0 2,14 * * ?', '0 0 2 ? * 2-6', '0 0 2 L * ?', '0 0 2 3/5 * ?',
         ):
@@ -73,6 +76,16 @@ class TestQuartzCronToKeeperSchedules(unittest.TestCase):
                 self.assertEqual(quartz_cron_to_keeper_schedules(cron), [])
                 with self.assertRaises(UnsupportedCronError):
                     quartz_cron_to_keeper_schedules(cron, raise_on_unsupported=True)
+
+    def test_month_day_above_28_falls_back_to_the_raw_cron(self):
+        """KRouter rejects MONTHLY_BY_DAY 29-30 (and 29-31 with a month step); 31 would mean "last day" - keep the cron."""
+        from keepercommander.commands.pam_import.rotation_schedule import resolve_rotation_cron
+        for cron in ('0 0 1 31 1/2 ? ', '0 0 1 30 * ?', '0 0 1 31 * ?'):
+            with self.subTest(cron=cron):
+                resolution = resolve_rotation_cron(cron)
+                self.assertIsNone(resolution.keeper_schedules)
+                self.assertEqual(resolution.raw_cron, cron.strip())
+                self.assertIsNone(resolution.error)
 
     def test_every_single_day_rotation_mapper_cron_maps(self):
         for schedule in (

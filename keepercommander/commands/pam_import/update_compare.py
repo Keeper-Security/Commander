@@ -26,6 +26,7 @@ with ``graph_overwrite=True``.
 from __future__ import annotations
 
 import copy
+import json
 import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -220,12 +221,56 @@ def canonical_schedule(schedule: Any) -> Tuple[str, ...]:
     return ('other', f'{kind or "unknown"} schedule')
 
 
-def schedule_text(canon: Tuple[str, ...]) -> str:
-    if canon[0] == 'none':
-        return 'on-demand'
-    if canon[0] == 'cron':
-        return f'cron "{canon[1]}" ({canon[2]})'
-    return f'Web Vault schedule: {canon[1]}'
+def stored_items(schedule: Any) -> List[Dict[str, Any]]:
+    """The items of a stored schedule (the list, or its JSON text); [] = on-demand or unreadable."""
+    if isinstance(schedule, str):
+        try:
+            schedule = json.loads(schedule) if schedule.strip() else []
+        except ValueError:
+            return []
+    return [item for item in schedule if isinstance(item, dict)] if isinstance(schedule, list) else []
+
+
+def _item_key(item: Dict[str, Any]) -> str:
+    """One schedule item in a form that is equal whatever the spelling: ``time`` / ``utcTime``, a missing
+    ``intervalCount`` (= 1), a missing ``tz`` (= UTC), the case of the names, ``monthDay`` as text or number, and
+    the day-of-month / day-of-week ``?`` of a cron."""
+    key: Dict[str, Any] = {'type': str(item.get('type') or '').upper(), 'tz': _tz(item.get('tz')),
+                           'interval': str(item.get('intervalCount') or 1)}
+    if key['type'] == 'CRON':
+        key['cron'] = canonical_cron(item.get('cron'))
+    clock = _clock(item.get('time') or item.get('utcTime'))
+    if clock:
+        key['time'] = clock
+    elif item.get('time') or item.get('utcTime'):
+        key['time'] = str(item.get('time') or item.get('utcTime'))          # RUN_ONCE: a date time
+    for name in ('weekday', 'occurrence', 'month', 'monthDay', 'endDate', 'occurrences'):
+        if item.get(name) not in (None, '', 0):
+            key[name] = str(item[name]).upper()
+    return json.dumps(key, sort_keys=True)
+
+
+def same_schedule_items(wanted: List[Dict[str, Any]], stored: List[Dict[str, Any]]) -> bool:
+    """The two schedule lists mean the same: the same items, in any order."""
+    return sorted(_item_key(item) for item in wanted) == sorted(_item_key(item) for item in stored)
+
+
+def _item_text(item: Dict[str, Any]) -> str:
+    kind = str(item.get('type') or 'unknown').upper()
+    tz = _tz(item.get('tz'))
+    if kind == 'CRON':
+        return f'cron "{canonical_cron(item.get("cron"))}" ({tz})'
+    clock = _clock(item.get('time') or item.get('utcTime'))
+    text = kind + (f' at {clock[0]:02d}:{clock[1]:02d}' + (f':{clock[2]:02d}' if clock[2] else '') if clock else '')
+    extra = [f'{name} {item[name]}' for name in ('weekday', 'monthDay', 'occurrence', 'month')
+             if item.get(name) not in (None, '')]
+    if item.get('intervalCount') not in (None, '', 0, 1):
+        extra.insert(0, f'every {item["intervalCount"]}')
+    return text + (f' [{", ".join(extra)}]' if extra else '') + f' ({tz})'
+
+
+def items_text(items: List[Dict[str, Any]]) -> str:
+    return '; '.join(_item_text(item) for item in items) if items else 'on-demand'
 
 
 def _complexity_tuple(stored: Any) -> Optional[Tuple[int, int, int, int, int]]:
@@ -342,6 +387,7 @@ def diff_rotation(rotation: PamRotationSettingsObject, explicit: Iterable[str], 
                     'update does not move a rotation - left as it is (use `pam rotation edit`)']
 
     changes: List[Change] = []
+    warnings: List[str] = []
     if 'enabled' in explicit and rotation.enabled in ('on', 'off'):
         now_enabled = not current.get('disabled')
         wants = rotation.enabled == 'on'
@@ -349,16 +395,24 @@ def diff_rotation(rotation: PamRotationSettingsObject, explicit: Iterable[str], 
             changes.append(_graph(OP_CHANGE, 'rotation.enabled', 'on' if now_enabled else 'off', rotation.enabled,
                                   comparator='rotation'))
     if 'schedule' in explicit and rotation.schedule and rotation.schedule.type:
-        if rotation.schedule.type == 'on-demand':
-            wanted: Tuple[str, ...] = ('none',)
-        elif rotation.schedule.cron:
-            wanted = ('cron', canonical_cron(rotation.schedule.cron), _tz(rotation.schedule.tz))
-        else:
-            wanted = ()
-        have = canonical_schedule(current.get('schedule'))
-        if wanted and wanted != have:
-            changes.append(_graph(OP_CHANGE if have != ('none',) or wanted == ('none',) else OP_ADD, 'rotation.schedule',
-                                  schedule_text(have), schedule_text(wanted), comparator='rotation'))
+        from .edit import rotation_schedule_items     # lazy: edit imports the batch engine
+        wanted_items, error = rotation_schedule_items(rotation.schedule)
+        have_items = stored_items(current.get('schedule'))
+        if error:
+            warnings.append(f'{who}rotation schedule is not applied: {error}')
+        elif wanted_items is not None:
+            if not wanted_items:
+                same = not have_items
+            else:
+                # the list the import would write, or - for a cron the vault keeps as a raw CRON (written by an
+                # earlier update, or by hand) - the same cron
+                legacy = (('cron', canonical_cron(rotation.schedule.cron), _tz(rotation.schedule.tz))
+                          if rotation.schedule.cron else None)
+                same = same_schedule_items(wanted_items, have_items) or (
+                    legacy is not None and legacy == canonical_schedule(current.get('schedule')))
+            if not same:
+                changes.append(_graph(OP_CHANGE if have_items or not wanted_items else OP_ADD, 'rotation.schedule',
+                                      items_text(have_items), items_text(wanted_items), comparator='rotation'))
     if 'password_complexity' in explicit and rotation.password_complexity:
         wanted_c = _complexity_wanted(rotation.password_complexity)
         have_c = _complexity_tuple(current.get('pwd_complexity'))
@@ -366,7 +420,7 @@ def diff_rotation(rotation: PamRotationSettingsObject, explicit: Iterable[str], 
             fmt = (lambda t: ','.join(str(n) for n in t) if t else '')
             changes.append(_graph(OP_CHANGE if have_c else OP_ADD, 'rotation.password_complexity', fmt(have_c),
                                   fmt(wanted_c), comparator='rotation'))
-    return changes, []
+    return changes, warnings
 
 
 # --------------------------------------------------------------------------------------------------------------

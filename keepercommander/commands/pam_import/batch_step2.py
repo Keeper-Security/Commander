@@ -384,21 +384,20 @@ def _rotation_common_args(user) -> dict:
     """enable/disable, schedule and password complexity of user.rotation_settings as `pam rotation set` kwargs."""
     # the import's own argument builders (cron -> Keeper schedule conversion, weekly interval, raw-cron fallback);
     # lazy import: edit.py imports this module
-    from .edit import _apply_password_complexity_arg, _apply_rotation_enabled_flag, _apply_schedule_rotation
+    from .edit import (_apply_password_complexity_arg, _apply_rotation_enabled_flag, _apply_schedule_rotation,
+                       _is_utc_tz, rotation_schedule_items)
     args = {}
     _apply_rotation_enabled_flag(args, user)
     schedule = user.rotation_settings.schedule
     tz = ((schedule.tz if schedule else '') or '').strip()
     cron = (schedule.cron if schedule else '') or ''
     if (schedule and (schedule.type or '').lower().replace('_', '-') == 'cron' and cron
-            and tz and tz.lower() not in ('utc', 'etc/utc')):
-        from ..discoveryrotation import validate_cron_expression   # lazy: circular import at module level
+            and not _is_utc_tz(tz)):
         # A schedule with its own time zone goes through `schedule_json_data` (stored verbatim, like the Web Vault
-        # custom cron): the Keeper-schedule conversion of the import is UTC only. That path does not validate the
-        # cron, so do it here, the same way the cron path does.
-        valid, err = validate_cron_expression(cron, for_rotation=True)
-        if valid:
-            args['schedule_json_data'] = [json.dumps({'type': 'CRON', 'cron': cron, 'tz': tz})]
+        # custom cron): the Keeper-schedule conversion of the import is UTC only.
+        items, err = rotation_schedule_items(schedule)
+        if items:
+            args['schedule_json_data'] = [json.dumps(item) for item in items]
         else:
             logging.error(f'Invalid CRON "{cron}" Error: {err}')
     else:

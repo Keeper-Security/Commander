@@ -142,15 +142,60 @@ def _warn_dropped_week_interval(user: PamUserObject, schedule, reason: str) -> N
     )
 
 
-def _apply_weekly_interval(keeper_schedules: list, schedule, user: PamUserObject) -> None:
+def _stamp_weekly_intervals(keeper_schedules: list, schedule) -> bool:
+    """Stamp the "every N weeks" of *schedule* on the WEEKLY items; False when there is nothing to stamp it on."""
     week_interval = _weekly_interval_override(schedule)
-    if week_interval is None:
-        return
-    if not any(item.get('type') == 'WEEKLY' for item in keeper_schedules):
-        _warn_dropped_week_interval(user, schedule, 'converted schedule is not WEEKLY')
-        return
+    if week_interval is None or not any(item.get('type') == 'WEEKLY' for item in keeper_schedules):
+        return False
     for item in keeper_schedules:
         _stamp_weekly_interval(item, week_interval)
+    return True
+
+
+def _apply_weekly_interval(keeper_schedules: list, schedule, user: PamUserObject) -> None:
+    if _weekly_interval_override(schedule) is None:
+        return
+    if not _stamp_weekly_intervals(keeper_schedules, schedule):
+        _warn_dropped_week_interval(user, schedule, 'converted schedule is not WEEKLY')
+
+
+def _is_utc_tz(tz: str) -> bool:
+    return (tz or '').strip().lower() in ('', 'utc', 'etc/utc')
+
+
+def rotation_schedule_items(schedule):
+    """The schedule list the import sends for ``rotation_settings.schedule`` (``PamRotationScheduleObject``).
+
+    The ONE place that decides it - import, extend, the batch engine, ``pam project update`` (compare and write) and
+    the dry-run pre-flight all call it. Returns ``(items, error)``:
+
+    * ``([], None)``   on-demand (the router wants an empty schedule);
+    * ``(items, None)`` the list to send: the Keeper schedule of a UTC cron (with the weekly "every N weeks"), the
+      single verbatim ``CRON`` item of a schedule with its own time zone, or the raw-cron fallback;
+    * ``(None, None)`` no schedule given, nothing to send;
+    * ``(None, error)`` a cron that cannot be applied (*error* says why).
+    """
+    kind = _normalized_schedule_type(schedule)
+    if kind == 'on-demand':
+        return [], None
+    if kind != 'cron':
+        return None, None
+    cron = (schedule.cron or '').strip()
+    tz = (schedule.tz or '').strip()
+    if not _is_utc_tz(tz):
+        # A time zone of its own is stored verbatim (like the Web Vault custom cron); the Keeper-schedule conversion is
+        # UTC only. That path does not validate the cron itself, so it is done here.
+        from ..discoveryrotation import validate_cron_expression      # lazy: circular import at module level
+        valid, why = validate_cron_expression(cron, for_rotation=True) if cron else (False, EMPTY_CRON_ERROR)
+        return ([{'type': 'CRON', 'cron': cron, 'tz': tz}], None) if valid else (None, str(why))
+    resolution = resolve_rotation_cron(cron)
+    if resolution.keeper_schedules is not None:
+        items = [dict(item) for item in resolution.keeper_schedules]
+        _stamp_weekly_intervals(items, schedule)
+        return items, None
+    if resolution.raw_cron:
+        return [{'type': 'CRON', 'cron': resolution.raw_cron, 'tz': 'Etc/UTC'}], None
+    return None, resolution.error
 
 
 def _apply_keeper_schedules(args: dict, user: PamUserObject, keeper_schedules: list) -> None:
