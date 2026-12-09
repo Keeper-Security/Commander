@@ -25,7 +25,6 @@ import stat
 import tempfile
 import time
 import urllib.parse
-import uuid
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
@@ -231,7 +230,9 @@ def create_federated_config(params, app_uid: str, options: FederatedSetupOptions
         os.close(fd)
         os.chmod(config_path, 0o600)
 
-        client_name = _unique_federated_client_name(params, app_uid, command_name)
+        client_name = _prepare_federated_client_name(
+            params, app_uid, options.issuer, options.subject, command_name
+        )
         with contextlib.redirect_stdout(io.StringIO()):
             KSMCommand.add_federated_client(
                 params=params,
@@ -259,7 +260,9 @@ def create_federated_config(params, app_uid: str, options: FederatedSetupOptions
     except Exception as e:
         if client_name:
             try:
-                remove_managed_federated_client(params, app_uid, client_name)
+                remove_managed_federated_client(
+                    params, app_uid, client_name, options.issuer, options.subject
+                )
             except Exception as cleanup_error:
                 logging.warning(
                     'Could not revoke federated client %s after config creation failed: %s',
@@ -318,22 +321,42 @@ def remove_managed_federated_clients(
     params,
     app_uid: str,
     keep_client_name: Optional[str] = None,
+    issuer: Optional[str] = None,
+    subject: Optional[str] = None,
 ) -> None:
-    """Remove only vault-session OAuth clients created by Docker OIDC setup."""
-    client_names = _managed_federated_client_names(params, app_uid)
+    """Remove matching generated clients from this app, never by name alone."""
+    client_names = _managed_federated_client_names(
+        params, app_uid, issuer, subject
+    )
     client_names = [name for name in client_names if name != keep_client_name]
     if client_names:
         KSMCommand.remove_client(params, app_uid, client_names, force=True)
 
 
-def remove_managed_federated_client(params, app_uid: str, client_name: str) -> None:
-    """Revoke a single client created during a failed Docker OIDC setup."""
-    if client_name in _managed_federated_client_names(params, app_uid):
+def remove_managed_federated_client(
+    params,
+    app_uid: str,
+    client_name: str,
+    issuer: Optional[str] = None,
+    subject: Optional[str] = None,
+) -> None:
+    """Revoke a generated client only when its app and OIDC binding match."""
+    if client_name in _managed_federated_client_names(
+        params, app_uid, issuer, subject
+    ):
         KSMCommand.remove_client(params, app_uid, [client_name], force=True)
 
 
-def _managed_federated_client_names(params, app_uid: str):
-    """Find clients matching the setup-owned name and vault-session contract."""
+def _managed_federated_client_names(
+    params,
+    app_uid: str,
+    issuer: Optional[str],
+    subject: Optional[str],
+):
+    """Find generated vault-session clients with the expected OIDC binding."""
+    if not issuer or not subject:
+        return []
+
     base_name = re.escape(DockerSetupConstants.DEFAULT_FEDERATED_CLIENT_NAME)
     managed_name = re.compile(rf'{base_name}(?: [0-9a-f]{{8}})?\Z')
     app_info = KSMCommand.get_app_info(params, app_uid)
@@ -341,12 +364,21 @@ def _managed_federated_client_names(params, app_uid: str):
     for info in app_info or []:
         for client in getattr(info, 'clients', []):
             name = getattr(client, 'id', '')
+            binding = getattr(client, 'oauthBinding', None)
+            if isinstance(binding, dict):
+                binding_issuer = binding.get('issuer')
+                binding_subject = binding.get('subject')
+            else:
+                binding_issuer = getattr(binding, 'issuer', None)
+                binding_subject = getattr(binding, 'subject', None)
             if (
                 name
                 and managed_name.fullmatch(name)
                 and client.authType == APIRequest_pb2.APP_CLIENT_AUTH_OAUTH
                 and client.allowedAccessType == APIRequest_pb2.APP_CLIENT_ACCESS_VAULT_SESSION
                 and client.appClientType == enterprise_pb2.GENERAL
+                and binding_issuer == issuer
+                and binding_subject == subject
             ):
                 client_names.append(name)
     return client_names
@@ -362,9 +394,14 @@ def remove_managed_login_artifacts(record, params) -> None:
         ]
 
 
-def _unique_federated_client_name(params, app_uid: str, command_name: str) -> str:
-    """Use a stable readable name where possible and avoid duplicate-name failures."""
+def _prepare_federated_client_name(
+    params, app_uid: str, issuer: str, subject: str, command_name: str
+) -> str:
+    """Replace a matching client using the stable setup-owned name."""
     base_name = DockerSetupConstants.DEFAULT_FEDERATED_CLIENT_NAME
+    if base_name in _managed_federated_client_names(params, app_uid, issuer, subject):
+        KSMCommand.remove_client(params, app_uid, [base_name], force=True)
+
     app_info = KSMCommand.get_app_info(params, app_uid)
     existing_names = {
         getattr(client, 'id', '')
@@ -372,13 +409,13 @@ def _unique_federated_client_name(params, app_uid: str, command_name: str) -> st
         for client in getattr(info, 'clients', [])
         if getattr(client, 'id', '')
     }
-    if base_name not in existing_names:
-        return base_name
-    for _ in range(5):
-        candidate = f'{base_name} {uuid.uuid4().hex[:8]}'
-        if candidate not in existing_names:
-            return candidate
-    raise CommandError(command_name, 'Could not find an unused federated client name')
+    if base_name in existing_names:
+        raise CommandError(
+            command_name,
+            f'The reserved federated client name "{base_name}" is already used by a '
+            'client with a different OIDC binding. Rename it or use a different KSM app.',
+        )
+    return base_name
 
 
 def _remove_managed_attachments(record, params) -> None:

@@ -85,21 +85,22 @@ class DockerComposeBuilder:
         }
 
         commander_environment = dict(self.commander_environment)
+        commander_environment[DockerSetupConstants.LOGIN_MODE_ENV] = (
+            DockerLoginMode.OIDC.value
+            if getattr(self.setup_result, 'login_mode', DockerLoginMode.KSM)
+            is DockerLoginMode.OIDC
+            else DockerLoginMode.KSM.value
+        )
         commander_volumes: List[Any] = list(self._volumes)
         if getattr(self.setup_result, 'login_mode', DockerLoginMode.KSM) == DockerLoginMode.OIDC:
             token_source = getattr(
                 self.setup_result, 'oidc_token_source', OidcTokenSource.KEEPER_RECORD
             )
-            token_path = (
-                DockerSetupConstants.OIDC_MOUNTED_TOKEN_CONTAINER_PATH
-                if token_source is OidcTokenSource.RUNTIME_MOUNT
-                else DockerSetupConstants.OIDC_TOKEN_CONTAINER_PATH
-            )
             commander_environment.update({
                 DockerSetupConstants.FEDERATED_CONFIG_ENV:
                     DockerSetupConstants.FEDERATED_CONFIG_CONTAINER_PATH,
                 DockerSetupConstants.OIDC_TOKEN_ENV:
-                    token_path,
+                    DockerSetupConstants.OIDC_TOKEN_CONTAINER_PATH,
                 DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV:
                     token_source.value,
             })

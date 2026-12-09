@@ -20,15 +20,18 @@ import io
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
-import uuid
+from dataclasses import asdict
 from typing import Any, Dict, Optional, Tuple
 
 from ...commands.ksm import KSMCommand
 from ... import api, vault, utils, crypto, attachment, record_management, loginv3
 from ...display import bcolors
 from ...error import CommandError, KeeperApiError
+from ...proto import enterprise_pb2
+from ..config.config_validation import ConfigValidator, ValidationError
 
 from .models import (
     DockerLoginMode, DockerSetupConstants, OidcTokenSource, SetupResult, SetupStep,
@@ -78,25 +81,128 @@ class DockerSetupBase:
                     pass
 
     def _write_ksm_secret_files(self, setup_result, secret_values=None) -> Dict[str, str]:
-        """Write bootstrap values to private local files for Compose or Kubernetes."""
-        if not setup_result.ksm_secret_directory:
-            setup_result.ksm_secret_directory = tempfile.mkdtemp(
-                prefix='.commander-setup-secrets-',
-                dir=os.getcwd(),
-            )
+        """Write setup secrets to one private directory under Keeper's data directory."""
+        secret_directory = os.path.join(
+            str(utils.get_default_path()),
+            DockerSetupConstants.SETUP_SECRET_DIRECTORY,
+        )
+        os.makedirs(secret_directory, mode=0o700, exist_ok=True)
+        os.chmod(secret_directory, 0o700)
+        setup_result.ksm_secret_directory = secret_directory
 
         values = {
             'ksm-config-base64': setup_result.b64_config,
         }
         values.update(secret_values or {})
+        managed_keys = {
+            'ksm-config-base64',
+            'ksm-config',
+            'ngrok-auth-token',
+            'cloudflare-tunnel-token',
+            'encryption-key',
+        }
+        for stale_key in managed_keys - set(values):
+            stale_path = os.path.join(secret_directory, stale_key)
+            try:
+                os.unlink(stale_path)
+            except FileNotFoundError:
+                pass
+
         paths = {}
         for key, value in values.items():
-            path = os.path.join(setup_result.ksm_secret_directory, key)
+            if key not in managed_keys:
+                raise ValueError(f'Unsupported setup secret key: {key}')
+            if key == 'ksm-config':
+                continue
+            path = os.path.join(secret_directory, key)
             self._write_private_file(path, str(value))
             paths[key] = path
 
         setup_result.ksm_config_base64_path = paths['ksm-config-base64']
         return paths
+
+    def _generate_kubernetes_manifest_if_requested(
+        self,
+        setup_result,
+        config,
+        federated_options,
+        keeper_server,
+        compose_services=None,
+        commander_service_name='commander',
+        integration_service_name=None,
+    ):
+        """Generate a projected-token manifest for any Docker setup command."""
+        if (
+            setup_result.login_mode is not DockerLoginMode.OIDC
+            or setup_result.oidc_token_source is not OidcTokenSource.RUNTIME_MOUNT
+            or not federated_options
+            or not federated_options.generate_kubernetes_manifest
+        ):
+            return None
+
+        from .kubernetes_builder import (
+            KUBERNETES_MANIFEST_FILENAME,
+            KubernetesManifestBuilder,
+            parse_service_account_subject,
+        )
+
+        namespace = federated_options.kubernetes_namespace
+        service_account = federated_options.kubernetes_service_account
+        identity_subject = f'system:serviceaccount:{namespace}:{service_account}'
+        identity = parse_service_account_subject(identity_subject)
+        if not identity:
+            print(
+                f"\n{bcolors.WARNING}Kubernetes manifest skipped: the Kubernetes "
+                f"identity is invalid.{bcolors.ENDC}"
+            )
+            return None
+        if identity_subject != federated_options.subject:
+            print(
+                f"\n{bcolors.WARNING}Kubernetes manifest skipped: the Kubernetes "
+                f"identity does not match the OIDC subject.{bcolors.ENDC}"
+            )
+            return None
+
+        if config.tailscale_enabled:
+            print(
+                f"\n{bcolors.WARNING}Kubernetes manifest generation does not yet "
+                f"support the Tailscale sidecar; docker-compose.yml is available.{bcolors.ENDC}"
+            )
+            return None
+
+        builder = KubernetesManifestBuilder(
+            setup_result,
+            asdict(config),
+            namespace,
+            service_account,
+            keeper_token_audience(keeper_server),
+            compose_services=compose_services,
+            commander_service_name=commander_service_name,
+            integration_service_name=integration_service_name,
+        )
+        manifest = builder.build()
+        secret_paths = self._write_ksm_secret_files(setup_result, builder.secret_values)
+        secret_file_paths = {
+            key: secret_paths[key]
+            for key in builder.secret_values
+            if key != 'ksm-config'
+        }
+        manifest_path = os.path.join(os.getcwd(), KUBERNETES_MANIFEST_FILENAME)
+        self._write_private_file(manifest_path, manifest)
+
+        DockerSetupPrinter.print_success(
+            f'Kubernetes manifest created at {manifest_path}', indent=True
+        )
+        return {
+            'manifest_path': manifest_path,
+            'namespace': namespace,
+            'service_account': service_account,
+            'commander_service_name': commander_service_name,
+            'integration_service_name': integration_service_name,
+            'secret_name': builder.secret_name,
+            'secret_file_paths': secret_file_paths,
+            'ksm_config_base64_path': setup_result.ksm_config_base64_path,
+        }
 
     @staticmethod
     def add_login_flow_arguments(parser) -> None:
@@ -135,6 +241,37 @@ class DockerSetupBase:
             dest='oidc_jwks_uri',
             help='Optional issuer JWKS URI (blank uses OIDC discovery)',
         )
+        parser.add_argument(
+            '--generate-kubernetes-manifest',
+            dest='generate_kubernetes_manifest',
+            action='store_true',
+            default=None,
+            help='Generate commander-k8s.yaml for a mounted ServiceAccount JWT',
+        )
+        parser.add_argument(
+            '--no-kubernetes-manifest',
+            dest='generate_kubernetes_manifest',
+            action='store_false',
+            default=None,
+            help='Do not generate a Kubernetes manifest',
+        )
+        parser.add_argument(
+            '--kubernetes-namespace',
+            dest='kubernetes_namespace',
+            help='Kubernetes namespace for the projected ServiceAccount token',
+        )
+        parser.add_argument(
+            '--kubernetes-service-account',
+            dest='kubernetes_service_account',
+            help='Kubernetes ServiceAccount for the projected token',
+        )
+
+    @staticmethod
+    def _is_interactive() -> bool:
+        try:
+            return bool(sys.stdin.isatty())
+        except (AttributeError, OSError):
+            return False
 
     @staticmethod
     def _select_login_mode(login_flow: Optional[str], command_name: str) -> DockerLoginMode:
@@ -144,11 +281,7 @@ class DockerSetupBase:
             except ValueError:
                 raise CommandError(command_name, f'Unsupported login flow: {login_flow}')
 
-        try:
-            interactive = sys.stdin.isatty()
-        except (AttributeError, OSError):
-            interactive = False
-        if not interactive:
+        if not DockerSetupBase._is_interactive():
             return DockerLoginMode.KSM
 
         DockerSetupPrinter.print_header('Config Setup')
@@ -205,39 +338,66 @@ class DockerSetupBase:
         token_source: OidcTokenSource,
         subject: str,
         command_name: str,
+        generate_manifest: Optional[bool] = None,
+        namespace: Optional[str] = None,
+        service_account: Optional[str] = None,
     ) -> Tuple[bool, Optional[str], Optional[str]]:
         if token_source is not OidcTokenSource.RUNTIME_MOUNT:
+            if generate_manifest:
+                raise CommandError(
+                    command_name,
+                    'Kubernetes manifest generation requires '
+                    '--oidc-token-source mounted',
+                )
             return False, None, None
 
-        print(f'\n{bcolors.BOLD}Kubernetes Manifest (optional){bcolors.ENDC}')
-        if not DockerSetupBase._prompt_yes_no(
-            'Generate a Kubernetes manifest?', default=True
-        ):
+        interactive = DockerSetupBase._is_interactive()
+        if generate_manifest is None:
+            if interactive:
+                print(f'\n{bcolors.BOLD}Kubernetes Manifest (optional){bcolors.ENDC}')
+                generate_manifest = DockerSetupBase._prompt_yes_no(
+                    'Generate a Kubernetes manifest?', default=True
+                )
+            else:
+                generate_manifest = False
+        if not generate_manifest:
             return False, None, None
 
         from .kubernetes_builder import parse_service_account_subject
 
         identity = parse_service_account_subject(subject)
-        if identity:
-            inferred_namespace, inferred_service_account = identity
-            print(f'  Namespace: {inferred_namespace}')
-            print(f'  ServiceAccount: {inferred_service_account}')
-            print('  These values come from the OIDC subject.')
-            use_inferred_identity = DockerSetupBase._prompt_yes_no(
-                'Use this Kubernetes identity?', default=True
-            )
-        else:
+        if not namespace and not service_account and identity:
+            if interactive:
+                inferred_namespace, inferred_service_account = identity
+                print(f'  Namespace: {inferred_namespace}')
+                print(f'  ServiceAccount: {inferred_service_account}')
+                print('  These values come from the OIDC subject.')
+                use_inferred_identity = DockerSetupBase._prompt_yes_no(
+                    'Use this Kubernetes identity?', default=True
+                )
+            else:
+                use_inferred_identity = True
+        elif namespace or service_account:
             use_inferred_identity = False
+        elif interactive:
+            use_inferred_identity = False
+        else:
+            raise CommandError(
+                command_name,
+                'A valid ServiceAccount subject or --kubernetes-namespace and '
+                '--kubernetes-service-account are required to generate a manifest',
+            )
 
         if use_inferred_identity:
             namespace, service_account = identity
-        else:
-            namespace = input(
+        elif interactive:
+            namespace = namespace or input(
                 f'{bcolors.OKBLUE}Kubernetes namespace?{bcolors.ENDC} '
             ).strip()
-            service_account = input(
+            service_account = service_account or input(
                 f'{bcolors.OKBLUE}Kubernetes ServiceAccount?{bcolors.ENDC} '
             ).strip()
+        if namespace and service_account:
             supplied_subject = f'system:serviceaccount:{namespace}:{service_account}'
             if not parse_service_account_subject(supplied_subject):
                 raise CommandError(
@@ -250,6 +410,12 @@ class DockerSetupBase:
                     'The Kubernetes namespace and ServiceAccount must match '
                     f'the OIDC subject in the JWT: {subject}',
                 )
+        else:
+            raise CommandError(
+                command_name,
+                'Both --kubernetes-namespace and --kubernetes-service-account '
+                'are required to generate a manifest',
+            )
 
         return True, namespace, service_account
 
@@ -264,6 +430,9 @@ class DockerSetupBase:
         default_oidc_token_file: Optional[str] = None,
         keeper_server: Optional[str] = None,
         oidc_token_source: Optional[str] = None,
+        generate_kubernetes_manifest: Optional[bool] = None,
+        kubernetes_namespace: Optional[str] = None,
+        kubernetes_service_account: Optional[str] = None,
     ) -> Tuple[DockerLoginMode, Optional[FederatedSetupOptions]]:
         """Resolve login mode and validate OIDC input before provisioning resources."""
         login_mode = DockerSetupBase._select_login_mode(login_flow, command_name)
@@ -290,6 +459,11 @@ class DockerSetupBase:
         default_token = os.path.abspath(os.path.expanduser(default_token))
         token_input = oidc_token_file
         if not token_input:
+            if not DockerSetupBase._is_interactive():
+                raise CommandError(
+                    command_name,
+                    'OIDC requires --oidc-token-file when stdin is not interactive',
+                )
             token_input = input(
                 f'{bcolors.OKBLUE}JWT file path? [Press Enter for {default_token}]:'
                 f'{bcolors.ENDC} '
@@ -307,6 +481,8 @@ class DockerSetupBase:
                 break
             except RetryableOidcTokenError as e:
                 print(f'{bcolors.FAIL}Error: {e.message}{bcolors.ENDC}')
+                if not DockerSetupBase._is_interactive():
+                    raise
                 token_input = input(
                     f'{bcolors.OKBLUE}JWT file path? '
                     f'[Press Enter to retry {token_path}]:{bcolors.ENDC} '
@@ -317,11 +493,21 @@ class DockerSetupBase:
         oidc_issuer = (oidc_issuer or '').strip()
         oidc_subject = (oidc_subject or '').strip()
         if not oidc_issuer and not issuer_default:
+            if not DockerSetupBase._is_interactive():
+                raise CommandError(
+                    command_name,
+                    'OIDC issuer is missing from the JWT; provide --oidc-issuer',
+                )
             print(f'\n{bcolors.BOLD}OIDC Issuer{bcolors.ENDC}')
             print('  The JWT issuer URL.')
             oidc_issuer = input(f'{bcolors.OKBLUE}Issuer?{bcolors.ENDC} ').strip()
         issuer = oidc_issuer or issuer_default or ''
         if not oidc_subject and not subject_default:
+            if not DockerSetupBase._is_interactive():
+                raise CommandError(
+                    command_name,
+                    'OIDC subject is missing from the JWT; provide --oidc-subject',
+                )
             print(f'\n{bcolors.BOLD}OIDC Subject{bcolors.ENDC}')
             print('  The identity represented by the JWT.')
             oidc_subject = input(f'{bcolors.OKBLUE}Subject?{bcolors.ENDC} ').strip()
@@ -349,7 +535,7 @@ class DockerSetupBase:
                     command_name,
                     f'Unsupported OIDC token source: {oidc_token_source}',
                 )
-        else:
+        elif DockerSetupBase._is_interactive():
             mounted_token_path = os.path.join(
                 runtime_mounted_token_directory(),
                 DockerSetupConstants.OIDC_MOUNTED_TOKEN_FILENAME,
@@ -372,16 +558,21 @@ class DockerSetupBase:
                     token_source = OidcTokenSource.RUNTIME_MOUNT
                     break
                 print('Please enter 1 or 2.')
+        else:
+            token_source = OidcTokenSource.KEEPER_RECORD
 
         if oidc_jwks_uri is None:
-            print(f'\n{bcolors.BOLD}OIDC JWKS URI (optional){bcolors.ENDC}')
-            print(
-                '  Optional signing-key URL; Keeper registers it when supplied.'
-            )
-            oidc_jwks_uri = input(
-                f'{bcolors.OKBLUE}JWKS URI? [Press Enter for issuer discovery]:'
-                f'{bcolors.ENDC} '
-            ).strip()
+            if DockerSetupBase._is_interactive():
+                print(f'\n{bcolors.BOLD}OIDC JWKS URI (optional){bcolors.ENDC}')
+                print(
+                    '  Optional signing-key URL; Keeper registers it when supplied.'
+                )
+                oidc_jwks_uri = input(
+                    f'{bcolors.OKBLUE}JWKS URI? [Press Enter for issuer discovery]:'
+                    f'{bcolors.ENDC} '
+                ).strip()
+            else:
+                oidc_jwks_uri = ''
         else:
             oidc_jwks_uri = oidc_jwks_uri.strip()
 
@@ -390,7 +581,12 @@ class DockerSetupBase:
             kubernetes_namespace,
             kubernetes_service_account,
         ) = DockerSetupBase._collect_kubernetes_manifest_options(
-            token_source, subject, command_name
+            token_source,
+            subject,
+            command_name,
+            generate_kubernetes_manifest,
+            kubernetes_namespace,
+            kubernetes_service_account,
         )
 
         return login_mode, FederatedSetupOptions(
@@ -585,7 +781,11 @@ class DockerSetupBase:
                 )
                 try:
                     remove_managed_federated_clients(
-                        params, app_uid, keep_client_name=client_name
+                        params,
+                        app_uid,
+                        keep_client_name=client_name,
+                        issuer=federated_options.issuer,
+                        subject=federated_options.subject,
                     )
                 except Exception as cleanup_error:
                     DockerSetupPrinter.print_warning(
@@ -594,7 +794,13 @@ class DockerSetupBase:
             except Exception:
                 if client_name:
                     try:
-                        remove_managed_federated_client(params, app_uid, client_name)
+                        remove_managed_federated_client(
+                            params,
+                            app_uid,
+                            client_name,
+                            federated_options.issuer,
+                            federated_options.subject,
+                        )
                     except Exception as cleanup_error:
                         logging.warning(
                             'Could not revoke federated client %s after setup failure: %s',
@@ -622,12 +828,6 @@ class DockerSetupBase:
                 SetupStep.STORE_LOGIN_ARTIFACTS.value, total_steps, 'Storing config.json...'
             )
             self._upload_config_file(params, record_uid, config_path)
-            try:
-                remove_managed_federated_clients(params, app_uid)
-            except Exception as cleanup_error:
-                DockerSetupPrinter.print_warning(
-                    f'Could not revoke previous setup-managed federated client(s): {cleanup_error}'
-                )
             cleanup_paths = []
 
         return SetupResult(
@@ -954,93 +1154,62 @@ class DockerSetupBase:
             raise CommandError('docker-setup', f'Failed to share folder with app: {str(e)}')
 
     def _create_client_device(self, params, app_uid: str, app_name: str) -> str:
-        """Create client device and return b64 config"""
+        """Replace this setup's bootstrap client and return its b64 config."""
         try:
-            default_client_name = DockerSetupConstants.DEFAULT_CLIENT_NAME
-
-            def get_client_names():
-                app_info = KSMCommand.get_app_info(params, app_uid)
-                return {
-                    client.id
-                    for info in app_info
-                    for client in info.clients
-                    if getattr(client, 'id', '')
-                }
-
-            def get_unique_client_name(existing_names):
-                for _ in range(5):
-                    candidate = f'{default_client_name} {uuid.uuid4().hex[:8]}'
-                    if candidate not in existing_names:
-                        return candidate
+            client_name = DockerSetupConstants.DEFAULT_CLIENT_NAME
+            managed_name = re.compile(
+                rf'{re.escape(client_name)}(?: [0-9a-f]{{8}})?\Z'
+            )
+            app_info = KSMCommand.get_app_info(params, app_uid)
+            existing_clients = [
+                client
+                for info in app_info or []
+                for client in getattr(info, 'clients', [])
+                if managed_name.fullmatch(getattr(client, 'id', '') or '')
+            ]
+            if any(
+                getattr(client, 'appClientType', None) != enterprise_pb2.GENERAL
+                for client in existing_clients
+            ):
                 raise CommandError(
                     'docker-setup',
-                    'Could not find an unused KSM client name after multiple attempts',
+                    f'The reserved bootstrap client name "{client_name}" is used by a '
+                    'non-bootstrap KSM client; rename it or use a different KSM app name.',
+                )
+            if existing_clients:
+                old_names = [client.id for client in existing_clients]
+                KSMCommand.remove_client(params, app_uid, old_names, force=True)
+                DockerSetupPrinter.print_warning(
+                    'Replacing the previous Commander bootstrap client in this KSM app'
                 )
 
-            def add_client(name):
-                return KSMCommand.add_client(
+            try:
+                tokens_and_devices = KSMCommand.add_client(
                     params=params,
                     app_name_or_uid=app_uid,
                     count=1,
                     unlock_ip=True,
                     first_access_expire_on=60,
                     access_expire_in_min=None,
-                    client_name=name,
+                    client_name=client_name,
                     config_init='b64',
-                    silent=True
+                    silent=True,
                 )
-
-            existing_names = get_client_names()
-            client_name = default_client_name
-            if client_name in existing_names:
-                client_name = get_unique_client_name(existing_names)
-                DockerSetupPrinter.print_warning(
-                    'A client with the default name already exists; using a unique name'
-                )
-
-            try:
-                tokens_and_devices = add_client(client_name)
-            except KeeperApiError as e:
-                if e.result_code != 'duplicate_app_client_name':
-                    raise
-
-                # The request may have succeeded despite the duplicate response, or
-                # another setup may have created this name concurrently. Refresh the
-                # app state before retrying so we never blindly create another device.
-                current_names = get_client_names()
-                if client_name in current_names:
+            except KeeperApiError as error:
+                if error.result_code == 'duplicate_app_client_name':
                     raise CommandError(
                         'docker-setup',
-                        f'KSM reports a duplicate client name and "{client_name}" now '
-                        'exists. Skipping retry to avoid creating a duplicate client device.',
-                    )
+                        f'KSM reports that the reserved bootstrap client name "{client_name}" '
+                        'already exists. No additional client was created; use a different '
+                        'KSM app name or remove the conflicting client.',
+                    ) from error
+                raise
 
-                # Also reserve the attempted name in case the API state has not
-                # reflected a successfully created client yet.
-                client_name = get_unique_client_name(current_names | {client_name})
-                DockerSetupPrinter.print_warning(
-                    'KSM reported a duplicate client name; retrying with a verified unique name'
-                )
-                try:
-                    tokens_and_devices = add_client(client_name)
-                except KeeperApiError as retry_error:
-                    if retry_error.result_code == 'duplicate_app_client_name':
-                        retry_names = get_client_names()
-                        if client_name in retry_names:
-                            raise CommandError(
-                                'docker-setup',
-                                f'KSM reports that "{client_name}" exists after the retry. '
-                                'Skipping further retries to avoid duplicate client devices.',
-                            )
-                    raise
-            
-            if not tokens_and_devices or len(tokens_and_devices) == 0:
+            if not tokens_and_devices:
                 raise CommandError('docker-setup', 'Failed to generate client device')
 
-            b64_config = tokens_and_devices[0]['config']
-            DockerSetupPrinter.print_success("Client device created successfully")
-            
-            return b64_config
+            DockerSetupPrinter.print_success('Client device created successfully')
+            return tokens_and_devices[0]['config']
         except CommandError:
             raise
         except Exception as e:
@@ -1052,7 +1221,6 @@ class DockerSetupBase:
 
     def _get_ngrok_config(self) -> Dict[str, Any]:
         """Get ngrok configuration"""
-        from ..config.config_validation import ConfigValidator, ValidationError
 
         print(f"\n{bcolors.BOLD}Ngrok Tunneling (optional):{bcolors.ENDC}")
         print(f"  Generate a public URL for your service using ngrok")
@@ -1091,7 +1259,6 @@ class DockerSetupBase:
 
     def _get_cloudflare_config(self) -> Dict[str, Any]:
         """Get Cloudflare configuration"""
-        from ..config.config_validation import ConfigValidator, ValidationError
 
         print(f"\n{bcolors.BOLD}Cloudflare Tunneling (optional):{bcolors.ENDC}")
         print(f"  Generate a public URL for your service using Cloudflare")
@@ -1123,7 +1290,6 @@ class DockerSetupBase:
 
     def _get_tailscale_config(self) -> Dict[str, Any]:
         """Get Tailscale Funnel configuration"""
-        from ..config.config_validation import ConfigValidator, ValidationError
 
         print(f"\n{bcolors.BOLD}Tailscale Funnel (optional):{bcolors.ENDC}")
         print(f"  Generate a public URL for your service using Tailscale Funnel")
@@ -1181,7 +1347,6 @@ class DockerSetupBase:
 
     def _get_ip_allowed_config(self) -> Dict[str, str]:
         """Get allowed IP configuration"""
-        from ..config.config_validation import ConfigValidator, ValidationError
 
         print(f"\n{bcolors.BOLD}IP Allowed List:{bcolors.ENDC}")
         print(f"  Comma-separated IPs or CIDR ranges (e.g., 192.168.1.0/24,10.0.0.1)")
@@ -1204,7 +1369,6 @@ class DockerSetupBase:
 
     def _get_ip_denied_config(self) -> Dict[str, str]:
         """Get denied IP configuration"""
-        from ..config.config_validation import ConfigValidator, ValidationError
 
         print(f"\n{bcolors.BOLD}IP Denied List:{bcolors.ENDC}")
         print(f"  Comma-separated IPs or CIDR ranges to block")
@@ -1227,7 +1391,6 @@ class DockerSetupBase:
 
     def _get_rate_limit_config(self) -> Dict[str, str]:
         """Get rate limiting configuration"""
-        from ..config.config_validation import ConfigValidator, ValidationError
 
         print(f"\n{bcolors.BOLD}Rate Limiting:{bcolors.ENDC}")
         print(f"  Format: <number>/<period> (e.g., 10/minute, 100/hour, 1000/day)")
@@ -1250,7 +1413,6 @@ class DockerSetupBase:
 
     def _get_encryption_config(self) -> Dict[str, Any]:
         """Get encryption configuration"""
-        from ..config.config_validation import ConfigValidator, ValidationError
 
         print(f"\n{bcolors.BOLD}Response Encryption:{bcolors.ENDC}")
         print(f"  Enable AES-256 encryption for API responses")
@@ -1274,7 +1436,6 @@ class DockerSetupBase:
 
     def _get_token_expiration_config(self) -> Dict[str, str]:
         """Get token expiration configuration"""
-        from ..config.config_validation import ConfigValidator, ValidationError
 
         print(f"\n{bcolors.BOLD}API Token Expiration:{bcolors.ENDC}")
         print(f"  Format: Xm (minutes), Xh (hours), Xd (days) - e.g., 30m, 24h, 7d")

@@ -250,6 +250,9 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
             oidc_issuer=kwargs.get('oidc_issuer'),
             oidc_subject=kwargs.get('oidc_subject'),
             oidc_jwks_uri=kwargs.get('oidc_jwks_uri'),
+            generate_kubernetes_manifest=kwargs.get('generate_kubernetes_manifest'),
+            kubernetes_namespace=kwargs.get('kubernetes_namespace'),
+            kubernetes_service_account=kwargs.get('kubernetes_service_account'),
             command_name=command_name,
             default_oidc_token_file=os.path.join(
                 os.path.dirname(config_path),
@@ -277,7 +280,7 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
             compose_services = self._build_docker_compose_builder(
                 setup_result, service_config, record_uid, config
             ).build_dict()['services']
-            kubernetes_setup = ServiceDockerSetupCommand()._generate_kubernetes_manifest_if_requested(
+            kubernetes_setup = self._generate_kubernetes_manifest_if_requested(
                 setup_result,
                 service_config,
                 federated_options,

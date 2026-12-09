@@ -28,6 +28,7 @@ from keepercommander.service.docker.models import (
     SetupResult,
 )
 from keepercommander.service.docker.printer import DockerSetupPrinter
+from keepercommander.service.docker.setup_base import DockerSetupBase
 
 
 class TestKubernetesManifestBuilder(unittest.TestCase):
@@ -118,7 +119,7 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
         self.assertEqual(pod_spec['serviceAccountName'], 'oidc-rotation-test')
         self.assertFalse(pod_spec['automountServiceAccountToken'])
         self.assertEqual(
-            pod_spec['volumes'][1]['projected']['sources'][0]['serviceAccountToken'],
+            pod_spec['volumes'][0]['projected']['sources'][0]['serviceAccountToken'],
             {
                 'audience': 'https://keepersecurity.com',
                 'expirationSeconds': 3600,
@@ -137,18 +138,19 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
             CreateService().get_parser().parse_args(['-q=y']).queue_enabled,
             'y',
         )
-        self.assertEqual(
-            container['env'][0]['value'],
-            '/home/commander/.keeper/ksm-bootstrap/ksm-config',
-        )
         self.assertNotIn('--ksm-config', container['args'])
         ksm_config_env = next(
             item for item in container['env'] if item['name'] == 'KSM_CONFIG'
         )
         self.assertEqual(
-            ksm_config_env['value'],
-            '/home/commander/.keeper/ksm-bootstrap/ksm-config',
+            ksm_config_env['valueFrom']['secretKeyRef']['key'],
+            'ksm-config',
         )
+        login_mode_env = next(
+            item for item in container['env']
+            if item['name'] == DockerSetupConstants.LOGIN_MODE_ENV
+        )
+        self.assertEqual(login_mode_env['value'], DockerLoginMode.OIDC.value)
         token_source_env = next(
             item for item in container['env']
             if item['name'] == DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV
@@ -157,15 +159,10 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
             token_source_env['value'],
             OidcTokenSource.RUNTIME_MOUNT.value,
         )
-        bootstrap_volume = pod_spec['volumes'][0]['secret']
         self.assertEqual(
-            bootstrap_volume['secretName'], 'commander-ksm-bootstrap'
+            builder.secret_values,
+            {'ksm-config': self._setup_result().b64_config},
         )
-        self.assertEqual(
-            bootstrap_volume['items'],
-            [{'key': 'ksm-config', 'path': 'ksm-config'}],
-        )
-        self.assertEqual(builder.secret_values, {'ksm-config': '{"clientId":"demo"}'})
         self.assertNotIn('{"clientId":"demo"}', manifest)
         self.assertNotIn(builder.setup_result.b64_config, manifest)
         self.assertEqual(service['kind'], 'Service')
@@ -186,7 +183,7 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
 
         manifest = builder.build()
         self.assertEqual(builder.secret_values, {
-            'ksm-config': '{"clientId":"demo"}',
+            'ksm-config': self._setup_result().b64_config,
             'ngrok-auth-token': 'ngrok-secret-value',
             'encryption-key': 'encryption-secret-value',
         })
@@ -213,6 +210,43 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, 'not valid base64-encoded JSON'):
             builder.build()
+
+    def test_setup_secret_files_reuse_one_private_keeper_directory(self):
+        setup_result = self._setup_result()
+        setup = DockerSetupBase()
+        with tempfile.TemporaryDirectory() as keeper_data:
+            with mock.patch(
+                'keepercommander.service.docker.setup_base.utils.get_default_path',
+                return_value=keeper_data,
+            ):
+                first_paths = setup._write_ksm_secret_files(
+                    setup_result,
+                    {'ngrok-auth-token': 'first-value'},
+                )
+                first_directory = setup_result.ksm_secret_directory
+                setup_result.b64_config = 'updated-config'
+                second_paths = setup._write_ksm_secret_files(
+                    setup_result,
+                    {'encryption-key': 'second-value'},
+                )
+
+            self.assertEqual(first_directory, second_paths['encryption-key'].rsplit(os.sep, 1)[0])
+            self.assertEqual(
+                first_directory,
+                os.path.join(keeper_data, DockerSetupConstants.SETUP_SECRET_DIRECTORY),
+            )
+            self.assertEqual(set(os.listdir(first_directory)), {
+                'ksm-config-base64', 'encryption-key',
+            })
+            with open(
+                second_paths['ksm-config-base64'], encoding='utf-8'
+            ) as config_file:
+                self.assertEqual(config_file.read(), 'updated-config')
+            self.assertEqual(
+                stat.S_IMODE(os.stat(first_directory).st_mode),
+                0o700,
+            )
+            self.assertNotIn('ksm-config', first_paths)
 
     def test_integration_manifest_includes_commander_and_sidecar_resources(self):
         setup_result = self._setup_result()
@@ -290,13 +324,8 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
         ksm_env = next(
             env for env in slack_container['env'] if env['name'] == 'KSM_CONFIG'
         )
-        self.assertEqual(
-            ksm_env['valueFrom']['secretKeyRef']['key'], 'ksm-config-base64'
-        )
-        self.assertEqual(
-            builder.secret_values['ksm-config-base64'],
-            setup_result.b64_config,
-        )
+        self.assertEqual(ksm_env['valueFrom']['secretKeyRef']['key'], 'ksm-config')
+        self.assertEqual(builder.secret_values['ksm-config'], setup_result.b64_config)
 
     def test_opt_in_generates_complete_owner_only_manifest(self):
         command = ServiceDockerSetupCommand()
@@ -318,7 +347,13 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
                 os.chdir(work_directory)
                 with open('commander-k8s.yaml', 'w', encoding='utf-8') as file:
                     file.write('stale manifest')
-                with redirect_stdout(output):
+                with (
+                    mock.patch(
+                        'keepercommander.service.docker.setup_base.utils.get_default_path',
+                        return_value=os.path.join(work_directory, '.keeper'),
+                    ),
+                    redirect_stdout(output),
+                ):
                     result = command._generate_kubernetes_manifest_if_requested(
                         setup_result,
                         config,
@@ -354,7 +389,7 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
             self.assertEqual(output.getvalue().count('kubectl apply -f '), 1)
             self.assertIn('kubectl apply -f ', output.getvalue())
             self.assertIn('kubectl create secret generic commander-ksm-bootstrap', output.getvalue())
-            self.assertIn('--from-file=ksm-config=', output.getvalue())
+            self.assertIn('--from-literal=ksm-config="$KSM_CONFIG"', output.getvalue())
             self.assertLess(
                 output.getvalue().index('kubectl create secret generic'),
                 output.getvalue().index('kubectl apply -f '),
@@ -367,13 +402,28 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
             self.assertIn(f'docker compose -f {compose_path} up -d', output.getvalue())
             self.assertIn('kubectl get pods -n keeper-oidc', output.getvalue())
             self.assertIn('kubectl logs deployment/commander', output.getvalue())
-            self.assertIn("Namespace 'keeper-oidc' and ServiceAccount", output.getvalue())
+            self.assertIn(
+                "Prerequisites: namespace 'keeper-oidc' and ServiceAccount",
+                output.getvalue(),
+            )
+            self.assertIn('Choose one deployment method below.', output.getvalue())
+            self.assertIn('Docker Compose', output.getvalue())
+            self.assertIn('Kubernetes', output.getvalue())
+            self.assertLess(
+                output.getvalue().index('Step 3: Review the Compose file'),
+                output.getvalue().index('Step 3: Review the Kubernetes manifest'),
+            )
+            self.assertIn('Step 6: Check Kubernetes status', output.getvalue())
+            self.assertIn(
+                'kubectl port-forward service/commander 8900:8900',
+                output.getvalue(),
+            )
             self.assertNotIn('kind: Secret', manifest)
             self.assertIn('export KSM_CONFIG="$(cat ', output.getvalue())
             self.assertIn('rm -r ', output.getvalue())
             self.assertEqual(
                 set(result['secret_file_paths']),
-                {'ksm-config'},
+                set(),
             )
             for path in result['secret_file_paths'].values():
                 self.assertTrue(os.path.isfile(path))
@@ -417,15 +467,19 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
                 os.chdir(work_directory)
                 with open('commander-k8s.yaml', 'w', encoding='utf-8') as file:
                     file.write('stale manifest')
-                result = command._generate_kubernetes_manifest_if_requested(
-                    setup_result,
-                    config,
-                    federated_options,
-                    'keepersecurity.com',
-                    compose_services=compose_services,
-                    commander_service_name='commander-slack',
-                    integration_service_name='slack-app',
-                )
+                with mock.patch(
+                    'keepercommander.service.docker.setup_base.utils.get_default_path',
+                    return_value=os.path.join(work_directory, '.keeper'),
+                ):
+                    result = command._generate_kubernetes_manifest_if_requested(
+                        setup_result,
+                        config,
+                        federated_options,
+                        'keepersecurity.com',
+                        compose_services=compose_services,
+                        commander_service_name='commander-slack',
+                        integration_service_name='slack-app',
+                    )
             finally:
                 os.chdir(previous_directory)
 
@@ -438,8 +492,7 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
             self.assertNotIn('stale manifest', manifest)
             self.assertIn('name: commander-slack', manifest)
             self.assertIn('name: slack-app', manifest)
-            self.assertIn('ksm-config', result['secret_file_paths'])
-            self.assertIn('ksm-config-base64', result['secret_file_paths'])
+            self.assertEqual(result['secret_file_paths'], {})
 
     def test_deployment_steps_include_integration_status_commands(self):
         output = StringIO()
@@ -455,6 +508,9 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
                     'namespace': 'keeper-oidc',
                     'service_account': 'slack-bot',
                     'manifest_path': '/tmp/commander-k8s.yaml',
+                    'secret_name': 'slack-app-ksm-bootstrap',
+                    'secret_file_paths': {},
+                    'ksm_config_base64_path': '/tmp/ksm-config-base64',
                     'commander_service_name': 'commander-slack',
                     'integration_service_name': 'slack-app',
                 },

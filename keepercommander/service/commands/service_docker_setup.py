@@ -22,14 +22,7 @@ from ...display import bcolors
 from ..config.config_validation import ConfigValidator, ValidationError
 from ..docker import (
     DockerLoginMode, DockerSetupBase, DockerSetupConstants, DockerSetupPrinter,
-    OidcTokenSource,
     SetupResult, ServiceConfig, DockerComposeBuilder
-)
-from ..docker.federated_setup import FederatedSetupOptions, keeper_token_audience
-from ..docker.kubernetes_builder import (
-    KUBERNETES_MANIFEST_FILENAME,
-    KubernetesManifestBuilder,
-    parse_service_account_subject,
 )
 
 
@@ -89,6 +82,9 @@ class ServiceDockerSetupCommand(Command, DockerSetupBase):
             oidc_issuer=kwargs.get('oidc_issuer'),
             oidc_subject=kwargs.get('oidc_subject'),
             oidc_jwks_uri=kwargs.get('oidc_jwks_uri'),
+            generate_kubernetes_manifest=kwargs.get('generate_kubernetes_manifest'),
+            kubernetes_namespace=kwargs.get('kubernetes_namespace'),
+            kubernetes_service_account=kwargs.get('kubernetes_service_account'),
             command_name=command_name,
             default_oidc_token_file=os.path.join(
                 os.path.dirname(config_path),
@@ -210,85 +206,6 @@ class ServiceDockerSetupCommand(Command, DockerSetupBase):
         DockerSetupPrinter.print_success(f"docker-compose.yml created at {compose_file}", indent=True)
         
         return compose_file
-
-    def _generate_kubernetes_manifest_if_requested(
-        self,
-        setup_result: SetupResult,
-        config: ServiceConfig,
-        federated_options: FederatedSetupOptions,
-        keeper_server: str,
-        compose_services=None,
-        commander_service_name: str = 'commander',
-        integration_service_name=None,
-    ):
-        if (
-            setup_result.login_mode is not DockerLoginMode.OIDC
-            or setup_result.oidc_token_source is not OidcTokenSource.RUNTIME_MOUNT
-            or not federated_options
-            or not federated_options.generate_kubernetes_manifest
-        ):
-            return None
-
-        namespace = federated_options.kubernetes_namespace
-        service_account = federated_options.kubernetes_service_account
-        identity_subject = f'system:serviceaccount:{namespace}:{service_account}'
-        identity = parse_service_account_subject(identity_subject)
-        if not identity:
-            print(
-                f"\n{bcolors.WARNING}Kubernetes manifest skipped: the Kubernetes "
-                f"identity is invalid.{bcolors.ENDC}"
-            )
-            return None
-        if identity_subject != federated_options.subject:
-            print(
-                f"\n{bcolors.WARNING}Kubernetes manifest skipped: the Kubernetes "
-                f"identity does not match the OIDC subject.{bcolors.ENDC}"
-            )
-            return None
-
-        if config.tailscale_enabled:
-            print(
-                f"\n{bcolors.WARNING}Kubernetes manifest generation does not yet "
-                f"support the Tailscale sidecar; docker-compose.yml is available.{bcolors.ENDC}"
-            )
-            return None
-
-        audience = keeper_token_audience(keeper_server)
-        builder = KubernetesManifestBuilder(
-            setup_result,
-            asdict(config),
-            namespace,
-            service_account,
-            audience,
-            compose_services=compose_services,
-            commander_service_name=commander_service_name,
-            integration_service_name=integration_service_name,
-        )
-        manifest = builder.build()
-        local_secret_file_paths = self._write_ksm_secret_files(
-            setup_result,
-            builder.secret_values,
-        )
-        secret_file_paths = {
-            key: local_secret_file_paths[key]
-            for key in builder.secret_values
-        }
-        manifest_filename = KUBERNETES_MANIFEST_FILENAME
-        manifest_path = os.path.join(os.getcwd(), manifest_filename)
-        self._write_private_file(manifest_path, manifest)
-
-        DockerSetupPrinter.print_success(
-            f"Kubernetes manifest created at {manifest_path}", indent=True
-        )
-        return {
-            'manifest_path': manifest_path,
-            'namespace': namespace,
-            'service_account': service_account,
-            'commander_service_name': commander_service_name,
-            'integration_service_name': integration_service_name,
-            'secret_name': builder.secret_name,
-            'secret_file_paths': secret_file_paths,
-        }
 
     def print_standalone_success_message(
         self,

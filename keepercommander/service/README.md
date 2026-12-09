@@ -490,7 +490,8 @@ Select a flow without the prompt using `--login-flow ksm` or
 (`iss`) and subject (`sub`) are read from the token; setup prompts only if
 either claim is missing. Setup checks the audience (`aud`), not-before (`nbf`),
 and expiration (`exp`) claims before provisioning. The JWKS URI is optional;
-an empty value selects issuer discovery:
+an empty value selects issuer discovery. When `--login-flow` is omitted in a
+non-interactive session, setup defaults to KSM.
 
 ```bash
 My Vault> service-docker-setup --login-flow oidc \
@@ -520,17 +521,23 @@ mounted JWT file. Commander reads the current JWT at the next OIDC exchange;
 this path accepts a JWT, not a provider refresh token. The mounted option
 stores the federated config in Keeper but does not upload the JWT attachment.
 
-The Docker entrypoint uses an existing `.keeper/config.json` before federated
-environment settings. On a fresh container without that file, it downloads
-the federated config and, when selected, the JWT attachment. The federated
-config contains the vault data key and grants full-vault access, so protect the
-Docker record and KSM bootstrap credentials accordingly. Keep your local
-`config.json` for normal Commander login. Integration sidecars continue to use
+For scripted OIDC setup, pass `--oidc-token-source`, `--oidc-jwks-uri` (or
+`''`), and, for Kubernetes, `--generate-kubernetes-manifest` with optional
+`--kubernetes-namespace` and `--kubernetes-service-account`. The namespace and
+ServiceAccount default to the values in the JWT subject. Without a terminal,
+the manifest is not generated unless explicitly requested.
+
+The Docker entrypoint uses the login mode selected in the generated Compose or
+Kubernetes configuration; on OIDC startup the entrypoint removes any stale
+container-local `config.json` before proceeding. KSM mode ignores stale OIDC
+settings and retains its config behavior. The federated config contains the
+vault data key and grants full-vault access, so protect the Docker record and
+KSM bootstrap credentials accordingly. Integration sidecars continue to use
 their existing KSM configuration.
 
 Service Mode honors `KEEPER_CONFIG_FILE` as a config-path override when loading
-its parameters. The Docker OIDC startup sets it to an absent temporary path so
-the default config cannot be loaded accidentally.
+its parameters. OIDC startup points it into a private, read-only temporary
+directory and removes that directory on exit.
 
 **Setup Steps:**
 
@@ -584,9 +591,14 @@ Resources Created:
 
 The generated `docker-compose.yml` does not contain the KSM bootstrap
 credential. Setup writes the credential to a private local file and prints the
-exact command to load it into `KSM_CONFIG` before starting Compose. Keep the
-generated `.commander-setup-secrets-*` directory out of source control and
-remove it after the deployment starts.
+exact command to load it into `KSM_CONFIG` before starting Compose. The file is
+stored in one private directory under Keeper's data directory, not the current
+working directory; remove that directory after deployment starts.
+
+Setup replaces its reserved bootstrap KSM client when rerun against the same
+KSM app. The previously generated client configuration then stops working, so
+update and restart deployments with the new setup output. Use a different
+`--app-name` for a separate deployment or integration.
 
 For federated OIDC setup, the command can also optionally generate
 `commander-k8s.yaml`. All setup commands use this filename, overwriting it on
@@ -596,10 +608,11 @@ Kubernetes JWT subject (`system:serviceaccount:<namespace>:<name>`) and
 projects a short-lived token for Keeper's audience into the pod. The namespace
 and ServiceAccount must already exist. The manifest references a Kubernetes
 Secret but does not contain its values. Setup prints a `kubectl create secret`
-command that reads the private local files, followed by the manifest apply
-command. Keep the generated `.commander-setup-secrets-*` directory out of
-source control and remove it after the Secret is created and deployment
-starts. The provider JWT is not included: Kubernetes projects it into the pod.
+command that reads `KSM_CONFIG` from the environment, followed by the manifest
+apply command. Other optional service credentials are read from private local
+files. Remove the private setup-secrets directory after the Secret is created
+and the deployment starts. The provider JWT is not included: Kubernetes
+projects it into the pod.
 Generated workloads set non-root security contexts, drop Linux capabilities,
 use the runtime-default seccomp profile, and include editable CPU and memory
 requests and limits. The generated manifest uses

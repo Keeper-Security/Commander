@@ -18,6 +18,7 @@ readonly MONITOR_PID_FILE="${KEEPER_DIR}/config_monitor.pid"
 readonly DEFAULT_SERVER="keepersecurity.com"
 readonly DEVICE_TIMEOUT="43200"  # 30 days in minutes
 readonly MONITOR_INTERVAL="30"   # Config monitoring interval in seconds
+OIDC_RUNTIME_CONFIG_DIR=""
 
 # =============================================================================
 # UTILITY FUNCTIONS
@@ -263,13 +264,20 @@ download_oidc_attachment_from_ksm() {
     fi
 }
 
-# Force Commander to start with an empty config in OIDC mode. Without this,
-# Commander would auto-load ~/.keeper/config.json and could reuse its session.
+# Give OIDC startup a config path that cannot be created or populated. The
+# private, read-only directory prevents a competing process from winning a
+# create-after-check race on the absent config file.
 prepare_oidc_runtime_config() {
-    local empty_config_path
-    empty_config_path=$(mktemp "${KEEPER_DIR}/oidc-runtime-config.XXXXXX")
-    rm -f "${empty_config_path}"
-    export KEEPER_CONFIG_FILE="${empty_config_path}"
+    local stale_path
+    shopt -s nullglob
+    for stale_path in "${KEEPER_DIR}"/oidc-runtime-config.*; do
+        rm -rf -- "${stale_path}"
+    done
+    shopt -u nullglob
+
+    OIDC_RUNTIME_CONFIG_DIR=$(mktemp -d "${KEEPER_DIR}/oidc-runtime-config.XXXXXX")
+    chmod 500 "${OIDC_RUNTIME_CONFIG_DIR}"
+    export KEEPER_CONFIG_FILE="${OIDC_RUNTIME_CONFIG_DIR}/config.json"
 }
 
 # Upload config.json back to the KSM record once, without starting a monitor.
@@ -363,6 +371,10 @@ KEEP_ALIVE_PID=""
 cleanup_on_exit() {
     log "Performing cleanup on exit..."
     stop_config_monitor
+    if [[ -n "${OIDC_RUNTIME_CONFIG_DIR}" && -d "${OIDC_RUNTIME_CONFIG_DIR}" ]]; then
+        chmod 700 "${OIDC_RUNTIME_CONFIG_DIR}" 2>/dev/null || true
+        rm -rf -- "${OIDC_RUNTIME_CONFIG_DIR}"
+    fi
     log "Cleanup completed"
 }
 
@@ -470,8 +482,29 @@ OIDC_CONFIG_PATH="${KEEPER_FEDERATED_CONFIG:-}"
 OIDC_TOKEN_PATH="${KEEPER_OIDC_TOKEN_FILE:-}"
 OIDC_TOKEN_SOURCE="${KEEPER_OIDC_TOKEN_SOURCE:-}"
 OIDC_REQUESTED=false
-if [[ -n "${OIDC_CONFIG_PATH}" || -n "${OIDC_TOKEN_PATH}" ]]; then
-    OIDC_REQUESTED=true
+LOGIN_MODE="${KEEPER_LOGIN_MODE:-}"
+case "${LOGIN_MODE}" in
+    oidc)
+        OIDC_REQUESTED=true
+        ;;
+    ksm)
+        unset KEEPER_FEDERATED_CONFIG KEEPER_OIDC_TOKEN_FILE KEEPER_OIDC_TOKEN_SOURCE
+        OIDC_CONFIG_PATH=""
+        OIDC_TOKEN_PATH=""
+        OIDC_TOKEN_SOURCE=""
+        ;;
+    "")
+        if [[ -n "${OIDC_CONFIG_PATH}" || -n "${OIDC_TOKEN_PATH}" ]]; then
+            OIDC_REQUESTED=true
+        fi
+        ;;
+    *)
+        log "ERROR: Unsupported KEEPER_LOGIN_MODE: ${LOGIN_MODE}"
+        exit 1
+        ;;
+esac
+if [[ "${OIDC_REQUESTED}" == true ]]; then
+    rm -f -- "${CONFIG_FILE}"
 fi
 
 prepare_ksm_bootstrap() {
@@ -521,21 +554,22 @@ if [[ "${OIDC_REQUESTED}" != true &&
     run_command_args "${CONFIG_FILE}" || status=$?
     upload_config_to_ksm "${KSM_CONFIG}" "${KSM_TOKEN}" "${RECORD}"
     exit "${status}"
-# An existing local config.json wins over federated environment variables.
-elif [[ -f "${CONFIG_FILE}" ]]; then
+# Local config remains available for KSM mode, but cannot override an
+# explicitly selected OIDC flow.
+elif [[ "${OIDC_REQUESTED}" != true && -f "${CONFIG_FILE}" ]]; then
     log "Config file found at ${CONFIG_FILE}, using config-based authentication"
     unset KEEPER_FEDERATED_CONFIG KEEPER_OIDC_TOKEN_FILE KEEPER_OIDC_TOKEN_SOURCE
     filter_args "$@"
     status=0
     run_command_args "${CONFIG_FILE}" || status=$?
     finish "${status}"
-# Federated login is the fallback when no config.json is available.
 elif [[ "${OIDC_REQUESTED}" == true ]]; then
     if [[ -z "${OIDC_CONFIG_PATH}" || -z "${OIDC_TOKEN_PATH}" ]]; then
         log "ERROR: OIDC login requires both KEEPER_FEDERATED_CONFIG and KEEPER_OIDC_TOKEN_FILE"
         exit 1
     fi
     log "Federated OIDC authentication requested"
+    prepare_oidc_runtime_config
 
     # Setup-generated Compose files use KSM to fetch the federated config.
     # Token source is explicit because Keeper-record and mounted tokens may
@@ -575,7 +609,6 @@ elif [[ "${OIDC_REQUESTED}" == true ]]; then
         fi
     fi
 
-    prepare_oidc_runtime_config
     filter_args "$@"
     status=0
     run_command_args "" || status=$?
