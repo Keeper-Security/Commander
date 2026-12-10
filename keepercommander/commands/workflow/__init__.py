@@ -15,6 +15,7 @@ __all__ = [
     'check_workflow_access',
     'check_workflow_and_prompt_2fa',
     'check_workflow_for_launch',
+    'check_workflow_mfa',
 ]
 
 from .registry import PAMWorkflowCommand
@@ -23,4 +24,5 @@ from .mfa import (
     check_workflow_access,
     check_workflow_and_prompt_2fa,
     check_workflow_for_launch,
+    check_workflow_mfa,
 )
