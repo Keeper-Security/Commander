@@ -1,4 +1,6 @@
+import csv
 import datetime
+import io
 import json
 from contextlib import contextmanager
 from unittest import TestCase, mock
@@ -870,6 +872,69 @@ class TestRegister(TestCase):
         self.assertEqual(row['Shared To'], 'user2@keepersecurity.com')
         self.assertEqual(row['Folder Path'], 'Drive')
         self.assertEqual(row['Permissions'], 'Content and Share Manager')
+
+    def _mock_one_time_shares(self, record_uid, share_names):
+        """Make vault/get_app_info return one external share per name for the record."""
+        client_ids = [utils.generate_aes_key() for _ in share_names]
+        now = utils.current_milli_time()
+
+        def get_app_info(params, request, endpoint, **kwargs):
+            self.assertEqual(endpoint, 'vault/get_app_info')
+            rs = APIRequest_pb2.GetAppInfoResponse()
+            app_info = rs.appInfo.add()
+            app_info.appRecordUid = utils.base64_url_decode(record_uid)
+            app_info.isExternalShare = True
+            for share_name, client_id in zip(share_names, client_ids):
+                client = app_info.clients.add()
+                client.id = share_name
+                client.clientId = client_id
+                client.createdOn = now
+                client.accessExpireOn = now + 7 * 24 * 60 * 60 * 1000
+            return rs
+
+        self.communicate_mock.side_effect = get_app_info
+        return [utils.base64_url_encode(x) for x in client_ids]
+
+    def test_one_time_share_list_json_includes_share_link_name(self):
+        params = get_synced_params()
+        record_uid = next(iter(params.record_cache))
+        share_link_ids = self._mock_one_time_shares(record_uid, ['TEST-SHARE-NAME'])
+
+        cmd = register.OneTimeShareListCommand()
+        report = cmd.execute(params, record=[record_uid], format='json')
+
+        data = json.loads(report)
+        self.assertEqual(len(data), 1)
+        self.assertEqual(data[0]['record_uid'], record_uid)
+        self.assertEqual(data[0]['share_link_name'], 'TEST-SHARE-NAME')
+        self.assertEqual(data[0]['share_link_id'], share_link_ids[0])
+
+    def test_one_time_share_list_csv_includes_share_link_name(self):
+        params = get_synced_params()
+        record_uid = next(iter(params.record_cache))
+        self._mock_one_time_shares(record_uid, ['TEST-SHARE-NAME'])
+
+        cmd = register.OneTimeShareListCommand()
+        report = cmd.execute(params, record=[record_uid], format='csv')
+
+        rows = list(csv.DictReader(io.StringIO(report)))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['share_link_name'], 'TEST-SHARE-NAME')
+
+    def test_one_time_share_list_table_includes_share_link_name(self):
+        params = get_synced_params()
+        record_uid = next(iter(params.record_cache))
+        self._mock_one_time_shares(record_uid, ['TEST-SHARE-NAME', 'SECOND-SHARE'])
+
+        cmd = register.OneTimeShareListCommand()
+        with mock.patch('keepercommander.commands.register.dump_report_data') as dump_mock:
+            cmd.execute(params, record=[record_uid], format='table')
+
+        dump_mock.assert_called_once()
+        table, headers = dump_mock.call_args[0][:2]
+        self.assertIn('Share Link Name', headers)
+        name_column = headers.index('Share Link Name')
+        self.assertEqual([row[name_column] for row in table], ['TEST-SHARE-NAME', 'SECOND-SHARE'])
 
     @staticmethod
     def record_share_rq_rs(rq):

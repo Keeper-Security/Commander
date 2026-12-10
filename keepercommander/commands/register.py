@@ -2897,7 +2897,7 @@ class OneTimeShareListCommand(Command):
                     continue
                 link = {
                     'record_uid': utils.base64_url_encode(app_info.appRecordUid),
-                    'name': client.id,
+                    'share_link_name': client.id,
                     'share_link_id': utils.base64_url_encode(client.clientId),
                     'generated': datetime.datetime.fromtimestamp(client.createdOn / 1000),
                     'expires': datetime.datetime.fromtimestamp(client.accessExpireOn / 1000),
