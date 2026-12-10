@@ -11,6 +11,7 @@ import hashlib
 import http.server
 import json
 import logging
+import re
 import secrets
 import threading
 import time
@@ -27,6 +28,25 @@ logger = logging.getLogger(__name__)
 COMMAND = 'pam-cloud-generate-credentials'
 DEFAULT_AUTHORITY = 'https://login.microsoftonline.com'
 SIGN_IN_TIMEOUT_SECONDS = 300
+
+_GUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.IGNORECASE)
+_DOMAIN_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', re.IGNORECASE)
+_MAX_DOMAIN_LENGTH = 253
+
+
+def is_entra_client_id(value):
+    return bool(_GUID.fullmatch(value))
+
+
+def is_entra_tenant_id(value):
+    """True for a tenant GUID or domain. It names the authority path segment, so it must not be able
+    to carry '/', '?', '#', '..' or '@'."""
+    if _GUID.fullmatch(value):
+        return True
+    if len(value) > _MAX_DOMAIN_LENGTH:
+        return False
+    labels = value.split('.')
+    return len(labels) >= 2 and all(_DOMAIN_LABEL.fullmatch(label) for label in labels)
 
 
 def _b64url(raw):

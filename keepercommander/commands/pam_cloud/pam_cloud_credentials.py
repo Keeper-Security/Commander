@@ -7,12 +7,15 @@ import logging
 from keepercommander.commands.base import Command, GroupCommand, RecordMixin
 from keepercommander.commands.pam_cloud import entra_sign_in
 from keepercommander.commands.pam.pam_dto import GatewayAction
-from keepercommander.commands.pam.router_helper import dispatch_streamed_access_elevation_action, get_dag_leafs
+from keepercommander.commands.pam.router_helper import (
+    dispatch_streamed_access_elevation_action, dispatch_streamed_gateway_action, get_dag_leafs, make_uss_frame_parser)
 from keepercommander.commands.pam.vault_target import (
     create_record_in_folder, resolve_access_user_save_folder, resolve_pam_record)
 from keepercommander.commands.tunnel.port_forward.tunnel_helpers import get_keeper_tokens
+from keepercommander.commands.workflow import check_workflow_mfa
 from keepercommander.display import bcolors
 from keepercommander.error import CommandError
+from keepercommander.proto import pam_pb2
 from keepercommander import crypto, vault
 
 
@@ -23,6 +26,13 @@ class _GrantTemporaryAccessToken(GatewayAction):
     def __init__(self, inputs, conversation_id):
         super().__init__(action='rm-grant-temporary-access-token', is_scheduled=False,
                          inputs=inputs, conversation_id=conversation_id)
+
+
+class _EntraIdInfo(GatewayAction):
+    def __init__(self, record_uid, conversation_id):
+        # Same payload as the vault's: { action, inputs: { recordUid }, messageId: conversationUid }.
+        super().__init__(action='entra-id-info', is_scheduled=False, inputs={'recordUid': record_uid},
+                         conversation_id=conversation_id, message_id=conversation_id)
 
 
 class PAMCloudCommand(GroupCommand):
@@ -76,12 +86,31 @@ def _resolve_config_uid(params, record_uid, configuration):
     return _resolve_configuration_record(params, configuration, linked_config_uids=config_uids)
 
 
-def _config_field(record, label):
-    """Value of the config record field called `label` (e.g. tenantId), or ''."""
-    for field in list(record.fields) + list(record.custom):
-        if (field.label or '').casefold() == label.casefold():
-            return field.get_default_value(str) or ''
-    return ''
+def _get_entra_id_oauth_params(params, record_uid, gateway):
+    """Return (tenant_id, client_id) of the Azure configuration linked to `record_uid`, as read by the
+    Gateway over KSM. The requester does not need access to the pamAzureConfiguration record."""
+    conversation_id = GatewayAction.generate_conversation_id()
+    action = _EntraIdInfo(record_uid, conversation_id)
+    if gateway:
+        action.gateway_destination = gateway
+
+    # The Gateway queues this action, so the result arrives on the router WebSocket, not in the HTTP reply.
+    data = dispatch_streamed_gateway_action(params, action, pam_pb2.CMT_INFO,
+                                            frame_parser=make_uss_frame_parser(conversation_id))
+    if data is None:
+        raise CommandError('pam-cloud-generate-credentials',
+                           'Timed out waiting for the Gateway to return the Azure client ID and tenant ID.')
+    if data.get('success') is not True:
+        raise CommandError('pam-cloud-generate-credentials',
+                           f'The Gateway could not read the Azure configuration: {data.get("error") or "unknown error"}')
+
+    info = data.get('data') if isinstance(data.get('data'), dict) else {}
+    client_id = str(info.get('clientId') or '').strip()
+    tenant_id = str(info.get('tenantId') or '').strip()
+    # Both go into the authorize URL, so only a client GUID and a tenant GUID or domain are accepted.
+    if not entra_sign_in.is_entra_client_id(client_id) or not entra_sign_in.is_entra_tenant_id(tenant_id):
+        raise CommandError('pam-cloud-generate-credentials', 'Azure configuration is missing Client ID or Tenant ID.')
+    return tenant_id, client_id
 
 
 # Not narrowed to any one API or application: .default asks for everything the app registration is
@@ -89,15 +118,9 @@ def _config_field(record, label):
 DEFAULT_SIGN_IN_SCOPE = 'https://graph.microsoft.com/.default'
 
 
-def _sign_in_locally(config_record, login, client_id_override, scope_override=None):
+def _sign_in_locally(tenant_id, client_id, login, scope_override=None):
     """Sign the user in to Entra in their own browser (MFA happens there) and return the
     (credential_record, expiration) the Gateway would otherwise have minted."""
-    tenant_id = _config_field(config_record, 'tenantId')
-    client_id = client_id_override or _config_field(config_record, 'clientId')
-    if not tenant_id or not client_id:
-        raise CommandError('pam-cloud-generate-credentials',
-                           'The PAM configuration needs a tenant ID and client ID (or pass --client-id).')
-
     scope = scope_override or DEFAULT_SIGN_IN_SCOPE
     token = entra_sign_in.sign_in(tenant_id, client_id, scope, login_hint=login)
 
@@ -176,13 +199,24 @@ class PAMCloudGenerateCredentialsCommand(Command):
         }
 
         config_record = vault.KeeperRecord.load(params, config_uid)
+        entra_params = None
         if isinstance(config_record, vault.TypedRecord) and config_record.record_type == 'pamAzureConfiguration':
             # Entra cannot mint a token for a user without that user signing in (MFA included), so the
             # Gateway only attaches the access and the requester signs in to Microsoft themselves below.
             inputs['clientSideAuth'] = True
+            # Looked up before the grant so a bad Azure configuration fails before any access is attached.
+            entra_params = _get_entra_id_oauth_params(params, record.record_uid, kwargs.get('gateway'))
         duration_seconds = kwargs.get('duration_seconds')
         if duration_seconds:
             inputs['durationSeconds'] = duration_seconds
+
+        # The router validates the code against the record's workflow MFA requirement.
+        mfa_gate = check_workflow_mfa(params, record.record_uid)
+        if not mfa_gate.allowed:
+            raise CommandError('pam-cloud-generate-credentials',
+                               'This record\'s workflow requires 2FA verification, which was not completed.')
+        if mfa_gate.two_factor_value:
+            inputs['twoFactorValue'] = mfa_gate.two_factor_value
 
         action = _GrantTemporaryAccessToken(inputs=inputs, conversation_id=GatewayAction.generate_conversation_id())
 
@@ -196,8 +230,9 @@ class PAMCloudGenerateCredentialsCommand(Command):
             raise CommandError('pam-cloud-generate-credentials', data.get('error') or 'Unknown error')
 
         if data.get('clientSideAuth'):
+            tenant_id, client_id = entra_params
             credential_record, expiration = _sign_in_locally(
-                config_record, inputs['username'], kwargs.get('client_id'), kwargs.get('scope'))
+                tenant_id, kwargs.get('client_id') or client_id, inputs['username'], kwargs.get('scope'))
         else:
             encrypted_record = data.get('encrypted_record')
             if not encrypted_record:

@@ -11,6 +11,7 @@ from keepercommander import crypto, vault
 from keepercommander.commands.pam_cloud.pam_cloud_credentials import (
     PAMCloudGenerateCredentialsCommand,
 )
+from keepercommander.commands.workflow import WorkflowGate
 from keepercommander.error import CommandError
 
 MODULE = 'keepercommander.commands.pam_cloud.pam_cloud_credentials'
@@ -74,6 +75,10 @@ class TestPAMCloudGenerateCredentials(unittest.TestCase):
         self.config_patcher.start()
         self.addCleanup(self.config_patcher.stop)
 
+        self.mfa_patcher = patch(f'{MODULE}.check_workflow_mfa', return_value=WorkflowGate(allowed=True))
+        self.mock_mfa = self.mfa_patcher.start()
+        self.addCleanup(self.mfa_patcher.stop)
+
         self.cmd = PAMCloudGenerateCredentialsCommand()
 
     def test_get_parser(self):
@@ -116,6 +121,47 @@ class TestPAMCloudGenerateCredentials(unittest.TestCase):
                 self.cmd.execute(params, record='res-uid-1', duration_seconds=7200)
 
         self.assertEqual(7200, captured['inputs']['durationSeconds'])
+
+    def test_no_two_factor_value_when_workflow_mfa_not_required(self):
+        params = _make_params()
+        captured = {}
+
+        def dispatch(_params, gateway_action, **_kw):
+            captured['inputs'] = gateway_action.inputs
+            return _grant_response(gateway_action.inputs)
+
+        with patch(f'{MODULE}.dispatch_streamed_access_elevation_action', side_effect=dispatch):
+            with redirect_stdout(io.StringIO()):
+                self.cmd.execute(params, record='res-uid-1')
+
+        self.mock_mfa.assert_called_once_with(params, 'res-uid-1')
+        self.assertNotIn('twoFactorValue', captured['inputs'])
+
+    def test_workflow_mfa_code_forwarded_as_two_factor_value(self):
+        params = _make_params()
+        captured = {}
+        self.mock_mfa.return_value = WorkflowGate(allowed=True, two_factor_value='123456')
+
+        def dispatch(_params, gateway_action, **_kw):
+            captured['inputs'] = gateway_action.inputs
+            return _grant_response(gateway_action.inputs)
+
+        with patch(f'{MODULE}.dispatch_streamed_access_elevation_action', side_effect=dispatch):
+            with redirect_stdout(io.StringIO()):
+                self.cmd.execute(params, record='res-uid-1')
+
+        self.assertEqual('123456', captured['inputs']['twoFactorValue'])
+        self.assertEqual('res-uid-1', captured['inputs']['resourceUid'])
+
+    def test_cancelled_workflow_mfa_raises_without_dispatch(self):
+        params = _make_params()
+        self.mock_mfa.return_value = WorkflowGate(allowed=False)
+
+        with patch(f'{MODULE}.dispatch_streamed_access_elevation_action') as mock_dispatch:
+            with self.assertRaises(CommandError):
+                self.cmd.execute(params, record='res-uid-1')
+
+        mock_dispatch.assert_not_called()
 
     def test_save_record_persists_pam_user_record(self):
         params = _make_params()
