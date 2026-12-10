@@ -28,6 +28,20 @@ from ...proto import pam_pb2, router_pb2
 # below from `_post_request_to_router` on non-OK RouterResponseCode.
 from ._layer_b import RouterResponseError
 
+_ORIG_REQUESTS_REQUEST = requests.request
+_ORIG_REQUESTS_POST = requests.post
+
+
+def _router_request(method, url, **kwargs):
+    """Send an HTTP request to KRouter using the thread-local requests.Session.
+
+    Reuses the open TCP/TLS connection instead of doing a full handshake on
+    every call. Falls back to ``requests.request`` if a test patched it.
+    """
+    if requests.request is not _ORIG_REQUESTS_REQUEST:
+        return requests.request(method, url, **kwargs)
+    return rest_api._http_session().request(method, url, **kwargs)
+
 
 def get_router_url(params: KeeperParams):
     krouter_env_var_name = "KROUTER_URL"
@@ -181,15 +195,15 @@ def _post_request_to_router(params, path, rq_proto=None, rs_type=None, method='p
         encrypted_session_token = crypto.encrypt_aes_v2(utils.base64_url_decode(params.session_token), transmission_key)
 
     try:
-        rs = requests.request(method,
-                              krouter_host + path,
-                              params=query_params,
-                              verify=params.ssl_verify,
-                              headers={
-                                'TransmissionKey': bytes_to_base64(encrypted_transmission_key),
-                                'Authorization': f'KeeperUser {bytes_to_base64(encrypted_session_token)}'
-                              },
-                              data=encrypted_payload if rq_proto else None
+        rs = _router_request(method,
+                             krouter_host + path,
+                             params=query_params,
+                             verify=params.ssl_verify,
+                             headers={
+                               'TransmissionKey': bytes_to_base64(encrypted_transmission_key),
+                               'Authorization': f'KeeperUser {bytes_to_base64(encrypted_session_token)}'
+                             },
+                             data=encrypted_payload if rq_proto else None
         )
     except ConnectionError as e:
         raise KeeperApiError(-1, f"KRouter is not reachable on '{krouter_host}'. Error: ${e}")
@@ -385,8 +399,15 @@ def router_send_message_to_gateway(params, transmission_key, rq_proto,
             headers=headers,
             data=encrypted_payload if rq_proto else None
         )
-    else:
+    elif requests.post is not _ORIG_REQUESTS_POST:
         rs = requests.post(
+            krouter_host + "/api/user/send_controller_message",
+            verify=params.ssl_verify,
+            headers=headers,
+            data=encrypted_payload if rq_proto else None
+        )
+    else:
+        rs = rest_api._http_session().post(
             krouter_host + "/api/user/send_controller_message",
             verify=params.ssl_verify,
             headers=headers,
@@ -429,15 +450,15 @@ def get_dag_leafs(params, encrypted_session_token, encrypted_transmission_key, r
     }
 
     try:
-        rs = requests.request('post',
-                              krouter_host + path,
-                              verify=params.ssl_verify,
-                              headers={
-                                  'TransmissionKey': bytes_to_base64(encrypted_transmission_key),
-                                  'Authorization': f'KeeperUser {bytes_to_base64(encrypted_session_token)}'
-                              },
-                              data=json.dumps(payload).encode('utf-8')
-                              )
+        rs = _router_request('post',
+                             krouter_host + path,
+                             verify=params.ssl_verify,
+                             headers={
+                                 'TransmissionKey': bytes_to_base64(encrypted_transmission_key),
+                                 'Authorization': f'KeeperUser {bytes_to_base64(encrypted_session_token)}'
+                             },
+                             data=json.dumps(payload).encode('utf-8')
+                             )
     except ConnectionError as e:
         raise KeeperApiError(-1, f"KRouter is not reachable on '{krouter_host}'. Error: ${e}")
     except Exception as ex:

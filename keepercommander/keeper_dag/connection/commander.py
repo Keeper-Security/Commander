@@ -8,6 +8,8 @@ import os
 import requests
 import time
 
+_ORIG_REQUESTS_REQUEST = requests.request
+
 try:  # pragma: no cover
     from ... import crypto, utils, rest_api
 except ImportError:  # pragma: no cover
@@ -170,7 +172,12 @@ class Connection(ConnectionBase):
             try:
                 attempt += 1
                 self.logger.debug(f"graph web service call to {url} [{attempt}/{retry}]")
-                response = requests.request(
+                http_call = (
+                    requests.request
+                    if requests.request is not _ORIG_REQUESTS_REQUEST
+                    else rest_api._http_session().request
+                )
+                response = http_call(
                     method=http_method,
                     url=url,
                     verify=self.verify_ssl,

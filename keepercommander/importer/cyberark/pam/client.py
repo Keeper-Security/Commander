@@ -62,6 +62,9 @@ class _FacadeAttr:
 
 
 requests = _FacadeAttr('requests')
+_ORIG_REQUESTS_GET = _requests_module.get
+_ORIG_REQUESTS_POST = _requests_module.post
+_ORIG_REQUESTS_REQUEST = _requests_module.request
 socket = _FacadeAttr('socket')
 time = _FacadeAttr('time')
 HTML = _FacadeAttr('HTML')
@@ -107,6 +110,7 @@ class CyberArkPVWAClient:
                 logging.warning("SSL certificate verification is disabled for self-hosted PVWA. "
                                 "This is insecure and vulnerable to man-in-the-middle attacks.")
         self.auth_token = None
+        self._session = _requests_module.Session()
         self.incomplete_pagination = set()  # urls whose pagination stopped on an error
         timeout_env = environ.get("KEEPER_CYBERARK_TIMEOUT") or environ.get("_CYBERARK_TIMEOUT")
         if timeout_env:
@@ -132,10 +136,16 @@ class CyberArkPVWAClient:
 
         def _do():
             if method_u == "GET":
-                return requests.get(url, **kwargs)
+                if requests.get is not _ORIG_REQUESTS_GET:
+                    return requests.get(url, **kwargs)
+                return self._session.get(url, **kwargs)
             if method_u == "POST":
-                return requests.post(url, **kwargs)
-            return requests.request(method_u, url, **kwargs)
+                if requests.post is not _ORIG_REQUESTS_POST:
+                    return requests.post(url, **kwargs)
+                return self._session.post(url, **kwargs)
+            if requests.request is not _ORIG_REQUESTS_REQUEST:
+                return requests.request(method_u, url, **kwargs)
+            return self._session.request(method_u, url, **kwargs)
 
         if kwargs.get("verify") is False:
             with warnings.catch_warnings():
@@ -378,6 +388,7 @@ class CyberArkPVWAClient:
         """Log off from CyberArk PVWA. Best-effort — failures are silently ignored."""
         if not self.auth_token:
             self._cleanup_tmp_cert_files()
+            self._session.close()
             return
         try:
             base = self._get_url("safes").rsplit("/Safes", 1)[0]
@@ -390,6 +401,7 @@ class CyberArkPVWAClient:
             pass  # Best-effort logoff
         self.auth_token = None
         self._cleanup_tmp_cert_files()
+        self._session.close()
 
     def _get(self, url, params=None):
         """GET with automatic retry on HTTP 429 (rate limit). Redirects disabled."""

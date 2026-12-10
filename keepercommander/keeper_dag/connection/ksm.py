@@ -28,6 +28,9 @@ import time
 from pydantic import BaseModel
 from typing import Union, Optional, Tuple, Dict, Any, List, TYPE_CHECKING
 
+_ORIG_REQUESTS_REQUEST = requests.request
+_ORIG_REQUESTS_GET = requests.get
+
 if TYPE_CHECKING:  # pragma: no cover
     from keeper_secrets_manager_core.storage import KeyValueStorage
     from keeper_secrets_manager_core.dto.dtos import Record
@@ -83,9 +86,33 @@ class Connection(ConnectionBase):
         self.verify_ssl = verify_ssl
         self._signature = None
         self._challenge_str = None
+        self._session: Optional[requests.Session] = None
+        self._session_provider = None
+
+    def _own_session(self) -> requests.Session:
+        if self._session is None:
+            self._session = requests.Session()
+        return self._session
+
+    def _get_session(self) -> requests.Session:
+        """Return a session so router calls reuse the open HTTPS connection.
+
+        Prefers Commander's per-thread session (rest_api._http_session) when keepercommander is importable,
+        and falls back to an instance-owned session otherwise (e.g. standalone keeper_dag usage).
+        """
+        if self._session_provider is None:
+            try:
+                from ... import rest_api
+                self._session_provider = rest_api._http_session
+            except Exception:  # pragma: no cover
+                self._session_provider = self._own_session
+        return self._session_provider()
 
     def close(self):
         super().close()
+        if self._session is not None:
+            self._session.close()
+            self._session = None
         if hasattr(self, "config"):
             self.config = None
             del self.config
@@ -178,12 +205,17 @@ class Connection(ConnectionBase):
                 err_msg = "no error message"
                 try:
                     attempt += 1
-                    response = requests.get(url,
-                                            verify=self.verify_ssl,
-                                            timeout=timeout,
-                                            headers={
-                                                "User-Agent": agent
-                                            })
+                    http_get = (
+                        requests.get
+                        if requests.get is not _ORIG_REQUESTS_GET
+                        else self._get_session().get
+                    )
+                    response = http_get(url,
+                                        verify=self.verify_ssl,
+                                        timeout=timeout,
+                                        headers={
+                                            "User-Agent": agent
+                                        })
                     response.raise_for_status()
 
                     self._challenge_str = response.text
@@ -290,7 +322,12 @@ class Connection(ConnectionBase):
 
             try:
                 self.logger.debug(f"DAG web service call to {url} [{attempt}/{retry}]")
-                response = requests.request(
+                http_call = (
+                    requests.request
+                    if requests.request is not _ORIG_REQUESTS_REQUEST
+                    else self._get_session().request
+                )
+                response = http_call(
                     method=http_method,
                     url=url,
                     data=payload,
