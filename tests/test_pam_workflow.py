@@ -57,6 +57,27 @@ class TestParseDuration(unittest.TestCase):
         self.assertEqual(PamWorkflowOptions._parse_duration('2H'), 2 * 3_600_000)
 
 
+class TestFormatDuration(unittest.TestCase):
+
+    def test_preserves_minutes_after_whole_hours(self):
+        self.assertEqual(
+            WorkflowFormatter.format_duration(90 * 60_000),
+            '1 hour 30 minutes',
+        )
+
+    def test_preserves_partial_hour_minutes(self):
+        self.assertEqual(
+            WorkflowFormatter.format_duration(65 * 60_000),
+            '1 hour 5 minutes',
+        )
+
+    def test_preserves_day_and_hour_components(self):
+        self.assertEqual(
+            WorkflowFormatter.format_duration((24 * 60 + 65) * 60_000),
+            '1 day 1 hour 5 minutes',
+        )
+
+
 # ---------------------------------------------------------------------------
 # Day mapping
 # ---------------------------------------------------------------------------
