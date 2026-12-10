@@ -211,22 +211,22 @@ class TestPAMProjectExportCommand(unittest.TestCase):
                          "top-level user UIDs must be unique (de-duplicated)")
 
     def test_top_level_users_count(self):
-        # USER1 shared → top-level only; USER2 single-resource → nested under DB
+        # All linked users are nested on each resource; no top-level users (no orphans in fixture)
         parsed = json.loads(self._execute())
-        self.assertEqual(len(parsed["pam_data"]["users"]), 1)
-        self.assertEqual(parsed["pam_data"]["users"][0]["uid"], USER1_UID)
+        self.assertEqual(len(parsed["pam_data"]["users"]), 0)
 
     def test_single_resource_user_nested_with_password_keys(self):
+        # All linked users are nested on each resource they're linked to
         parsed = json.loads(self._execute())
         by_uid = {r["uid"]: r for r in parsed["pam_data"]["resources"]}
         machine_uids = {u["uid"] for u in by_uid[MACHINE_UID]["users"]}
         db_uids = {u["uid"] for u in by_uid[DB_UID]["users"]}
-        self.assertNotIn(USER1_UID, machine_uids)
-        self.assertNotIn(USER1_UID, db_uids)
-        self.assertEqual(db_uids, {USER2_UID})
-        db_user = by_uid[DB_UID]["users"][0]
-        for key in ("uid", "type", "title", "login"):
-            self.assertIn(key, db_user)
+        # USER1 is linked to both resources, so nested on both
+        self.assertEqual(machine_uids, {USER1_UID})
+        self.assertEqual(db_uids, {USER1_UID, USER2_UID})
+        for user in by_uid[DB_UID]["users"]:
+            for key in ("uid", "type", "title", "login"):
+                self.assertIn(key, user)
 
     def test_user_records_rewritten_to_administrative_credentials(self):
         parsed = json.loads(self._execute())
@@ -936,10 +936,12 @@ class TestExportImportParseContract(unittest.TestCase):
             self.assertEqual(loaded.title, user["title"])
             self.assertTrue(loaded.password, f"top-level user {loaded.title} missing password")
 
-        # Shared admin is top-level only; single-resource DB user is nested only.
-        self.assertEqual({u["uid"] for u in parsed["pam_data"]["users"]}, {USER1_UID})
+        # All linked users are nested on each resource; no top-level users (no orphans in fixture)
+        self.assertEqual({u["uid"] for u in parsed["pam_data"]["users"]}, set())
+        machine = next(r for r in parsed["pam_data"]["resources"] if r["uid"] == MACHINE_UID)
         db = next(r for r in parsed["pam_data"]["resources"] if r["uid"] == DB_UID)
-        self.assertEqual({u["uid"] for u in db["users"]}, {USER2_UID})
+        self.assertEqual({u["uid"] for u in machine["users"]}, {USER1_UID})
+        self.assertEqual({u["uid"] for u in db["users"]}, {USER1_UID, USER2_UID})
 
 
 class TestAclCredentialExport(unittest.TestCase):

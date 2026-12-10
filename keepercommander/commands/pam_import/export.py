@@ -89,22 +89,18 @@ class AclCredentialRole(Enum):
     ADMIN = "admin"
     LAUNCH = "launch"
 
-    @property
-    def edge_flag(self) -> str:
-        if self is AclCredentialRole.ADMIN:
-            return "is_admin"
-        return "is_launch_credential"
 
-    @property
-    def label(self) -> str:
-        if self is AclCredentialRole.ADMIN:
-            return "administrative"
-        return "launch"
+# Edge flag constants for AclCredentialRole
+ACL_EDGE_FLAG_ADMIN = "is_admin"
+ACL_EDGE_FLAG_LAUNCH = "is_launch_credential"
 
-    @property
-    def first_only(self) -> bool:
-        """Launch is a single import slot. Admin can name every linked user."""
-        return self is AclCredentialRole.LAUNCH
+# Label constants for AclCredentialRole
+ACL_LABEL_ADMIN = "administrative"
+ACL_LABEL_LAUNCH = "launch"
+
+# First-only flags for AclCredentialRole (Launch is single import slot, Admin can have multiple)
+ACL_FIRST_ONLY_ADMIN = False
+ACL_FIRST_ONLY_LAUNCH = True
 
 
 class _LazyUserTitleIndex:
@@ -468,8 +464,12 @@ class PAMProjectExportCommand(Command):
     @staticmethod
     def _record_acl_roles(found: Dict[str, Dict[str, List[str]]], head_uid: str, tail_uid: str, content: dict) -> None:
         bucket = found.setdefault(head_uid, {role.value: [] for role in AclCredentialRole})
+        edge_flags = {
+            AclCredentialRole.ADMIN: ACL_EDGE_FLAG_ADMIN,
+            AclCredentialRole.LAUNCH: ACL_EDGE_FLAG_LAUNCH,
+        }
         for role in AclCredentialRole:
-            if not content.get(role.edge_flag):
+            if not content.get(edge_flags[role]):
                 continue
             uids = bucket[role.value]
             if tail_uid not in uids:
@@ -616,12 +616,17 @@ class PAMProjectExportCommand(Command):
         return result
 
     def _build_resources_and_users(self, params, resource_uids, extra_user_uids=None):
-        """Build pam_data for re-import: one full user object per user, credentials by title."""
+        """Build pam_data for re-import: credentials by title, users nested on each resource.
+
+        A user who is the admin or launch credential of several resources is copied
+        onto each of those resources (same uid). Top-level users are only folder
+        records that are not linked to any exported resource.
+        """
         title_index = _LazyUserTitleIndex(lambda: self._build_user_title_index(params))
 
         # Pass 1: load resources and linked user UIDs
         resource_rows = []  # (res_record, pam_settings, linked_uids, admin_acl, launch_acl)
-        user_link_count: Dict[str, int] = {}
+        linked_user_uids: Set[str] = set()
         acl_map = getattr(self, "_acl_credentials", None) or {}
         for res_uid in resource_uids:
             res_record = load_pam_record(params, res_uid)
@@ -639,7 +644,8 @@ class PAMProjectExportCommand(Command):
             admin_acl, launch_acl = self._link_acl_users(acl_map, res_record.record_uid, linked_uids)
             resource_rows.append((res_record, pam_settings_dict, linked_uids, admin_acl, launch_acl))
             for uid in linked_uids:
-                user_link_count[uid] = user_link_count.get(uid, 0) + 1
+                if uid:
+                    linked_user_uids.add(uid)
 
         user_cache: Dict[str, dict] = {}
 
@@ -660,12 +666,9 @@ class PAMProjectExportCommand(Command):
                 if user_obj is None:
                     continue
                 uid_to_user[usr_uid] = user_obj
-                # Single-resource users live fully under the resource; shared → top-level only.
-                if user_link_count.get(usr_uid, 0) == 1:
-                    nested_users.append(dict(user_obj))
-                elif usr_uid not in seen_top:
-                    seen_top.add(usr_uid)
-                    top_level_users.append(dict(user_obj))
+                # Admin and launch users are listed on every resource that uses them,
+                # including when the same user is shared. Import creates that record once.
+                nested_users.append(dict(user_obj))
 
             import_settings = self._rewrite_pam_settings_for_import(
                 pam_settings_dict, uid_to_user,
@@ -678,8 +681,8 @@ class PAMProjectExportCommand(Command):
             )
 
         for usr_uid in extra_user_uids or []:
-            # Orphans only: already-linked users are nested (count==1) or top-level (count>=2).
-            if usr_uid in seen_top or usr_uid in user_link_count:
+            # Orphans only. Linked admin/launch users are already nested on each resource.
+            if usr_uid in seen_top or usr_uid in linked_user_uids:
                 continue
             user_obj = cached_user(usr_uid)
             if user_obj is None:
@@ -702,21 +705,29 @@ class PAMProjectExportCommand(Command):
         resource_title: str = "",
     ) -> List[str]:
         """Resolve ACL user UIDs to export titles for one credential role."""
+        labels = {
+            AclCredentialRole.ADMIN: ACL_LABEL_ADMIN,
+            AclCredentialRole.LAUNCH: ACL_LABEL_LAUNCH,
+        }
+        first_only_flags = {
+            AclCredentialRole.ADMIN: ACL_FIRST_ONLY_ADMIN,
+            AclCredentialRole.LAUNCH: ACL_FIRST_ONLY_LAUNCH,
+        }
         names: List[str] = []
         for uid in uids or []:
             if not isinstance(uid, str) or not uid:
                 continue
             user_obj = uid_to_user.get(uid)
             if not user_obj:
-                warn_unresolved(role.label, uid)
+                warn_unresolved(labels[role], uid)
                 continue
             name = self._user_ref_name(user_obj)
             if not name or name in names:
                 continue
             names.append(name)
-            if role.first_only:
+            if first_only_flags[role]:
                 break
-        if role.first_only and names and len(uids or []) > 1:
+        if first_only_flags[role] and names and len(uids or []) > 1:
             logging.debug(
                 "Export: resource '%s' has %d launch ACL edges; exporting the first",
                 resource_title or "(unknown resource)", len(uids or []),
