@@ -597,10 +597,10 @@ class TestEnterprise(TestCase):
             ('restrict_mcp_pam_remote_command', 'true', {}),
             ('restrict_mcp_beta_tools', 'true', {}),
             ('allow_can_edit_external_shares', 'true', {}),
-            ('exclude_2fa_security_audit_passkey', 'true', {}),
+            ('exclude_2fa_security_audit', 'true', {}),
+            ('restrict_keeperai_auto_fill', 'enforce', {'value': 'enforce'}),
             ('disable_browser_password_manager', 'enforce', {'value': 'enforce'}),
             ('country_list', 'block, ca, unknown', {'value': 'BLOCK,CA,UNKNOWN'}),
-            ('ip_gold_list', '192.0.2.5,198.51.100.0/30', {'value': '192.0.2.5-192.0.2.5,198.51.100.0-198.51.100.3'}),
             ('master_password_reentry', '{"operations":["reveal"]}', {'value': {'operations': ['reveal']}}),
         ]
         with mock.patch.object(api, 'execute_batch', return_value=[{'result': 'success'}] * len(policies)) as batch:
@@ -635,7 +635,7 @@ class TestEnterprise(TestCase):
         api.query_enterprise(params)
         with mock.patch.object(api, 'execute_batch') as batch, self.assertLogs(level=logging.WARNING) as logs:
             enterprise.EnterpriseRoleCommand().execute(params, role=[ent_env.role1_name], enforcements=[
-                'country_list:ALLOW', 'country_list:ALLOW,Canada', 'ip_gold_list:2001:db8::/32',
+                'country_list:ALLOW', 'country_list:ALLOW,Canada', 'restrict_ip_addresses:2001:db8::/32',
                 'master_password_reentry:["reveal"]',
             ])
 
