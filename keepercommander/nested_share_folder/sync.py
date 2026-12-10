@@ -1,11 +1,11 @@
 import json
 import logging
-from typing import List, Dict
+from typing import List, Dict, Optional
 
 import google
 
 from .. import utils, crypto
-from ..params import RecordOwner
+from ..params import RecordOwner, KeeperParams
 from ..proto import folder_pb2, record_pb2
 
 
@@ -708,25 +708,25 @@ def _try_decrypt_symmetric(enc_key, sym_key):
     return None
 
 
-def _try_decrypt_with_user_keys(enc_key, params):
+def _try_decrypt_with_user_keys(enc_key, params):  # type: (bytes, KeeperParams) -> Optional[bytes]
     """Try every available user key (symmetric then asymmetric). Returns plaintext or None."""
-    result = _try_decrypt_symmetric(enc_key, params.data_key)
-    if result:
-        return result
-    if params.rsa_key2:
-        try:
-            result = crypto.decrypt_rsa(enc_key, params.rsa_key2)
-            if result:
-                return result
-        except Exception:
-            pass
-    if params.ecc_key:
-        try:
-            result = crypto.decrypt_ec(enc_key, params.ecc_key)
-            if result:
-                return result
-        except Exception:
-            pass
+    try:
+        key_len = len(enc_key)
+        if key_len == 64:
+            decrypted_key = crypto.decrypt_aes_v1(enc_key, params.data_key)
+        elif key_len == 60:
+            decrypted_key = crypto.decrypt_aes_v2(enc_key, params.data_key)
+        elif key_len == 125:
+            decrypted_key = crypto.decrypt_ec(enc_key, params.ecc_key)
+        elif 245 < key_len <= 256:
+            decrypted_key = crypto.decrypt_rsa(enc_key, params.rsa_key2)
+        else:
+            raise Exception(f'Unsupported encrypted key size {key_len}')
+        if len(decrypted_key) != 32:
+            raise Exception('Key size is wrong')
+        return decrypted_key
+    except Exception as e:
+        pass
     return None
 
 
@@ -811,14 +811,14 @@ def _try_decrypt_from_folder_access(folder_uid, params):
                 # Algorithm fallbacks (typed decrypt may disagree with wire type)
                 if not folder_key and team_aes is not None:
                     folder_key = _try_decrypt_symmetric(encrypted_key, team_aes)
-                if not folder_key and team_rsa is not None:
-                    try:
-                        folder_key = crypto.decrypt_rsa(encrypted_key, team_rsa)
-                    except Exception:
-                        pass
                 if not folder_key and team_ecc is not None:
                     try:
                         folder_key = crypto.decrypt_ec(encrypted_key, team_ecc)
+                    except Exception:
+                        pass
+                if not folder_key and team_rsa is not None:
+                    try:
+                        folder_key = crypto.decrypt_rsa(encrypted_key, team_rsa)
                     except Exception:
                         pass
 

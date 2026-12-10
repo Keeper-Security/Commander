@@ -1,7 +1,9 @@
 import argparse
 import contextlib
+import copy
 import io
 import os
+import re
 
 
 class Verifycommand:
@@ -87,7 +89,7 @@ class Verifycommand:
     # pam's 'project' subcommand alias (discoveryrotation.py: register_command('project', ..., 'p')).
     _PAM_PROJECT_ALIASES = {'p': 'project'}
     # pam project's own subcommand aliases (pam_import/commands.py: register_command(...)).
-    _PAM_PROJECT_SUBCOMMAND_ALIASES = {'x': 'export', 'i': 'import', 'e': 'extend'}
+    _PAM_PROJECT_SUBCOMMAND_ALIASES = {'x': 'export', 'i': 'import', 'e': 'extend', 'u': 'update'}
     # --output values that select a mode/format, not a host path.
     _NON_PATH_OUTPUT_VALUES = frozenset({
         'clipboard', 'stdout', 'stdouthidden', 'variable',
@@ -101,8 +103,20 @@ class Verifycommand:
     _HOST_FS_MSG = (
         'Local filesystem access is not permitted through Service Mode'
     )
+    _SAMPLE_DATA_MSG = (
+        'pam project import --sample-data is not permitted through Service Mode: '
+        'it writes docker-compose.yaml and docker-seccomp.json to the host disk'
+    )
     _AUTOMATOR_DATA_EXPANSION_MSG = (
         'Automator file and environment expansions are not permitted through Service Mode'
+    )
+    _SENSITIVE_FILE_MSG = (
+        'Access to Service Mode configuration and credential files is not permitted through Service Mode'
+    )
+    _FILE_EXPANSION_OPENING = re.compile(r'\$\{(?:file|base64):', re.IGNORECASE)
+    _SENSITIVE_FILE_NAMES = (
+        'config.json', 'service_config.json', 'service_config.yaml',
+        'federated-config.json', 'federated-ksm-config.json',
     )
 
     @staticmethod
@@ -126,11 +140,90 @@ class Verifycommand:
             Verifycommand.validate_service_mode_pam_debug_dump_command,
             Verifycommand.validate_service_mode_host_filesystem_command,
             Verifycommand.validate_service_mode_host_path_args,
+            Verifycommand.validate_service_mode_parsed_path_args,
             Verifycommand.validate_service_mode_file_input_command,
+            Verifycommand.validate_service_mode_sensitive_file_reference,
         ):
             error = validator(command_tokens, request_temp_dir)
             if error:
                 return error
+        return None
+
+    @staticmethod
+    def _resolve_path(path):
+        """Canonical absolute form of a host path, or None if it cannot be resolved."""
+        try:
+            return os.path.normcase(os.path.realpath(os.path.expanduser(path)))
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _sensitive_file_paths():
+        """Resolved paths of the Commander config, Service Mode config and federated login files."""
+        from ... import utils
+        from ...federated_login import FederatedLogin
+        from ..core.globals import get_current_params
+
+        default_dir = utils.get_default_path()
+        paths = [os.path.join(default_dir, name) for name in Verifycommand._SENSITIVE_FILE_NAMES]
+        paths.append(getattr(get_current_params(), 'config_filename', None))
+        paths.append(os.environ.get('KEEPER_CONFIG_FILE'))
+        paths.append(os.environ.get('KEEPER_OIDC_TOKEN_FILE', '').strip())
+        federated_config = os.environ.get('KEEPER_FEDERATED_CONFIG', '').strip()
+        if federated_config:
+            paths.append(FederatedLogin(federated_config, '').config_path())
+
+        resolved = (Verifycommand._resolve_path(path) for path in paths if path)
+        return {path for path in resolved if path}
+
+    @staticmethod
+    def _file_expansion_values(token):
+        """
+        A value cannot contain '}', so each '}'-delimited segment holds at most
+        one expansion; splitting first keeps the scan linear in the token length.
+        """
+        values = []
+        for segment in token.split('}')[:-1]:
+            match = Verifycommand._FILE_EXPANSION_OPENING.search(segment)
+            if match:
+                values.append(segment[match.end():])
+        return values
+
+    @staticmethod
+    def _path_candidates(token):
+        """Values in a token that a command may open as a host path."""
+        raw = {token, token.partition('=')[2], token.rpartition('=')[2]}
+        raw.update(Verifycommand._file_expansion_values(token))
+        candidates = (value.strip().strip('"\'').removeprefix('@') for value in raw)
+        return {value for value in candidates if value}
+
+    @staticmethod
+    def _same_file(path, other):
+        try:
+            return os.path.samefile(path, other)
+        except (OSError, ValueError):
+            return False
+
+    @staticmethod
+    def _is_sensitive_path(candidate, sensitive_paths):
+        resolved = Verifycommand._resolve_path(candidate)
+        if resolved is None:
+            return False
+        if resolved in sensitive_paths:
+            return True
+        return os.path.isfile(resolved) and any(
+            Verifycommand._same_file(resolved, path) for path in sensitive_paths)
+
+    @staticmethod
+    def validate_service_mode_sensitive_file_reference(command_tokens, request_temp_dir=None):
+        """Block any argument that points at a sensitive file, whatever the command or flag."""
+        if not command_tokens:
+            return None
+        sensitive_paths = Verifycommand._sensitive_file_paths()
+        for token in command_tokens[1:]:
+            for candidate in Verifycommand._path_candidates(token):
+                if Verifycommand._is_sensitive_path(candidate, sensitive_paths):
+                    return Verifycommand._SENSITIVE_FILE_MSG
         return None
 
     @staticmethod
@@ -459,7 +552,7 @@ class Verifycommand:
             if not Verifycommand._is_service_temp_path(value, request_temp_dir):
                 return Verifycommand._HOST_FS_MSG
 
-        # pam project import/extend use -f as --filename (not --force).
+        # pam project import/extend/update use -f as --filename (not --force).
         if Verifycommand._is_pam_project_filename_cmd(tokens):
             for value in Verifycommand._option_values(tokens, '-f'):
                 if not Verifycommand._is_service_temp_path(value, request_temp_dir):
@@ -474,10 +567,11 @@ class Verifycommand:
             if value.lower() not in Verifycommand._NON_PATH_OUTPUT_VALUES:
                 return Verifycommand._HOST_FS_MSG
 
-        # generate / pam project export use -o as a file path (not mode).
+        # generate / pam project export use -o / --output as a file path, never a
+        # mode: 'json' or 'stdout' would create a file of that name. Any value is refused.
         if cmd0 in Verifycommand._GENERATE_COMMAND_NAMES or Verifycommand._is_pam_project_export(tokens):
-            for value in Verifycommand._option_values(tokens, '-o'):
-                if value.lower() not in Verifycommand._NON_PATH_OUTPUT_VALUES:
+            for flag in ('-o', '--output'):
+                for _value in Verifycommand._option_values(tokens, flag):
                     return Verifycommand._HOST_FS_MSG
 
         # transfer-user (tu) @filename mapping files - scoped to that command
@@ -487,6 +581,75 @@ class Verifycommand:
                 if tok.startswith('@') and Verifycommand._looks_like_local_path(tok[1:]):
                     return Verifycommand._HOST_FS_MSG
 
+        return None
+
+    @staticmethod
+    def _path_bearing_parser(command_tokens):
+        """Return (parser, tokens, dest, kind) for commands whose own parser names a host path.
+
+        kind 'input'  : dest must be empty or a path inside the request temp dir.
+        kind 'output' : dest must be empty (the command returns its result in the API response).
+        Returns None for every other command.
+        """
+        cmd0 = command_tokens[0].lower()
+        if cmd0 in Verifycommand._GENERATE_COMMAND_NAMES:
+            from ...commands.utils import generate_parser
+            return generate_parser, command_tokens[1:], 'output_file', 'output'
+        verb = Verifycommand._pam_project_verb(command_tokens)
+        if verb == 'import':
+            from ...commands.pam_import.edit import PAMProjectImportCommand as cls
+            return cls.parser, command_tokens[3:], 'file_name', 'input'
+        if verb == 'extend':
+            from ...commands.pam_import.extend import PAMProjectExtendCommand as cls
+            return cls.parser, command_tokens[3:], 'file_name', 'input'
+        if verb == 'update':
+            from ...commands.pam_import.update import PAMProjectUpdateCommand as cls
+            return cls.parser, command_tokens[3:], 'file_name', 'input'
+        if verb == 'export':
+            from ...commands.pam_import.export import PAMProjectExportCommand as cls
+            return cls.parser, command_tokens[3:], 'output', 'output'
+        return None
+
+    @staticmethod
+    def validate_service_mode_parsed_path_args(command_tokens, request_temp_dir=None):
+        """Check the file / output argument the command's OWN parser resolves; error or None.
+
+        The token scan in validate_service_mode_host_path_args only knows the
+        spellings it lists. argparse also accepts attached short options
+        (-f/etc/passwd), clustered ones (-yf /etc/passwd) and abbreviations
+        (--file), so for the commands below the parsed value is checked instead.
+        Fails closed: tokens the parser cannot resolve are refused.
+        """
+        if not command_tokens:
+            return None
+        spec = Verifycommand._path_bearing_parser(command_tokens)
+        if spec is None:
+            return None
+        parser, tokens, dest, kind = spec
+
+        # Same parser the command will use, minus 'required' so a missing -c /
+        # -p does not hide the path argument; the command reports those itself.
+        parser = copy.deepcopy(parser)
+        for action in parser._actions:
+            action.required = False
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                ns, _ = parser.parse_known_args(tokens)
+        except (Exception, SystemExit):
+            return Verifycommand._HOST_FS_MSG + (
+                ': the file / output arguments of this command could not be validated'
+            )
+
+        if getattr(ns, 'sample_data', False):
+            return Verifycommand._SAMPLE_DATA_MSG
+
+        value = getattr(ns, dest, None)
+        if not value:
+            return None
+        if kind == 'output':
+            return Verifycommand._HOST_FS_MSG
+        if not Verifycommand._is_service_temp_path(value, request_temp_dir):
+            return Verifycommand._HOST_FS_MSG
         return None
 
     @staticmethod
@@ -557,8 +720,12 @@ class Verifycommand:
         return Verifycommand._pam_project_verb(command_tokens) == 'export'
 
     @staticmethod
+    def _is_pam_project_update(command_tokens):
+        return Verifycommand._pam_project_verb(command_tokens) == 'update'
+
+    @staticmethod
     def _is_pam_project_filename_cmd(command_tokens):
-        return Verifycommand._pam_project_verb(command_tokens) in ('import', 'extend')
+        return Verifycommand._pam_project_verb(command_tokens) in ('import', 'extend', 'update')
 
     # Flags we separately check for. Some are literal prefixes of others
     # (--output/--output-dir, --file/--filename, --file/--file-cache) - a

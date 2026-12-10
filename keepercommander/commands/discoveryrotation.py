@@ -112,18 +112,32 @@ from ..vault import TypedRecord
 PAM_DEFAULT_SPECIAL_CHAR = '''!@#$%^?();',.=+[]<>{}-_/\\*&:"`~|'''
 
 
-def validate_cron_field(field, min_val, max_val):
-    # Accept *, single number, range, step, list, and L suffix for last day/week
-    pattern = r'^(\*|\d+L?|L[W]?|\d+-\d+|\*/\d+|\d+(,\d+)*|\d+-\d+/\d+)$'
-    if not re.match(pattern, field):
+def validate_cron_field(field, min_val, max_val, allow_nth_weekday=None):
+    if allow_nth_weekday is None:
+        allow_nth_weekday = (max_val == 7)
+    # Accept Quartz nth-weekday (DOW#1..5) for day-of-week fields.
+    nth_weekday_match = re.fullmatch(r'(\d+)#([1-5])', field)
+    if nth_weekday_match:
+        if not allow_nth_weekday:
+            return False
+        return min_val <= int(nth_weekday_match.group(1)) <= max_val
+
+    # Accept *, single number, range, step (*, start, or range), list, and L/LW suffix.
+    pattern = r'^(\*|\d+L?|L[W]?|\d+-\d+|\*/\d+|\d+/\d+|\d+(,\d+)*|\d+-\d+/\d+)$'
+    if not re.fullmatch(pattern, field):
         return False
 
     def is_valid_number(n):
-        # Strip L and W suffix if present (for last day/week expressions)
         n_stripped = n.rstrip('LW')
         return n_stripped and n_stripped.isdigit() and min_val <= int(n_stripped) <= max_val
 
-    parts = re.split(r'[,\-/]', field)
+    if '/' in field:
+        base, step = field.split('/', 1)
+        if not step.isdigit() or int(step) <= 0:
+            return False
+        field = base
+
+    parts = re.split(r'[,\-]', field)
     return all(part == '*' or part in ('L', 'LW') or is_valid_number(part) for part in parts if part != '*')
 
 
@@ -133,8 +147,13 @@ def validate_cron_expression(expr, for_rotation=False):
     # All internal docs, MRD etc. specify that rotation schedule is using CRON format
     # but actually back-end don't accept all valid standard CRON and uses unspecified custom CRON format
     if for_rotation is True:
-        if len(parts) != 6:
-            return False, f"CRON: Rotation schedules require all 6 parts incl. seconds - ex. Daily at 04:00:00 cron: 0 0 4 * * ? got {len(parts)} parts"
+        if len(parts) not in (6, 7):
+            return False, f"CRON: Rotation schedules require all 6 or 7 Quartz fields, got {len(parts)}, parts incl. seconds - ex. Daily at 04:00:00 cron: 0 0 4 * * ? got {len(parts)} parts"
+        if len(parts) == 7:
+            # Optional Quartz year field (the Web Vault and KeeperApp accept 1970-2099): checked here, then the
+            # generic 6-field checks below
+            if not validate_cron_field(parts.pop(), 1970, 2099):
+                return False, "CRON: Invalid year field"
         if not (parts[3] == '?' or parts[5] == "?"):
             logging.warning(
                 "CRON: Rotation schedule CRON format - must use ? character in one of these fields: day-of-week, day-of-month")
@@ -188,7 +207,7 @@ def parse_schedule_data(kwargs):
                 if valid:
                     schedule_data = [{"type": "CRON", "cron": schedule_cron_data[0], "tz": "Etc/UTC"}]
                 else:
-                    logging.error('', f'Invalid CRON "{schedule_cron_data[0]}" Error: {err}')
+                    logging.error(f'Invalid CRON "{schedule_cron_data[0]}" Error: {err}')
         elif schedule_on_demand is True:
             schedule_data = []
     return schedule_data
@@ -230,7 +249,12 @@ def schedule_from_pam_config(record_pam_config):
     schedule_field = record_pam_config.get_typed_field('schedule', 'defaultRotationSchedule')
     if (schedule_field and isinstance(schedule_field.value, list) and len(schedule_field.value) > 0
             and isinstance(schedule_field.value[0], dict)):
-        return list(schedule_field.value)
+        # Commander writes an On-Demand default as {"type": "ON_DEMAND"}; the router has no such schedule type
+        # ("Serializer for subclass 'ON_DEMAND' is not found ... KRepeater"): on-demand is an EMPTY schedule, so
+        # a default that is on-demand means "no schedule", like --on-demand and the Web Vault.
+        schedule = [item for item in schedule_field.value
+                    if not (isinstance(item, dict) and str(item.get('type') or '').upper().replace('-', '_') == 'ON_DEMAND')]
+        return schedule or None
     return None
 
 
@@ -630,7 +654,9 @@ class PAMCreateRecordRotationCommand(Command):
             if adm_rec and isinstance(adm_rec, vault.TypedRecord):
                 admin = adm_rec.record_uid
 
-            if admin and target_record.record_type != 'pamRemoteBrowser':
+            # Never ACL-link a record to itself (self-admin is admin→resource, not admin→admin).
+            if (admin and admin != target_record.record_uid
+                    and target_record.record_type != 'pamRemoteBrowser'):
                 _dag.link_user_to_resource(admin, target_record.record_uid, is_admin=True)
 
             _rotation_enabled = True if kwargs.get('enable') else False if kwargs.get('disable') else None
@@ -776,11 +802,17 @@ class PAMCreateRecordRotationCommand(Command):
             rq.disabled = disabled
             rq.noop = True
             rq.resourceUid = b''
+            # pam project import (not a CLI argument): follow the Web Vault / router - the SaaS configuration travels
+            # in the set_record_rotation request (KRouter sets saas_record_uid_list, noop, belongs_to=false and checks
+            # the caller's access to the SaaS record) instead of the DAG-only link_saas_user write below.
+            saas_in_request = bool(kwargs.get('saas_in_request'))
+            if saas_in_request:
+                rq.saasConfiguration = utils.base64_url_decode(saas_config_uid)
             r_requests.append(rq)
 
-            if not _dag.link_saas_user(user_uid=target_record.record_uid,
-                                       saas_config_record=saas_config_record,
-                                       pam_config_record_type=pam_config.record_type):
+            if not saas_in_request and not _dag.link_saas_user(user_uid=target_record.record_uid,
+                                                               saas_config_record=saas_config_record,
+                                                               pam_config_record_type=pam_config.record_type):
                 raise CommandError('',"Could not connect SaaS user in the graph.")
 
             params.sync_data = True
@@ -1246,16 +1278,33 @@ class PAMCreateRecordRotationCommand(Command):
                     return
 
             if isinstance(target_resource_uid, str) and len(target_resource_uid) > 0:
+                # Resolve via the resource first (existing link may already point at a config).
                 _dag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, target_resource_uid,
                                  transmission_key=transmission_key)
                 if not _dag or not _dag.linking_dag.has_graph:
-                    if target_config_uid and target_resource_uid:
-                        config_resource(_dag, target_record, target_config_uid, silent=silent)
-                    if not _dag or not _dag.linking_dag.has_graph:
+                    # Resource has no graph yet (common on fresh import before DAG flush).
+                    # MUST open the known PAM config with is_config=True and attach the
+                    # RESOURCE — never call config_resource() with the user record (that
+                    # treated the pamUser as the resource and, for self-admin rotation,
+                    # did link_user_to_resource(user, user) → ACL-to-self).
+                    if not target_config_uid:
                         raise CommandError('', f'{bcolors.FAIL}Resource "{target_resource_uid}" is not associated '
                                                f'with any configuration. '
                                                f'{bcolors.OKBLUE}pam rotation edit -rs {target_resource_uid} '
                                                f'--config CONFIG{bcolors.ENDC}')
+                    _dag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key,
+                                     target_config_uid, is_config=True, transmission_key=transmission_key)
+                    if not _dag.linking_dag.has_graph:
+                        _dag.edit_tunneling_config(rotation=True)
+                    if not _dag.resource_belongs_to_config(target_resource_uid):
+                        _dag.link_resource_to_config(target_resource_uid)
+                    admin = kwargs.get('admin')
+                    adm_rec = resolve_pam_record(params, kwargs.get('admin', None), rec_type='pamUser')
+                    if adm_rec and isinstance(adm_rec, vault.TypedRecord):
+                        admin = adm_rec.record_uid
+                    if admin and not _dag.check_if_resource_has_admin(target_resource_uid):
+                        # admin → resource ACL (correct even when admin == user / self-rotate)
+                        _dag.link_user_to_resource(admin, target_resource_uid, is_admin=True)
 
                 if not _dag.check_if_resource_has_admin(target_resource_uid):
                     raise CommandError('', f'PAM Resource "{target_resource_uid}'" does not have "
@@ -1450,6 +1499,14 @@ class PAMCreateRecordRotationCommand(Command):
             if noop_rotation:
                 rq.noop = True
                 rq.resourceUid = b''  # Noop and resource cannot be both assigned
+            # Service accounts (pam project import only - not CLI arguments): the Web Vault always sends both with
+            # the rotation. serviceResources is the AUTHORITATIVE list of machines whose services/tasks this user
+            # controls (absent = no change, empty list = clear all); updateServices maps to meta no_update_services.
+            svc_uids = kwargs.get('service_resource_uids')
+            if svc_uids is not None:
+                rq.serviceResources.uids.extend(utils.base64_url_decode(u) for u in svc_uids)
+            if kwargs.get('update_services') is not None:
+                rq.updateServices = bool(kwargs.get('update_services'))
             r_requests.append(rq)
 
         # Main execute() logic starts here
@@ -1702,9 +1759,13 @@ class PAMCreateRecordRotationCommand(Command):
                     router_set_record_rotation_information(params, rq, transmission_key, encrypted_transmission_key,
                                                            encrypted_session_token)
                 except KeeperApiError as kae:
+                    if kwargs.get('raise_router_errors'):
+                        raise       # bulk callers (pam project import / extend / update): throttles are retried, errors reported
                     logging.warning('Record "%s": Set rotation error "%s": %s',
                                     record_uid, kae.result_code, kae.message)
                 except RouterResponseError as rre:
+                    if kwargs.get('raise_router_errors'):
+                        raise
                     logging.warning('Record "%s": Set rotation error: %s', record_uid, rre)
             params.sync_data = True
 
@@ -2940,9 +3001,10 @@ class PamConfigurationEditMixin(RecordEditMixin):
             if field.required:
                 if len(field.value) == 0:
                     if field.type == 'schedule':
-                        field.value = [{
-                            'type': 'ON_DEMAND'
-                        }]
+                        # On-demand is an EMPTY schedule (the Web Vault stores [] and KRouter has no ON_DEMAND type):
+                        # an {"type": "ON_DEMAND"} default made every rotation that falls back to it fail in the
+                        # Web Vault and in `pam rotation edit` with "Serializer for subclass 'ON_DEMAND' is not found"
+                        pass
                     elif (record.record_type == 'pamAzureConfiguration'
                           and field.label in self.AZURE_OPTIONAL_FIELDS):
                         pass

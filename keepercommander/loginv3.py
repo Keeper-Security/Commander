@@ -612,7 +612,7 @@ class LoginV3Flow:
 
         if approval_action == 'code':
             if approval_channel == login_steps.DeviceApprovalChannel.Email:
-                LoginV3API.validateDeviceVerificationCodeMessage(params, approval_code)
+                LoginV3API.validateDeviceVerificationCodeMessage(params, encryptedDeviceToken, approval_code)
             elif approval_channel == login_steps.DeviceApprovalChannel.TwoFactor:
                 LoginV3API.twoFactorValidateMessage(params, encryptedLoginToken, approval_code)
             return True
@@ -911,11 +911,11 @@ class LoginV3API:
                              rs_type=APIRequest_pb2.DeviceVerificationResponse)
 
     @staticmethod
-    def validateDeviceVerificationCodeMessage(params: KeeperParams, verificationCode: str):
+    def validateDeviceVerificationCodeMessage(params: KeeperParams, encryptedDeviceToken: bytes, verificationCode: str):
         rq = APIRequest_pb2.ValidateDeviceVerificationCodeRequest()
         rq.username = params.user.lower()
         rq.clientVersion = rest_api.CLIENT_VERSION
-        # rq.encryptedDeviceToken = encrypted_device_token
+        rq.encryptedDeviceToken = encryptedDeviceToken
         rq.verificationCode = verificationCode
 
         api_request_payload = APIRequest_pb2.ApiRequestPayload()

@@ -168,6 +168,13 @@ class AuditMixin:
             pass
         return None
 
+    # KEPM service (scheduler) pseudo user: (enterprise_id << 32) | uint32(-8)
+    SCHEDULER_USER_ID_LOW = 0xFFFFFFF8
+
+    @staticmethod
+    def is_scheduler_user_id(user_id: int) -> bool:
+        return (user_id & 0xFFFFFFFF) == AuditMixin.SCHEDULER_USER_ID_LOW
+
     @staticmethod
     def get_enterprise_user_email(user_id: int) -> Optional[str]:
         if AuditMixin.user_lookup:
@@ -453,9 +460,12 @@ class PedmEventReportCommand(base.ArgparseCommand):
             if 'admin_uid' in event:
                 user_id = AuditMixin.get_enterprise_user_id(event['admin_uid'])
                 if isinstance(user_id, int):
-                    username = AuditMixin.get_enterprise_user_email(user_id)
-                    if isinstance(username, str):
-                        event['admin_uid'] = username
+                    if AuditMixin.is_scheduler_user_id(user_id):
+                        event['admin_uid'] = 'Scheduler'
+                    else:
+                        username = AuditMixin.get_enterprise_user_email(user_id)
+                        if isinstance(username, str):
+                            event['admin_uid'] = username
             if 'request_status' in event:
                 status = event['request_status']
                 status_info = None
@@ -464,6 +474,12 @@ class PedmEventReportCommand(base.ArgparseCommand):
                         status_info = 'Approved'
                     elif status == NotificationCenter_pb2.NotificationApprovalStatus.NAS_DENIED:
                         status_info = 'Denied'
+                    elif status == NotificationCenter_pb2.NotificationApprovalStatus.NAS_LOST_APPROVAL_RIGHTS:
+                        status_info = 'No Approval Rights'
+                    elif status == NotificationCenter_pb2.NotificationApprovalStatus.NAS_LOST_ACCESS:
+                        status_info = 'Lost Access'
+                    elif status == NotificationCenter_pb2.NotificationApprovalStatus.NAS_EXPIRED:
+                        status_info = 'Expired'
                 if status_info:
                     event['request_status'] = status_info
             if 'evaluation_status' in event:

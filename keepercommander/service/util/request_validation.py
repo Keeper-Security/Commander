@@ -54,7 +54,8 @@ class RequestValidator:
 
     @staticmethod
     def validate_pam_filedata_paths(request_data: Dict[str, Any], command: str) -> Optional[str]:
-        """Reject host file references embedded in Service Mode PAM FILEDATA imports."""
+        """Reject host file references embedded in Service Mode PAM FILEDATA requests (pam project import / extend /
+        update). The commands skip such entries themselves too (pam_import/service_files.py, same rule)."""
         if (
                 not isinstance(request_data, dict)
                 or "FILEDATA" not in command
