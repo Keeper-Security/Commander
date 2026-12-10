@@ -196,7 +196,11 @@ enterprise_user_parser.error = raise_parse_exception
 enterprise_user_parser.exit = suppress_exit
 
 
-enterprise_role_parser = argparse.ArgumentParser(prog='enterprise-role', description='Manage an enterprise role policy')
+enterprise_role_parser = argparse.ArgumentParser(
+    prog='enterprise-role', description='Manage an enterprise role policy',
+    epilog='ip_gold_list: IPv4 addresses or ranges exempt from Impossible Travel (maximum geographic distance) '
+           'checks when resuming or validating a session. This does not override IP allowlist or country restrictions.',
+)
 enterprise_role_parser.add_argument('-f', '--force', dest='force', action='store_true', help='do not prompt for confirmation')
 enterprise_role_parser.add_argument('-v', '--verbose', dest='verbose', action='store_true',
                                     help='print IDs and list enforcement keys, including unset policies')
