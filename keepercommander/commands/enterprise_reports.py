@@ -34,7 +34,10 @@ def get_feature_enforcements_from_constants():
     for enforcement_tuple in constants._ENFORCEMENTS:
         enforcement_name = enforcement_tuple[0]  # First element is always the name
         enforcement_lower = enforcement_name.lower()
-        
+
+        # MCP tool restrictions do not grant a PAM feature or consume a PAM seat.
+        if enforcement_lower.startswith('restrict_mcp_'):
+            continue
         if any(pam_keyword in enforcement_lower for pam_keyword in ['pam', 'rbi', 'kcm']):
             pam_enforcements.add(enforcement_lower)
         elif 'breach_watch' in enforcement_lower:

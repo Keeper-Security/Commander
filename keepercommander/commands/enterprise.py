@@ -17,6 +17,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import string
 import time
 from argparse import RawTextHelpFormatter
@@ -195,9 +196,14 @@ enterprise_user_parser.error = raise_parse_exception
 enterprise_user_parser.exit = suppress_exit
 
 
-enterprise_role_parser = argparse.ArgumentParser(prog='enterprise-role', description='Manage an enterprise role policy')
+enterprise_role_parser = argparse.ArgumentParser(
+    prog='enterprise-role', description='Manage an enterprise role policy',
+    epilog='ip_gold_list: IPv4 addresses or ranges exempt from Impossible Travel (maximum geographic distance) '
+           'checks when resuming or validating a session. This does not override IP allowlist or country restrictions.',
+)
 enterprise_role_parser.add_argument('-f', '--force', dest='force', action='store_true', help='do not prompt for confirmation')
-enterprise_role_parser.add_argument('-v', '--verbose', dest='verbose', action='store_true', help='print ids')
+enterprise_role_parser.add_argument('-v', '--verbose', dest='verbose', action='store_true',
+                                    help='print IDs and list enforcement keys, including unset policies')
 enterprise_role_parser.add_argument('--format', dest='format', action='store', choices=['text', 'json'],
                                     default='table', help='output format.')
 enterprise_role_parser.add_argument('--output', dest='output', action='store',
@@ -221,7 +227,8 @@ enterprise_role_parser.add_argument('-ap', '--add-privilege', dest='add_privileg
 enterprise_role_parser.add_argument('-rp', '--remove-privilege', dest='remove_privilege', action='append',
                                     metavar='PRIVILEGE', help='remove privilege from managed node')
 enterprise_role_parser.add_argument('--enforcement', dest='enforcements', action='append', metavar='KEY:VALUE',
-                                    help='sets role enforcement')
+                                     help='set a role enforcement; an empty VALUE removes it. For boolean keys, '
+                                          'true sets the policy and false removes it')
 enterprise_role_parser.add_argument('--cascade', dest='cascade', action='store', choices=['on', 'off'],
                                     help='apply to the children nodes. \'add-admin\' only')
 enterprise_role_parser.add_argument('role', type=str, nargs='+', help='Role Name or ID. Can be repeated.')
@@ -2528,7 +2535,7 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                 skip_display = True
                 file_prefix = '$FILE='
                 for enforcement in kwargs['enforcements']:
-                    tokens = enforcement.split(':')
+                    tokens = enforcement.split(':', 1)
                     if len(tokens) != 2:
                         logging.warning('Enforcement %s is skipped. Expected format:  KEY:[VALUE]', enforcement)
                         continue
@@ -2594,6 +2601,21 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                                 continue
                         elif enforcement_type == 'string':
                             pass
+                        elif enforcement_type == 'country_list':
+                            countries = ','.join(x.strip() for x in enforcement_value.split(','))
+                            if not re.fullmatch(r'(ALLOW|BLOCK)(,(?:[A-Z]{2}|UNKNOWN))+', countries, re.I | re.ASCII):
+                                logging.warning('Enforcement %s expects ALLOW,<country codes> or BLOCK,<country codes>', key)
+                                continue
+                            enforcement_value = countries.upper()
+                        elif enforcement_type == 'json':
+                            try:
+                                enforcement_value = json.loads(enforcement_value)
+                            except ValueError:
+                                logging.warning('Enforcement %s expects a JSON object', key)
+                                continue
+                            if not isinstance(enforcement_value, dict):
+                                logging.warning('Enforcement %s expects a JSON object', key)
+                                continue
                         elif enforcement_type.startswith('ternary_'):
                             enforcement_value = enforcement_value.lower()
                             if enforcement_value in {'e', 'enforce'}:
@@ -2626,7 +2648,9 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                             for i in range(len(ip_ranges)):
                                 range_str = ip_ranges[i]
                                 ranges = range_str.split('-')
-                                if len(ranges) == 2:
+                                if ':' in range_str:
+                                    all_resolved = False  # KeeperApp's IP whitelist format supports IPv4 only.
+                                elif len(ranges) == 2:
                                     try:
                                         ip_addr1 = ipaddress.ip_address(ranges[0])
                                         ip_addr2 = ipaddress.ip_address(ranges[1])
@@ -2778,7 +2802,7 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                     for role in matched_roles:
                         role_id = role['role_id']
                         enforcements = next((x['enforcements'] for x in role_enforcements if x['role_id'] == role_id), None)
-                        existing_enforcement = enforcements.get(key) if enforcements else None
+                        existing_enforcement = key in (enforcements or {})
                         if enforcement_value is not None:
                             rq = {
                                 'command': 'role_enforcement_update' if existing_enforcement else 'role_enforcement_add',
@@ -3370,13 +3394,10 @@ class EnterpriseRoleCommand(EnterpriseCommand):
 
                 dump_report_data(table, headers, title='Managed Node Privileges')
 
-        if 'role_enforcements' in params.enterprise:
-            enforcements = None
-            for e in params.enterprise['role_enforcements']:
-                if role_id == e['role_id']:
-                    enforcements = e['enforcements']
-                    break
-            if enforcements:
+        if is_verbose or 'role_enforcements' in params.enterprise:
+            enforcements = next((e['enforcements'] for e in params.enterprise.get('role_enforcements', [])
+                                 if role_id == e['role_id']), {})
+            if enforcements or is_verbose:
                 print('\n{0:>24s}: '.format('Role Enforcements'))
                 enforcement_list = constants.enforcement_list()
                 if not is_verbose:
@@ -3387,7 +3408,7 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                         last_group = e[0]
                         print('\n{0}'.format(last_group))
                     value = enforcements.get(e[1])
-                    if value:
+                    if value is not None:
                         value_type = e[2]
                         if value_type == 'record_types':
                             try:
