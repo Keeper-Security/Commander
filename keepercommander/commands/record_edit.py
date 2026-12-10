@@ -25,7 +25,10 @@ from urllib.parse import urlunparse
 
 from .base import Command, RecordMixin, FolderMixin
 from .helpers.timeout import parse_timeout
-from .. import api, utils, vault, record_types, generator, crypto, attachment, record_facades, record_management
+from .. import (
+    api, utils, vault, record_types, generator, crypto, attachment,
+    record_facades, record_management, vault_extensions,
+)
 from ..breachwatch import BreachWatch
 from ..commands import recordv3
 from ..enforcement import PasswordComplexityEnforcer, RecordTypeEnforcer
@@ -1646,21 +1649,7 @@ class RecordDeleteAttachmentCommand(Command):
             self.get_parser().print_help()
             return
 
-        record_uid = None
-        if record_name in params.record_cache:
-            record_uid = record_name
-        else:
-            rs = try_resolve_path(params, record_name)
-            if rs is not None:
-                folder, record_name = rs
-                if folder is not None and record_name is not None:
-                    folder_uid = folder.uid or ''
-                    if folder_uid in params.subfolder_record_cache:
-                        for uid in params.subfolder_record_cache[folder_uid]:
-                            r = api.get_record(params, uid)
-                            if r.title.lower() == record_name.lower():
-                                record_uid = uid
-                                break
+        record_uid = _resolve_attachment_parent_uid(params, record_name)
 
         if record_uid is None:
             raise CommandError('delete-attachment', 'Enter name or uid of existing record')
@@ -1669,9 +1658,11 @@ class RecordDeleteAttachmentCommand(Command):
         if names is None:
             raise CommandError('delete-attachment', 'No file names')
 
-        record = vault.KeeperRecord.load(params, record_uid)
+        is_nsf_record = record_uid in (getattr(params, 'nested_share_records', {}) or {})
+        record = attachment._load_attachment_record(params, record_uid)
         if not record:
             logging.warning('Record UID \"%s\" not found.', record_uid)
+            return
 
         deleted_files = set()
         if isinstance(record, vault.PasswordRecord):
@@ -1694,11 +1685,14 @@ class RecordDeleteAttachmentCommand(Command):
                         if file_uid == name:
                             deleted_files.add(file_uid)
                         else:
-                            file_record = vault.KeeperRecord.load(params, file_uid)
+                            file_record = attachment._load_attachment_record(params, file_uid)
+                            if is_nsf_record and not isinstance(file_record, vault.FileRecord):
+                                file_record = attachment.load_linked_attachment_record(
+                                    params, record_uid, file_uid, parent_record=record)
                             if isinstance(file_record, vault.FileRecord):
-                                if file_record.title.lower() == name.lower():
+                                if (file_record.title or '').lower() == name.lower():
                                     deleted_files.add(file_uid)
-                                elif file_record.name.lower() == name.lower():
+                                elif (file_record.name or '').lower() == name.lower():
                                     deleted_files.add(file_uid)
                 if len(deleted_files) > 0:
                     typed_field.value = [x for x in typed_field.value if x not in deleted_files]
@@ -1707,7 +1701,13 @@ class RecordDeleteAttachmentCommand(Command):
             logging.info('Attachment not found')
             return
 
-        record_management.update_record(params, record)
+        if is_nsf_record and isinstance(record, vault.TypedRecord):
+            result = _update_nsf_attachment_record(
+                params, record_uid, record, record_links_remove=sorted(deleted_files))
+            if not result.get('success'):
+                raise _attachment_update_error('delete-attachment', record_uid, result)
+        else:
+            record_management.update_record(params, record)
         if params.enterprise_ec_key:
             for file_uid in deleted_files:
                 params.queue_audit_event('file_attachment_deleted', record_uid=record_uid, attachment_id=file_uid)
@@ -1727,7 +1727,7 @@ class RecordDownloadAttachmentCommand(Command):
         record_uids = set()
         for record in records:
             folder = None
-            if record in params.record_cache:
+            if record in params.record_cache or record in (getattr(params, 'nested_share_records', {}) or {}):
                 record_uids.add(record)
             elif record in params.folder_cache:
                 folder = params.folder_cache[record]
@@ -1740,7 +1740,7 @@ class RecordDownloadAttachmentCommand(Command):
                             f_uid = fol.uid or ''
                             if f_uid in params.subfolder_record_cache:
                                 for uid in params.subfolder_record_cache[f_uid]:
-                                    r = vault.KeeperRecord.load(params, uid)
+                                    r = attachment._load_attachment_record(params, uid)
                                     if isinstance(r, (vault.PasswordRecord, vault.TypedRecord)):
                                         if r.title.lower() == name.lower():
                                             record_uids.add(r.record_uid)
@@ -1756,7 +1756,8 @@ class RecordDownloadAttachmentCommand(Command):
                 for uid in folders:
                     if uid in params.subfolder_record_cache:
                         for record_uid in params.subfolder_record_cache[uid]:
-                            if record_uid in params.record_cache:
+                            if record_uid in params.record_cache or \
+                                    record_uid in (getattr(params, 'nested_share_records', {}) or {}):
                                 record_uids.add(record_uid)
 
         if len(record_uids) == 0:
@@ -1810,9 +1811,9 @@ class RecordDownloadAttachmentCommand(Command):
 
             title = ''
             if record_title:
-                record = vault.KeeperRecord.load(params, record_uid)
-                title = record.title
-                title = ''.join(x for x in title if x.isalnum() or x.isspace())
+                record = attachment._load_attachment_record(params, record_uid)
+                if record:
+                    title = ''.join(x for x in record.title if x.isalnum() or x.isspace())
 
             for atta in attachments:
                 file_name = atta.title
@@ -1839,21 +1840,7 @@ class RecordUploadAttachmentCommand(Command):
             self.get_parser().print_help()
             return
 
-        record_uid = None
-        if record_name in params.record_cache:
-            record_uid = record_name
-        else:
-            rs = try_resolve_path(params, record_name)
-            if rs is not None:
-                folder, record_name = rs
-                if folder is not None and record_name is not None:
-                    folder_uid = folder.uid or ''
-                    if folder_uid in params.subfolder_record_cache:
-                        for uid in params.subfolder_record_cache[folder_uid]:
-                            r = api.get_record(params, uid)
-                            if r.title.lower() == record_name.lower():
-                                record_uid = uid
-                                break
+        record_uid = _resolve_attachment_parent_uid(params, record_name)
 
         if not record_uid:
             logging.error('Record UID not found for record "%s"', str(record_name))
@@ -1872,8 +1859,93 @@ class RecordUploadAttachmentCommand(Command):
         if len(upload_tasks) == 0:
             raise CommandError('upload-attachment', 'No files to upload')
 
-        record = vault.KeeperRecord.load(params, record_uid)
+        is_nsf_record = record_uid in (getattr(params, 'nested_share_records', {}) or {})
+        record = attachment._load_attachment_record(params, record_uid)
         if isinstance(record, (vault.PasswordRecord, vault.TypedRecord)):
+            existing_refs = set()
+            if isinstance(record, vault.TypedRecord):
+                existing_refs = vault_extensions.extract_typed_record_refs(record)
             attachment.upload_attachments(params, record, upload_tasks)
-            record_management.update_record(params, record)
+            if is_nsf_record and isinstance(record, vault.TypedRecord):
+                updated_refs = vault_extensions.extract_typed_record_refs(record)
+                added_refs = updated_refs.difference(existing_refs)
+                if not added_refs:
+                    raise CommandError(
+                        'upload-attachment',
+                        'No attachment references were added to the NSF record.')
+                link_keys = {
+                    uid: key for uid, key in (record.linked_keys or {}).items()
+                    if uid in added_refs
+                }
+                missing_keys = added_refs.difference(link_keys)
+                if missing_keys:
+                    raise CommandError(
+                        'upload-attachment',
+                        'The uploaded NSF attachment key is unavailable; the record was not updated.')
+                result = _update_nsf_attachment_record(
+                    params, record_uid, record, record_links_add=link_keys)
+                if not result.get('success'):
+                    raise _attachment_update_error('upload-attachment', record_uid, result)
+                for file_uid in added_refs:
+                    params.queue_audit_event(
+                        'file_attachment_uploaded', record_uid=record_uid, attachment_id=file_uid)
+            else:
+                record_management.update_record(params, record)
             params.sync_data = True
+
+
+def _resolve_attachment_parent_uid(params, identifier):
+    """Resolve a record UID by UID or its traditional folder/name path."""
+    if identifier in (getattr(params, 'record_cache', {}) or {}) or \
+            identifier in (getattr(params, 'nested_share_records', {}) or {}):
+        return identifier
+
+    resolved = try_resolve_path(params, identifier)
+    if resolved is None:
+        return None
+    folder, name = resolved
+    if folder is None or name is None:
+        return None
+
+    folder_uid = folder.uid or ''
+    for uid in (getattr(params, 'subfolder_record_cache', {}) or {}).get(folder_uid, []):
+        record = attachment._load_attachment_record(params, uid)
+        if record and (record.title or '').lower() == name.lower():
+            return uid
+
+    # NSF records may be present in their own cache without appearing in the
+    # classic subfolder_record_cache used by try_resolve_path.
+    matches = []
+    for uid in (getattr(params, 'nested_share_records', {}) or {}):
+        record = attachment._load_attachment_record(params, uid)
+        if record and (record.title or '').lower() == name.lower():
+            matches.append(uid)
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _update_nsf_attachment_record(params, record_uid, record, record_links_add=None,
+                                  record_links_remove=None):
+    """Persist fileRef and record-link changes via the NSF v3 update endpoint."""
+    from ..nested_share_folder.record_api import update_record_v3
+
+    result = update_record_v3(
+        params, record_uid,
+        data=vault_extensions.extract_typed_record_data(record),
+        record_links_add=record_links_add,
+        record_links_remove=record_links_remove)
+    if result.get('success'):
+        params.sync_data = True
+    return result
+
+
+def _attachment_update_error(command, record_uid, result):
+    status = result.get('status') or 'unknown status'
+    message = result.get('message')
+    detail = f': {message}' if message else ''
+    if status == 'RS_OUT_OF_SYNC':
+        detail += ' Sync the vault and retry.'
+    elif status in ('RS_ACCESS_DENIED', 'RS_PERMISSION_DENIED'):
+        detail += ' Check that you have edit permission on the record.'
+    return CommandError(command, f'Unable to update NSF record {record_uid} ({status}){detail}')

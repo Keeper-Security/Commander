@@ -585,14 +585,33 @@ def _process_removed_record_links(params, removed_record_links):
         child_uid = utils.base64_url_encode(rrl.childRecordUid) if rrl.childRecordUid else None
         if not child_uid:
             continue
+        parent_uid = utils.base64_url_encode(rrl.parentRecordUid) if rrl.parentRecordUid else None
+        removed_key = rrl.recordKey
         if child_uid in params.nested_share_record_links:
-            if rrl.recordKey:
+            if removed_key or parent_uid:
                 params.nested_share_record_links[child_uid] = [
                     lk for lk in params.nested_share_record_links[child_uid]
-                    if lk.get('record_key') != rrl.recordKey
+                    if not ((not parent_uid or lk.get('parent_uid') == parent_uid) and
+                            (not removed_key or lk.get('record_key') == removed_key))
                 ]
+                if not params.nested_share_record_links[child_uid]:
+                    del params.nested_share_record_links[child_uid]
             else:
                 del params.nested_share_record_links[child_uid]
+        # Record-link keys are also indexed as decryption candidates. Remove the
+        # matching candidate as well, otherwise a stale parent key can keep an
+        # unlinked file record alive or make it appear accessible.
+        if child_uid in params.nested_share_record_keys:
+            params.nested_share_record_keys[child_uid] = [
+                rk for rk in params.nested_share_record_keys[child_uid]
+                if not (
+                    rk.get('source') == 'record_link' and
+                    (not parent_uid or rk.get('parent_uid') == parent_uid) and
+                    (not removed_key or rk.get('record_key') == removed_key)
+                )
+            ]
+            if not params.nested_share_record_keys[child_uid]:
+                del params.nested_share_record_keys[child_uid]
 
 
 def _process_folder_records(params, folder_records):
@@ -656,18 +675,36 @@ def _process_removed_folders(params, removed_folders):
 
 
 def _purge_orphaned_records(params):
-    """Drop records that no longer belong to any folder.
+    """Drop records no longer reachable through a folder or record link.
 
-    Without this pass, records removed via folder deletion would still appear
-    in ``nsf-list`` after a successful removal + sync_down.
+    Linked file records (for example, v4 NSF attachments) are returned by sync
+    even when they are not placed in a folder. Keep those children as long as
+    their parent is still accessible; otherwise the attachment's record-link
+    key and metadata would be purged before they can be used.
     """
     all_folder_record_uids = {
         uid
         for rec_set in params.nested_share_folder_records.values()
         for uid in rec_set
     }
+
+    accessible_parent_uids = set(params.nested_share_records)
+    accessible_parent_uids.update(getattr(params, 'record_cache', {}) or {})
+    linked_child_uids = set()
+    for child_uid, links in (getattr(params, 'nested_share_record_links', {}) or {}).items():
+        if any(link.get('parent_uid') in accessible_parent_uids for link in links):
+            linked_child_uids.add(child_uid)
+    # Classic sync can carry record links outside keeperDriveData. Keep their
+    # children too when the link points back to a record in the current cache.
+    classic_links = getattr(params, 'record_link_cache', {}) or {}
+    if not isinstance(classic_links, dict):
+        classic_links = {}
+    for child_uid, parents in classic_links.items():
+        if isinstance(parents, dict) and any(parent_uid in accessible_parent_uids for parent_uid in parents):
+            linked_child_uids.add(child_uid)
+
     orphaned = [uid for uid in list(params.nested_share_records)
-                if uid not in all_folder_record_uids]
+                if uid not in all_folder_record_uids and uid not in linked_child_uids]
     for uid in orphaned:
         params.nested_share_records.pop(uid, None)
         params.nested_share_record_data.pop(uid, None)
