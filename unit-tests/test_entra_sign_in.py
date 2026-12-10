@@ -40,6 +40,19 @@ class FakeBrowser:
 
 class PkceTest(TestCase):
 
+    def test_client_id_must_be_a_guid(self):
+        self.assertTrue(entra_sign_in.is_entra_client_id('04b07795-8ddb-461a-bbee-02f9e1bf7b46'))
+        self.assertTrue(entra_sign_in.is_entra_client_id('04B07795-8DDB-461A-BBEE-02F9E1BF7B46'))
+        for value in ('', 'client-1', '04b07795-8ddb-461a-bbee-02f9e1bf7b46\n', '04b07795-8ddb-461a-bbee-02f9e1bf7b46/x'):
+            self.assertFalse(entra_sign_in.is_entra_client_id(value), value)
+
+    def test_tenant_id_must_be_a_guid_or_domain(self):
+        for value in ('72f988bf-86f1-41af-91ab-2d7cd011db47', 'contoso.onmicrosoft.com', 'contoso.com'):
+            self.assertTrue(entra_sign_in.is_entra_tenant_id(value), value)
+        for value in ('', 'contoso', 'contoso.com/x', 'contoso.com?a', 'contoso.com#a', 'a..com', 'a@contoso.com',
+                      '-a.com', 'contoso.com\n', 'a.' * 127 + 'com'):
+            self.assertFalse(entra_sign_in.is_entra_tenant_id(value), value)
+
     def test_challenge_is_s256_of_verifier(self):
         verifier, challenge = entra_sign_in.pkce_pair()
         expected = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b'=').decode()
