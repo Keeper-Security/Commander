@@ -20,7 +20,7 @@ import math
 import re
 import time
 import urllib.parse
-from typing import Optional, Dict, Iterable, Any, Set, List, Union, Tuple
+from typing import Optional, Dict, Iterable, Any, Set, List, Union, Tuple, Callable
 from urllib.parse import urlunparse
 
 from tabulate import tabulate
@@ -372,6 +372,29 @@ def format_share_expiration_ms(expiration_ms):
     return ''
 
 
+# Status the server returns when an "update" targets a user/team that is no longer a member of the
+# shared folder (e.g. its share expired) while the local cache still lists it.
+SF_STALE_MEMBER_STATUS = 'doesnt_exist'
+SF_STALE_RETRY_LIMIT = 1
+
+# Callback used by ShareFolderCommand.send_requests to rebuild a folder request after stale members
+# were evicted from the cache: (shared_folder_uid, stale_usernames, stale_team_uids) -> request or None
+SharedFolderRequestRebuilder = Callable[[str, List[str], List[str]],
+                                        Optional[folder_pb2.SharedFolderUpdateV3Request]]
+
+
+def _is_share_expired(expiration_ms, now_ms=None):
+    # type: (Any, Optional[int]) -> bool
+    """True if a share expiration timestamp (milliseconds) is set and in the past."""
+    try:
+        expiration_ms = int(expiration_ms or 0)
+    except (TypeError, ValueError):
+        return False
+    if expiration_ms <= 0:
+        return False
+    return expiration_ms <= (now_ms if now_ms is not None else utils.current_milli_time())
+
+
 def _folder_share_expiration_lookups(rq):
     # type: (folder_pb2.SharedFolderUpdateV3Request) -> Tuple[Dict[str, int], Dict[str, int]]
     """Map folder user/team names to expiration values from an outgoing folder update request."""
@@ -496,8 +519,8 @@ class ShareFolderCommand(Command):
         if action == 'grant':
             share_expiration = get_share_expiration(
                 kwargs.get('expire_at'), kwargs.get('expire_in'), cmd_name='share-folder')
-            if isinstance(share_expiration, int) and (kwargs.get('user') or kwargs.get('record')):
-                SyncDownCommand().execute(params, force=True)
+            # No full sync here: a member whose share expired on the server but is still cached locally
+            # is handled in send_requests, which re-sends the rejected update as an add (see rebuild_stale_rq).
 
         rotate_on_expiration = bool(kwargs.get('rotate_on_expiration'))
         if rotate_on_expiration:
@@ -595,6 +618,18 @@ class ShareFolderCommand(Command):
                                         default_account=default_account, share_expiration=share_expiration,
                                         rotate_on_expiration=rotate_on_expiration)
 
+        def rebuild_stale_rq(sf_uid, stale_users, stale_teams):
+            # Only a grant sends Update* entries; the stale members were evicted from the cache by
+            # send_requests, so prepare_request now emits sharedFolderAddUser / sharedFolderAddTeam for them.
+            if action != 'grant':
+                return None
+            curr_sf = params.shared_folder_cache.get(sf_uid)
+            if not curr_sf:
+                return None
+            return self.prepare_request(params, kwargs, curr_sf.copy(), stale_users, stale_teams, [],
+                                        share_expiration=share_expiration,
+                                        rotate_on_expiration=rotate_on_expiration)
+
         for sf_uid in shared_folder_uids:
             sf_users = as_users.copy()
             sf_teams = as_teams.copy()
@@ -651,7 +686,7 @@ class ShareFolderCommand(Command):
                         sf_info.pop('revision', None)
                     rq_groups[group_idx].append(prep_rq(r_chunk, u_chunk, sf_info))
                     group_idx += 1
-        self.send_requests(params, rq_groups)
+        self.send_requests(params, rq_groups, rebuild_request=rebuild_stale_rq)
 
     @staticmethod
     def _validate_share_folder_kwargs(action, kwargs, *, record_uids, default_record, all_records):
@@ -901,88 +936,279 @@ class ShareFolderCommand(Command):
         return rq
 
     @staticmethod
-    def send_requests(params, partitioned_requests):
+    def _collect_stale_members(rs):
+        # type: (folder_pb2.SharedFolderUpdateV3Response) -> Tuple[List[str], List[str]]
+        """Return (usernames, team_uids) whose *update* was rejected with 'doesnt_exist'.
+
+        Typical cause: the share expired (or was removed) on the server while the local cache still
+        lists the member, so sharedFolderUpdateUser/Team was sent instead of sharedFolderAddUser/Team.
+        """
+        users = [x.username for x in rs.sharedFolderUpdateUserStatus if x.status == SF_STALE_MEMBER_STATUS]
+        teams = [utils.base64_url_encode(x.teamUid) for x in rs.sharedFolderUpdateTeamStatus
+                 if x.status == SF_STALE_MEMBER_STATUS]
+        return users, teams
+
+    @staticmethod
+    def _cached_member_expiration(params, shared_folder_uid):
+        # type: (KeeperParams, str) -> Tuple[Dict[str, bool], Dict[str, bool]]
+        """Return ({username_lower: expired}, {team_uid: expired}) for the cached members of a shared folder."""
+        sh_fol = params.shared_folder_cache.get(shared_folder_uid) or {}
+        now_ms = utils.current_milli_time()
+        users = {(x.get('username') or '').lower(): _is_share_expired(x.get('expiration'), now_ms)
+                 for x in sh_fol.get('users', [])}
+        teams = {x.get('team_uid'): _is_share_expired(x.get('expiration'), now_ms)
+                 for x in sh_fol.get('teams', [])}
+        return users, teams
+
+    @staticmethod
+    def evict_stale_members(params, shared_folder_uid, usernames=(), team_uids=()):
+        # type: (KeeperParams, str, Iterable[str], Iterable[str]) -> Tuple[Dict[str, bool], Dict[str, bool]]
+        """Remove members from the cached shared folder so a rebuilt request emits Add* instead of Update*.
+
+        Returns ({username_lower: expired}, {team_uid: expired}) for the requested members, where
+        ``expired`` is True when the cached share had an expiration time in the past.
+        """
+        names = {x.lower() for x in usernames if x}
+        uids = {x for x in team_uids if x}
+        cached_users, cached_teams = ShareFolderCommand._cached_member_expiration(params, shared_folder_uid)
+        user_result = {x: cached_users.get(x, False) for x in names}
+        team_result = {x: cached_teams.get(x, False) for x in uids}
+
+        sh_fol = params.shared_folder_cache.get(shared_folder_uid)
+        if sh_fol and (names or uids):
+            if 'users' in sh_fol:
+                sh_fol['users'] = [x for x in sh_fol['users'] if (x.get('username') or '').lower() not in names]
+            if 'teams' in sh_fol:
+                sh_fol['teams'] = [x for x in sh_fol['teams'] if x.get('team_uid') not in uids]
+            logging.debug('Evicted %d stale member(s) from shared folder %s cache',
+                          len(names) + len(uids), shared_folder_uid)
+        return user_result, team_result
+
+    @staticmethod
+    def _rebuild_for_stale_members(params, sf_uid, rs, rebuild_request, users, teams):
+        # type: (KeeperParams, str, folder_pb2.SharedFolderUpdateV3Response, SharedFolderRequestRebuilder, List[str], List[str]) -> Tuple[List[folder_pb2.SharedFolderUpdateV3Request], Dict[str, bool], Dict[str, bool]]
+        """Evict stale members from the cache and rebuild the request so they are re-added.
+
+        Returns (requests, stale_users, stale_teams); the dicts map member -> expired flag.
+        """
+        stale_users, stale_teams = ShareFolderCommand.evict_stale_members(params, sf_uid, users, teams)
+        try:
+            rebuilt = rebuild_request(sf_uid, users, teams)
+        except Exception as e:
+            logging.warning('Failed to rebuild shared folder request for %s: %s', sf_uid, e)
+            rebuilt = None
+
+        result = []
+        if isinstance(rebuilt, folder_pb2.SharedFolderUpdateV3Request) and \
+                (len(rebuilt.sharedFolderAddUser) > 0 or len(rebuilt.sharedFolderAddTeam) > 0):
+            # The server has already moved the folder to a new revision; the cached one is stale.
+            if rs.revision:
+                rebuilt.revision = rs.revision
+                rebuilt.forceUpdate = False
+            result.append(rebuilt)
+        return result, stale_users, stale_teams
+
+    @staticmethod
+    def _handle_stale_members(params, sf_uid, rs, rebuild_request, can_retry):
+        # type: (KeeperParams, str, folder_pb2.SharedFolderUpdateV3Response, Optional[SharedFolderRequestRebuilder], bool) -> Tuple[List[folder_pb2.SharedFolderUpdateV3Request], Dict[str, bool], Dict[str, bool], Dict[str, bool], Dict[str, bool]]
+        """Deal with members the server rejected an update for with 'doesnt_exist'.
+
+        Returns (retry_requests, readded_users, readded_teams, stale_users, stale_teams):
+          * retry_requests - rebuilt request(s) that re-add the stale members; empty when no retry is possible
+          * readded_users / readded_teams - members re-sent as Add* (their Update* failure is not reported)
+          * stale_users / stale_teams - every stale member -> expired flag, used for failure messages
+        """
+        users, teams = ShareFolderCommand._collect_stale_members(rs)
+        if not users and not teams:
+            return [], {}, {}, {}, {}
+
+        if not can_retry:
+            cached_users, cached_teams = ShareFolderCommand._cached_member_expiration(params, sf_uid)
+            return [], {}, {}, \
+                {x.lower(): cached_users.get(x.lower(), False) for x in users}, \
+                {x: cached_teams.get(x, False) for x in teams}
+
+        retry_requests, stale_users, stale_teams = ShareFolderCommand._rebuild_for_stale_members(
+            params, sf_uid, rs, rebuild_request, users, teams)
+        re_users = {u.username.lower() for rq in retry_requests for u in rq.sharedFolderAddUser}
+        re_teams = {utils.base64_url_encode(t.teamUid) for rq in retry_requests for t in rq.sharedFolderAddTeam}
+        readded_users = {x: expired for x, expired in stale_users.items() if x in re_users}
+        readded_teams = {x: expired for x, expired in stale_teams.items() if x in re_teams}
+        for name in sorted(readded_users):
+            logging.debug('Share for user \'%s\' on shared folder %s no longer exists; re-adding', name, sf_uid)
+        return retry_requests, readded_users, readded_teams, stale_users, stale_teams
+
+    @staticmethod
+    def _stale_member_failure(label, name, expired):
+        # type: (str, str, Optional[bool]) -> str
+        """Message for an Update* entry the server answered with 'doesnt_exist' and that was not re-added."""
+        if expired:
+            return (f'{label} \'{name}\' has expired and could not be renewed automatically; '
+                    f'share the folder with it again to restore access')
+        return (f'{label} \'{name}\' no longer exists on the shared folder (it has expired or was removed); '
+                f'share the folder with it again to restore access')
+
+    @staticmethod
+    def _readded_member_success(label, name, expired):
+        # type: (str, str, Optional[bool]) -> str
+        if expired:
+            return f'{label} \'{name}\' had expired and has been re-added'
+        return f'{label} \'{name}\' was no longer on the shared folder (expired or removed) and has been re-added'
+
+    @staticmethod
+    def _log_team_statuses(params, rq_item, rs, ignore_teams, readded_teams, stale_teams):
+        _, team_exp = _folder_share_expiration_lookups(rq_item)
+        team_cache = params.available_team_cache or []
+        for attr in (
+                'sharedFolderAddTeamStatus', 'sharedFolderUpdateTeamStatus',
+                'sharedFolderRemoveTeamStatus'):
+            if hasattr(rs, attr):
+                statuses = getattr(rs, attr)
+                for t in statuses:
+                    team_uid = utils.base64_url_encode(t.teamUid)
+                    if attr == 'sharedFolderUpdateTeamStatus' and team_uid in ignore_teams:
+                        continue
+                    team = next((x for x in team_cache if x.get('team_uid') == team_uid), None)
+                    team_name = team['team_name'] if team else team_uid
+                    status = t.status
+                    exp_text = format_share_expiration_ms(team_exp.get(team_uid, 0))
+                    exp_suffix = f', folder access expires {exp_text}' if exp_text else ''
+                    if status == 'success':
+                        if attr == 'sharedFolderAddTeamStatus' and team_uid in readded_teams:
+                            logging.info('%s%s', ShareFolderCommand._readded_member_success(
+                                'Team share', team_name, readded_teams[team_uid]), exp_suffix)
+                        else:
+                            logging.info('Team share \'%s\' %s%s', team_name,
+                                         'added' if attr == 'sharedFolderAddTeamStatus' else
+                                         'updated' if attr == 'sharedFolderUpdateTeamStatus' else
+                                         'removed', exp_suffix)
+                    elif attr == 'sharedFolderUpdateTeamStatus' and status == SF_STALE_MEMBER_STATUS:
+                        logging.warning(ShareFolderCommand._stale_member_failure(
+                            'Team share', team_name, stale_teams.get(team_uid)))
+                    elif attr == 'sharedFolderAddTeamStatus' and team_uid in readded_teams:
+                        logging.warning('Team share \'%s\' had expired and could not be re-added: %s',
+                                        team_name, status)
+                    else:
+                        logging.warning('Team share \'%s\' failed', team_name)
+
+    @staticmethod
+    def _log_user_statuses(rq_item, rs, ignore_users, readded_users, stale_users):
+        user_exp, _ = _folder_share_expiration_lookups(rq_item)
+        for attr in (
+                'sharedFolderAddUserStatus', 'sharedFolderUpdateUserStatus',
+                'sharedFolderRemoveUserStatus'):
+            if hasattr(rs, attr):
+                statuses = getattr(rs, attr)
+                for s in statuses:
+                    username = s.username
+                    key = username.lower()
+                    if attr == 'sharedFolderUpdateUserStatus' and key in ignore_users:
+                        continue
+                    status = s.status
+                    exp_text = format_share_expiration_ms(user_exp.get(key, 0))
+                    if status == 'success':
+                        if attr == 'sharedFolderAddUserStatus' and key in readded_users:
+                            exp_suffix = f', folder access expires {exp_text}' if exp_text else ''
+                            logging.info('%s%s', ShareFolderCommand._readded_member_success(
+                                'User share', username, readded_users[key]), exp_suffix)
+                        elif exp_text and attr in (
+                                'sharedFolderAddUserStatus', 'sharedFolderUpdateUserStatus'):
+                            logging.info(
+                                'Folder access granted to user \'%s\', expires %s',
+                                username, exp_text)
+                        elif attr == 'sharedFolderRemoveUserStatus':
+                            logging.info(
+                                'Folder access removed from user \'%s\'', username)
+                        else:
+                            exp_suffix = f', folder access expires {exp_text}' if exp_text else ''
+                            logging.info('User share \'%s\' %s%s', username,
+                                         'added' if attr == 'sharedFolderAddUserStatus' else
+                                         'updated' if attr == 'sharedFolderUpdateUserStatus' else
+                                         'removed', exp_suffix)
+                    elif status == 'invited':
+                        logging.info('User \'%s\' invited', username)
+                    elif attr == 'sharedFolderUpdateUserStatus' and status == SF_STALE_MEMBER_STATUS:
+                        logging.warning(ShareFolderCommand._stale_member_failure(
+                            'User share', username, stale_users.get(key)))
+                    elif attr == 'sharedFolderAddUserStatus' and key in readded_users:
+                        logging.warning('User share \'%s\' had expired and could not be re-added: %s',
+                                        username, status)
+                    else:
+                        logging.warning(
+                            'User share \'%s\' failed: %s', username, status)
+
+    @staticmethod
+    def _log_record_statuses(params, rs):
+        for attr in ('sharedFolderAddRecordStatus', 'sharedFolderUpdateRecordStatus',
+                     'sharedFolderRemoveRecordStatus'):
+            if hasattr(rs, attr):
+                statuses = getattr(rs, attr)
+                for r in statuses:
+                    record_uid = utils.base64_url_encode(r.recordUid)
+                    status = r.status
+                    title = _record_share_log_title(params, record_uid)
+                    if status == 'success':
+                        logging.info('Record share \'%s\' %s', title,
+                                     'added' if attr == 'sharedFolderAddRecordStatus' else
+                                     'updated' if attr == 'sharedFolderUpdateRecordStatus' else
+                                     'removed')
+                    else:
+                        logging.warning('Record share \'%s\' failed', title)
+
+    @staticmethod
+    def send_requests(params, partitioned_requests, rebuild_request=None, max_retries=SF_STALE_RETRY_LIMIT):
+        # type: (KeeperParams, List[List[folder_pb2.SharedFolderUpdateV3Request]], Optional[SharedFolderRequestRebuilder], int) -> None
+        """Send shared folder update requests in chunks.
+
+        If ``rebuild_request`` is supplied and the server answers a sharedFolderUpdateUser/Team entry with
+        'doesnt_exist' (e.g. the share had expired), the stale member is evicted from the cached shared folder,
+        the request is rebuilt via the callback (now producing sharedFolderAddUser/Team entries) and re-sent,
+        up to ``max_retries`` times. This keeps the local cache usable without a full sync-down.
+        """
         for requests in partitioned_requests:
-            while requests:
-                params.sync_data = True
-                chunk = requests[:999]
-                requests = requests[999:]
-                rqs = folder_pb2.SharedFolderUpdateV3RequestV2()
-                rqs.sharedFoldersUpdateV3.extend(chunk)
-                try:
-                    rss = api.communicate_rest(params, rqs, 'vault/shared_folder_update_v3', payload_version=1,
-                                               rs_type=folder_pb2.SharedFolderUpdateV3ResponseV2)
+            pending = list(requests)
+            # shared_folder_uid -> {member: expired} for members re-sent as Add* in the current attempt
+            readded_users = {}   # type: Dict[str, Dict[str, bool]]
+            readded_teams = {}   # type: Dict[str, Dict[str, bool]]
+            attempt = 0
+            while pending:
+                can_retry = rebuild_request is not None and attempt < max_retries
+                retry_requests = []     # type: List[folder_pb2.SharedFolderUpdateV3Request]
+                next_readded_users = {}   # type: Dict[str, Dict[str, bool]]
+                next_readded_teams = {}   # type: Dict[str, Dict[str, bool]]
+
+                while pending:
+                    params.sync_data = True
+                    chunk = pending[:999]
+                    pending = pending[999:]
+                    rqs = folder_pb2.SharedFolderUpdateV3RequestV2()
+                    rqs.sharedFoldersUpdateV3.extend(chunk)
+                    try:
+                        rss = api.communicate_rest(params, rqs, 'vault/shared_folder_update_v3', payload_version=1,
+                                                   rs_type=folder_pb2.SharedFolderUpdateV3ResponseV2)
+                    except KeeperApiError as kae:
+                        if kae.result_code != 'bad_inputs_nothing_to_do':
+                            raise kae
+                        continue
+
                     for rq_item, rs in zip(chunk, rss.sharedFoldersUpdateV3Response):
-                        user_exp, team_exp = _folder_share_expiration_lookups(rq_item)
-                        team_cache = params.available_team_cache or []
-                        for attr in (
-                                'sharedFolderAddTeamStatus', 'sharedFolderUpdateTeamStatus',
-                                'sharedFolderRemoveTeamStatus'):
-                            if hasattr(rs, attr):
-                                statuses = getattr(rs, attr)
-                                for t in statuses:
-                                    team_uid = utils.base64_url_encode(t.teamUid)
-                                    team = next((x for x in team_cache if x.get('team_uid') == team_uid), None)
-                                    if team:
-                                        status = t.status
-                                        exp_text = format_share_expiration_ms(team_exp.get(team_uid, 0))
-                                        exp_suffix = f', folder access expires {exp_text}' if exp_text else ''
-                                        if status == 'success':
-                                            logging.info('Team share \'%s\' %s%s', team['team_name'],
-                                                         'added' if attr == 'sharedFolderAddTeamStatus' else
-                                                         'updated' if attr == 'sharedFolderUpdateTeamStatus' else
-                                                         'removed', exp_suffix)
-                                        else:
-                                            logging.warning('Team share \'%s\' failed', team['team_name'])
+                        sf_uid = utils.base64_url_encode(rs.sharedFolderUid or rq_item.sharedFolderUid)
+                        rebuilt, re_users, re_teams, stale_users, stale_teams = \
+                            ShareFolderCommand._handle_stale_members(params, sf_uid, rs, rebuild_request, can_retry)
+                        if rebuilt:
+                            retry_requests.extend(rebuilt)
+                            next_readded_users.setdefault(sf_uid, {}).update(re_users)
+                            next_readded_teams.setdefault(sf_uid, {}).update(re_teams)
 
-                        for attr in (
-                                'sharedFolderAddUserStatus', 'sharedFolderUpdateUserStatus',
-                                'sharedFolderRemoveUserStatus'):
-                            if hasattr(rs, attr):
-                                statuses = getattr(rs, attr)
-                                for s in statuses:
-                                    username = s.username
-                                    status = s.status
-                                    exp_text = format_share_expiration_ms(user_exp.get(username.lower(), 0))
-                                    if status == 'success':
-                                        if exp_text and attr in (
-                                                'sharedFolderAddUserStatus', 'sharedFolderUpdateUserStatus'):
-                                            logging.info(
-                                                'Folder access granted to user \'%s\', expires %s',
-                                                username, exp_text)
-                                        elif attr == 'sharedFolderRemoveUserStatus':
-                                            logging.info(
-                                                'Folder access removed from user \'%s\'', username)
-                                        else:
-                                            exp_suffix = f', folder access expires {exp_text}' if exp_text else ''
-                                            logging.info('User share \'%s\' %s%s', username,
-                                                         'added' if attr == 'sharedFolderAddUserStatus' else
-                                                         'updated' if attr == 'sharedFolderUpdateUserStatus' else
-                                                         'removed', exp_suffix)
-                                    elif status == 'invited':
-                                        logging.info('User \'%s\' invited', username)
-                                    else:
-                                        logging.warning(
-                                            'User share \'%s\' failed: %s', username, status)
+                        ShareFolderCommand._log_team_statuses(
+                            params, rq_item, rs, set(re_teams), readded_teams.get(sf_uid, {}), stale_teams)
+                        ShareFolderCommand._log_user_statuses(
+                            rq_item, rs, set(re_users), readded_users.get(sf_uid, {}), stale_users)
+                        ShareFolderCommand._log_record_statuses(params, rs)
 
-                        for attr in ('sharedFolderAddRecordStatus', 'sharedFolderUpdateRecordStatus',
-                                     'sharedFolderRemoveRecordStatus'):
-                            if hasattr(rs, attr):
-                                statuses = getattr(rs, attr)
-                                for r in statuses:
-                                    record_uid = utils.base64_url_encode(r.recordUid)
-                                    status = r.status
-                                    title = _record_share_log_title(params, record_uid)
-                                    if status == 'success':
-                                        logging.info('Record share \'%s\' %s', title,
-                                                     'added' if attr == 'sharedFolderAddRecordStatus' else
-                                                     'updated' if attr == 'sharedFolderUpdateRecordStatus' else
-                                                     'removed')
-                                    else:
-                                        logging.warning('Record share \'%s\' failed', title)
-                except KeeperApiError as kae:
-                    if kae.result_code != 'bad_inputs_nothing_to_do':
-                        raise kae
+                pending = retry_requests
+                readded_users, readded_teams = next_readded_users, next_readded_teams
+                attempt += 1
 
 
 class ShareRecordCommand(Command):

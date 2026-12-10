@@ -8,6 +8,7 @@ from unittest import TestCase, mock
 from data_vault import get_synced_params, VaultEnvironment
 from keepercommander.commands import register
 from keepercommander.error import CommandError
+from keepercommander.params import PublicKeys
 from keepercommander.proto import APIRequest_pb2, folder_pb2, record_pb2
 from keepercommander import utils
 from keepercommander.subfolder import NestedShareFolderNode
@@ -752,11 +753,175 @@ class TestRegister(TestCase):
         params = get_synced_params()
         shared_folder_uid = next(iter(params.shared_folder_cache.keys()))
         cmd = register.ShareFolderCommand()
-        with mock.patch('keepercommander.commands.register.SyncDownCommand.execute'):
-            with self.assertRaises(CommandError) as ctx:
-                cmd.execute(params, action='grant', user=['user2@keepersecurity.com'],
-                            folder=shared_folder_uid, expire_in='1d', rotate_on_expiration=True)
+        with self.assertRaises(CommandError) as ctx:
+            cmd.execute(params, action='grant', user=['user2@keepersecurity.com'],
+                        folder=shared_folder_uid, expire_in='1d', rotate_on_expiration=True)
         self.assertIn('pamUser', str(ctx.exception))
+
+    def test_share_folder_expiration_does_not_force_sync_down(self):
+        """--expire-in/--expire-at must not trigger a full sync-down before granting."""
+        params = get_synced_params()
+        shared_folder_uid = next(iter(params.shared_folder_cache.keys()))
+        cmd = register.ShareFolderCommand()
+
+        TestRegister.expected_commands.extend(['shared_folder_update_v3'])
+        with mock.patch('keepercommander.commands.register.SyncDownCommand.execute') as sync_mock:
+            cmd.execute(params, action='grant', user=['user2@keepersecurity.com'],
+                        folder=shared_folder_uid, expire_in='1d')
+        sync_mock.assert_not_called()
+        self.assertEqual(len(TestRegister.expected_commands), 0)
+
+    # --- stale member ("doesnt_exist") retry as add ---------------------------------------------
+
+    STALE_USER = 'user2@keepersecurity.com'
+
+    def _stale_folder_params(self, expiration_ms=0):
+        """Params whose cached shared folder still lists STALE_USER (as if its share expired on the server)."""
+        params = get_synced_params()
+        shared_folder_uid = next(iter(params.shared_folder_cache.keys()))
+        shared_folder = params.shared_folder_cache[shared_folder_uid]
+        shared_folder['users'] = list(shared_folder['users']) + [
+            {'username': self.STALE_USER, 'manage_records': False, 'manage_users': False,
+             'expiration': expiration_ms}]
+        return params, shared_folder_uid
+
+    def _mock_folder_update(self, add_status='success', echo_folder_uid=True):
+        """communicate_rest mock: every update of a user/team is answered 'doesnt_exist'; adds get add_status."""
+        sent = []
+
+        def communicate(params, request, endpoint, **kwargs):
+            _, _, command = endpoint.rpartition('/')
+            if command != 'shared_folder_update_v3':
+                return TestRegister.communicate_rest_success(params, request, endpoint, **kwargs)
+            rs = kwargs['rs_type']()
+            for rq in request.sharedFoldersUpdateV3:
+                sent.append(rq)
+                item = rs.sharedFoldersUpdateV3Response.add()
+                if echo_folder_uid:
+                    item.sharedFolderUid = rq.sharedFolderUid
+                item.revision = 100 + len(sent)
+                for u in rq.sharedFolderUpdateUser:
+                    st = item.sharedFolderUpdateUserStatus.add()
+                    st.username = u.username
+                    st.status = 'doesnt_exist'
+                for t in rq.sharedFolderUpdateTeam:
+                    st = item.sharedFolderUpdateTeamStatus.add()
+                    st.teamUid = t.teamUid
+                    st.status = 'doesnt_exist'
+                for u in rq.sharedFolderAddUser:
+                    st = item.sharedFolderAddUserStatus.add()
+                    st.username = u.username
+                    st.status = add_status
+                for t in rq.sharedFolderAddTeam:
+                    st = item.sharedFolderAddTeamStatus.add()
+                    st.teamUid = t.teamUid
+                    st.status = add_status
+            return rs
+
+        self.communicate_mock.side_effect = communicate
+        return sent
+
+    def test_share_folder_stale_user_is_retried_as_add_without_sync_down(self):
+        """An update answered with 'doesnt_exist' is re-sent once as sharedFolderAddUser, with no sync-down."""
+        for expiration_ms, expected_msg in (
+                (1, 'had expired and has been re-added'),
+                (0, 'was no longer on the shared folder (expired or removed) and has been re-added')):
+            with self.subTest(expiration_ms=expiration_ms):
+                params, shared_folder_uid = self._stale_folder_params(expiration_ms)
+                sent = self._mock_folder_update()
+
+                with mock.patch('keepercommander.commands.register.SyncDownCommand.execute') as sync_mock, \
+                        mock.patch('keepercommander.api.sync_down') as api_sync_mock, \
+                        self.assertLogs(level='INFO') as logs:
+                    register.ShareFolderCommand().execute(
+                        params, action='grant', user=[self.STALE_USER], folder=shared_folder_uid, expire_in='1d')
+                sync_mock.assert_not_called()
+                api_sync_mock.assert_not_called()
+
+                self.assertEqual(len(sent), 2)
+                first, retry = sent
+                self.assertEqual([x.username for x in first.sharedFolderUpdateUser], [self.STALE_USER])
+                self.assertEqual(len(first.sharedFolderAddUser), 0)
+
+                self.assertEqual(len(retry.sharedFolderUpdateUser), 0)
+                self.assertEqual([x.username for x in retry.sharedFolderAddUser], [self.STALE_USER])
+                added = retry.sharedFolderAddUser[0]
+                self.assertTrue(added.typedSharedFolderKey.encryptedKey)
+                self.assertGreater(added.expiration, 0)
+                # server-side revision from the first response replaces the stale cached one
+                self.assertEqual(retry.revision, 101)
+                self.assertFalse(retry.forceUpdate)
+
+                # evicted from the local cache; the doesnt_exist update is not reported as a failure
+                cached_users = [x['username'] for x in params.shared_folder_cache[shared_folder_uid]['users']]
+                self.assertNotIn(self.STALE_USER, cached_users)
+                output = '\n'.join(logs.output)
+                self.assertIn(expected_msg, output)
+                self.assertNotIn('failed', output)
+                self.assertNotIn('no longer exists', output)
+
+    def test_share_folder_stale_user_retried_when_response_omits_folder_uid(self):
+        """The folder is taken from the request when the response carries no sharedFolderUid."""
+        params, shared_folder_uid = self._stale_folder_params(1)
+        sent = self._mock_folder_update(echo_folder_uid=False)
+
+        register.ShareFolderCommand().execute(
+            params, action='grant', user=[self.STALE_USER], folder=shared_folder_uid)
+
+        self.assertEqual(len(sent), 2)
+        self.assertEqual([x.username for x in sent[1].sharedFolderAddUser], [self.STALE_USER])
+
+    def test_share_folder_stale_retry_failure_is_reported_and_not_retried_again(self):
+        params, shared_folder_uid = self._stale_folder_params(1)
+        sent = self._mock_folder_update(add_status='access_denied')
+
+        with self.assertLogs(level='WARNING') as logs:
+            register.ShareFolderCommand().execute(
+                params, action='grant', user=[self.STALE_USER], folder=shared_folder_uid)
+
+        self.assertEqual(len(sent), 2)    # original + a single retry
+        self.assertIn('had expired and could not be re-added: access_denied', '\n'.join(logs.output))
+
+    def test_share_folder_stale_member_without_rebuilder_is_reported_not_retried(self):
+        params, shared_folder_uid = self._stale_folder_params(1)
+        sent = self._mock_folder_update()
+        curr_sf = params.shared_folder_cache[shared_folder_uid]
+        rq = register.ShareFolderCommand.prepare_request(
+            params, {'action': 'grant'}, curr_sf.copy(), {self.STALE_USER}, set(), [])
+
+        with self.assertLogs(level='WARNING') as logs:
+            register.ShareFolderCommand.send_requests(params, [[rq]])
+
+        self.assertEqual(len(sent), 1)
+        self.assertIn('has expired and could not be renewed automatically', '\n'.join(logs.output))
+        # nothing was rebuilt, so the cache is left untouched
+        self.assertIn(self.STALE_USER, [x['username'] for x in curr_sf['users']])
+
+    def test_share_folder_stale_team_is_retried_as_add(self):
+        params = get_synced_params()
+        shared_folder_uid = next(iter(params.shared_folder_cache.keys()))
+        curr_sf = params.shared_folder_cache[shared_folder_uid]
+        team_uid = curr_sf['teams'][0]['team_uid']
+        params.key_cache[team_uid] = PublicKeys(aes=utils.generate_aes_key(), rsa=b'', ec=b'')
+        sent = self._mock_folder_update()
+
+        cmd = register.ShareFolderCommand()
+        kwargs = {'action': 'grant'}
+        rq = cmd.prepare_request(params, kwargs, curr_sf.copy(), set(), {team_uid}, [])
+        self.assertEqual(len(rq.sharedFolderUpdateTeam), 1)
+
+        def rebuild(sf_uid, users, teams):
+            return cmd.prepare_request(params, kwargs, params.shared_folder_cache[sf_uid].copy(), users, teams, [])
+
+        with self.assertLogs(level='INFO') as logs:
+            cmd.send_requests(params, [[rq]], rebuild_request=rebuild)
+
+        self.assertEqual(len(sent), 2)
+        retry = sent[1]
+        self.assertEqual([utils.base64_url_encode(x.teamUid) for x in retry.sharedFolderAddTeam], [team_uid])
+        self.assertEqual(len(retry.sharedFolderUpdateTeam), 0)
+        self.assertNotIn(team_uid, [x['team_uid'] for x in params.shared_folder_cache[shared_folder_uid]['teams']])
+        self.assertIn('has been re-added', '\n'.join(logs.output))
 
     @staticmethod
     def _attach_nested_share_folder(params, record_uid, folder_name='Drive'):
