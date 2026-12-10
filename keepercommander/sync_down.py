@@ -733,12 +733,7 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
                 else:
                     raise Exception('Unsupported key type')
                 team['team_key_unencrypted'] = team_key
-                if 'team_private_key' in team:
-                    encrypted_team_private_key = utils.base64_url_decode(team['team_private_key'])
-                    team['team_private_key_unencrypted'] = crypto.decrypt_aes_v1(encrypted_team_private_key, team_key)
-                if 'team_ec_private_key' in team:
-                    encrypted_team_private_key = utils.base64_url_decode(team['team_ec_private_key'])
-                    team['team_ec_private_key_unencrypted'] = crypto.decrypt_aes_v2(encrypted_team_private_key, team_key)
+                decrypt_team_private_keys(team, team_key)
             except Exception as e:
                 logging.info('Could not decrypt team %s key: %s', team_uid, e)
         if 'team_key_unencrypted' in team:
@@ -1085,6 +1080,34 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
         params._sync_record_count = record_count
 
 
+
+
+def decrypt_team_private_keys(team, team_key):    # type: (dict, bytes) -> None
+    """Decrypt a team's RSA and EC private keys with *team_key* into the team dict.
+
+    Team RSA private keys can be wrapped with either AES-GCM (current) or legacy
+    AES-CBC, so GCM is tried first. CBC is unauthenticated, so a CBC result is
+    only kept if it parses as an RSA private key. RSA and EC are handled
+    independently so a bad RSA key doesn't block the EC key.
+    """
+    team_uid = team.get('team_uid')
+    if 'team_private_key' in team:
+        try:
+            encrypted = utils.base64_url_decode(team['team_private_key'])
+            try:
+                private_key = crypto.decrypt_aes_v2(encrypted, team_key)
+            except Exception:
+                private_key = crypto.decrypt_aes_v1(encrypted, team_key)
+                crypto.load_rsa_private_key(private_key)
+            team['team_private_key_unencrypted'] = private_key
+        except Exception as e:
+            logging.info('Could not decrypt team %s RSA private key: %s', team_uid, e)
+    if 'team_ec_private_key' in team:
+        try:
+            encrypted = utils.base64_url_decode(team['team_ec_private_key'])
+            team['team_ec_private_key_unencrypted'] = crypto.decrypt_aes_v2(encrypted, team_key)
+        except Exception as e:
+            logging.info('Could not decrypt team %s EC private key: %s', team_uid, e)
 
 
 def _sync_record_types(params):  # type: (KeeperParams) -> Any
