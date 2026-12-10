@@ -131,6 +131,19 @@ class WorkflowAccessValidator:
 
         return self._evaluate_stage(workflow, mfa_required, silent_actionable)
 
+    def requires_mfa(self) -> bool:
+        """True when the record's workflow requires MFA from this user. Owners and approvers
+        are exempt, as on the router. Unreadable or missing config returns False; the router
+        still enforces MFA."""
+        if is_record_owner(self.params, self.record_uid):
+            return False
+        config = self._read_workflow_config()
+        if config is _TRANSPORT_ERROR or config is None:
+            return False
+        if is_on_approver_list(self.params, config):
+            return False
+        return bool(config.parameters and config.parameters.requireMFA)
+
     def _blocked(self, reason: str, **extra) -> dict:
         result = dict(self._BLOCKED_RESULT)
         result['block_reason'] = reason
@@ -745,3 +758,14 @@ def check_workflow_and_prompt_2fa(params: KeeperParams, record_uid: str):
     """Backward-compatible wrapper. Prefer check_workflow_for_launch (carries flow_uid + expiry)."""
     gate = check_workflow_for_launch(params, record_uid)
     return (gate.allowed, gate.two_factor_value)
+
+
+def check_workflow_mfa(params: KeeperParams, record_uid: str) -> WorkflowGate:
+    """MFA-only workflow gate for self-service actions that skip approval and checkout
+    (pam cloud generate-credentials). Prompts for a 2FA code only when the workflow requires one."""
+    if not WorkflowAccessValidator(params, record_uid).requires_mfa():
+        return WorkflowGate(allowed=True)
+    two_factor_value = WorkflowMfaPrompt(params).prompt()
+    if not two_factor_value:
+        return WorkflowGate(allowed=False)
+    return WorkflowGate(allowed=True, two_factor_value=two_factor_value)
