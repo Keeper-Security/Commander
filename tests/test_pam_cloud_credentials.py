@@ -79,6 +79,11 @@ class TestPAMCloudGenerateCredentials(unittest.TestCase):
         self.mock_mfa = self.mfa_patcher.start()
         self.addCleanup(self.mfa_patcher.stop)
 
+        # These are AWS resources: the Gateway finds no Azure configuration for them.
+        self.entra_patcher = patch(f'{MODULE}._get_entra_sign_in_params', return_value=None)
+        self.entra_patcher.start()
+        self.addCleanup(self.entra_patcher.stop)
+
         self.cmd = PAMCloudGenerateCredentialsCommand()
 
     def test_get_parser(self):

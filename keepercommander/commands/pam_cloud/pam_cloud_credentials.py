@@ -1,8 +1,8 @@
 import argparse
 import base64
 import json
-import datetime
 import logging
+import sys
 
 from keepercommander.commands.base import Command, GroupCommand, RecordMixin
 from keepercommander.commands.pam_cloud import entra_sign_in
@@ -10,7 +10,7 @@ from keepercommander.commands.pam.pam_dto import GatewayAction
 from keepercommander.commands.pam.router_helper import (
     dispatch_streamed_access_elevation_action, dispatch_streamed_gateway_action, get_dag_leafs, make_uss_frame_parser)
 from keepercommander.commands.pam.vault_target import (
-    create_record_in_folder, resolve_access_user_save_folder, resolve_pam_record)
+    create_record_in_folder, resolve_access_user_save_folder, resolve_pam_folder_uid, resolve_pam_record)
 from keepercommander.commands.tunnel.port_forward.tunnel_helpers import get_keeper_tokens
 from keepercommander.commands.workflow import check_workflow_mfa
 from keepercommander.display import bcolors
@@ -21,6 +21,7 @@ from keepercommander import crypto, vault
 
 logger = logging.getLogger(__name__)
 
+AZURE_CONFIG_TYPE = 'pamAzureConfiguration'
 
 class _GrantTemporaryAccessToken(GatewayAction):
     def __init__(self, inputs, conversation_id):
@@ -86,9 +87,23 @@ def _resolve_config_uid(params, record_uid, configuration):
     return _resolve_configuration_record(params, configuration, linked_config_uids=config_uids)
 
 
-def _get_entra_id_oauth_params(params, record_uid, gateway):
-    """Return (tenant_id, client_id) of the Azure configuration linked to `record_uid`, as read by the
-    Gateway over KSM. The requester does not need access to the pamAzureConfiguration record."""
+def _may_use_entra(config_record):
+    """False only when the user can see a PAM configuration that is neither Azure nor linked to an
+    identity provider. Anything else, including a configuration the user cannot read, is left to the
+    Gateway's entra-id-info."""
+    if not isinstance(config_record, vault.TypedRecord):
+        return True
+    if config_record.record_type == AZURE_CONFIG_TYPE:
+        return True
+    idp_field = config_record.get_typed_field(None, 'identityProviderUid')
+    return bool(idp_field and idp_field.get_default_value(str))
+
+
+def _get_entra_sign_in_params(params, record_uid, gateway, required):
+    """Return (tenant_id, client_id, scope) for the requester's Entra sign-in on `record_uid`, as
+    resolved by the Gateway over KSM, so the requester does not need access to the Azure
+    configuration. Returns None when the Gateway finds no Azure configuration for the record and
+    `required` is False."""
     conversation_id = GatewayAction.generate_conversation_id()
     action = _EntraIdInfo(record_uid, conversation_id)
     if gateway:
@@ -101,6 +116,9 @@ def _get_entra_id_oauth_params(params, record_uid, gateway):
         raise CommandError('pam-cloud-generate-credentials',
                            'Timed out waiting for the Gateway to return the Azure client ID and tenant ID.')
     if data.get('success') is not True:
+        if not required:
+            logger.debug('No Entra sign-in for record %s: %s', record_uid, data.get('error'))
+            return None
         raise CommandError('pam-cloud-generate-credentials',
                            f'The Gateway could not read the Azure configuration: {data.get("error") or "unknown error"}')
 
@@ -110,55 +128,75 @@ def _get_entra_id_oauth_params(params, record_uid, gateway):
     # Both go into the authorize URL, so only a client GUID and a tenant GUID or domain are accepted.
     if not entra_sign_in.is_entra_client_id(client_id) or not entra_sign_in.is_entra_tenant_id(tenant_id):
         raise CommandError('pam-cloud-generate-credentials', 'Azure configuration is missing Client ID or Tenant ID.')
-    return tenant_id, client_id
+
+    # The Gateway redeems the sign-in for this scope, so the sign-in must request exactly it.
+    scope = str(info.get('programmaticAccessScope') or '').strip()
+    if not entra_sign_in.is_resource_scope(scope):
+        raise CommandError('pam-cloud-generate-credentials',
+                           'The Gateway did not return the Azure sign-in scope for this resource. '
+                           'Check that the Gateway is up to date and can read the resource.')
+    return tenant_id, client_id, scope
 
 
-# Not narrowed to any one API or application: .default asks for everything the app registration is
-# already consented for, against the tenant directory the user lives in.
-DEFAULT_SIGN_IN_SCOPE = 'https://graph.microsoft.com/.default'
+def _ask_for_folder(params, reason):
+    """Tell the user `reason` and prompt until they name a folder that exists. Returns its UID, or None
+    when they cancel or there is no terminal to ask on."""
+    if not sys.stdin.isatty():
+        return None
+    print(f'{bcolors.WARNING}{reason}{bcolors.ENDC}')
+    while True:
+        try:
+            answer = input('Enter a folder UID, name, or path to save the credential in (blank to cancel): ').strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        if not answer:
+            return None
+        folder_uid = resolve_pam_folder_uid(params, answer, allow_legacy_user=True)
+        if folder_uid:
+            return folder_uid
+        print(f'{bcolors.WARNING}Folder not found: {answer}{bcolors.ENDC}')
 
 
-def _sign_in_locally(tenant_id, client_id, login, scope_override=None):
-    """Sign the user in to Entra in their own browser (MFA happens there) and return the
-    (credential_record, expiration) the Gateway would otherwise have minted."""
-    scope = scope_override or DEFAULT_SIGN_IN_SCOPE
-    token = entra_sign_in.sign_in(tenant_id, client_id, scope, login_hint=login)
+def _resolve_save_folder(params, config_uid, folder_spec):
+    """Find the folder for --save-record before anything is generated, asking for another one when it
+    can't be found."""
+    try:
+        return resolve_access_user_save_folder(
+            params, config_uid, folder_spec=folder_spec, command='pam-cloud-generate-credentials')
+    except CommandError as e:
+        folder_uid = _ask_for_folder(params, e.message)
+        if folder_uid:
+            return folder_uid
+        raise CommandError('pam-cloud-generate-credentials', f'{e.message}. No credential was generated.') from None
 
-    expires_in = int(token.get('expires_in') or 3600)
-    expiration = (datetime.datetime.now(datetime.timezone.utc)
-                  + datetime.timedelta(seconds=expires_in)).isoformat()
-    return {
-        'record_type': 'pamUser',
-        'title': f'Temporary AZURE access token - {login}',
-        'fields': [
-            {'type': 'login', 'value': login},
-            {'type': 'password', 'value': ''},
-            {'type': 'secret', 'label': 'privatePEMKey', 'value': json.dumps({'accessToken': token['access_token']})},
-            {'type': 'text', 'label': 'Provider', 'value': 'azure'},
-        ],
-        'notes': (f"Short-lived AZURE credentials issued by Keeper PAM for '{login}'. "
-                  f"Auto-expires {expiration}. Do not share."),
-    }, expiration
+
+def _save_credential_record(params, record, folder_uid):
+    """Save the generated credential, asking for another folder when saving fails. Returns False when
+    the user chooses not to save."""
+    while True:
+        try:
+            create_record_in_folder(params, record, folder_uid, command='pam-cloud-generate-credentials')
+            return True
+        except Exception as e:
+            reason = e.message if isinstance(e, CommandError) else str(e)
+            folder_uid = _ask_for_folder(params, f'Could not save the credential: {reason}')
+            if not folder_uid:
+                if not sys.stdin.isatty():
+                    raise
+                return False
 
 
 class PAMCloudGenerateCredentialsCommand(Command):
     parser = argparse.ArgumentParser(prog='pam cloud generate-credentials',
                                      description='Generate a temporary cloud access token for a PAM cloud resource, '
                                                  'scoped to the logged-in user; the gateway never creates a new account. '
-                                                 'Azure: the Gateway grants the access, then you sign in to Microsoft '
-                                                 'in your browser (MFA works) to receive the token.')
+                                                 'Azure: you first sign in to Microsoft in your browser (MFA works), '
+                                                 'then the Gateway grants the access and redeems the sign-in for the '
+                                                 'token.')
     parser.add_argument('record', help='PAM cloud resource (pamCloudResource) UID, title, or folder path')
     parser.add_argument('--configuration', '-c', dest='configuration',
                         help='PAM configuration UID or title, if the resource is linked to more than one')
-    parser.add_argument('--client-id', dest='client_id',
-                        help='Azure: application (client) ID to sign in with. Defaults to '
-                             'the PAM configuration\'s client ID, which needs a public-client '
-                             'http://localhost redirect.')
-    parser.add_argument('--scope', dest='scope',
-                        help='Azure: narrow the token to a specific API, e.g. '
-                             'https://management.azure.com/.default. Not needed normally: the default is '
-                             'https://graph.microsoft.com/.default, the tenant the user exists in, with '
-                             'nothing narrowed. The API must be in the app registration\'s permissions.')
     parser.add_argument('--duration-seconds', '-d', dest='duration_seconds', type=int,
                         help='Credential lifetime in seconds (provider-clamped). Leave unset to use the '
                              'resource\'s own configured elevation time, which also matches how long the '
@@ -188,6 +226,11 @@ class PAMCloudGenerateCredentialsCommand(Command):
 
         config_uid = _resolve_config_uid(params, record.record_uid, kwargs.get('configuration'))
 
+        save_folder_uid = None
+        if kwargs.get('save_record'):
+            # Resolved before anything is generated, so a missing folder never costs a credential.
+            save_folder_uid = _resolve_save_folder(params, config_uid, kwargs.get('folder_uid'))
+
         private_key, public_key = crypto.generate_ec_key()
         sender_public_key = base64.urlsafe_b64encode(crypto.unload_ec_public_key(public_key)).rstrip(b'=').decode('ascii')
 
@@ -199,13 +242,16 @@ class PAMCloudGenerateCredentialsCommand(Command):
         }
 
         config_record = vault.KeeperRecord.load(params, config_uid)
-        entra_params = None
-        if isinstance(config_record, vault.TypedRecord) and config_record.record_type == 'pamAzureConfiguration':
-            # Entra cannot mint a token for a user without that user signing in (MFA included), so the
-            # Gateway only attaches the access and the requester signs in to Microsoft themselves below.
-            inputs['clientSideAuth'] = True
-            # Looked up before the grant so a bad Azure configuration fails before any access is attached.
-            entra_params = _get_entra_id_oauth_params(params, record.record_uid, kwargs.get('gateway'))
+        if _may_use_entra(config_record):
+            is_azure_config = getattr(config_record, 'record_type', None) == AZURE_CONFIG_TYPE
+            entra = _get_entra_sign_in_params(params, record.record_uid, kwargs.get('gateway'), required=is_azure_config)
+            if entra:
+                # Entra cannot mint a token without the user signing in (MFA included); the Gateway redeems
+                # this sign-in after attaching the access. Done before the workflow 2FA prompt below so that
+                # code is still valid when the router checks it.
+                tenant_id, client_id, scope = entra
+                inputs['entraAuthCode'] = entra_sign_in.sign_in(tenant_id, client_id, scope, login_hint=params.user)
+
         duration_seconds = kwargs.get('duration_seconds')
         if duration_seconds:
             inputs['durationSeconds'] = duration_seconds
@@ -229,19 +275,14 @@ class PAMCloudGenerateCredentialsCommand(Command):
         if not data.get('success', False):
             raise CommandError('pam-cloud-generate-credentials', data.get('error') or 'Unknown error')
 
-        if data.get('clientSideAuth'):
-            tenant_id, client_id = entra_params
-            credential_record, expiration = _sign_in_locally(
-                tenant_id, kwargs.get('client_id') or client_id, inputs['username'], kwargs.get('scope'))
-        else:
-            encrypted_record = data.get('encrypted_record')
-            if not encrypted_record:
-                raise CommandError('pam-cloud-generate-credentials',
-                                   'The Gateway did not return any credential material.')
+        encrypted_record = data.get('encrypted_record')
+        if not encrypted_record:
+            raise CommandError('pam-cloud-generate-credentials',
+                               'The Gateway did not return any credential material.')
 
-            decrypted = crypto.decrypt_ec(base64.b64decode(encrypted_record), private_key)
-            credential_record = json.loads(decrypted)
-            expiration = data.get('expiration', '')
+        decrypted = crypto.decrypt_ec(base64.b64decode(encrypted_record), private_key)
+        credential_record = json.loads(decrypted)
+        expiration = data.get('expiration', '')
 
         fields = credential_record.get('fields', [])
         login = next((f.get('value') for f in fields if f.get('type') == 'login'), '')
@@ -269,12 +310,11 @@ class PAMCloudGenerateCredentialsCommand(Command):
             if notes:
                 typed_record.notes = notes
 
-            folder_uid = resolve_access_user_save_folder(
-                params, config_uid, folder_spec=kwargs.get('folder_uid'), command='pam-cloud-generate-credentials')
-            create_record_in_folder(params, typed_record, folder_uid, command='pam-cloud-generate-credentials')
-            params.sync_data = True
-
-            print(f'  Record UID:   {typed_record.record_uid}')
+            if _save_credential_record(params, typed_record, save_folder_uid):
+                params.sync_data = True
+                print(f'  Record UID:   {typed_record.record_uid}')
+            else:
+                print(f'{bcolors.WARNING}  Not saved -- the credential cannot be retrieved again.{bcolors.ENDC}')
         else:
             print(f'{bcolors.WARNING}  Not saved -- the credential cannot be retrieved again. '
                   f'Re-run with --save-record to persist it as a pamUser record.{bcolors.ENDC}')
