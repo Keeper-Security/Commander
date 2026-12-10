@@ -10,7 +10,7 @@ from keepercommander.params import KeeperParams, PublicKeys
 from keepercommander.error import CommandError, KeeperApiError
 from keepercommander.proto import enterprise_pb2
 from data_vault import VaultEnvironment, get_connected_params
-from keepercommander.commands import enterprise, aram
+from keepercommander.commands import enterprise, aram, enterprise_reports
 from keepercommander.commands.helpers.enterprise import user_has_privilege
 
 
@@ -587,6 +587,86 @@ class TestEnterprise(TestCase):
         cmd.execute(params, enforcements=['require_two_factor:True'],
                    role=[ent_env.role1_name])
         self.assertEqual(len(TestEnterprise.expected_commands), 0)
+
+    def test_enterprise_role_set_release_enforcements(self):
+        params = get_connected_params()
+        api.query_enterprise(params)
+        cmd = enterprise.EnterpriseRoleCommand()
+        policies = [
+            ('allow_ai_agent_access', 'true', {}),
+            ('restrict_mcp_pam_remote_command', 'true', {}),
+            ('restrict_mcp_beta_tools', 'true', {}),
+            ('allow_can_edit_external_shares', 'true', {}),
+            ('exclude_2fa_security_audit_passkey', 'true', {}),
+            ('disable_browser_password_manager', 'enforce', {'value': 'enforce'}),
+            ('country_list', 'block, ca, unknown', {'value': 'BLOCK,CA,UNKNOWN'}),
+            ('ip_gold_list', '192.0.2.5,198.51.100.0/30', {'value': '192.0.2.5-192.0.2.5,198.51.100.0-198.51.100.3'}),
+            ('master_password_reentry', '{"operations":["reveal"]}', {'value': {'operations': ['reveal']}}),
+        ]
+        with mock.patch.object(api, 'execute_batch', return_value=[{'result': 'success'}] * len(policies)) as batch:
+            cmd.execute(params, role=[ent_env.role1_name], enforcements=[f'{key}:{value}' for key, value, _ in policies])
+
+        batch.assert_called_once_with(params, [
+            {'command': 'role_enforcement_add', 'role_id': ent_env.role1_id, 'enforcement': key, **payload}
+            for key, _, payload in policies
+        ])
+
+    def test_enterprise_role_update_and_remove_release_enforcements(self):
+        params = get_connected_params()
+        api.query_enterprise(params)
+        params.enterprise['role_enforcements'] = [{
+            'role_id': ent_env.role1_id,
+            'enforcements': {'restrict_mcp_beta_tools': 'true', 'restrict_mcp_secret_read': '', 'country_list': 'BLOCK,US'},
+        }]
+        with mock.patch.object(api, 'execute_batch', return_value=[{'result': 'success'}] * 3) as batch:
+            enterprise.EnterpriseRoleCommand().execute(params, role=[ent_env.role1_name], enforcements=[
+                'restrict_mcp_beta_tools:false', 'restrict_mcp_secret_read:', 'country_list:ALLOW,US,CA',
+            ])
+
+        batch.assert_called_once_with(params, [
+            {'command': 'role_enforcement_remove', 'role_id': ent_env.role1_id, 'enforcement': 'restrict_mcp_beta_tools'},
+            {'command': 'role_enforcement_remove', 'role_id': ent_env.role1_id, 'enforcement': 'restrict_mcp_secret_read'},
+            {'command': 'role_enforcement_update', 'role_id': ent_env.role1_id, 'enforcement': 'country_list',
+             'value': 'ALLOW,US,CA'},
+        ])
+
+    def test_enterprise_role_rejects_invalid_policy_values(self):
+        params = get_connected_params()
+        api.query_enterprise(params)
+        with mock.patch.object(api, 'execute_batch') as batch, self.assertLogs(level=logging.WARNING) as logs:
+            enterprise.EnterpriseRoleCommand().execute(params, role=[ent_env.role1_name], enforcements=[
+                'country_list:ALLOW', 'country_list:ALLOW,Canada', 'ip_gold_list:2001:db8::/32',
+                'master_password_reentry:["reveal"]',
+            ])
+
+        batch.assert_not_called()
+        self.assertEqual(len(logs.output), 4)
+
+    def test_enterprise_role_displays_ai_agent_policies(self):
+        params = get_connected_params()
+        api.query_enterprise(params)
+        role = next(x for x in params.enterprise['roles'] if x['role_id'] == ent_env.role1_id)
+        cmd = enterprise.EnterpriseRoleCommand()
+        params.enterprise.pop('role_enforcements', None)
+        with mock.patch('builtins.print') as output:
+            cmd.display_role(params, role, is_verbose=True)
+        text = '\n'.join(str(call.args[0]) for call in output.call_args_list)
+        self.assertIn('AI Agent Access', text)
+        self.assertIn('allow_ai_agent_access', text)
+        self.assertIn('restrict_mcp_pam_remote_command', text)
+        self.assertIn('restrict_mcp_beta_tools', text)
+
+        params.enterprise['role_enforcements'] = [{
+            'role_id': ent_env.role1_id,
+            'enforcements': {'restrict_mcp_pam_remote_command': 'true', 'country_list': 'BLOCK,CA'},
+        }]
+        result = json.loads(cmd.execute(params, role=[ent_env.role1_name], format='json'))
+        self.assertEqual(result['enforcements'], {'restrict_mcp_pam_remote_command': True, 'country_list': 'BLOCK,CA'})
+
+    def test_mcp_restrictions_do_not_count_as_pam_entitlements(self):
+        pam_enforcements = enterprise_reports.get_feature_enforcements_from_constants()['pam']['enforcements']
+        self.assertIn('allow_pam_gateway', pam_enforcements)
+        self.assertFalse(any(key.startswith('restrict_mcp_') for key in pam_enforcements))
 
     def test_enterprise_role_cascade_privilege_grant(self):
         """KC-1435: Privilege grant on child node respects cascade from parent (regression test)"""
