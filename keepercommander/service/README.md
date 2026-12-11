@@ -18,12 +18,14 @@ The Service Mode module for Keeper Commander enables REST API integration by pro
 | `service-stop` | Gracefully stop the running service |
 | `service-status` | Display current service status |
 | `service-config-add` | Add new API configuration and command access settings |
-| `service-docker-setup` | Automated Docker service mode setup with KSM configuration |
+| `service-docker-setup` | Automated Docker service mode setup with KSM or federated OIDC login |
 | `service-now-app-setup` | Automated ServiceNow MID Server integration setup with Commander Service Mode |
+| `terraform-app-setup` | Automated Terraform provider setup with Commander Service Mode |
 | `slack-app-setup` | Automated Slack App integration setup with Commander Service Mode |
 | `teams-app-setup` | Automated Teams App integration setup with Commander Service Mode |
 | `gchat-app-setup` | Automated Google Chat App integration setup with Commander Service Mode |
 | `zoom-app-setup` | Automated Zoom Chat integration setup with Commander Service Mode |
+| `sailpoint-app-setup` | Automated SailPoint integration setup with Commander Service Mode |
 
 ### Security Features
 - API key authentication
@@ -464,11 +466,78 @@ docker images | grep keeper/commander
 
 ### Quick Setup with service-docker-setup (Recommended)
 
-If you have Keeper Secrets Manager (KSM) activated in your account, you can use the `service-docker-setup` command for automated Docker deployment setup:
+Use `service-docker-setup` for automated Docker deployment. Both login flows
+use a KSM client/config to retrieve the Docker record from Keeper.
 
 **Prerequisites:**
 - Active Keeper vault with KSM enabled
 - Docker installed and image pulled
+
+#### Choose a login flow
+
+The setup command prompts you to choose one:
+
+- **Commander config.json (default):** The container downloads `config.json`
+  from the Keeper record and uses it to log in to Service Mode.
+- **Federated OIDC:** The container downloads its federated config, then uses
+  OIDC to create its Keeper session. Setup reads the JWT's issuer and subject,
+  checks its audience and time claims, and asks whether to store the JWT in
+  Keeper or mount it into Commander. Keeper verifies the token signature during
+  login. OIDC requires Keeper file storage for the federated config.
+
+Select a flow without the prompt using `--login-flow ksm` or
+`--login-flow oidc`. Provide the local JWT with `--oidc-token-file`. Issuer
+(`iss`) and subject (`sub`) are read from the token; setup prompts only if
+either claim is missing. Setup checks the audience (`aud`), not-before (`nbf`),
+and expiration (`exp`) claims before provisioning. The JWKS URI is optional;
+an empty value selects issuer discovery. When `--login-flow` is omitted in a
+non-interactive session, setup defaults to KSM.
+
+```bash
+My Vault> service-docker-setup --login-flow oidc \
+  --oidc-token-source record \
+  --oidc-token-file /path/to/provider.jwt \
+  --oidc-jwks-uri ''
+```
+
+Choose **Keeper record** to upload the JWT with the federated config. The
+container downloads both at startup. The JWT is a static copy; replace the
+Keeper attachment and restart the container before it expires.
+
+Choose **Mounted file** to move the supplied JWT to
+`<Keeper data directory>/oidc-token/token.jwt`. The generated Compose file
+mounts that directory read-only into Commander at
+`/home/commander/.keeper/oidc-token`:
+
+```bash
+My Vault> service-docker-setup --login-flow oidc \
+  --oidc-token-file /path/to/provider.jwt \
+  --oidc-token-source mounted \
+  --oidc-jwks-uri ''
+```
+
+For automatic token rotation, configure your token manager to update the
+mounted JWT file. Commander reads the current JWT at the next OIDC exchange;
+this path accepts a JWT, not a provider refresh token. The mounted option
+stores the federated config in Keeper but does not upload the JWT attachment.
+
+For scripted OIDC setup, pass `--oidc-token-source`, `--oidc-jwks-uri` (or
+`''`), and, for Kubernetes, `--generate-kubernetes-manifest` with optional
+`--kubernetes-namespace` and `--kubernetes-service-account`. The namespace and
+ServiceAccount default to the values in the JWT subject. Without a terminal,
+the manifest is not generated unless explicitly requested.
+
+The Docker entrypoint uses the login mode selected in the generated Compose or
+Kubernetes configuration; on OIDC startup the entrypoint removes any stale
+container-local `config.json` before proceeding. KSM mode ignores stale OIDC
+settings and retains its config behavior. The federated config contains the
+vault data key and grants full-vault access, so protect the Docker record and
+KSM bootstrap credentials accordingly. Integration sidecars continue to use
+their existing KSM configuration.
+
+Service Mode honors `KEEPER_CONFIG_FILE` as a config-path override when loading
+its parameters. OIDC startup points it into a private, read-only temporary
+directory and removes that directory on exit.
 
 **Setup Steps:**
 
@@ -484,12 +553,11 @@ If you have Keeper Secrets Manager (KSM) activated in your account, you can use 
    ```
    
    This command will automatically:
-   - Register your device and enable persistent login
+   - Register your device and enable persistent login for the `config.json` flow (OIDC skips this)
    - Create a shared folder ("Commander Service Mode - Docker")
-   - Create a config record with `config.json` attachment
-   - Create a KSM application
-   - Share the folder with the KSM app
-   - Generate a KSM client device with base64 config
+   - Create a Docker config record and KSM application
+   - Share the folder with the KSM app and generate its bootstrap client
+   - Store the selected login material; OIDC also registers a federated client
    - Generate `docker-compose.yml` with the complete configuration
 
 3. **Interactive Configuration:**
@@ -509,8 +577,7 @@ If you have Keeper Secrets Manager (KSM) activated in your account, you can use 
 4. **Deploy:**
    ```bash
    My Vault> quit
-   $ rm ~/.keeper/config.json  # Prevent device token conflicts
-   $ docker compose up -d
+   # Run the exact environment and Docker Compose command printed by setup.
    ```
 
 **Example Output:**
@@ -519,10 +586,40 @@ Resources Created:
   • Shared Folder: Commander Service Mode - Docker
   • KSM App: Commander Service Mode - KSM App
   • Config Record: <UID>
-  • KSM Base64 Config: ✓ Generated
+  • KSM Bootstrap Config: ✓ Generated
 ```
 
-The generated `docker-compose.yml` includes all your configuration and can be customized before deployment.
+The generated `docker-compose.yml` does not contain the KSM bootstrap
+credential. Setup writes the credential to a private local file and prints the
+exact command to load it into `KSM_CONFIG` before starting Compose. The file is
+stored in one private directory under Keeper's data directory, not the current
+working directory; remove that directory after deployment starts.
+
+Setup replaces its reserved bootstrap KSM client when rerun against the same
+KSM app. The previously generated client configuration then stops working, so
+update and restart deployments with the new setup output. Use a different
+`--app-name` for a separate deployment or integration.
+
+For federated OIDC setup, the command can also optionally generate
+`commander-k8s.yaml`. All setup commands use this filename, overwriting it on
+each run. Copy or rename it before running another setup if you need to keep
+multiple manifests. It infers the namespace and ServiceAccount from a
+Kubernetes JWT subject (`system:serviceaccount:<namespace>:<name>`) and
+projects a short-lived token for Keeper's audience into the pod. The namespace
+and ServiceAccount must already exist. The manifest references a Kubernetes
+Secret but does not contain its values. Setup prints a `kubectl create secret`
+command that reads `KSM_CONFIG` from the environment, followed by the manifest
+apply command. Other optional service credentials are read from private local
+files. Remove the private setup-secrets directory after the Secret is created
+and the deployment starts. The provider JWT is not included: Kubernetes
+projects it into the pod.
+Generated workloads set non-root security contexts, drop Linux capabilities,
+use the runtime-default seccomp profile, and include editable CPU and memory
+requests and limits. The generated manifest uses
+`keeper/commander:latest`; update the image if deploying a custom build.
+The generated Service is cluster-internal (`ClusterIP`); configure an Ingress,
+load balancer, or tunnel if external access is needed. Tailscale sidecar
+configuration is not included in the Kubernetes manifest.
 
 ### ServiceNow MID Server Setup
 
@@ -592,7 +689,7 @@ The command generates a complete `docker-compose.yml` with both Commander servic
 
 | Env var | Value |
 |---------|-------|
-| `KSM_CONFIG` | Base64 KSM config |
+| `KSM_CONFIG` | Base64 KSM config supplied from the local environment at startup |
 | `COMMANDER_RECORD` | Commander Docker config record UID |
 | `SLACK_RECORD` | Slack config record UID |
 
@@ -615,8 +712,8 @@ The command follows the standard two-phase integration setup flow:
   including polling intervals.
 - Generates or updates `docker-compose.yml` with Commander and the Zoom app
   service (`keeper/zoom-app:latest`). The Compose file references the config
-  record through `ZOOM_RECORD` and contains `KSM_CONFIG` and record UIDs, so
-  treat it as sensitive.
+  record through `ZOOM_RECORD` and contains record UIDs. Setup loads the KSM
+  bootstrap credential from a private local file when starting Compose.
 
 EPM and SSO Cloud Device Approval are disabled by default.
 
@@ -628,11 +725,11 @@ The command validates that the endpoint is an absolute HTTPS URL with a
 public-looking hostname. It does not check that the endpoint is live. Use the
 public URL and callback path configured for the Zoom bot image.
 
-The generated compose file is deployed from the directory containing it:
+Use the absolute Compose path printed by setup:
 
 ```bash
-docker compose up -d
-docker compose logs -f zoom-app
+# Run the exact KSM_CONFIG and Docker Compose command printed by setup.
+docker compose -f /absolute/path/to/docker-compose.yml logs -f zoom-app
 ```
 
 ### Google Chat App Integration Setup
@@ -684,7 +781,7 @@ The command generates a complete `docker-compose.yml` with both Commander servic
 
 | Env var | Value |
 |---------|-------|
-| `KSM_CONFIG` | Base64 KSM config |
+| `KSM_CONFIG` | Base64 KSM config supplied from the local environment at startup |
 | `COMMANDER_RECORD` | Commander Docker config record UID |
 | `GCHAT_RECORD` | Google Chat config record UID |
 

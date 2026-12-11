@@ -209,9 +209,13 @@ class TestZoomAppSetupCommand(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             os.chdir(tmp_dir)
             try:
-                self.command._update_docker_compose(
-                    setup_result, service_config, 'zoom-record-uid', self._config()
-                )
+                with mock.patch(
+                    'keepercommander.service.docker.setup_base.utils.get_default_path',
+                    return_value=os.path.join(tmp_dir, '.keeper'),
+                ):
+                    self.command._update_docker_compose(
+                        setup_result, service_config, 'zoom-record-uid', self._config()
+                    )
                 compose = yaml.safe_load(Path('docker-compose.yml').read_text(encoding='utf-8'))
             finally:
                 os.chdir(cwd)

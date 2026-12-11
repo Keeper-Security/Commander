@@ -28,4 +28,7 @@ tests/*.log
 keepercommander/service/core/logs/
 tests/compliance_test.env
 docker-compose.yml
+.commander-k8s-secrets-*/
+.commander-setup-secrets-*/
+*-k8s.yaml
 uv.lock

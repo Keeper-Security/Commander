@@ -73,7 +73,7 @@ aliases['q'] = 'quit'
 
 # These commands operate on the interactive Commander session rather than on
 # vault data, so they must not be grantable through Service Mode.
-SHELL_ONLY_COMMANDS = frozenset({'clear', 'history', 'quit'})
+SHELL_ONLY_COMMANDS = frozenset({'clear', 'history', 'quit', 'server'})
 
 
 def get_shell_only_command_names():
