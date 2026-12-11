@@ -19,13 +19,14 @@ Single Responsibility: every class here deals with record lifecycle
 import copy
 import json
 import logging
+import os
 from typing import Any, Dict, List, Optional
 
 from ..base import Command, GroupCommand
 from ..record_edit import RecordEditMixin, record_fields_description
 from ...enforcement import PasswordComplexityEnforcer, RecordTypeEnforcer
 from ...error import CommandError
-from ... import nested_share_folder as _nsf, vault, vault_extensions
+from ... import attachment, nested_share_folder as _nsf, vault, vault_extensions
 from ...nested_share_folder.folder_api import FolderIdentifierAmbiguousError
 from .helpers import (
     resolve_folder_uid, resolve_record_uid, command_error_handler, check_result,
@@ -59,15 +60,17 @@ def _parse_field_specs(raw_fields, cmd_name):
 def _unsupported_attachment_warning(attachments, cmd_name):
     if not attachments:
         return
-    classic = 'record-add' if cmd_name == 'nsf-record-add' else 'record-update'
     if any(not a.value for a in attachments):
         logging.warning(
             'Attachment removal (file= with an empty value) is not supported in %s. '
-            'Use record-update to remove attachments.', cmd_name)
+            'Use delete-attachment to remove attachments.', cmd_name)
     if any(a.value for a in attachments):
+        usage = ('Use upload-attachment to add files or --replace-attachment UID_OR_NAME '
+                 '--file PATH to replace one.' if cmd_name == 'nsf-record-update'
+                 else 'Use upload-attachment after creating the record.')
         logging.warning(
-            'File attachments are not yet supported in %s. '
-            'Use %s for attachment support.', cmd_name, classic)
+            'File attachment field specifications are not supported in %s. '
+            '%s', cmd_name, usage)
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -245,6 +248,24 @@ class NestedShareRecordUpdateCommand(Command, RecordEditMixin):
                                    f'Record type "{record_type}" cannot be found.')
 
         record_fields, attachments = _parse_field_specs(kwargs.get('fields', []), 'nsf-record-update')
+        replace_attachments = kwargs.get('replace_attachments') or []
+        replacement_files = kwargs.get('replacement_files') or []
+        if len(replace_attachments) != len(replacement_files):
+            raise CommandError(
+                'nsf-record-update',
+                'Provide one --file for every --replace-attachment value.')
+        if replace_attachments and len(record_uids) != 1:
+            raise CommandError(
+                'nsf-record-update',
+                'Attachment replacement must target one record per command.')
+        if any(not identifier for identifier in replace_attachments):
+            raise CommandError('nsf-record-update', 'Attachment UID or name cannot be empty')
+        replacement_files = [
+            os.path.abspath(os.path.expanduser(path)) for path in replacement_files
+        ]
+        for path in replacement_files:
+            if not os.path.isfile(path):
+                raise CommandError('nsf-record-update', f'Replacement file "{path}" does not exist')
 
         if attachments:
             _unsupported_attachment_warning(attachments, 'nsf-record-update')
@@ -286,7 +307,17 @@ class NestedShareRecordUpdateCommand(Command, RecordEditMixin):
                             continue
                         self.warnings.clear()
 
-                    result = self._send_typed_update(params, record_uid, record)
+                    replacement_pairs = []
+                    links_add = {}
+                    links_remove = []
+                    if replace_attachments:
+                        replacement_pairs, links_add, links_remove = \
+                            self._upload_attachment_replacements(
+                                params, record_uid, record,
+                                replace_attachments, replacement_files)
+
+                    result = self._send_typed_update(
+                        params, record_uid, record, links_add, links_remove)
                     # API syncs on RS_OUT_OF_SYNC but does not retry a full data
                     # payload; rebuild from refreshed cache and re-apply once.
                     if (not result.get('success')
@@ -306,8 +337,19 @@ class NestedShareRecordUpdateCommand(Command, RecordEditMixin):
                             if not force:
                                 continue
                             self.warnings.clear()
-                        result = self._send_typed_update(params, record_uid, record)
+                        if replacement_pairs:
+                            self._apply_attachment_replacements(record, replacement_pairs)
+                        result = self._send_typed_update(
+                            params, record_uid, record, links_add, links_remove)
                     check_result(result, 'nsf-record-update')
+                    if params.enterprise_ec_key:
+                        for old_uid, new_uid in replacement_pairs:
+                            params.queue_audit_event(
+                                'file_attachment_deleted',
+                                record_uid=record_uid, attachment_id=old_uid)
+                            params.queue_audit_event(
+                                'file_attachment_uploaded',
+                                record_uid=record_uid, attachment_id=new_uid)
                     updated += 1
         finally:
             if updated:
@@ -324,10 +366,102 @@ class NestedShareRecordUpdateCommand(Command, RecordEditMixin):
         return record
 
     @staticmethod
-    def _send_typed_update(params, record_uid, record):
+    def _resolve_attachment_uid(params, record_uid, record, identifier):
+        """Find a linked NSF attachment by UID or filename."""
+        file_ref = record.get_typed_field('fileRef')
+        refs = file_ref.value if file_ref and isinstance(file_ref.value, list) else []
+        if identifier in refs:
+            return identifier
+
+        matches = []
+        identifier_lower = identifier.lower()
+        for file_uid in refs:
+            file_record = attachment._load_attachment_record(params, file_uid)
+            if not isinstance(file_record, vault.FileRecord):
+                file_record = attachment.load_linked_attachment_record(
+                    params, record_uid, file_uid, parent_record=record)
+            if isinstance(file_record, vault.FileRecord) and identifier_lower in {
+                    (file_record.title or '').lower(), (file_record.name or '').lower()}:
+                matches.append(file_uid)
+        matches = list(dict.fromkeys(matches))
+        if len(matches) > 1:
+            raise CommandError(
+                'nsf-record-update',
+                f'Multiple attachments match "{identifier}". Use the attachment UID.')
+        return matches[0] if matches else None
+
+    @staticmethod
+    def _apply_attachment_replacements(record, replacements, original_refs=None):
+        file_ref = record.get_typed_field('fileRef')
+        if not file_ref:
+            raise CommandError('nsf-record-update', 'The record has no attachment references')
+        current_refs = file_ref.value if isinstance(file_ref.value, list) else []
+        refs = list(original_refs if original_refs is not None else current_refs)
+        replacement_map = dict(replacements)
+        missing = [old_uid for old_uid in replacement_map if old_uid not in refs]
+        if missing:
+            raise CommandError(
+                'nsf-record-update',
+                f'Attachment "{missing[0]}" is no longer linked to the record')
+        file_ref.value = [replacement_map.get(file_uid, file_uid) for file_uid in refs]
+
+    @classmethod
+    def _upload_attachment_replacements(cls, params, record_uid, record,
+                                        identifiers, file_paths):
+        file_ref = record.get_typed_field('fileRef')
+        if not file_ref or not isinstance(file_ref.value, list) or not file_ref.value:
+            raise CommandError(
+                'nsf-record-update',
+                'The record has no attachments to replace')
+
+        original_refs = list(file_ref.value)
+        replacement_pairs = []
+        replaced_uids = set()
+        links_add = {}
+        links_remove = []
+        for identifier, file_path in zip(identifiers, file_paths):
+            old_uid = cls._resolve_attachment_uid(
+                params, record_uid, record, identifier)
+            if not old_uid:
+                raise CommandError(
+                    'nsf-record-update',
+                    f'Attachment "{identifier}" was not found on record "{record_uid}"')
+            if old_uid in replaced_uids:
+                raise CommandError(
+                    'nsf-record-update',
+                    f'Attachment "{identifier}" was selected for replacement more than once')
+
+            existing_refs = set(file_ref.value)
+            task = attachment.FileUploadTask(file_path)
+            attachment.upload_attachments(params, record, [task])
+            added_refs = set(file_ref.value).difference(existing_refs)
+            if len(added_refs) != 1:
+                raise CommandError(
+                    'nsf-record-update',
+                    f'Uploading replacement for "{identifier}" did not create exactly one file')
+            new_uid = added_refs.pop()
+            new_key = (record.linked_keys or {}).get(new_uid)
+            if not new_key:
+                raise CommandError(
+                    'nsf-record-update',
+                    f'The replacement attachment key for "{identifier}" is unavailable')
+
+            replacement_pairs.append((old_uid, new_uid))
+            replaced_uids.add(old_uid)
+            links_add[new_uid] = new_key
+            links_remove.append(old_uid)
+
+        cls._apply_attachment_replacements(record, replacement_pairs, original_refs)
+        return replacement_pairs, links_add, links_remove
+
+    @staticmethod
+    def _send_typed_update(params, record_uid, record,
+                           record_links_add=None, record_links_remove=None):
         return _nsf.update_record_v3(
             params=params, record_uid=record_uid,
             data=vault_extensions.extract_typed_record_data(record),
+            record_links_add=record_links_add,
+            record_links_remove=record_links_remove,
         )
 
     def _apply_notes(self, record, notes):

@@ -920,22 +920,26 @@ class RecordEditMixin:
             facade.record = record
             for file_name in file_names:
                 index = next((i for i, x in enumerate(facade.file_ref) if x == file_name), -1)
-                if index > 0:
+                if index >= 0:
                     facade.file_ref.pop(index)
                 else:
                     file_uids = []
-                    f_name = file_name.lower()
+                    f_name = file_name.strip().lower()
                     for file_uid in facade.file_ref:
                         if file_uid in params.record_cache:
                             file = vault.KeeperRecord.load(params, file_uid)
                             if isinstance(file, vault.FileRecord):
-                                if f_name in (file.name.lower(), file.title.lower()):
+                                if f_name in ((file.name or '').strip().lower(),
+                                              (file.title or '').strip().lower()):
                                     file_uids.append(file_uid)
                     if len(file_uids) > 1:
                         self.on_warning(
                             f'There are multiple file attachments with name \"{file_name}\". Use attachment ID.')
                     elif len(file_uids) == 1:
                         facade.file_ref.remove(file_uids[0])
+                    else:
+                        self.on_warning(
+                            f'Attachment \"{file_name}\" was not found. Use its exact file name or UID.')
 
     @staticmethod
     def get_record_type_fields(params, record_type):      # type: (KeeperParams, str) -> Optional[List[Dict]]

@@ -169,7 +169,7 @@ nested_share_record_add_parser.add_argument(
 
 
 nested_share_record_update_parser = _make_parser(
-    'nsf-record-update', 'Update a record.')
+    'nsf-record-update', 'Update a record or replace its attachments.')
 nested_share_record_update_parser.add_argument(
     '--syntax-help', dest='syntax_help', action='store_true',
     help='Display help on field parameters.')
@@ -181,6 +181,13 @@ nested_share_record_update_parser.add_argument(
     '-rt', '--record-type', dest='record_type', type=str, help='record type')
 nested_share_record_update_parser.add_argument(
     '-n', '--notes', dest='notes', type=str, help='append/modify record notes')
+nested_share_record_update_parser.add_argument(
+    '--replace-attachment', dest='replace_attachments', action='append',
+    metavar='UID_OR_NAME',
+    help='replace an existing attachment (repeat with one --file per replacement)')
+nested_share_record_update_parser.add_argument(
+    '--file', dest='replacement_files', action='append', metavar='PATH',
+    help='local file to upload as a replacement attachment')
 nested_share_record_update_parser.add_argument(
     '-r', '--record', dest='record_uids', metavar='RECORD', type=str, action='append',
     help='record path or UID.')

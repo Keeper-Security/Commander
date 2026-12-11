@@ -410,6 +410,61 @@ class TestRecord(TestCase):
             cmd.execute(params, uid=record_uid)
             cmd.execute(params, format='json', uid=record_uid)
 
+    def test_get_typed_record_json_includes_attachment_names_and_uids(self):
+        params = get_synced_params()
+        record_uid = utils.generate_uid()
+        file_uid = utils.generate_uid()
+        record_key = utils.generate_aes_key()
+        file_key = utils.generate_aes_key()
+        parent_data = {
+            'record_uid': record_uid,
+            'version': 3,
+            'revision': 11,
+            'record_key_unencrypted': record_key,
+            'data_unencrypted': json.dumps({
+                'title': 'Record with attachment',
+                'type': 'login',
+                'fields': [{'type': 'fileRef', 'value': [file_uid]}],
+            }).encode('utf-8'),
+        }
+        file_data = {
+            'record_uid': file_uid,
+            'version': 4,
+            'record_key_unencrypted': file_key,
+            'data_unencrypted': json.dumps({
+                'title': 'image (20).png',
+                'name': 'image (20).png',
+                'size': 1234,
+                'type': 'image/png',
+            }).encode('utf-8'),
+        }
+        params.record_cache[record_uid] = parent_data
+        params.record_cache[file_uid] = file_data
+        captured = []
+
+        with mock.patch('builtins.print', side_effect=captured.append), \
+                mock.patch('keepercommander.api.get_record_shares'), \
+                mock.patch('keepercommander.api.get_share_admins_for_record', return_value=[]):
+            record.RecordGetUidCommand().execute(
+                params, uid=record_uid, format='json')
+
+        payload = json.loads(captured[-1])
+        self.assertEqual(
+            next(x for x in payload['fields'] if x['type'] == 'fileRef')['value'],
+            [file_uid])
+        self.assertEqual(payload['attachments'], [{
+            'uid': file_uid,
+            'name': 'image (20).png',
+        }])
+
+        captured.clear()
+        with mock.patch('builtins.print', side_effect=captured.append), \
+                mock.patch('keepercommander.api.get_record_shares'), \
+                mock.patch('keepercommander.api.get_share_admins_for_record', return_value=[]):
+            record.RecordGetUidCommand().execute(params, uid=record_uid)
+        self.assertIn('image (20).png', '\n'.join(str(line) for line in captured))
+        self.assertIn(file_uid, '\n'.join(str(line) for line in captured))
+
     def test_record_list_command_with_fields(self):
         params = get_synced_params()
         cmd = record.RecordListCommand()
@@ -767,6 +822,41 @@ class TestRecord(TestCase):
         cmd = record_edit.RecordDeleteAttachmentCommand()
         cmd.execute(params, name=[rec.attachments[0].id], record=rec.title)
         self.assertTrue(KeeperApiHelper.is_expect_empty())
+
+    def test_record_update_removes_first_typed_attachment_by_uid(self):
+        params = get_synced_params()
+        first_uid = utils.generate_uid()
+        second_uid = utils.generate_uid()
+        rec = vault.TypedRecord()
+        rec.fields.append(vault.TypedField.new_field('fileRef', [first_uid, second_uid]))
+
+        cmd = record_edit.RecordUpdateCommand()
+        cmd.delete_attachments(params, rec, [first_uid])
+
+        self.assertEqual(rec.get_typed_field('fileRef').value, [second_uid])
+        self.assertEqual(cmd.warnings, [])
+
+    def test_record_update_removes_typed_attachment_by_name(self):
+        params = get_synced_params()
+        file_uid = utils.generate_uid()
+        file_record_data = {
+            'record_uid': file_uid,
+            'version': 4,
+            'record_key_unencrypted': utils.generate_aes_key(),
+            'data_unencrypted': json.dumps({
+                'title': 'image (20).png',
+                'name': 'image (20).png',
+            }).encode('utf-8'),
+        }
+        params.record_cache[file_uid] = file_record_data
+        rec = vault.TypedRecord()
+        rec.fields.append(vault.TypedField.new_field('fileRef', [file_uid]))
+
+        cmd = record_edit.RecordUpdateCommand()
+        cmd.delete_attachments(params, rec, ['image (20).png'])
+
+        self.assertEqual(rec.get_typed_field('fileRef').value, [])
+        self.assertEqual(cmd.warnings, [])
 
     def _add_nsf_typed_record(self, params, data=None):
         record_uid = utils.generate_uid()
