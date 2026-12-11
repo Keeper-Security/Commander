@@ -13,6 +13,8 @@ from keepercommander.importer.json.json import KeeperJsonImporter
 from keepercommander.subfolder import NestedShareFolderNode
 from keepercommander.importer.imp_exp import prepare_record_add_or_update
 from keepercommander.subfolder import BaseFolderNode
+from keepercommander.error import CommandError
+from keepercommander.importer.imp_exp import prepare_record_link
 
 SAMPLE = os.path.join(os.path.dirname(__file__), '..', 'sample_data')
 GRANT = 'keepercommander.nested_share_folder.folder_api.grant_folder_access_v3'
@@ -600,7 +602,6 @@ class TestNsfImport(TestCase):
             self.assertEqual(kwargs['data_key'], params.data_key)
 
     def test_prepare_record_link_skips_nsf_root_records(self):
-        from keepercommander.importer.imp_exp import prepare_record_link
         rec = Record()
         rec.uid = 'nsf_rec'
         rec.title = 'GitHub'
@@ -613,7 +614,6 @@ class TestNsfImport(TestCase):
         self.assertEqual(prepare_record_link(params, [rec]), [])
 
     def test_nsf_duplicate_matching_uses_only_existing_nsf_records(self):
-        from keepercommander.importer.imp_exp import prepare_record_add_or_update
 
         existing_uid = 'classic_rec'
         params = _params()
@@ -640,7 +640,6 @@ class TestNsfImport(TestCase):
         self.assertEqual(len(record_exists), 1)
 
     def test_classic_duplicate_matching_ignores_existing_nsf_records(self):
-        from keepercommander.importer.imp_exp import prepare_record_add_or_update
 
         existing_uid = 'nsf_rec'
         params = _params()
@@ -656,8 +655,6 @@ class TestNsfImport(TestCase):
         self.assertEqual(record_exists, [])
 
     def test_cyberark_reimport_skips_record_already_in_same_folder(self):
-        from keepercommander.importer.imp_exp import prepare_record_add_or_update
-        from keepercommander.subfolder import BaseFolderNode
 
         existing_uid = 'classic_rec'
         parent = BaseFolderNode(BaseFolderNode.SharedFolderType)
@@ -781,7 +778,6 @@ class TestApplyNsfRecordPermissions(TestCase):
         self.assertEqual((result.granted, result.skipped, result.failed), (0, 1, 0))
 
     def test_record_validate_checks_nsf_record_shares(self):
-        from keepercommander.error import CommandError
         record = Record()
         record.title = 'Secret'
         record.nsf_record_shares = [NsfRecordShare(recipient_email='alice@example.com', role='viewer')]
@@ -789,3 +785,75 @@ class TestApplyNsfRecordPermissions(TestCase):
         record.nsf_record_shares = [NsfRecordShare(recipient_email=None, role='viewer')]
         with self.assertRaises(CommandError):
             record.validate()
+
+    def test_no_shortcuts_disables_matching_for_cyberark(self):
+        """--no-shortcuts still creates records, disabling shortcut/match behavior."""
+        existing_uid = 'existing_rec'
+        parent = BaseFolderNode(BaseFolderNode.SharedFolderType)
+        parent.uid = 'parent_folder'
+        parent.name = 'Safe1'
+        parent.parent_uid = None
+        child = BaseFolderNode(BaseFolderNode.SharedFolderFolderType)
+        child.uid = 'safe_folder'
+        child.name = 'Safe1'
+        child.parent_uid = parent.uid
+
+        params = _params()
+        params.record_type_cache = {}
+        params.record_cache = {existing_uid: _cached_login_record(existing_uid)}
+        params.folder_cache = {parent.uid: parent, child.uid: child}
+        params.subfolder_record_cache = {child.uid: {existing_uid}}
+
+        incoming = _login_record()
+        folder = Folder()
+        folder.domain = 'Safe1'
+        folder.path = 'Safe1'
+        incoming.folders = [folder]
+
+        # With no_shortcuts=True, identical content in same folder creates new record, not shortcut
+        records_to_import, record_exists, _ = prepare_record_add_or_update(
+            False, True, params, [incoming], 'cyberark')
+        self.assertEqual(len(records_to_import), 1)
+        self.assertEqual(record_exists, [])
+        self.assertNotEqual(records_to_import[0].uid, existing_uid)
+
+    def test_no_shortcuts_disables_matching_for_classic_format(self):
+        """--no-shortcuts disables matching for non-CyberArk formats too."""
+        existing_uid = 'existing_rec'
+        params = _params()
+        params.record_type_cache = {}
+        params.record_cache = {existing_uid: _cached_login_record(existing_uid)}
+
+        incoming = _login_record()
+        folder = Folder()
+        folder.path = 'MyFolder'
+        incoming.folders = [folder]
+
+        # With no_shortcuts=True, matching is disabled even for classic formats
+        records_to_import, record_exists, _ = prepare_record_add_or_update(
+            False, True, params, [incoming], 'json')
+        self.assertEqual(len(records_to_import), 1)
+        self.assertEqual(record_exists, [])
+        self.assertNotEqual(records_to_import[0].uid, existing_uid)
+
+    def test_no_shortcuts_with_nsf_still_creates_import(self):
+        """--no-shortcuts with use_nsf=True still creates new records."""
+        existing_nsf_uid = 'nsf_rec'
+        params = _params()
+        params.record_type_cache = {}
+        params.record_cache = {}
+        params.nested_share_records = {
+            existing_nsf_uid: {'record_uid': existing_nsf_uid, 'version': 3},
+        }
+        params.nested_share_record_data = {
+            existing_nsf_uid: {'data_json': _login_data()}
+        }
+
+        incoming = _login_record()
+
+        # With no_shortcuts=True and use_nsf=True, still creates new import (no match)
+        records_to_import, record_exists, _ = prepare_record_add_or_update(
+            False, True, params, [incoming], 'json', use_nsf=True)
+        self.assertEqual(len(records_to_import), 1)
+        self.assertEqual(record_exists, [])
+        self.assertNotEqual(records_to_import[0].uid, existing_nsf_uid)
