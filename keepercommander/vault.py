@@ -17,7 +17,7 @@ from typing import Optional, List, Tuple, Iterable, Type, Union, Dict, Any
 import itertools
 
 from .params import KeeperParams
-from . import record_types, constants, utils
+from . import record_types, constants, utils, key_value_pairs
 
 
 def sanitize_str_field_value(value):    # type: (Any) -> str
@@ -532,6 +532,19 @@ class TypedField(object):
             return f'{minute} {hour} {day} {month} {week_day}'
 
     @staticmethod
+    def export_key_value_pair_field(value):   # type: (dict) -> str
+        return key_value_pairs.export_pair(value)
+
+    @staticmethod
+    def import_key_value_pairs_field(value, name=None):   # type: (str, Optional[str]) -> Optional[List[dict]]
+        """Parse inline 'KEY=VALUE; KEY2=VALUE2' text, or '@<file>' to load a property file, into one group.
+        Inline groups are unnamed and file groups are named after the file unless ``name`` is given."""
+        if isinstance(value, str) and value:
+            if value.startswith('@'):
+                return key_value_pairs.parse_file(value[1:].strip(), name)
+            return [key_value_pairs.new_group(key_value_pairs.parse_text(value), name or '')]
+
+    @staticmethod
     def import_host_field(value):    # type: (str) -> Optional[dict]
         if isinstance(value, str):
             host, _, port = value.partition(':')
@@ -841,6 +854,8 @@ class TypedField(object):
                     yield TypedField.export_ssh_key_field(field_value)
                 elif ft.name == 'schedule':
                     yield TypedField.export_schedule_field(field_value)
+                elif ft.name == 'keyValuePairs':
+                    yield TypedField.export_key_value_pair_field(field_value)
 
     def get_external_value(self):   # type: () -> Iterable[str]
         for value in self.get_exported_value(self.type, self.value):

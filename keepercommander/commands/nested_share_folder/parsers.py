@@ -18,6 +18,7 @@ boilerplate across the 22 parsers in the module.
 
 import argparse
 from .helpers import raise_parse_exception, suppress_exit
+from ..record_edit import add_key_value_pairs_argument
 
 
 def _make_parser(prog, description):
@@ -166,6 +167,7 @@ nested_share_record_add_parser.add_argument(
 nested_share_record_add_parser.add_argument(
     'fields', nargs='*', type=str,
     help='load record type data from strings with dot notation')
+add_key_value_pairs_argument(nested_share_record_add_parser)
 
 
 nested_share_record_update_parser = _make_parser(
@@ -187,6 +189,7 @@ nested_share_record_update_parser.add_argument(
 nested_share_record_update_parser.add_argument(
     'fields', nargs='*', type=str,
     help='load record type data from strings with dot notation')
+add_key_value_pairs_argument(nested_share_record_update_parser)
 
 
 nested_share_record_ln_parser = _make_parser(

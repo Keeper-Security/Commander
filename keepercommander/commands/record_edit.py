@@ -17,7 +17,7 @@ import itertools
 import json
 import logging
 import os
-from typing import List, Optional, Any, Dict, Union, Sequence
+from typing import List, Optional, Any, Dict, Union, Sequence, Callable
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
@@ -26,6 +26,7 @@ from urllib.parse import urlunparse
 from .base import Command, RecordMixin, FolderMixin
 from .helpers.timeout import parse_timeout
 from .. import api, utils, vault, record_types, generator, crypto, attachment, record_facades, record_management
+from .. import key_value_pairs
 from ..breachwatch import BreachWatch
 from ..commands import recordv3
 from ..enforcement import PasswordComplexityEnforcer, RecordTypeEnforcer
@@ -34,6 +35,40 @@ from ..params import KeeperParams, LAST_RECORD_UID
 from ..subfolder import try_resolve_path, find_folders, get_folder_path
 from ..proto import APIRequest_pb2
 from ..recordv3 import RecordV3
+
+
+def add_key_value_pairs_argument(parser):   # type: (argparse.ArgumentParser) -> None
+    parser.add_argument('-kv', '--key-value-pairs', dest='key_value_pairs', action='append', metavar='PAIRS',
+                        help='propertyFile key/value pairs added as an unnamed group: "KEY=VALUE; KEY2=VALUE2" or '
+                             '$JSON:<json>. Repeatable. Same as the field "keyValuePairs=<PAIRS>"')
+    parser.add_argument('-kvf', '--key-value-file', dest='key_value_file', action='append', metavar='[NAME=]FILE',
+                        help='load a .env, .properties, .json, .yaml, .yml or .toml file as a group named NAME '
+                             '(default: the file name). Repeatable. Same as the field "f.keyValuePairs.<NAME>=@<FILE>"')
+    parser.add_argument('--no-auto-mask', dest='no_auto_mask', action='store_true',
+                        help='keep keys such as password, secret, token as plain key/value pairs instead of '
+                             'masked password fields. Mask a value explicitly with "c.password.<KEY>=<VALUE>"')
+
+
+def _as_list(value):   # type: (Any) -> List[str]
+    if value is None:
+        return []
+    return [value] if isinstance(value, str) else list(value)
+
+
+def _key_value_file_spec(file_arg):   # type: (str) -> str
+    """'[NAME=]FILE' -> keyValuePairs field spec; '=' is a name separator only when FILE is not an existing file."""
+    name, sep, path = file_arg.partition('=')
+    if not sep or not name or os.path.isfile(os.path.expanduser(file_arg)):
+        return f'keyValuePairs=@{file_arg}'
+    return f'f.keyValuePairs.{name}=@{path}'
+
+
+def get_field_specs(kwargs):   # type: (dict) -> List[str]
+    """Positional field specs plus the --key-value-pairs / --key-value-file options as "keyValuePairs" specs."""
+    fields = list(kwargs.get('fields') or [])
+    fields.extend(f'keyValuePairs={x}' for x in _as_list(kwargs.get('key_value_pairs')))
+    fields.extend(_key_value_file_spec(x) for x in _as_list(kwargs.get('key_value_file')) if x)
+    return fields
 
 
 record_add_parser = argparse.ArgumentParser(prog='record-add', description='Add a record to folder.', allow_abbrev=False)
@@ -64,6 +99,7 @@ record_add_parser.add_argument('--format', dest='format', action='store', choice
                                default='text', help='output format')
 record_add_parser.add_argument('fields', nargs='*', type=str,
                                help='load record type data from strings with dot notation')
+add_key_value_pairs_argument(record_add_parser)
 
 record_update_parser = argparse.ArgumentParser(prog='record-update', description='Update a record.')
 record_update_parser.add_argument('--syntax-help', dest='syntax_help', action='store_true',
@@ -76,6 +112,7 @@ record_update_parser.add_argument('-r', '--record', dest='record', action='store
                                   help='record path or UID')
 record_update_parser.add_argument('fields', nargs='*', type=str,
                                   help='load record type data from strings with dot notation')
+add_key_value_pairs_argument(record_update_parser)
 
 
 record_duplicate_parser = argparse.ArgumentParser(prog='record-duplicate', description='Duplicate a record.')
@@ -183,6 +220,14 @@ paymentCard       Payment Card           object         {"cardNumber": "", "card
 bankAccount       Bank Account           object         {"accountType": "", "routingNumber": "", "accountNumber": ""}
                                                         Checking: 123456789 987654321
 keyPair           Key Pair               object         {"publicKey": "", "privateKey": ""}
+keyValuePairs     Key/Value pairs        array of       [{"name": "", "pairs": [{"key": "", "value": "", "notes": ""}]}]
+                  (propertyFile)         groups         connections=on; connections-override-port=443
+                                                        @config.env (load from .env | .properties | .json |
+                                                                     .yaml | .yml | .toml file)
+                                                        f.keyValuePairs.<NAME>=... adds/replaces group NAME
+                                                        Nested JSON/YAML/TOML keys are flattened: address.city
+                                                        Password-type keys (password, secret, token, apiKey...)
+                                                        are stored as masked custom password fields
 
 oneTimeCode       TOTP URL               string         otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP&issuer=Keeper
 note              Masked multiline text  string
@@ -256,6 +301,7 @@ class RecordEditMixin:
         self._password_params = None
         self._manual_password_values = []
         self._generated_password_values = []
+        self.auto_mask_pairs = True
 
     def on_warning(self, message):
         if message:
@@ -762,6 +808,7 @@ class RecordEditMixin:
                 value = None
                 generated_value = False
                 action_params = []
+                group_name = (parsed_field.label or None) if is_field else None   # keyValuePairs group
                 if self.is_generate_value(parsed_field.value, action_params):
                     generated_value = True
                     if record_field.type == 'password':
@@ -795,7 +842,13 @@ class RecordEditMixin:
                         value = action_params[0]
                 elif self.is_json_value(parsed_field.value, action_params):
                     if len(action_params) > 0:
-                        value = self.validate_json_value(record_field.type, action_params[0])
+                        if record_field.type == 'keyValuePairs':
+                            value = self._parse_key_value_pairs(
+                                lambda x: key_value_pairs.to_groups(x, group_name or ''), action_params[0])
+                            if value is None:
+                                continue
+                        else:
+                            value = self.validate_json_value(record_field.type, action_params[0])
                 else:
                     rf = record_types.RecordFields[record_field.type]
                     ft = record_types.FieldTypes.get(rf.type)
@@ -847,8 +900,20 @@ class RecordEditMixin:
                             value = vault.TypedField.import_ssh_key_field(parsed_field.value)
                         elif ft.name == 'schedule':
                             value = vault.TypedField.import_schedule_field(parsed_field.value)
+                        elif ft.name == 'keyValuePairs':
+                            value = self._parse_key_value_pairs(
+                                lambda x: vault.TypedField.import_key_value_pairs_field(x, group_name),
+                                parsed_field.value)
+                            if value is None:
+                                continue
+                            if not any(x['pairs'] for x in value):
+                                self.on_warning(f'Field "{record_field.type}": no key/value pairs found '
+                                                f'in "{parsed_field.value}"')
                         else:
                             self.on_warning(f'Unsupported field type: {record_field.type}')
+                if record_field.type == 'keyValuePairs' and isinstance(value, list):
+                    self._merge_key_value_groups(record, record_field, value)
+                    continue
                 if value is not None:
                     if record_field.type == 'password' and not generated_value:
                         self._remember_manual_password(value)
@@ -867,12 +932,62 @@ class RecordEditMixin:
                             else:
                                 record_field.value[0] = value
             else:
-                if is_field:
+                if is_field and record_field.type == 'keyValuePairs' and parsed_field.label:
+                    record_field.value[:] = [x for x in key_value_pairs.normalize_groups(record_field.value)
+                                             if x['name'] != parsed_field.label]
+                elif is_field:
                     record_field.value.clear()
+                    if record_field.type == 'keyValuePairs':
+                        record.custom[:] = [x for x in record.custom if not self._is_key_value_pairs_custom_field(x)]
                 else:
                     index = next((i for i, x in enumerate(record.custom) if x is record_field), -1)
                     if 0 <= index < len(record.custom):
                         record.custom.pop(index)
+
+    def _parse_key_value_pairs(self, parse, raw):   # type: (Callable[[Any], List[dict]], Any) -> Optional[List[dict]]
+        try:
+            return parse(raw)
+        except ValueError as e:
+            self.on_error(f'Field "keyValuePairs": {e}')
+
+    @staticmethod
+    def _is_key_value_pairs_custom_field(field):   # type: (vault.TypedField) -> bool
+        return field.type == 'keyValuePairs' and not field.label
+
+    def _merge_key_value_groups(self, record, record_field, groups):
+        # type: (vault.TypedRecord, vault.TypedField, List[dict]) -> None
+        """Add groups to the field; a group with an existing name replaces that group's pairs and keeps its id."""
+        current = key_value_pairs.normalize_groups(record_field.value)
+        for group in groups:
+            if getattr(self, 'auto_mask_pairs', True):
+                group['pairs'] = self._move_password_pairs(record, group['pairs'], group['name'])
+            if not group['pairs']:
+                continue
+            existing = next((x for x in current if x['name'] == group['name']), None)
+            if existing:
+                existing['pairs'] = group['pairs']
+            else:
+                current.append(group)
+        record_field.value[:] = current
+
+    def _move_password_pairs(self, record, pairs, group_name=''):
+        # type: (vault.TypedRecord, List[dict], str) -> List[dict]
+        """Store password-type pairs as masked custom password fields labeled with the key, or
+        "<group>.<key>" for named groups (same as ``c.password.<label>=<value>``); return the remaining pairs."""
+        plain, passwords = key_value_pairs.split_password_pairs(pairs)
+        for pair in passwords:
+            label = f'{group_name}.{pair["key"]}' if group_name else pair['key']
+            secret = pair['value']
+            if not secret:
+                continue
+            field = next((x for x in record.custom
+                          if x.type == 'password' and (x.label or '').lower() == label.lower()), None)
+            if field:
+                field.value = [secret]
+            else:
+                record.custom.append(vault.TypedField.new_field('password', secret, label))
+            self._remember_manual_password(secret)
+        return plain
 
     def upload_attachments(self, params, record, files, stop_on_error):
         # type: (KeeperParams, Union[vault.PasswordRecord, vault.TypedRecord], List[ParsedFieldValue], bool) -> None
@@ -1034,7 +1149,8 @@ class RecordAddCommand(Command, RecordEditMixin):
         RecordTypeEnforcer.enforce(params, record_type, 'record-add')
         self.reset_password_policy(params)
 
-        fields = kwargs.get('fields', [])
+        fields = get_field_specs(kwargs)
+        self.auto_mask_pairs = not kwargs.get('no_auto_mask')
         # Filter out empty strings that might be introduced by copy-paste or line continuation issues
         fields = [field.strip() for field in fields if field.strip()]
 
@@ -1437,7 +1553,8 @@ class RecordUpdateCommand(Command, RecordEditMixin, RecordMixin):
             else:
                 record.notes = notes
 
-        fields = kwargs.get('fields', [])
+        fields = get_field_specs(kwargs)
+        self.auto_mask_pairs = not kwargs.get('no_auto_mask')
         # Filter out empty strings that might be introduced by copy-paste or line continuation issues
         fields = [field.strip() for field in fields if field.strip()]
 

@@ -69,6 +69,7 @@ Keeper Commander supports two types of records:
 - `securityQuestion` - Security Q&A pairs
 - `host` - Hostname/port combinations
 - `keyPair` - SSH key pairs
+- `keyValuePairs` - Key/value pairs (`propertyFile`); also accepts `KEY=VALUE; ...` or `@<file>`
 
 ## Quick Start Examples
 
@@ -293,6 +294,36 @@ record-add -t "Project Files" -rt file \
   file='@/path/to/readme.txt' \
   c.text.Project_Name="Alpha Release"
 ```
+
+### 12. Property Files
+
+The `propertyFile` record type stores configuration as a `keyValuePairs` field, plus an optional
+two-factor code and file attachments. Pairs can be given inline (`KEY=VALUE`, separated by `;` or new lines),
+as JSON, or loaded from a `.env`, `.properties`, `.json`, `.yaml`/`.yml` or `.toml` file with `@<file>`.
+The same syntax works with `nsf-record-add` (attachments are not yet supported there).
+
+```bash
+# Inline pairs
+record-add -t "Gateway Settings" -rt propertyFile \
+  keyValuePairs='connections=on; connections-recording=on; connections-override-port=443'
+
+# Load pairs from a property file (format chosen by file extension)
+record-add -t "App Config" -rt propertyFile keyValuePairs='@./config/app.env'
+
+# JSON: list of pair objects (with optional notes) or a simple {"key": "value"} map
+record-add -t "Recording" -rt propertyFile \
+  keyValuePairs='$JSON:[{"key": "typescript-recording", "value": "off", "notes": "disabled for prod"}]'
+
+# Two-factor code, attachment and an additional labeled set of pairs (custom field)
+record-add -t "Full Example" -rt propertyFile \
+  keyValuePairs='@./settings.properties' \
+  keyValuePairs.Overrides='key-events=on' \
+  oneTimeCode='$GEN' \
+  file='@/path/to/settings.properties'
+```
+
+YAML files require the PyYAML package; TOML files require Python 3.11+ (or the `tomli` package).
+Nested values in JSON/YAML/TOML files are stored as JSON text.
 
 ## Advanced Features
 
