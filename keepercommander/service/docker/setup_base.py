@@ -101,7 +101,8 @@ class DockerSetupBase:
             'cloudflare-tunnel-token',
             'encryption-key',
         }
-        for stale_key in managed_keys - set(values):
+        stale_keys = (managed_keys - set(values)) | {'ksm-config'}
+        for stale_key in stale_keys:
             stale_path = os.path.join(secret_directory, stale_key)
             try:
                 os.unlink(stale_path)
