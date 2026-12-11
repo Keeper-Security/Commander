@@ -39,7 +39,7 @@ from .importer import (importer_for_format, exporter_for_format, path_components
                        SharedFolder as ImportSharedFolder, Permission as ImportPermission, BytesAttachment,
                        Attachment as ImportAttachment, RecordSchemaField, File as ImportFile, Team as ImportTeam,
                        RecordReferences, FIELD_TYPE_ONE_TIME_CODE, TWO_FACTOR_CODE)
-from .. import api, sync_down, utils, crypto, vault, vault_extensions, record_types, generator, attachment, record_management
+from .. import api, sync_down, utils, crypto, vault, vault_extensions, record_types, generator, attachment, record_management, key_value_pairs
 from ..commands import base
 from ..display import bcolors
 from ..error import KeeperApiError, CommandError
@@ -2480,9 +2480,6 @@ def _construct_record_v3_data(rec_to_import, orig_record=None, map_data_custom_t
         elif field.ref == 'url' and rec_to_import.login_url:
             data['fields'].append(_create_field_v3(field, rec_to_import.login_url))
             rec_to_import.login_url = ''
-        elif field.ref == 'keyValuePairs' and not field.label:
-            # The Vault UI keeps the main keyValuePairs field empty; unlabeled pairs go to custom
-            data['fields'].append(_create_field_v3(field, []))
         else:
             index = -1
             if field.ref.endswith('Ref'):
@@ -2498,7 +2495,10 @@ def _construct_record_v3_data(rec_to_import, orig_record=None, map_data_custom_t
                         index = i
                         break
                 field_value = record_fields.pop(index) if index >= 0 else None
-                data['fields'].append(_create_field_v3(field, field_value.value if field_value else []))
+                value = field_value.value if field_value else []
+                if field.ref == 'keyValuePairs':
+                    value = key_value_pairs.normalize_groups(value)
+                data['fields'].append(_create_field_v3(field, value))
 
     data['custom'] = []
     if rec_to_import.login:
@@ -2524,7 +2524,10 @@ def _construct_record_v3_data(rec_to_import, orig_record=None, map_data_custom_t
         field.ref = field_value.type or 'text'
         if field_value.label:
             field.label = field_value.label
-        data['custom'].append(_create_field_v3(field, field_value.value))
+        value = field_value.value
+        if field.ref == 'keyValuePairs':
+            value = key_value_pairs.normalize_groups(value)
+        data['custom'].append(_create_field_v3(field, value))
         if map_data_custom_to_rec_fields is not None:
             map_data_custom_to_rec_fields[len(data['custom']) - 1] = i
 

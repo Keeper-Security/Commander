@@ -38,25 +38,36 @@ from ..recordv3 import RecordV3
 
 
 def add_key_value_pairs_argument(parser):   # type: (argparse.ArgumentParser) -> None
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument('-kv', '--key-value-pairs', dest='key_value_pairs', action='store', metavar='PAIRS',
-                       help='propertyFile key/value pairs: "KEY=VALUE; KEY2=VALUE2" or $JSON:<json>. '
-                            'Same as the field "keyValuePairs=<PAIRS>"')
-    group.add_argument('-kvf', '--key-value-file', dest='key_value_file', action='store', metavar='FILE',
-                       help='load propertyFile key/value pairs from a .env, .properties, .json, .yaml, .yml '
-                            'or .toml file. Same as the field "keyValuePairs=@<FILE>"')
+    parser.add_argument('-kv', '--key-value-pairs', dest='key_value_pairs', action='append', metavar='PAIRS',
+                        help='propertyFile key/value pairs added as an unnamed group: "KEY=VALUE; KEY2=VALUE2" or '
+                             '$JSON:<json>. Repeatable. Same as the field "keyValuePairs=<PAIRS>"')
+    parser.add_argument('-kvf', '--key-value-file', dest='key_value_file', action='append', metavar='[NAME=]FILE',
+                        help='load a .env, .properties, .json, .yaml, .yml or .toml file as a group named NAME '
+                             '(default: the file name). Repeatable. Same as the field "f.keyValuePairs.<NAME>=@<FILE>"')
     parser.add_argument('--no-auto-mask', dest='no_auto_mask', action='store_true',
                         help='keep keys such as password, secret, token as plain key/value pairs instead of '
                              'masked password fields. Mask a value explicitly with "c.password.<KEY>=<VALUE>"')
 
 
+def _as_list(value):   # type: (Any) -> List[str]
+    if value is None:
+        return []
+    return [value] if isinstance(value, str) else list(value)
+
+
+def _key_value_file_spec(file_arg):   # type: (str) -> str
+    """'[NAME=]FILE' -> keyValuePairs field spec; '=' is a name separator only when FILE is not an existing file."""
+    name, sep, path = file_arg.partition('=')
+    if not sep or not name or os.path.isfile(os.path.expanduser(file_arg)):
+        return f'keyValuePairs=@{file_arg}'
+    return f'f.keyValuePairs.{name}=@{path}'
+
+
 def get_field_specs(kwargs):   # type: (dict) -> List[str]
-    """Positional field specs plus the --key-value-pairs / --key-value-file options as a "keyValuePairs=" spec."""
+    """Positional field specs plus the --key-value-pairs / --key-value-file options as "keyValuePairs" specs."""
     fields = list(kwargs.get('fields') or [])
-    if kwargs.get('key_value_pairs') is not None:
-        fields.append(f'keyValuePairs={kwargs["key_value_pairs"]}')
-    if kwargs.get('key_value_file'):
-        fields.append(f'keyValuePairs=@{kwargs["key_value_file"]}')
+    fields.extend(f'keyValuePairs={x}' for x in _as_list(kwargs.get('key_value_pairs')))
+    fields.extend(_key_value_file_spec(x) for x in _as_list(kwargs.get('key_value_file')) if x)
     return fields
 
 
@@ -209,10 +220,11 @@ paymentCard       Payment Card           object         {"cardNumber": "", "card
 bankAccount       Bank Account           object         {"accountType": "", "routingNumber": "", "accountNumber": ""}
                                                         Checking: 123456789 987654321
 keyPair           Key Pair               object         {"publicKey": "", "privateKey": ""}
-keyValuePairs     Key/Value pairs        array of       [{"key": "", "value": "", "notes": ""}]
-                  (propertyFile)         objects        connections=on; connections-override-port=443
+keyValuePairs     Key/Value pairs        array of       [{"name": "", "pairs": [{"key": "", "value": "", "notes": ""}]}]
+                  (propertyFile)         groups         connections=on; connections-override-port=443
                                                         @config.env (load from .env | .properties | .json |
                                                                      .yaml | .yml | .toml file)
+                                                        f.keyValuePairs.<NAME>=... adds/replaces group NAME
                                                         Nested JSON/YAML/TOML keys are flattened: address.city
                                                         Password-type keys (password, secret, token, apiKey...)
                                                         are stored as masked custom password fields
@@ -796,6 +808,7 @@ class RecordEditMixin:
                 value = None
                 generated_value = False
                 action_params = []
+                group_name = (parsed_field.label or None) if is_field else None   # keyValuePairs group
                 if self.is_generate_value(parsed_field.value, action_params):
                     generated_value = True
                     if record_field.type == 'password':
@@ -830,7 +843,8 @@ class RecordEditMixin:
                 elif self.is_json_value(parsed_field.value, action_params):
                     if len(action_params) > 0:
                         if record_field.type == 'keyValuePairs':
-                            value = self._parse_key_value_pairs(key_value_pairs.from_object, action_params[0])
+                            value = self._parse_key_value_pairs(
+                                lambda x: key_value_pairs.to_groups(x, group_name or ''), action_params[0])
                             if value is None:
                                 continue
                         else:
@@ -888,19 +902,18 @@ class RecordEditMixin:
                             value = vault.TypedField.import_schedule_field(parsed_field.value)
                         elif ft.name == 'keyValuePairs':
                             value = self._parse_key_value_pairs(
-                                vault.TypedField.import_key_value_pairs_field, parsed_field.value)
+                                lambda x: vault.TypedField.import_key_value_pairs_field(x, group_name),
+                                parsed_field.value)
                             if value is None:
                                 continue
-                            if not value:
+                            if not any(x['pairs'] for x in value):
                                 self.on_warning(f'Field "{record_field.type}": no key/value pairs found '
                                                 f'in "{parsed_field.value}"')
                         else:
                             self.on_warning(f'Unsupported field type: {record_field.type}')
                 if record_field.type == 'keyValuePairs' and isinstance(value, list):
-                    if is_field:
-                        record_field = self._key_value_pairs_custom_field(record)
-                    if getattr(self, 'auto_mask_pairs', True):
-                        value = self._move_password_pairs(record, value)
+                    self._merge_key_value_groups(record, record_field, value)
+                    continue
                 if value is not None:
                     if record_field.type == 'password' and not generated_value:
                         self._remember_manual_password(value)
@@ -919,7 +932,10 @@ class RecordEditMixin:
                             else:
                                 record_field.value[0] = value
             else:
-                if is_field:
+                if is_field and record_field.type == 'keyValuePairs' and parsed_field.label:
+                    record_field.value[:] = [x for x in key_value_pairs.normalize_groups(record_field.value)
+                                             if x['name'] != parsed_field.label]
+                elif is_field:
                     record_field.value.clear()
                     if record_field.type == 'keyValuePairs':
                         record.custom[:] = [x for x in record.custom if not self._is_key_value_pairs_custom_field(x)]
@@ -938,22 +954,30 @@ class RecordEditMixin:
     def _is_key_value_pairs_custom_field(field):   # type: (vault.TypedField) -> bool
         return field.type == 'keyValuePairs' and not field.label
 
-    @classmethod
-    def _key_value_pairs_custom_field(cls, record):   # type: (vault.TypedRecord) -> vault.TypedField
-        """The Vault UI keeps the main keyValuePairs field empty and stores the pairs
-        in an unlabeled custom keyValuePairs field."""
-        field = next((x for x in record.custom if cls._is_key_value_pairs_custom_field(x)), None)
-        if field is None:
-            field = vault.TypedField.new_field('keyValuePairs', None, '')
-            record.custom.append(field)
-        return field
+    def _merge_key_value_groups(self, record, record_field, groups):
+        # type: (vault.TypedRecord, vault.TypedField, List[dict]) -> None
+        """Add groups to the field; a group with an existing name replaces that group's pairs and keeps its id."""
+        current = key_value_pairs.normalize_groups(record_field.value)
+        for group in groups:
+            if getattr(self, 'auto_mask_pairs', True):
+                group['pairs'] = self._move_password_pairs(record, group['pairs'], group['name'])
+            if not group['pairs']:
+                continue
+            existing = next((x for x in current if x['name'] == group['name']), None)
+            if existing:
+                existing['pairs'] = group['pairs']
+            else:
+                current.append(group)
+        record_field.value[:] = current
 
-    def _move_password_pairs(self, record, pairs):   # type: (vault.TypedRecord, List[dict]) -> List[dict]
-        """Store password-type pairs as masked custom password fields labeled with the key
-        (same as ``c.password.<key>=<value>``); return the remaining pairs."""
+    def _move_password_pairs(self, record, pairs, group_name=''):
+        # type: (vault.TypedRecord, List[dict], str) -> List[dict]
+        """Store password-type pairs as masked custom password fields labeled with the key, or
+        "<group>.<key>" for named groups (same as ``c.password.<label>=<value>``); return the remaining pairs."""
         plain, passwords = key_value_pairs.split_password_pairs(pairs)
         for pair in passwords:
-            label, secret = pair['key'], pair['value']
+            label = f'{group_name}.{pair["key"]}' if group_name else pair['key']
+            secret = pair['value']
             if not secret:
                 continue
             field = next((x for x in record.custom

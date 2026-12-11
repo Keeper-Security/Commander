@@ -58,8 +58,8 @@ FieldTypes = {x[0]: x for x in (
     FieldType('cnappSettings', {'cnapp_provider': '', 'encryption_key': '', 'encrypter_base_url': '',
                                 'secret_key_gen_api_token': '', 'provider_data': {}},
               'CNAPP settings; provider_data holds the provider specific fields'),
-    FieldType('keyValuePairs', {'key': '', 'value': '', 'notes': ''},
-              'list of key/value pairs; can be loaded from .env, .properties, .json, .yaml, .toml files'),
+    FieldType('keyValuePairs', {'id': '', 'name': '', 'pairs': []},
+              'named groups of key/value pairs; can be loaded from .env, .properties, .json, .yaml, .toml files'),
 
 )}   # type: Dict[str, FieldType]
 

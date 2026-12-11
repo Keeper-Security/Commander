@@ -11,22 +11,26 @@
 
 """Helpers for the ``keyValuePairs`` field type (used by the ``propertyFile`` record type).
 
-A ``keyValuePairs`` field stores its entries as a list of objects::
+A ``keyValuePairs`` field stores a list of named groups; every group holds its own pairs::
 
-    [{"key": "connections", "value": "on", "notes": ""}, ...]
+    [{"id": "<uid>", "name": "Variables1", "pairs": [{"key": "connections", "value": "on", "notes": ""}]}, ...]
 
-Values can be supplied as inline text, as JSON, or loaded from a property file
-(.env, .properties, .json, .yaml/.yml, .toml).
+Pairs can be supplied as inline text, as JSON, or loaded from a property file
+(.env, .properties, .json, .yaml/.yml, .toml). Each source becomes one group.
 """
 
 import json
 import os
 import re
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+from . import utils
 
 Pair = Dict[str, str]
+Group = Dict[str, Any]
 
 _PAIR_PROPERTIES = ('key', 'value', 'notes')
+_GROUP_PROPERTIES = ('id', 'name', 'pairs')
 _ENV_INLINE_COMMENT = re.compile(r'\s#')
 _PROPERTIES_ESCAPES = {'t': '\t', 'n': '\n', 'r': '\r', 'f': '\f'}
 
@@ -57,6 +61,14 @@ def _new_pair(key, value='', notes=''):   # type: (Any, Any, Any) -> Pair
 
 def _is_pair_object(obj):   # type: (Any) -> bool
     return isinstance(obj, dict) and 'key' in obj and set(obj.keys()).issubset(_PAIR_PROPERTIES)
+
+
+def is_group(obj):   # type: (Any) -> bool
+    return isinstance(obj, dict) and isinstance(obj.get('pairs'), list) and set(obj.keys()).issubset(_GROUP_PROPERTIES)
+
+
+def new_group(pairs, name='', group_id=None):   # type: (List[Pair], Any, Optional[str]) -> Group
+    return {'id': group_id or utils.generate_uid(), 'name': _to_str(name).strip(), 'pairs': pairs}
 
 
 def _flatten(prefix, value, pairs):   # type: (str, Any, List[Pair]) -> None
@@ -92,6 +104,29 @@ def from_object(obj):   # type: (Any) -> List[Pair]
         _flatten('', obj, pairs)
         return pairs
     raise ValueError('Expected an object or an array of {"key": "...", "value": "..."} objects')
+
+
+def to_groups(obj, name=''):   # type: (Any, str) -> List[Group]
+    """Convert parsed content into groups.
+
+    Group objects ({"name": "...", "pairs": [...]}) or a list of them are kept as separate groups;
+    any other shape accepted by ``from_object`` becomes a single group called ``name``.
+    """
+    if is_group(obj):
+        obj = [obj]
+    if isinstance(obj, list) and obj and all(is_group(x) for x in obj):
+        return [new_group(from_object(x['pairs']), x.get('name'), x.get('id')) for x in obj]
+    return [new_group(from_object(obj), name)]
+
+
+def normalize_groups(value):   # type: (Any) -> List[Group]
+    """Stored field value -> groups. Legacy flat pairs are wrapped into one unnamed group."""
+    values = value if isinstance(value, list) else [value]
+    groups = [x for x in values if is_group(x)]
+    legacy = [x for x in values if _is_pair_object(x)]
+    if legacy:
+        groups.insert(0, new_group(legacy))
+    return groups
 
 
 def parse_text(text):   # type: (str) -> List[Pair]
@@ -211,14 +246,14 @@ def _parse_properties(text):   # type: (str) -> List[Pair]
     return pairs
 
 
-def _parse_json(text):   # type: (str) -> List[Pair]
+def _parse_json(text):   # type: (str) -> Any
     try:
-        return from_object(json.loads(text))
+        return json.loads(text)
     except json.JSONDecodeError as e:
         raise ValueError(f'Invalid JSON: {e}')
 
 
-def _parse_yaml(text):   # type: (str) -> List[Pair]
+def _parse_yaml(text):   # type: (str) -> Any
     try:
         import yaml
     except ImportError:
@@ -227,10 +262,10 @@ def _parse_yaml(text):   # type: (str) -> List[Pair]
         data = yaml.safe_load(text)
     except yaml.YAMLError as e:
         raise ValueError(f'Invalid YAML: {e}')
-    return from_object(data) if data is not None else []
+    return data if data is not None else []
 
 
-def _parse_toml(text):   # type: (str) -> List[Pair]
+def _parse_toml(text):   # type: (str) -> Any
     try:
         import tomllib as toml_parser
     except ImportError:
@@ -239,7 +274,7 @@ def _parse_toml(text):   # type: (str) -> List[Pair]
         except ImportError:
             raise ValueError('TOML files require Python 3.11+ or the tomli package: pip install tomli')
     try:
-        return from_object(toml_parser.loads(text))
+        return toml_parser.loads(text)
     except toml_parser.TOMLDecodeError as e:
         raise ValueError(f'Invalid TOML: {e}')
 
@@ -254,8 +289,9 @@ _FILE_PARSERS = {
 }
 
 
-def parse_file(file_name):   # type: (str) -> List[Pair]
-    """Load key/value pairs from a property file; the format is selected by file extension."""
+def parse_file(file_name, name=None):   # type: (str, Optional[str]) -> List[Group]
+    """Load a property file as groups; the format is selected by file extension.
+    The group is named ``name`` or, when omitted, after the file."""
     path = os.path.expanduser(file_name)
     if not os.path.isfile(path):
         raise ValueError(f'Property file "{file_name}" not found')
@@ -269,7 +305,7 @@ def parse_file(file_name):   # type: (str) -> List[Pair]
     with open(path, 'r', encoding='utf-8-sig') as f:
         content = f.read()
     try:
-        return parser(content)
+        return to_groups(parser(content), os.path.basename(path) if name is None else name)
     except ValueError as e:
         raise ValueError(f'Property file "{file_name}": {e}')
 
@@ -312,6 +348,8 @@ def split_password_pairs(pairs):   # type: (List[Pair]) -> Tuple[List[Pair], Lis
 
 
 def export_pair(pair):   # type: (Any) -> str
+    if is_group(pair):
+        return '; '.join(x for x in (export_pair(p) for p in pair['pairs']) if x)
     if isinstance(pair, dict):
         key = _to_str(pair.get('key'))
         value = _to_str(pair.get('value'))

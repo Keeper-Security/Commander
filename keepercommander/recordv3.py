@@ -679,11 +679,11 @@ class RecordV3:
         },
         'keyValuePairs': {
             'type': 'keyValuePairs',
-            'value_description': 'list of key/value pairs (property file)',
+            'value_description': 'list of named groups of key/value pairs (property file)',
             'value': {  # object; the field value is an array of these
-                'key': '',    # string
-                'value': '',  # string
-                'notes': ''   # string
+                'id': '',     # string, group uid
+                'name': '',   # string
+                'pairs': []   # array of {"key": "", "value": "", "notes": ""}
             }
         }
     }
@@ -833,6 +833,9 @@ class RecordV3:
                                 elif isinstance(val1, tuple):
                                     if not val1.__contains__(str(val2).strip()):
                                         errors.append('Invalid enum object value: ' + fvv)
+                                elif isinstance(val1, list):
+                                    if not isinstance(val2, list):
+                                        errors.append('Invalid list object value: ' + fvv)
                                 else:
                                     errors.append('Invalid object value type: ' + fvv)
                 else:
@@ -1523,6 +1526,7 @@ class RecordV3:
                 x: 0 if isinstance(val[x], int)
                 else STR_VALUE if isinstance(val[x], str)
                 else val[x][0] if isinstance(val[x], tuple)
+                else [] if isinstance(val[x], list)
                 else val
                 for x in val
             }

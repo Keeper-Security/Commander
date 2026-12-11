@@ -536,12 +536,13 @@ class TypedField(object):
         return key_value_pairs.export_pair(value)
 
     @staticmethod
-    def import_key_value_pairs_field(value):   # type: (str) -> Optional[List[dict]]
-        """Parse inline 'KEY=VALUE; KEY2=VALUE2' text, or '@<file>' to load a property file."""
+    def import_key_value_pairs_field(value, name=None):   # type: (str, Optional[str]) -> Optional[List[dict]]
+        """Parse inline 'KEY=VALUE; KEY2=VALUE2' text, or '@<file>' to load a property file, into one group.
+        Inline groups are unnamed and file groups are named after the file unless ``name`` is given."""
         if isinstance(value, str) and value:
             if value.startswith('@'):
-                return key_value_pairs.parse_file(value[1:].strip())
-            return key_value_pairs.parse_text(value)
+                return key_value_pairs.parse_file(value[1:].strip(), name)
+            return [key_value_pairs.new_group(key_value_pairs.parse_text(value), name or '')]
 
     @staticmethod
     def import_host_field(value):    # type: (str) -> Optional[dict]

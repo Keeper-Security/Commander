@@ -17,6 +17,7 @@ from typing import Any, Tuple, Optional
 from urllib import parse
 
 from .base32hex import b32decode
+from . import key_value_pairs
 
 
 def get_totp_code(url, offset=None):   # type: (str, Optional[int]) -> Optional[Tuple[str, int, int]]
@@ -227,16 +228,22 @@ class Record:
 
     @staticmethod
     def _display_key_value_pairs(label, value):   # type: (str, Any) -> None
-        pairs = value if isinstance(value, list) else [value]
-        pairs = [x for x in pairs if isinstance(x, dict) and (x.get('key') or x.get('value'))]
-        if not pairs:
+        groups = []
+        for group in key_value_pairs.normalize_groups(value):
+            pairs = [x for x in group['pairs'] if isinstance(x, dict) and (x.get('key') or x.get('value'))]
+            if pairs:
+                groups.append((group.get('name') or '', pairs))
+        if not groups:
             return
         print('{0:>20s}:'.format(label or 'Key Value Pairs'))
-        for pair in pairs:
-            line = str(pair.get('value') or '')
-            if pair.get('notes'):
-                line += f'  ({pair["notes"]})'
-            print('{0:>28s}: {1}'.format(str(pair.get('key') or ''), line))
+        for name, pairs in groups:
+            if name:
+                print('{0:>24s}:'.format(name))
+            for pair in pairs:
+                line = str(pair.get('value') or '')
+                if pair.get('notes'):
+                    line += f'  ({pair["notes"]})'
+                print('{0:>28s}: {1}'.format(str(pair.get('key') or ''), line))
 
     def display(self, unmask=False):
         print('')
