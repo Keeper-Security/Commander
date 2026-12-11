@@ -60,6 +60,7 @@ FILE_ATTACHMENT_CHUNK = 100
 SERVICE_MODE_EXPORT_MAX_RECORDS = 5000
 SERVICE_MODE_EXPORT_MAX_INPUT_BYTES = 5 * 1024 * 1024
 FILES_DOWNLOAD_BATCH_SIZE = 100
+CYBERARK_FORMATS = ('cyberark', 'cyberark_portal')
 
 
 STANDARD_RECORD_TYPES = {
@@ -2549,7 +2550,7 @@ def prepare_record_add_or_update(update_flag, no_shortcuts, params, records, fil
     content matches is treated as a duplicate and a shortcut is created instead.
     ``--no-shortcuts`` still disables matching for every format.
     """
-    match_folder = file_format in ('cyberark', 'cyberark_portal')
+    match_folder = file_format in CYBERARK_FORMATS
     preexisting_entire_record_hash = {}
     preexisting_partial_record_hash = {}
 
