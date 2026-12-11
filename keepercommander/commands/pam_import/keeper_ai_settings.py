@@ -23,6 +23,7 @@ from ...display import bcolors
 from ...proto import pam_pb2
 from ... import utils
 from ..pam._layer_b import should_fallback_on_layer_b_error, is_layer_b_feature_disabled
+from ..pam.jit_utils import ELEVATION_EXPIRY_META_KEY, get_elevation_expiry_ms, is_jit_elevation_active
 from ..tunnel.port_forward.tunnel_helpers import get_config_uid, get_keeper_tokens
 from ...keeper_dag.crypto import encrypt_aes
 from keeper_secrets_manager_core.utils import url_safe_str_to_bytes
@@ -456,7 +457,8 @@ def set_resource_keeper_ai_settings(
     params: KeeperParams,
     resource_uid: str,
     settings: Dict[str, Any],
-    config_uid: Optional[str] = None
+    config_uid: Optional[str] = None,
+    graph: Optional[DAG] = None,
 ) -> bool:
     """
     Save KeeperAI settings on a PAM resource.
@@ -477,6 +479,9 @@ def set_resource_keeper_ai_settings(
         resource_uid: UID of the PAM resource (pamMachine, pamDatabase, pamDirectory, pamRemoteBrowser)
         settings: Dictionary containing KeeperAI settings to save
         config_uid: Optional PAM config UID. If not provided, will be looked up.
+        graph: Optional caller-owned DAG holding the resource vertex (batch
+            import). When given, the edge is written onto that graph and the
+            caller is responsible for persisting it.
 
     Returns:
         True if settings were saved successfully, False otherwise.
@@ -493,6 +498,12 @@ def set_resource_keeper_ai_settings(
 
     encrypted_content = encrypt_aes(json.dumps(settings).encode(), record_key)
 
+    # During a batch import the resource vertex exists only in the caller's
+    # deferred graph until the final flush, so neither krouter nor a
+    # server-loaded DAG can find it yet.
+    if graph is not None:
+        return _write_resource_data_edge(graph, resource_uid, 'ai_settings', encrypted_content)
+
     # krouter's configure_resource only writes a settings edge when it loads the
     # resource's existing edges (loopEdges), which it does only for requests that
     # carry meta/jit/connection (UserRest.kt). A keeperAiSettings-only request
@@ -500,13 +511,15 @@ def set_resource_keeper_ai_settings(
     # Vault avoids this by always sending meta alongside the AI settings, so mirror
     # that: include the resource's current meta in the same request. When the
     # resource is not in the DAG yet (first link), bootstrap v1 meta instead.
-    from ..tunnel.port_forward.TunnelGraph import build_resource_meta_v1
+    from ..tunnel.port_forward.TunnelGraph import build_configure_resource_meta
 
     current_meta = get_resource_settings(
         params, resource_uid, 'meta', resolved_config_uid, quiet_if_missing_vertex=True)
-    if not isinstance(current_meta, dict):
-        current_meta = build_resource_meta_v1({}, False)
-    meta_bytes = json.dumps(current_meta).encode()
+    # Always send v1 meta: a versionless payload after a prior v1 write is rejected
+    # by krouter ("Decreasing the version of a resource is not allowed").
+    meta_bytes = json.dumps(build_configure_resource_meta(
+        current_meta if isinstance(current_meta, dict) else None
+    )).encode()
 
     # Primary: Layer-B configure_resource (permission-checked).
     from ..pam.router_helper import router_configure_resource, get_router_url
@@ -575,6 +588,40 @@ def _resolve_resource_settings_inputs(
     return record_key, config_uid
 
 
+def _write_resource_data_edge(
+    linking_dag: DAG,
+    resource_uid: str,
+    dag_path: str,
+    encrypted_content: bytes,
+) -> bool:
+    """Deactivate the prior active DATA edge at ``dag_path`` and add a new one.
+
+    Does not save — the caller owns persistence, so this works both for the
+    load/write/save legacy paths and for a caller-supplied deferred graph.
+    """
+    resource_vertex = linking_dag.get_vertex_by_uid(resource_uid)
+    if not resource_vertex:
+        logging.warning(f"Resource vertex {resource_uid} not found in DAG")
+        return False
+
+    for edge in resource_vertex.edges:
+        if edge and (edge.edge_type == EdgeType.DATA and
+                     edge.path == dag_path and
+                     edge.active):
+            edge.active = False
+            logging.debug(f"Deactivated existing '{dag_path}' edge (version {edge.version})")
+            break
+
+    resource_vertex.add_data(
+        content=encrypted_content,
+        path=dag_path,
+        needs_encryption=False,
+        is_encrypted=True,
+        modified=True,
+    )
+    return True
+
+
 def _set_resource_keeper_ai_settings_legacy(
     params: KeeperParams,
     resource_uid: str,
@@ -612,27 +659,8 @@ def _set_resource_keeper_ai_settings_legacy(
         )
         linking_dag.load()
 
-        resource_vertex = linking_dag.get_vertex_by_uid(resource_uid)
-        if not resource_vertex:
-            logging.warning(f"Resource vertex {resource_uid} not found in DAG")
+        if not _write_resource_data_edge(linking_dag, resource_uid, 'ai_settings', encrypted_content):
             return False
-
-        # Find and deactivate existing 'ai_settings' edge for proper versioning
-        for edge in resource_vertex.edges:
-            if edge and (edge.edge_type == EdgeType.DATA and
-                         edge.path == 'ai_settings' and
-                         edge.active):
-                edge.active = False
-                logging.debug(f"Deactivated existing 'ai_settings' edge (version {edge.version})")
-                break
-
-        resource_vertex.add_data(
-            content=encrypted_content,
-            path='ai_settings',
-            needs_encryption=False,
-            is_encrypted=True,
-            modified=True,
-        )
         linking_dag.save()
 
         logging.debug(f"Saved KeeperAI settings via legacy DAG-write for {resource_uid}")
@@ -714,7 +742,8 @@ def set_resource_jit_settings(
     resource_uid: str,
     settings: Dict[str, Any],
     config_uid: Optional[str] = None,
-    allow_empty: bool = False
+    allow_empty: bool = False,
+    graph: Optional[DAG] = None,
 ) -> bool:
     """
     Save JIT settings on a PAM resource.
@@ -724,6 +753,9 @@ def set_resource_jit_settings(
     behavior matches `set_resource_keeper_ai_settings` — see its docstring
     and `KEEPER_DAG_LB_FALLBACK`. Same shape, `jit_settings` instead of
     `ai_settings`.
+
+    `graph` has the same meaning as in `set_resource_keeper_ai_settings`: a
+    caller-owned DAG to write into, persisted by the caller.
     """
     # Empty-settings short-circuit retains the legacy semantics.
     if not isinstance(settings, dict):
@@ -739,6 +771,9 @@ def set_resource_jit_settings(
     record_key, resolved_config_uid = common
 
     encrypted_content = encrypt_aes(json.dumps(settings).encode(), record_key)
+
+    if graph is not None:
+        return _write_resource_data_edge(graph, resource_uid, 'jit_settings', encrypted_content)
 
     # Primary: Layer-B configure_resource (permission-checked).
     from ..pam.router_helper import router_configure_resource, get_router_url
@@ -800,32 +835,213 @@ def _set_resource_jit_settings_legacy(
         )
         linking_dag.load()
 
-        resource_vertex = linking_dag.get_vertex_by_uid(resource_uid)
-        if not resource_vertex:
-            logging.warning(f"Resource vertex {resource_uid} not found in DAG")
+        if not _write_resource_data_edge(linking_dag, resource_uid, 'jit_settings', encrypted_content):
             return False
-
-        for edge in resource_vertex.edges:
-            if edge and (edge.edge_type == EdgeType.DATA and
-                         edge.path == 'jit_settings' and
-                         edge.active):
-                edge.active = False
-                logging.debug(f"Deactivated existing 'jit_settings' edge (version {edge.version})")
-                break
-
-        resource_vertex.add_data(
-            content=encrypted_content,
-            path='jit_settings',
-            needs_encryption=False,
-            is_encrypted=True,
-            modified=True,
-        )
         linking_dag.save()
 
         logging.debug(f"Saved JIT settings via legacy DAG-write for {resource_uid}")
         return True
     except Exception as e:
         logging.error(f"Error saving JIT settings (legacy path) for {resource_uid}: {e}", exc_info=True)
+        return False
+
+
+def get_resource_meta(
+    params: KeeperParams,
+    resource_uid: str,
+    config_uid: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """Read the plaintext ``meta`` DATA edge of a resource (version, allowedSettings, rotateOnTermination,
+    defaultElevationTime, ...). Returns None when there is no usable meta edge."""
+    meta = get_resource_settings(params, resource_uid, 'meta', config_uid, quiet_if_missing_vertex=True)
+    return meta if isinstance(meta, dict) else None
+
+
+def get_resource_elevation_expiry(
+    params: KeeperParams,
+    resource_uid: str,
+    config_uid: Optional[str] = None
+) -> Optional[int]:
+    """JIT elevation expiry ("Expire privilege after") in milliseconds, or None when it is not set."""
+    return get_elevation_expiry_ms(get_resource_meta(params, resource_uid, config_uid))
+
+
+def build_elevation_expiry_meta_patch(current_meta: Optional[Dict[str, Any]], expiry_ms: int) -> Dict[str, Any]:
+    """Minimal ``meta`` patch for ``configure_resource`` that sets only ``defaultElevationTime``.
+
+    KRouter decodes the request meta into a strict DTO (unknown keys are rejected, ``allowedSettings``
+    is required) and deep-merges it into the stored meta, so omitted keys are kept. ``version`` must be
+    echoed back when the stored meta has one: KRouter rejects a request without it as a version
+    "decrease". A resource without a meta edge gets a v1 meta, like the KeeperAI writer does.
+    """
+    if isinstance(current_meta, dict):
+        patch: Dict[str, Any] = {'allowedSettings': {}}
+        version = current_meta.get('version')
+        if isinstance(version, int) and not isinstance(version, bool):
+            patch['version'] = version
+    else:
+        from ..tunnel.port_forward.TunnelGraph import build_resource_meta_v1
+        patch = build_resource_meta_v1({}, False)
+    patch[ELEVATION_EXPIRY_META_KEY] = int(expiry_ms)
+    return patch
+
+
+def set_resource_elevation_expiry(
+    params: KeeperParams,
+    resource_uid: str,
+    expiry_ms: int,
+    config_uid: Optional[str] = None
+) -> bool:
+    """Save the JIT elevation expiry (``defaultElevationTime``, milliseconds) on a PAM resource.
+
+    The value lives on the plaintext ``meta`` edge, not in the encrypted ``jit_settings`` blob, so
+    the router and Gateway can read it. Primary path: krouter ``configure_resource`` (Layer-B) with a
+    minimal meta patch. Fallback (``KEEPER_DAG_LB_FALLBACK``): legacy DAG write of the full current
+    meta with the key updated. To remove the value use ``clear_resource_elevation_expiry``.
+    """
+    if isinstance(expiry_ms, bool) or not isinstance(expiry_ms, int) or expiry_ms <= 0:
+        logging.error(f"Elevation expiry must be a positive number of milliseconds, got {expiry_ms!r}")
+        return False
+    return _write_resource_elevation_expiry(params, resource_uid, expiry_ms, config_uid)
+
+
+def clear_resource_elevation_expiry(
+    params: KeeperParams,
+    resource_uid: str,
+    config_uid: Optional[str] = None
+) -> bool:
+    """Clear the JIT elevation expiry (``defaultElevationTime``) of a PAM resource, so no session time limit applies.
+
+    Used when elevation is switched off (``pam connection jit --elevate false`` / ``--remove``): KRouter
+    cannot read the encrypted ``elevate`` flag and treats any positive ``defaultElevationTime`` as a timed
+    launch, ending every connection when it runs out. The key must be overwritten with ``0`` (which KRouter
+    reads as "not set"): krouter merges ``meta`` key by key, so an omitted or null key keeps the old value.
+
+    Nothing is written when no positive expiry is stored, so a resource that never had one is not touched
+    (and an older KRouter that rejects the key is never sent it). Returns True when the expiry is cleared or
+    was not set.
+    """
+    return _write_resource_elevation_expiry(params, resource_uid, 0, config_uid, only_if_set=True)
+
+
+def _write_resource_elevation_expiry(
+    params: KeeperParams,
+    resource_uid: str,
+    expiry_ms: int,
+    config_uid: Optional[str],
+    only_if_set: bool = False
+) -> bool:
+    """Shared writer of ``defaultElevationTime``: ``expiry_ms`` > 0 sets it, 0 clears it (see the callers)."""
+    common = _resolve_resource_settings_inputs(params, resource_uid, {ELEVATION_EXPIRY_META_KEY: expiry_ms}, config_uid)
+    if common is None:
+        return False
+    record_key, resolved_config_uid = common
+
+    current_meta = get_resource_meta(params, resource_uid, resolved_config_uid)
+    if only_if_set and get_elevation_expiry_ms(current_meta) is None:
+        logging.debug(f"No elevation expiry stored for {resource_uid}, nothing to clear")
+        return True
+
+    from ..pam.router_helper import router_configure_resource, get_router_url
+    host = get_router_url(params)
+    endpoint = 'configure_resource'
+    if not is_layer_b_feature_disabled(host, endpoint):
+        rq = pam_pb2.PAMResourceConfig(
+            recordUid=url_safe_str_to_bytes(resource_uid),
+            networkUid=url_safe_str_to_bytes(resolved_config_uid),
+            meta=json.dumps(build_elevation_expiry_meta_patch(current_meta, expiry_ms)).encode(),
+        )
+        try:
+            router_configure_resource(params, rq)
+            logging.debug(f"Saved elevation expiry via configure_resource for {resource_uid}")
+            return True
+        except Exception as err:
+            # A KRouter that predates the setting decodes meta strictly and answers an unknown key with a bare
+            # HTTP 500 (no key name in the text), which is not fallback-eligible: it ends here as a failure.
+            if not should_fallback_on_layer_b_error(err, host=host, endpoint=endpoint):
+                logging.error(f"configure_resource failed (no fallback): {err}", exc_info=True)
+                return False
+            logging.warning(
+                f"configure_resource denied/unavailable for {resource_uid}; falling back to legacy "
+                f"DAG-write (KEEPER_DAG_LB_FALLBACK enabled): {err}"
+            )
+
+    return _set_resource_elevation_expiry_legacy(params, resource_uid, resolved_config_uid, record_key,
+                                                 current_meta, expiry_ms)
+
+
+def apply_jit_elevation_expiry(
+    params: KeeperParams,
+    resource_uid: str,
+    jit: Any,
+    config_uid: Optional[str] = None,
+    title: Optional[str] = None
+) -> bool:
+    """pam project import/extend: save ``jit.default_elevation_time_ms`` (if the JSON set one) on the resource meta.
+
+    Must run after ``TunnelDAG.set_resource_allowed(meta_version=1)`` (which writes the meta) and after
+    the jit_settings write. A failure only logs a warning so the import continues. Returns True when
+    there was nothing to do or the value was saved.
+
+    The value is not saved when elevation is off (neither ``elevate`` nor IdP elevation): KRouter cannot read ``elevate`` and would treat
+    the stored expiry as a timed launch, ending every session on the resource (KC-1568). The resource is
+    new, so there is no previous value to clear.
+    """
+    expiry_ms = getattr(jit, 'default_elevation_time_ms', None)
+    if not expiry_ms:
+        return True
+    if not is_jit_elevation_active(jit):
+        logging.debug(f"Elevation expiry not saved for {title or resource_uid}: elevation is off")
+        return True
+    if set_resource_elevation_expiry(params, resource_uid, expiry_ms, config_uid):
+        return True
+    logging.warning(f"{bcolors.WARNING}Could not save jit_settings.default_elevation_time for "
+                    f"{title or resource_uid}.{bcolors.ENDC}")
+    return False
+
+
+def _set_resource_elevation_expiry_legacy(
+    params: KeeperParams,
+    resource_uid: str,
+    config_uid: str,
+    record_key: bytes,
+    current_meta: Optional[Dict[str, Any]],
+    expiry_ms: int,
+) -> bool:
+    """Legacy direct DAG write: replaces the whole ``meta`` edge, so every existing key is kept."""
+    try:
+        if isinstance(current_meta, dict):
+            content = dict(current_meta)
+            content[ELEVATION_EXPIRY_META_KEY] = int(expiry_ms)
+        else:
+            from ..tunnel.port_forward.TunnelGraph import build_resource_meta_v1
+            content = build_resource_meta_v1({}, False)
+            content[ELEVATION_EXPIRY_META_KEY] = int(expiry_ms)
+
+        encrypted_session_token, encrypted_transmission_key, transmission_key = get_keeper_tokens(params)
+        dag_record = PasswordRecord()
+        dag_record.record_uid = config_uid
+        dag_record.record_key = record_key
+        conn = Connection(
+            params=params,
+            encrypted_transmission_key=encrypted_transmission_key,
+            encrypted_session_token=encrypted_session_token,
+            transmission_key=transmission_key,
+            use_read_protobuf=False,
+            use_write_protobuf=False,
+        )
+        linking_dag = DAG(conn=conn, record=dag_record, graph_id=PamGraphId.PAM.value, decrypt=True)
+        linking_dag.load()
+        resource_vertex = linking_dag.get_vertex_by_uid(resource_uid)
+        if not resource_vertex:
+            logging.warning(f"Resource vertex {resource_uid} not found in DAG")
+            return False
+        resource_vertex.add_data(content=content, path='meta', needs_encryption=False)
+        linking_dag.save()
+        logging.debug(f"Saved elevation expiry via legacy DAG-write for {resource_uid}")
+        return True
+    except Exception as e:
+        logging.error(f"Error saving elevation expiry (legacy path) for {resource_uid}: {e}", exc_info=True)
         return False
 
 

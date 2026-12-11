@@ -1,11 +1,11 @@
 import json
 import logging
-from typing import List, Dict
+from typing import List, Dict, Optional
 
 import google
 
 from .. import utils, crypto
-from ..params import RecordOwner
+from ..params import RecordOwner, KeeperParams
 from ..proto import folder_pb2, record_pb2
 
 
@@ -696,9 +696,14 @@ def _process_raw_dag_data(params, raw_dag_data):
         params.nested_share_raw_dag_data.append(dag_dict)
 
 
-def _try_decrypt_symmetric(enc_key, sym_key):
-    """Try AES-256-GCM then AES-256-CBC with *sym_key*. Returns plaintext or None."""
-    for fn in (crypto.decrypt_aes_v2, crypto.decrypt_aes_v1):
+def _try_decrypt_symmetric(enc_key, sym_key, allow_cbc=True):
+    """Try AES-256-GCM then AES-256-CBC with *sym_key*. Returns plaintext or None.
+
+    *allow_cbc=False* skips the unauthenticated CBC fallback, for callers that
+    have no other way to confirm the result (see ``_folder_allows_cbc``).
+    """
+    fns = (crypto.decrypt_aes_v2, crypto.decrypt_aes_v1) if allow_cbc else (crypto.decrypt_aes_v2,)
+    for fn in fns:
         try:
             result = fn(enc_key, sym_key)
             if result:
@@ -708,9 +713,9 @@ def _try_decrypt_symmetric(enc_key, sym_key):
     return None
 
 
-def _try_decrypt_with_user_keys(enc_key, params):
+def _try_decrypt_with_user_keys(enc_key, params, allow_cbc=True):
     """Try every available user key (symmetric then asymmetric). Returns plaintext or None."""
-    result = _try_decrypt_symmetric(enc_key, params.data_key)
+    result = _try_decrypt_symmetric(enc_key, params.data_key, allow_cbc)
     if result:
         return result
     if params.rsa_key2:
@@ -730,7 +735,8 @@ def _try_decrypt_with_user_keys(enc_key, params):
     return None
 
 
-def _try_decrypt_with_typed_key(encrypted_key, key_type, aes_key=None, rsa_key=None, ecc_key=None):
+def _try_decrypt_with_typed_key(encrypted_key, key_type, aes_key=None, rsa_key=None, ecc_key=None,
+                                allow_cbc=True):
     """Decrypt *encrypted_key* using the algorithm indicated by *key_type*.
 
     Returns plaintext bytes or None. Mirrors Web Vault ``decryptFolderKeyByType``.
@@ -740,7 +746,7 @@ def _try_decrypt_with_typed_key(encrypted_key, key_type, aes_key=None, rsa_key=N
             if aes_key is not None:
                 return crypto.decrypt_aes_v2(encrypted_key, aes_key)
         elif key_type == folder_pb2.encrypted_by_data_key:
-            if aes_key is not None:
+            if aes_key is not None and allow_cbc:
                 return crypto.decrypt_aes_v1(encrypted_key, aes_key)
         elif key_type == folder_pb2.encrypted_by_public_key:
             if rsa_key is not None:
@@ -776,7 +782,52 @@ def _team_decrypt_material(params, team_uid):
     return aes_key, rsa_key, ecc_key
 
 
-def _try_decrypt_from_folder_access(folder_uid, params):
+def _validate_folder_key_against_data(folder_obj, folder_key):
+    """Confirm *folder_key* actually decrypts ``folder_obj['data']``.
+
+    A candidate key can pass its 32-byte length check while still being wrong
+    (e.g. an unauthenticated legacy CBC fallback decrypt against the wrong
+    parent/team key). Folder data is authenticated AES-GCM, so a failure here
+    proves the key is wrong. Returns True (and caches name/color) if the key is
+    confirmed, or unverifiable because there's no data to check; False if the
+    key is proven wrong and must be discarded rather than cached.
+
+    Only AES-GCM is accepted: NSF folder ``data`` is always written as GCM
+    (``decrypt_aes_v2``, as before this validation existed), unlike legacy
+    record data which has a CBC fallback. Do NOT add a CBC fallback here: CBC is
+    unauthenticated, so it would defeat the wrong-key detection this performs.
+    """
+    data = folder_obj.get('data')
+    if not data:
+        return True
+    try:
+        data_bytes = crypto.decrypt_aes_v2(data, folder_key)
+        data_json = json.loads(data_bytes.decode('utf-8'))
+        if not isinstance(data_json, dict):
+            # Corrupted/garbage plaintext can still parse as valid JSON (e.g. a
+            # list). Treat anything that isn't the expected object shape as a
+            # failed decrypt rather than crashing downstream .get() calls.
+            raise ValueError('folder data did not decrypt to a JSON object')
+    except Exception:
+        return False
+    folder_obj['name'] = data_json.get('name', 'Unnamed Folder')
+    if 'color' in data_json:
+        folder_obj['color'] = data_json['color']
+    return True
+
+
+def _folder_allows_cbc(folder_obj):
+    """Whether an unauthenticated CBC unwrap may be used for this folder's key.
+
+    Only when the folder has data to validate the result against
+    (``_validate_folder_key_against_data``). Without data, a CBC false-positive
+    would be undetectable, so only authenticated unwraps (GCM/RSA/EC) are
+    trusted and the folder otherwise stays undecrypted (hidden from display).
+    """
+    return folder_obj is None or bool(folder_obj.get('data'))
+
+
+def _try_decrypt_from_folder_access(folder_uid, params, folder_obj=None):
     """Unwrap a folder key from folderAccesses (user or team), mirroring Web Vault.
 
     Team-shared NSF folders store the sharee's copy of the folder key in
@@ -785,6 +836,7 @@ def _try_decrypt_from_folder_access(folder_uid, params):
     """
     accesses = getattr(params, 'nested_share_folder_accesses', {}).get(folder_uid) or []
     team_cache = getattr(params, 'team_cache', None) or {}
+    allow_cbc = _folder_allows_cbc(folder_obj)
 
     for fa in accesses:
         if 'folder_key' not in fa:
@@ -807,18 +859,19 @@ def _try_decrypt_from_folder_access(folder_uid, params):
                 folder_key = _try_decrypt_with_typed_key(
                     encrypted_key, key_type,
                     aes_key=team_aes, rsa_key=team_rsa, ecc_key=team_ecc,
+                    allow_cbc=allow_cbc,
                 )
                 # Algorithm fallbacks (typed decrypt may disagree with wire type)
                 if not folder_key and team_aes is not None:
-                    folder_key = _try_decrypt_symmetric(encrypted_key, team_aes)
-                if not folder_key and team_rsa is not None:
-                    try:
-                        folder_key = crypto.decrypt_rsa(encrypted_key, team_rsa)
-                    except Exception:
-                        pass
+                    folder_key = _try_decrypt_symmetric(encrypted_key, team_aes, allow_cbc)
                 if not folder_key and team_ecc is not None:
                     try:
                         folder_key = crypto.decrypt_ec(encrypted_key, team_ecc)
+                    except Exception:
+                        pass
+                if not folder_key and team_rsa is not None:
+                    try:
+                        folder_key = crypto.decrypt_rsa(encrypted_key, team_rsa)
                     except Exception:
                         pass
 
@@ -828,11 +881,17 @@ def _try_decrypt_from_folder_access(folder_uid, params):
                     aes_key=params.data_key,
                     rsa_key=params.rsa_key2,
                     ecc_key=params.ecc_key,
+                    allow_cbc=allow_cbc,
                 )
             if not folder_key:
-                folder_key = _try_decrypt_with_user_keys(encrypted_key, params)
+                folder_key = _try_decrypt_with_user_keys(encrypted_key, params, allow_cbc)
 
             if folder_key and len(folder_key) == 32:
+                if folder_obj is not None and not _validate_folder_key_against_data(folder_obj, folder_key):
+                    # Length check passed but the key doesn't actually open this
+                    # folder's data (likely an unauthenticated CBC false-positive).
+                    # Keep trying other access entries instead of caching a wrong key.
+                    continue
                 return folder_key
         except Exception as e:
             logging.debug(
@@ -860,6 +919,7 @@ def _decrypt_nested_share_folder_keys(params):
 
             folder_key = None
             force_accesses = False
+            allow_cbc = _folder_allows_cbc(folder_obj)
 
             if folder_uid in params.nested_share_folder_keys:
                 for fk in params.nested_share_folder_keys[folder_uid]:
@@ -872,48 +932,71 @@ def _decrypt_nested_share_folder_keys(params):
                             break
                         if key_type == folder_pb2.ENCRYPTED_BY_USER_KEY:
                             # FolderKeyEncryptionType is KEY SOURCE, not algorithm.
-                            folder_key = _try_decrypt_with_user_keys(enc_key, params)
-                            if folder_key:
+                            candidate = _try_decrypt_with_user_keys(enc_key, params, allow_cbc)
+                            if candidate and _validate_folder_key_against_data(folder_obj, candidate):
+                                folder_key = candidate
                                 break
                             force_accesses = True
                         elif key_type == folder_pb2.ENCRYPTED_BY_PARENT_KEY:
-                            parent_uid = fk.get('parent_uid') or folder_obj.get('parent_uid')
-                            if parent_uid and parent_uid in params.nested_share_folders:
-                                parent_folder = params.nested_share_folders[parent_uid]
-                                if 'folder_key_unencrypted' in parent_folder:
-                                    folder_key = _try_decrypt_symmetric(
-                                        enc_key, parent_folder['folder_key_unencrypted']
-                                    )
-                                    if folder_key:
-                                        break
+                            # Which parent wrapped the key depends on whether the server
+                            # re-wraps on move, so try the hierarchy parent first, then the
+                            # key entry's parent, keeping whichever validates against the
+                            # folder data.
+                            parent_candidates = []
+                            for puid in (folder_obj.get('parent_uid'), fk.get('parent_uid')):
+                                if puid and puid not in parent_candidates:
+                                    parent_candidates.append(puid)
+                            for parent_uid in parent_candidates:
+                                parent_folder = params.nested_share_folders.get(parent_uid)
+                                if not parent_folder or 'folder_key_unencrypted' not in parent_folder:
+                                    continue
+                                candidate = _try_decrypt_symmetric(
+                                    enc_key, parent_folder['folder_key_unencrypted'], allow_cbc
+                                )
+                                if candidate and _validate_folder_key_against_data(folder_obj, candidate):
+                                    folder_key = candidate
+                                    break
+                            if folder_key:
+                                break
                             # Sharees often get PARENT_KEY metadata without the owner parent.
                             force_accesses = True
                     except Exception as e:
                         logging.debug('Failed to decrypt folder key for %s: %s', folder_uid, e)
 
             if not folder_key and (force_accesses or folder_uid in params.nested_share_folder_accesses):
-                folder_key = _try_decrypt_from_folder_access(folder_uid, params)
+                # _try_decrypt_from_folder_access validates each candidate against
+                # folder_obj['data'] itself and skips ones that don't actually open it.
+                folder_key = _try_decrypt_from_folder_access(folder_uid, params, folder_obj)
 
             if folder_key:
+                # A key only reaches here once confirmed against folder_obj['data'],
+                # or - when there's no data to confirm against - unwrapped with an
+                # authenticated algorithm (CBC is refused then), so it's safe to cache.
                 folder_obj['folder_key_unencrypted'] = folder_key
                 newly_decrypted = True
-
-                if 'data' in folder_obj and folder_obj['data']:
-                    try:
-                        data_bytes = crypto.decrypt_aes_v2(folder_obj['data'], folder_key)
-                        data_json = json.loads(data_bytes.decode('utf-8'))
-                        folder_obj['name'] = data_json.get('name', 'Unnamed Folder')
-                        if 'color' in data_json:
-                            folder_obj['color'] = data_json['color']
-                    except Exception as e:
-                        logging.debug('Failed to decrypt folder data for %s: %s', folder_uid, e)
 
     _decrypt_nested_share_record_keys(params)
 
 
-def _try_decrypt_record_key(rk, params):
+def _try_decrypt_record_key(rk, params, record_uid=None):
     """Try all applicable methods to decrypt a single record key entry.
-    Returns decrypted key bytes or None."""
+
+    Returns decrypted key bytes or None. When *record_uid* is given, each
+    candidate is validated against that record's data (see
+    ``_decrypt_record_data``) and only a confirmed key is returned: an
+    unauthenticated CBC fallback can "succeed" with the wrong wrapping key and
+    yield garbage, which must not stop the remaining candidates from being tried.
+    """
+    for candidate in _iter_record_key_candidates(rk, params):
+        if not candidate:
+            continue
+        if record_uid is None or _decrypt_record_data(record_uid, candidate, params, quiet=True):
+            return candidate
+    return None
+
+
+def _iter_record_key_candidates(rk, params):
+    """Yield every plaintext obtainable from a record key entry, in preference order."""
     encrypted_key = rk['record_key']
     key_type = rk.get('encrypted_key_type', 0)
     folder_uid = rk.get('folder_uid')
@@ -923,31 +1006,28 @@ def _try_decrypt_record_key(rk, params):
     if key_type == folder_pb2.encrypted_by_public_key:
         if params.rsa_key2:
             try:
-                return crypto.decrypt_rsa(encrypted_key, params.rsa_key2)
+                yield crypto.decrypt_rsa(encrypted_key, params.rsa_key2)
             except Exception as e:
                 logging.debug(f"RSA decrypt failed: {e}")
-        return None
+        return
     if key_type == folder_pb2.encrypted_by_public_key_ecc:
         if params.ecc_key:
             try:
-                return crypto.decrypt_ec(encrypted_key, params.ecc_key)
+                yield crypto.decrypt_ec(encrypted_key, params.ecc_key)
             except Exception as e:
                 logging.debug(f"EC decrypt failed: {e}")
-        return None
+        return
 
     # 2. For record-link keys, try parent record key then data key
     if rk.get('source') == 'record_link' and parent_uid:
         if parent_uid in params.nested_share_records:
             parent_obj = params.nested_share_records[parent_uid]
             if 'record_key_unencrypted' in parent_obj:
-                try:
-                    return crypto.decrypt_aes_v2(encrypted_key, parent_obj['record_key_unencrypted'])
-                except Exception:
-                    pass
-                try:
-                    return crypto.decrypt_aes_v1(encrypted_key, parent_obj['record_key_unencrypted'])
-                except Exception:
-                    pass
+                for fn in (crypto.decrypt_aes_v2, crypto.decrypt_aes_v1):
+                    try:
+                        yield fn(encrypted_key, parent_obj['record_key_unencrypted'])
+                    except Exception:
+                        pass
 
     # Build ordered list of keys to try.
     # Use folderKeyEncryptionType when available to prefer the correct key source:
@@ -973,52 +1053,66 @@ def _try_decrypt_record_key(rk, params):
         keys_to_try.append(('data', params.data_key))
 
     # 3. Symmetric decryption with candidate keys
+    if key_type == folder_pb2.encrypted_by_data_key_gcm:
+        decrypt_fns = (crypto.decrypt_aes_v2,)
+    elif key_type == folder_pb2.encrypted_by_data_key:
+        decrypt_fns = (crypto.decrypt_aes_v1,)
+    else:
+        decrypt_fns = (crypto.decrypt_aes_v2, crypto.decrypt_aes_v1)
     for label, dec_key in keys_to_try:
-        if key_type == folder_pb2.encrypted_by_data_key_gcm:
+        for fn in decrypt_fns:
             try:
-                return crypto.decrypt_aes_v2(encrypted_key, dec_key)
-            except Exception:
-                continue
-        elif key_type == folder_pb2.encrypted_by_data_key:
-            try:
-                return crypto.decrypt_aes_v1(encrypted_key, dec_key)
-            except Exception:
-                continue
-        else:
-            try:
-                return crypto.decrypt_aes_v2(encrypted_key, dec_key)
+                yield fn(encrypted_key, dec_key)
             except Exception:
                 pass
-            try:
-                return crypto.decrypt_aes_v1(encrypted_key, dec_key)
-            except Exception:
-                continue
-
-    return None
 
 
-def _decrypt_record_data(record_uid, record_key, params):
-    """Decrypt record data using the record key and store data_json."""
-    if record_uid not in params.nested_share_record_data:
-        return
-    rd_obj = params.nested_share_record_data[record_uid]
-    if 'data_json' in rd_obj:
-        return
-    if 'data' not in rd_obj or not rd_obj['data']:
-        return
+def _decrypt_record_data(record_uid, record_key, params, quiet=False):
+    """Decrypt record data using *record_key* and store data_json.
+
+    Doubles as validation of a candidate record key. Returns True if the key is
+    confirmed (data decrypted to a JSON object), or unverifiable because the
+    record has no data to check against; False if the key is proven wrong and
+    must not be cached. *quiet* downgrades the failure log to debug for callers
+    probing several candidates.
+    """
+    rd_obj = params.nested_share_record_data.get(record_uid)
+    if not rd_obj or not rd_obj.get('data'):
+        return True
     try:
         try:
             data_bytes = crypto.decrypt_aes_v2(rd_obj['data'], record_key)
         except Exception:
             data_bytes = crypto.decrypt_aes_v1(rd_obj['data'], record_key)
         data_json = json.loads(data_bytes.decode('utf-8'))
-        rd_obj['data_json'] = data_json
+        if not isinstance(data_json, dict):
+            # Corrupted/garbage plaintext can still parse as valid JSON (e.g. a
+            # list). Don't cache it as data_json — every consumer expects a
+            # dict and calls .get() on it. Leaving data_json unset makes
+            # is_nested_share_record_decrypted() correctly treat this record
+            # as undecrypted instead of crashing display commands later.
+            raise ValueError('record data did not decrypt to a JSON object')
     except Exception as e:
-        logging.warning(f"Failed to decrypt record data for {record_uid}: {e}")
+        log = logging.debug if quiet else logging.warning
+        log(f"Failed to decrypt record data for {record_uid}: {e}")
+        return False
+    rd_obj['data_json'] = data_json
+    return True
 
 
 def _decrypt_nested_share_record_keys(params):
     """Decrypt all Nested Share Folder record keys, trying multiple sources."""
+
+    # Refresh: an incremental sync replaces a record's data blob (dropping
+    # data_json) while _process_records preserves its already-decrypted key.
+    # The passes below skip records that have a key, so re-decrypt the new
+    # payload here or the edited record would vanish from display commands.
+    for record_uid, record_obj in params.nested_share_records.items():
+        if 'record_key_unencrypted' not in record_obj:
+            continue
+        rd_obj = params.nested_share_record_data.get(record_uid)
+        if rd_obj and rd_obj.get('data') and 'data_json' not in rd_obj:
+            _decrypt_record_data(record_uid, record_obj['record_key_unencrypted'], params)
 
     # Pass 0: check if record keys were already decrypted by the regular vault
     # sync (via recordMetaData or record_cache in SyncDownResponse). This is
@@ -1052,10 +1146,12 @@ def _decrypt_nested_share_record_keys(params):
 
         for rk in record_keys_list:
             try:
-                record_key = _try_decrypt_record_key(rk, params)
+                # Passing record_uid makes _try_decrypt_record_key validate each
+                # candidate against the record data (storing data_json on success),
+                # so a CBC false-positive never gets cached or blocks the next entry.
+                record_key = _try_decrypt_record_key(rk, params, record_uid)
                 if record_key:
                     record_obj['record_key_unencrypted'] = record_key
-                    _decrypt_record_data(record_uid, record_key, params)
                     break
             except Exception as e:
                 logging.debug(f"Failed to decrypt record key for {record_uid}: {e}")
@@ -1084,34 +1180,27 @@ def _decrypt_nested_share_record_keys(params):
                 if not enc_key:
                     continue
                 parent = link.get('parent_uid')
-                if parent and parent in params.nested_share_records:
-                    parent_obj = params.nested_share_records[parent]
-                    if 'record_key_unencrypted' in parent_obj:
-                        try:
-                            record_key = crypto.decrypt_aes_v2(enc_key, parent_obj['record_key_unencrypted'])
-                        except Exception:
-                            try:
-                                record_key = crypto.decrypt_aes_v1(enc_key, parent_obj['record_key_unencrypted'])
-                            except Exception:
-                                pass
-                if not record_key:
+                attempts = []
+                parent_obj = params.nested_share_records.get(parent) if parent else None
+                if parent_obj and 'record_key_unencrypted' in parent_obj:
+                    attempts.append((crypto.decrypt_aes_v2, parent_obj['record_key_unencrypted']))
+                    attempts.append((crypto.decrypt_aes_v1, parent_obj['record_key_unencrypted']))
+                attempts.append((crypto.decrypt_aes_v2, params.data_key))
+                attempts.append((crypto.decrypt_aes_v1, params.data_key))
+                if params.rsa_key2:
+                    attempts.append((crypto.decrypt_rsa, params.rsa_key2))
+                if params.ecc_key:
+                    attempts.append((crypto.decrypt_ec, params.ecc_key))
+                for fn, dec_key in attempts:
                     try:
-                        record_key = crypto.decrypt_aes_v2(enc_key, params.data_key)
+                        candidate = fn(enc_key, dec_key)
                     except Exception:
-                        try:
-                            record_key = crypto.decrypt_aes_v1(enc_key, params.data_key)
-                        except Exception:
-                            pass
-                if not record_key and params.rsa_key2:
-                    try:
-                        record_key = crypto.decrypt_rsa(enc_key, params.rsa_key2)
-                    except Exception:
-                        pass
-                if not record_key and params.ecc_key:
-                    try:
-                        record_key = crypto.decrypt_ec(enc_key, params.ecc_key)
-                    except Exception:
-                        pass
+                        continue
+                    # Only accept a key that actually opens the record data; a CBC
+                    # false-positive must not end the search or get cached.
+                    if candidate and _decrypt_record_data(record_uid, candidate, params, quiet=True):
+                        record_key = candidate
+                        break
                 if record_key:
                     break
 
@@ -1128,6 +1217,11 @@ def _decrypt_nested_share_record_keys(params):
                         try:
                             data_bytes = crypto.decrypt_aes_v2(rd_obj['data'], fobj['folder_key_unencrypted'])
                             data_json = json.loads(data_bytes.decode('utf-8'))
+                            if not isinstance(data_json, dict):
+                                # Corrupted/garbage plaintext can still parse as
+                                # valid JSON (e.g. a list) — this candidate folder
+                                # key isn't the real record key, keep looking.
+                                raise ValueError('record data did not decrypt to a JSON object')
                             rd_obj['data_json'] = data_json
                             record_obj['record_key_unencrypted'] = fobj['folder_key_unencrypted']
                             logging.debug(f"Record {record_uid}: decrypted data directly with folder key {folder_uid}")
@@ -1137,8 +1231,8 @@ def _decrypt_nested_share_record_keys(params):
                             pass
 
         if record_key and 'record_key_unencrypted' not in record_obj:
+            # Already validated against the record data above (data_json stored).
             record_obj['record_key_unencrypted'] = record_key
-            _decrypt_record_data(record_uid, record_key, params)
 
     # Log remaining undecrypted records
     still_undecrypted = [

@@ -1459,6 +1459,9 @@ def _import(params, file_format, filename, **kwargs):
                 records_v3_to_add.append(v3_add_rq)
         if dry_run:
             base.dump_report_data(table, header, column_width=40)
+            if use_nsf:
+                from .nsf_import import apply_nsf_record_permissions
+                apply_nsf_record_permissions(params, records, dry_run=True)
             return
 
         for v3_add_rq in records_v3_to_add:
@@ -1617,10 +1620,17 @@ def _import(params, file_format, filename, **kwargs):
         if len(v3_atts) > 0:
             upload_v3_attachments(params, v3_atts)
 
-    if use_nsf and declared_nsf_folders and not dry_run:
-        from .nsf_import import apply_nsf_folder_permissions
-        apply_nsf_folder_permissions(
-            params, declared_nsf_folders, manage_users, manage_records, can_edit, can_share)
+    if use_nsf and not dry_run:
+        from .nsf_import import apply_nsf_folder_permissions, apply_nsf_record_permissions
+        # Folder ACL needs declared NSF folders; record shares can exist on
+        # secrets with no folder
+        if declared_nsf_folders:
+            apply_nsf_folder_permissions(
+                params, declared_nsf_folders, manage_users, manage_records, can_edit, can_share)
+        apply_nsf_record_permissions(params, records)
+    elif use_nsf and dry_run:
+        from .nsf_import import apply_nsf_record_permissions
+        apply_nsf_record_permissions(params, records, dry_run=True)
 
     if hasattr(importer, 'cleanup') and callable(importer.cleanup):
         importer.cleanup()
@@ -1654,8 +1664,9 @@ def _import(params, file_format, filename, **kwargs):
 def report_statuses(status_type, status_iter):
     """Report status codes from list of folder_pb2.*Response."""
     counter = collections.Counter(element.lower() for element in status_iter)
+    # 18 fits "Resource records" / "legacy record"; keep status column at 15.
     for status, count in sorted(counter.items()):
-        logging.info('%-15s %-15s %d', status_type, status, count)
+        logging.info('%-18s %-15s %d', status_type, status, count)
 
 
 def chunks(list_, n):
@@ -1754,7 +1765,7 @@ def execute_records_add(params, records):  # type: (KeeperParams, List[record_pb
     return rs_record
 
 
-def execute_records_update(params, records):  # type: (KeeperParams, List[record_pb2.RecordUpdate]) -> List[record_pb2.RecordModifyResult]
+def execute_records_update(params, records, status_type='record'):  # type: (KeeperParams, List[record_pb2.RecordUpdate], str) -> List[record_pb2.RecordModifyResult]
     rs_record = []
     while records:
         rq = get_records_update_request(params)
@@ -1763,7 +1774,7 @@ def execute_records_update(params, records):  # type: (KeeperParams, List[record
         rs = api.communicate_rest(params, rq, 'vault/records_update', rs_type=record_pb2.RecordsModifyResponse)
         rs_record.extend(rs.records)
 
-    report_statuses('record', (record_status_to_str(x.status) for x in rs_record))
+    report_statuses(status_type, (record_status_to_str(x.status) for x in rs_record))
 
     return rs_record
 
@@ -3218,7 +3229,6 @@ def grant_imported_record_shares(params, records):
     if not pending:
         return
     from ..commands.register import ShareRecordCommand
-    from ..error import CommandError
 
     owner_email = (getattr(params, 'user', None) or '').strip().casefold()
 

@@ -417,6 +417,9 @@ def get_dag_leafs(params, encrypted_session_token, encrypted_transmission_key, r
       graphId: number
     }
     """
+    if not record_id:
+        return None
+
     krouter_host = get_router_url(params)
     path = '/api/user/get_leafs'
 
