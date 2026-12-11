@@ -22,7 +22,7 @@ import logging
 from ..base import Command
 from ..record import RecordGetUidCommand
 from ...error import CommandError
-from ... import nested_share_folder as _nsf
+from ... import attachment, nested_share_folder as _nsf
 from ... import vault
 from ...nested_share_folder.folder_api import FolderIdentifierAmbiguousError
 from .helpers import (
@@ -152,7 +152,206 @@ class NestedShareGetCommand(Command):
     @staticmethod
     def _resolve_as_record(params, uid):
         resolved = resolve_record_uid(params, uid, 'nsf-get')
-        return resolved if resolved in getattr(params, 'nested_share_records', {}) else None
+        if resolved in (getattr(params, 'nested_share_records', {}) or {}):
+            return resolved
+        if not resolved and uid in (getattr(params, 'nested_share_record_data', {}) or {}):
+            resolved = uid
+        if not resolved and NestedShareGetCommand._is_shared_nsf_attachment(params, uid):
+            resolved = uid
+        return resolved if NestedShareGetCommand._is_shared_nsf_attachment(params, resolved) else None
+
+    @staticmethod
+    def _is_shared_nsf_attachment(params, record_uid):
+        """Accept file records exposed through an accessible NSF record."""
+        if not record_uid:
+            return False
+        record_meta = (getattr(params, 'nested_share_records', {}) or {}).get(record_uid) or \
+                      (getattr(params, 'record_cache', {}) or {}).get(record_uid) or {}
+        version = record_meta.get('version')
+        try:
+            version = int(version) if version is not None else None
+        except (TypeError, ValueError):
+            version = None
+        if version == 4 and record_uid in (getattr(params, 'nested_share_records', {}) or {}):
+            return True
+        # A fileRef in an accessible parent is stronger evidence than stale
+        # child metadata (for example, a partial v3 cache row created before
+        # NSF sync populated the file's version).
+        return bool(NestedShareGetCommand._find_nsf_attachment_parents(params, record_uid))
+
+    @staticmethod
+    def _find_nsf_attachment_parents(params, file_uid):
+        """Find accessible NSF records that reference a fileRef UID."""
+        accessible_records = getattr(params, 'nested_share_records', {}) or {}
+        parents = set()
+        # Record-link caches identify the file record as a child of its parent.
+        for link in (getattr(params, 'nested_share_record_links', {}) or {}).get(file_uid, []):
+            parent_uid = link.get('parent_uid')
+            if parent_uid in accessible_records:
+                parents.add(parent_uid)
+        parent_links = (getattr(params, 'record_link_cache', {}) or {}).get(file_uid) or {}
+        if isinstance(parent_links, dict):
+            parents.update(parent_uid for parent_uid in parent_links if parent_uid in accessible_records)
+
+        def add_references(parent_uid, data_json):
+            """Add a parent if decoded record data references this file UID."""
+            if not isinstance(data_json, dict):
+                return
+            fields = data_json.get('fields') or []
+            custom = data_json.get('custom') or []
+            if not isinstance(fields, list):
+                fields = [fields]
+            if not isinstance(custom, list):
+                custom = [custom]
+            for field in fields + custom:
+                if not isinstance(field, dict):
+                    continue
+                values = field.get('value') or []
+                if not isinstance(values, list):
+                    values = [values]
+                if field.get('type') == 'fileRef' and file_uid in values:
+                    parents.add(parent_uid)
+                if field.get('type') == 'script' and any(
+                        isinstance(value, dict) and value.get('fileRef') == file_uid
+                        for value in values):
+                    parents.add(parent_uid)
+
+        def as_record_data(value):
+            if isinstance(value, dict):
+                return value
+            if isinstance(value, bytes):
+                try:
+                    value = value.decode('utf-8')
+                except UnicodeDecodeError:
+                    return None
+            if isinstance(value, str):
+                try:
+                    decoded = json.loads(value)
+                    return decoded if isinstance(decoded, dict) else None
+                except (TypeError, ValueError):
+                    return None
+            return None
+
+        # Some sync responses include the fileRef in the parent data but omit
+        # the corresponding record-link metadata. NSF, classic and metadata
+        # caches can each contain the freshest decrypted copy, so inspect all
+        # of them instead of only falling back to record_cache when the NSF
+        # copy is entirely empty.
+        for parent_uid in accessible_records:
+            nsf_data = (getattr(params, 'nested_share_record_data', {}) or {}).get(parent_uid) or {}
+            add_references(parent_uid, as_record_data(nsf_data.get('data_json')))
+
+            for cache_name in ('record_cache', 'meta_data_cache'):
+                cached = (getattr(params, cache_name, {}) or {}).get(parent_uid) or {}
+                add_references(parent_uid, as_record_data(cached.get('data_unencrypted')))
+
+            # KeeperRecord.load understands the cache's record version and
+            # plaintext shapes, including caches where the JSON was already
+            # normalized into a typed record rather than data_unencrypted.
+            try:
+                record = attachment._load_attachment_record(params, parent_uid)
+                if isinstance(record, vault.TypedRecord):
+                    file_ref = record.get_typed_field('fileRef')
+                    values = getattr(file_ref, 'value', None) if file_ref else None
+                    if isinstance(values, str):
+                        values = [values]
+                    if isinstance(values, list) and file_uid in values:
+                        parents.add(parent_uid)
+            except Exception as e:
+                logger.debug('Could not inspect NSF parent %s for fileRef %s: %s',
+                             parent_uid, file_uid, e)
+        return parents
+
+    @staticmethod
+    def _file_metadata(params, record_uid):
+        """Return display metadata for an accessible file attachment record."""
+        record = attachment._load_attachment_record(params, record_uid)
+        if not isinstance(record, vault.FileRecord):
+            parent_uids = NestedShareGetCommand._find_nsf_attachment_parents(params, record_uid)
+            for parent_uid in parent_uids:
+                parent_record = attachment._load_attachment_record(params, parent_uid)
+                record = attachment.load_linked_attachment_record(
+                    params, parent_uid, record_uid, parent_record=parent_record)
+                if isinstance(record, vault.FileRecord):
+                    break
+            if parent_uids and not isinstance(record, vault.FileRecord):
+                # Do not fall through to load_record_metadata(), which would
+                # query a forbidden child UID and render a misleading empty
+                # "record" (UID as title, version 0). The parent fileRef gives
+                # us authorization context, but without the linked file key
+                # the encrypted metadata cannot be displayed.
+                raise CommandError(
+                    'nsf-get',
+                    'This attachment is referenced by an accessible NSF record, '
+                    'but its file-record key was not available in sync data. '
+                    'The attachment must be shared with this user, or sync must '
+                    'provide its parent-to-file record-link key.')
+        if not isinstance(record, vault.FileRecord):
+            return None
+        record_meta = (getattr(params, 'nested_share_records', {}) or {}).get(record_uid) or \
+                      (getattr(params, 'record_cache', {}) or {}).get(record_uid) or {}
+        return {
+            'record_uid': record_uid,
+            'title': record.title,
+            'type': 'file',
+            'version': record.version,
+            'revision': record_meta.get('revision', 0),
+            'name': record.name,
+            'size': record.size,
+            'mime_type': record.mime_type,
+            'last_modified': record.last_modified,
+            'fields': [],
+            'custom': [],
+            'notes': '',
+            'folder_location': None,
+        }
+
+    @staticmethod
+    def _attachment_details(params, record_uid, meta):
+        """Resolve fileRef UIDs to displayable file names where available.
+
+        Keep the UID even when a linked file record is not in cache or its
+        key is unavailable. The parent record remains readable in that case;
+        attachment name enrichment is best-effort.
+        """
+        file_uids = []
+        for field in (meta.get('fields') or []) + (meta.get('custom') or []):
+            if not isinstance(field, dict) or field.get('type') != 'fileRef':
+                continue
+            values = field.get('value') or []
+            if not isinstance(values, list):
+                values = [values]
+            for value in values:
+                if isinstance(value, str) and value and value not in file_uids:
+                    file_uids.append(value)
+
+        if not file_uids:
+            return []
+
+        try:
+            parent_record = attachment._load_attachment_record(params, record_uid)
+        except Exception as e:
+            logger.debug('Could not load NSF parent %s for attachment display: %s', record_uid, e)
+            parent_record = None
+
+        attachments = []
+        for file_uid in file_uids:
+            name = None
+            try:
+                file_record = attachment._load_attachment_record(params, file_uid)
+                if not isinstance(file_record, vault.FileRecord):
+                    file_record = attachment.load_linked_attachment_record(
+                        params, record_uid, file_uid, parent_record=parent_record)
+                if isinstance(file_record, vault.FileRecord):
+                    name = file_record.name or file_record.title or None
+            except Exception as e:
+                logger.debug('Could not resolve attachment %s name for parent %s: %s',
+                             file_uid, record_uid, e)
+            item = {'uid': file_uid}
+            if name:
+                item['name'] = name
+            attachments.append(item)
+        return attachments
 
     # ── Record display ────────────────────────────────────────────────
 
@@ -163,13 +362,29 @@ class NestedShareGetCommand(Command):
         # operators frequently configure file/syslog handlers that would
         # persist secrets to disk. ``--unmask`` is user-controlled and should
         # affect what the terminal sees, not what gets archived.
-        meta = load_record_metadata(params, record_uid)
+        meta = self._file_metadata(params, record_uid) or load_record_metadata(params, record_uid)
+        attachment_details = self._attachment_details(params, record_uid, meta)
 
         print('')
         print('{0:>20s}: {1:<20s}'.format('UID', record_uid))
         print('{0:>20s}: {1:<20s}'.format('Type', meta['type'] or ''))
         if meta['title']:
             print('{0:>20s}: {1:<20s}'.format('Title', meta['title']))
+
+        if meta.get('version') == 4:
+            if meta.get('name'):
+                print('{0:>20s}: {1:<20s}'.format('Name', meta['name']))
+            if meta.get('size') is not None:
+                print('{0:>20s}: {1:<20s}'.format(
+                    'Size', vault.KeeperRecord.size_to_str(meta['size'])))
+            if meta.get('mime_type'):
+                print('{0:>20s}: {1:<20s}'.format('MIME Type', meta['mime_type']))
+            if meta.get('last_modified'):
+                print('{0:>20s}: {1:<20s}'.format(
+                    'Last Modified', format_timestamp(meta['last_modified'])))
+            self._print_record_permissions(params, record_uid, verbose,
+                                            show_inherited=show_inherited, show_denied=show_denied)
+            return
 
         login_val = self._extract_field_value(meta['fields'], 'login')
         if login_val:
@@ -184,8 +399,16 @@ class NestedShareGetCommand(Command):
         if url_val:
             print('{0:>20s}: {1:<20s}'.format('URL', url_val))
 
-        self._print_typed_fields(meta['fields'], unmask, skip_types={'login', 'password', 'url'})
-        self._print_typed_fields(meta.get('custom') or [], unmask)
+        self._print_typed_fields(meta['fields'], unmask,
+                                 skip_types={'login', 'password', 'url', 'fileRef'})
+        self._print_typed_fields(meta.get('custom') or [], unmask, skip_types={'fileRef'})
+        for item in attachment_details:
+            value = item.get('name')
+            if value:
+                value = f'{value} ({item["uid"]})'
+            else:
+                value = item['uid']
+            print('{0:>20s}: {1:<s}'.format('Fileref', value))
 
         if meta['notes']:
             for i, line in enumerate(meta['notes'].split('\n')):
@@ -230,18 +453,27 @@ class NestedShareGetCommand(Command):
 
     def _record_json(self, params, record_uid, verbose, _unmask=False, include_dag=False,
                       show_inherited=False, show_denied=False):
-        meta = load_record_metadata(params, record_uid)
+        meta = self._file_metadata(params, record_uid) or load_record_metadata(params, record_uid)
+        attachment_details = self._attachment_details(params, record_uid, meta)
         ro = {
             'record_uid': record_uid, 'title': meta['title'],
             'type': meta['type'], 'version': meta['version'],
             'revision': meta['revision'],
         }
+        if meta.get('version') == 4:
+            for key in ('name', 'size', 'mime_type', 'last_modified'):
+                if meta.get(key) is not None:
+                    ro[key] = meta[key]
         if meta['folder_location']:
             ro['folder'] = meta['folder_location']
         if meta['fields']:
             ro['fields'] = meta['fields']
         if meta.get('custom'):
             ro['custom'] = meta['custom']
+        if attachment_details:
+            # Keep fileRef values in fields unchanged for compatibility and
+            # add a convenient UID/name representation for human consumers.
+            ro['attachments'] = attachment_details
         if meta['notes']:
             ro['notes'] = meta['notes']
 
