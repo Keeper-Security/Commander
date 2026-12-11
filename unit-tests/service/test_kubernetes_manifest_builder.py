@@ -227,7 +227,10 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
                 setup_result.b64_config = 'updated-config'
                 second_paths = setup._write_ksm_secret_files(
                     setup_result,
-                    {'encryption-key': 'second-value'},
+                    {
+                        'encryption-key': 'second-value',
+                        'ksm-config': 'updated-config',
+                    },
                 )
 
             self.assertEqual(first_directory, second_paths['encryption-key'].rsplit(os.sep, 1)[0])
@@ -238,6 +241,7 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
             self.assertEqual(set(os.listdir(first_directory)), {
                 'ksm-config-base64', 'encryption-key',
             })
+            self.assertFalse(os.path.exists(os.path.join(first_directory, 'ksm-config')))
             with open(
                 second_paths['ksm-config-base64'], encoding='utf-8'
             ) as config_file:
@@ -389,7 +393,18 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
             self.assertEqual(output.getvalue().count('kubectl apply -f '), 1)
             self.assertIn('kubectl apply -f ', output.getvalue())
             self.assertIn('kubectl create secret generic commander-ksm-bootstrap', output.getvalue())
-            self.assertIn('--from-literal=ksm-config="$KSM_CONFIG"', output.getvalue())
+            secret_command = next(
+                line for line in output.getvalue().splitlines()
+                if 'kubectl create secret generic' in line
+            )
+            self.assertIn(
+                shlex.quote(
+                    f'--from-file=ksm-config={setup_result.ksm_config_base64_path}'
+                ),
+                secret_command,
+            )
+            self.assertNotIn('KSM_CONFIG', secret_command)
+            self.assertNotIn(setup_result.b64_config, secret_command)
             self.assertLess(
                 output.getvalue().index('kubectl create secret generic'),
                 output.getvalue().index('kubectl apply -f '),
@@ -421,6 +436,23 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
             self.assertNotIn('kind: Secret', manifest)
             self.assertIn('export KSM_CONFIG="$(cat ', output.getvalue())
             self.assertIn('rm -r ', output.getvalue())
+            self.assertIn(
+                'Keep the private KSM bootstrap file for future Docker Compose',
+                output.getvalue(),
+            )
+            self.assertIn(
+                'the Kubernetes Secret remains available to the pods',
+                output.getvalue(),
+            )
+            self.assertIn(
+                'delete the cluster Secret only when no existing workload depends on it',
+                output.getvalue(),
+            )
+            self.assertIn(
+                'kubectl delete secret commander-ksm-bootstrap -n keeper-oidc',
+                output.getvalue(),
+            )
+            self.assertNotIn('unset KSM_CONFIG && rm -r', output.getvalue())
             self.assertEqual(
                 set(result['secret_file_paths']),
                 set(),

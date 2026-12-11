@@ -146,6 +146,15 @@ class DockerSetupPrinter:
                 "- View integration logs"
             )
         print(f"  {bcolors.OKGREEN}curl http://localhost:{port}/health{bcolors.ENDC} - Test health endpoint")
+        if ksm_secret_directory:
+            print(
+                "  Keep the private KSM bootstrap file for future Docker Compose "
+                "recreation; remove it only when retiring this Compose deployment."
+            )
+            print(
+                f"  {bcolors.OKGREEN}rm -r {shlex.quote(ksm_secret_directory)}"
+                f"{bcolors.ENDC} - Run only when the Compose deployment is retired"
+            )
 
         if kubernetes_setup:
             DockerSetupPrinter._print_deployment_section("Kubernetes")
@@ -166,7 +175,19 @@ class DockerSetupPrinter:
             secret_files = kubernetes_setup.get('secret_file_paths') or {}
             namespace = shlex.quote(namespace_value)
             secret_name = shlex.quote(kubernetes_setup['secret_name'])
-            secret_args = ['--from-literal=ksm-config="$KSM_CONFIG"']
+            secret_config_path = (
+                ksm_config_base64_path
+                or kubernetes_setup.get('ksm_config_base64_path')
+            )
+            if not secret_config_path:
+                raise ValueError(
+                    'Kubernetes setup requires the private KSM config file path'
+                )
+            secret_args = [
+                shlex.quote(
+                    f'--from-file=ksm-config={secret_config_path}'
+                )
+            ]
             if secret_files:
                 secret_args.extend(
                     shlex.quote(f'--from-file={key}={path}')
@@ -177,9 +198,6 @@ class DockerSetupPrinter:
                 f"{' '.join(secret_args)} --dry-run=client -o yaml | "
                 f"kubectl apply --namespace {namespace} -f -"
             )
-            if ksm_config_base64_path:
-                config_path = shlex.quote(ksm_config_base64_path)
-                secret_create = f'export KSM_CONFIG="$(cat {config_path})" && {secret_create}'
             print(f"  {bcolors.OKGREEN}{secret_create}{bcolors.ENDC}")
 
             DockerSetupPrinter._print_deployment_step(5, "Apply the Kubernetes manifest")
@@ -213,15 +231,23 @@ class DockerSetupPrinter:
                 f"{bcolors.OKGREEN}curl http://localhost:{port}/health{bcolors.ENDC}"
             )
 
-        if ksm_secret_directory:
-            DockerSetupPrinter._print_deployment_section("After deployment starts")
-            print(
-                f"  Keep the sensitive local bootstrap files out of source control. "
-                f"After the selected deployment starts, clear the shell variable "
-                f"and remove them:"
-            )
-            print(
-                f"  {bcolors.OKGREEN}unset KSM_CONFIG && rm -r "
-                f"{shlex.quote(ksm_secret_directory)}{bcolors.ENDC}"
-            )
+            if ksm_secret_directory:
+                DockerSetupPrinter._print_deployment_section("Kubernetes cleanup")
+                print(
+                    "  After the deployment is healthy, remove the local staging "
+                    "files; the Kubernetes Secret remains available to the pods:"
+                )
+                print(
+                    f"  {bcolors.OKGREEN}rm -r {shlex.quote(ksm_secret_directory)}"
+                    f"{bcolors.ENDC}"
+                )
+                print(
+                    "  If abandoning this deployment, delete the cluster Secret only "
+                    "when no existing workload depends on it:"
+                )
+                print(
+                    f"  {bcolors.OKGREEN}kubectl delete secret "
+                    f"{shlex.quote(kubernetes_setup['secret_name'])} "
+                    f"-n {shlex.quote(namespace_value)}{bcolors.ENDC}"
+                )
 
