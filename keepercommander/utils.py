@@ -192,7 +192,9 @@ def datetime_to_millis(dt):   # type: (datetime.datetime) -> int
 
 
 def base64_url_decode(s):       # type: (str) -> bytes
-    return base64.urlsafe_b64decode(s + '==')
+    # Accept standard-alphabet input ('+', '/') by mapping it to the URL-safe alphabet; Python 3.15+
+    # emits a FutureWarning for those characters and will discard them in a future version.
+    return base64.urlsafe_b64decode(s.replace('+', '-').replace('/', '_') + '==')
 
 
 def base64_url_encode(b):       # type: (bytes) -> str
