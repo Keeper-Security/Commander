@@ -216,15 +216,18 @@ class ConsoleLoginUi(login_steps.LoginUi):
 
         channel = None    # type: Optional[login_steps.TwoFactorChannelInfo]
         selection_range = f'1-{len(channels)}' if len(channels) > 1 else '1'
+        selection_hint = f'{selection_range}, Enter for 1, or q to cancel' if len(channels) > 1 else 'Enter for 1, or q to cancel'
         while channel is None:
             try:
-                selection = input(f'{Fore.GREEN}Selection{Fore.RESET} ({selection_range}, or q to cancel): ').strip().lower()
+                selection = input(f'{Fore.GREEN}Selection{Fore.RESET} ({selection_hint}): ').strip().lower()
             except KeyboardInterrupt:
                 step.cancel()
                 return
             if selection == 'q':
                 step.cancel()
                 return
+            if selection == '' and len(channels) > 0:
+                selection = '1'
 
             if selection.isnumeric():
                 idx = int(selection)

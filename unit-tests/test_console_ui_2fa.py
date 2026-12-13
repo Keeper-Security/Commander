@@ -203,6 +203,28 @@ class TestConsoleLoginUiTwoFactorDuration(unittest.TestCase):
         step.resume.assert_called_once()
         self.assertIn('Push notification sent.', stderr.getvalue())
 
+    @patch('keepercommander.auth.console_ui._is_interactive', return_value=True)
+    @patch('builtins.input', side_effect=['', '', '333444'])
+    def test_two_factor_menu_enter_selects_first_method(self, _mock_input, _mock_interactive):
+        step = _make_two_factor_step(
+            duration=login_steps.TwoFactorDuration.EveryLogin,
+            max_expiration=login_steps.TwoFactorDuration.Forever,
+        )
+        ui = console_ui.ConsoleLoginUi()
+        with patch('sys.stderr', io.StringIO()):
+            ui.on_two_factor(step)
+
+        step.send_code.assert_called_once_with(b'chan-1', '333444')
+
+    def test_this_device_2fa_expiration_aliases(self):
+        from keepercommander.commands import utils as cmd_utils
+
+        for key in ('login', 'everylogin', 'every_login'):
+            self.assertEqual(cmd_utils.TFA_EXPIRATION_VALUES[key], cmd_utils.TFA_EXPIRATION_VALUES['login'])
+        self.assertEqual(cmd_utils.TFA_EXPIRATION_VALUES['12h'], cmd_utils.TFA_EXPIRATION_VALUES['12_hours'])
+        self.assertEqual(cmd_utils.TFA_EXPIRATION_VALUES['24h'], cmd_utils.TFA_EXPIRATION_VALUES['24_hours'])
+        self.assertEqual(cmd_utils.TFA_EXPIRATION_VALUES['30d'], cmd_utils.TFA_EXPIRATION_VALUES['30_days'])
+
 
 if __name__ == '__main__':
     unittest.main()
