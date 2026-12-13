@@ -3,6 +3,7 @@
 # Contact: ops@keepersecurity.com
 
 import getpass
+import sys
 from contextlib import contextmanager
 
 from fido2.client import Fido2Client, UserInteraction
@@ -16,6 +17,7 @@ class SecurityKeyInteraction(UserInteraction):
         print('Touch your security key to continue...')
 
     def request_pin(self, permissions, rp_id):
+        print('(Input is hidden — typed or pasted characters will not be displayed)', file=sys.stderr)
         return getpass.getpass('Enter Security Key PIN: ')
 
     def request_uv(self, permissions, rp_id):

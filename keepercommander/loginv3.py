@@ -502,6 +502,7 @@ class LoginV3Flow:
         try:
             while True:
                 print('Please choose a new Master Password.', file=sys.stderr)
+                print('(Input is hidden — typed or pasted characters will not be displayed)', file=sys.stderr)
                 password = getpass.getpass(prompt='... {0:>24}: '.format('Master Password'), stream=None).strip()
                 if not password:
                     raise KeyboardInterrupt()

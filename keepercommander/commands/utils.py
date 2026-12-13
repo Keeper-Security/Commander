@@ -63,9 +63,14 @@ is_windows = sys.platform.startswith('win')
 
 TFA_EXPIRATION_VALUES = {
     'login': APIRequest_pb2.TWO_FA_EXP_IMMEDIATELY,
+    'everylogin': APIRequest_pb2.TWO_FA_EXP_IMMEDIATELY,
+    'every_login': APIRequest_pb2.TWO_FA_EXP_IMMEDIATELY,
     '12_hours': APIRequest_pb2.TWO_FA_EXP_12_HOURS,
+    '12h': APIRequest_pb2.TWO_FA_EXP_12_HOURS,
     '24_hours': APIRequest_pb2.TWO_FA_EXP_24_HOURS,
+    '24h': APIRequest_pb2.TWO_FA_EXP_24_HOURS,
     '30_days': APIRequest_pb2.TWO_FA_EXP_30_DAYS,
+    '30d': APIRequest_pb2.TWO_FA_EXP_30_DAYS,
     'forever': APIRequest_pb2.TWO_FA_EXP_NEVER,
 }
 
@@ -555,7 +560,7 @@ class ThisDeviceCommand(Command):
             if action in ('timeout', 'to'):
                 logging.error(f"Usage: this-device timeout <duration>  (e.g., 10m, 1h, 7d, 30d)")
             elif action == '2fa_expiration':
-                logging.error(f"Usage: this-device 2fa_expiration <duration>  (e.g., login, 12h, 24h, 30d, forever)")
+                logging.error(f"Usage: this-device 2fa_expiration <duration>  (e.g., everylogin, 12h, 24h, 30d, forever)")
             elif action in ('persistent_login', 'persistent-login', 'pl'):
                 logging.error(f"Usage: this-device persistent-login <on|off>")
             elif action in ('ip_auto_approve', 'ip-auto-approve', 'iaa'):
@@ -2502,6 +2507,7 @@ class ResetPasswordCommand(Command):
 
         new_password = kwargs.get('new_password')
         if not new_password:
+            print('(Input is hidden — typed or pasted characters will not be displayed)', file=sys.stderr)
             password1 = getpass.getpass(prompt='{0:>24}: '.format('New Password'), stream=None).strip()
             password2 = getpass.getpass(prompt='{0:>24}: '.format('Re-enter New Password'), stream=None).strip()
             print('')
