@@ -26,7 +26,7 @@ def _make_two_factor_step(
 
 class TestConsoleLoginUiTwoFactorDuration(unittest.TestCase):
     @patch('keepercommander.auth.console_ui._is_interactive', return_value=True)
-    @patch('builtins.input', side_effect=['', '123456'])
+    @patch('builtins.input', side_effect=['1', '', '123456'])
     def test_keep_current_duration_on_enter(self, mock_input, _mock_interactive):
         step = _make_two_factor_step(
             duration=login_steps.TwoFactorDuration.EveryLogin,
@@ -45,7 +45,7 @@ class TestConsoleLoginUiTwoFactorDuration(unittest.TestCase):
         )
 
     @patch('keepercommander.auth.console_ui._is_interactive', return_value=True)
-    @patch('builtins.input', side_effect=['30d', '654321'])
+    @patch('builtins.input', side_effect=['1', '30d', '654321'])
     def test_change_duration_short_alias(self, mock_input, _mock_interactive):
         step = _make_two_factor_step(
             duration=login_steps.TwoFactorDuration.EveryLogin,
@@ -61,7 +61,7 @@ class TestConsoleLoginUiTwoFactorDuration(unittest.TestCase):
         self.assertIn('2FA duration for this device set to: Ask Every 30 days', stderr.getvalue())
 
     @patch('keepercommander.auth.console_ui._is_interactive', return_value=True)
-    @patch('builtins.input', side_effect=['everylogin', '123123'])
+    @patch('builtins.input', side_effect=['1', 'everylogin', '123123'])
     def test_change_duration_everylogin(self, mock_input, _mock_interactive):
         step = _make_two_factor_step(
             duration=login_steps.TwoFactorDuration.Every30Days,
@@ -77,7 +77,7 @@ class TestConsoleLoginUiTwoFactorDuration(unittest.TestCase):
         self.assertIn('2FA duration for this device set to: Require Every Login', stderr.getvalue())
 
     @patch('keepercommander.auth.console_ui._is_interactive', return_value=True)
-    @patch('builtins.input', side_effect=['forever', '24_hours', '999999'])
+    @patch('builtins.input', side_effect=['1', 'forever', '24_hours', '999999'])
     def test_rejects_disallowed_duration_then_accepts_valid(self, mock_input, _mock_interactive):
         step = _make_two_factor_step(
             duration=login_steps.TwoFactorDuration.EveryLogin,
@@ -92,7 +92,7 @@ class TestConsoleLoginUiTwoFactorDuration(unittest.TestCase):
         step.send_code.assert_called_once_with(b'chan-1', '999999')
 
     @patch('keepercommander.auth.console_ui._is_interactive', return_value=True)
-    @patch('builtins.input', side_effect=['111222'])
+    @patch('builtins.input', side_effect=['1', '111222'])
     def test_skips_change_prompt_when_only_login_allowed(self, mock_input, _mock_interactive):
         step = _make_two_factor_step(
             duration=login_steps.TwoFactorDuration.EveryLogin,
@@ -102,12 +102,12 @@ class TestConsoleLoginUiTwoFactorDuration(unittest.TestCase):
         with patch('sys.stderr', io.StringIO()):
             ui.on_two_factor(step)
 
-        self.assertEqual(mock_input.call_count, 1)
+        self.assertEqual(mock_input.call_count, 2)
         self.assertEqual(step.duration, login_steps.TwoFactorDuration.EveryLogin)
         step.send_code.assert_called_once_with(b'chan-1', '111222')
 
     @patch('keepercommander.auth.console_ui._is_interactive', return_value=True)
-    @patch('builtins.input', side_effect=['', '2fa_duration=30_days', '777888'])
+    @patch('builtins.input', side_effect=['1', '', '2fa_duration=30_days', '777888'])
     def test_backwards_compat_2fa_duration_at_code_prompt(self, mock_input, _mock_interactive):
         step = _make_two_factor_step(
             duration=login_steps.TwoFactorDuration.EveryLogin,
@@ -143,6 +143,65 @@ class TestConsoleLoginUiTwoFactorDuration(unittest.TestCase):
 
         step.verify_password.assert_called_once_with('secret-pass')
         self.assertIn('typed or pasted characters will not be displayed', stderr.getvalue())
+
+    @patch('keepercommander.auth.console_ui._is_interactive', return_value=True)
+    @patch('builtins.input', side_effect=['Q'])
+    def test_two_factor_menu_hides_none_and_cancels_on_q(self, _mock_input, _mock_interactive):
+        step = _make_two_factor_step()
+        ui = console_ui.ConsoleLoginUi()
+        stderr = io.StringIO()
+        with patch('sys.stderr', stderr):
+            ui.on_two_factor(step)
+
+        self.assertNotIn('None', stderr.getvalue())
+        self.assertFalse(ui._show_two_factor_help)
+        step.cancel.assert_called_once()
+        step.send_code.assert_not_called()
+
+    @patch('keepercommander.auth.console_ui._is_interactive', return_value=True)
+    @patch('builtins.input', side_effect=['q'])
+    def test_two_factor_menu_masks_phone_to_last_two(self, _mock_input, _mock_interactive):
+        sms_channel = login_steps.TwoFactorChannelInfo()
+        sms_channel.channel_type = login_steps.TwoFactorChannel.TextMessage
+        sms_channel.channel_name = 'Mobile'
+        sms_channel.channel_uid = b'sms-1'
+        sms_channel.phone = '+15551234567'
+
+        step = MagicMock(spec=login_steps.LoginStepTwoFactor)
+        step.get_channels.return_value = [sms_channel]
+        ui = console_ui.ConsoleLoginUi()
+        stderr = io.StringIO()
+        with patch('sys.stderr', stderr):
+            ui.on_two_factor(step)
+
+        out = stderr.getvalue()
+        self.assertIn('****67', out)
+        self.assertNotIn('4567', out)
+        self.assertNotIn('555123', out)
+
+    @patch('keepercommander.auth.console_ui._is_interactive', return_value=True)
+    @patch('builtins.input', side_effect=['  my-sso-login-token-12345  '])
+    def test_sso_redirect_accepts_direct_pasted_token(self, _mock_input, _mock_interactive):
+        step = MagicMock(spec=login_steps.LoginStepSsoToken)
+        step.sso_login_url = 'https://sso.example.com/login'
+        ui = console_ui.ConsoleLoginUi()
+        with patch('sys.stderr', io.StringIO()):
+            ui.on_sso_redirect(step)
+
+        step.set_sso_token.assert_called_once_with('my-sso-login-token-12345')
+
+    @patch('keepercommander.auth.console_ui._is_interactive', return_value=True)
+    @patch('builtins.input', side_effect=['1', ''])
+    def test_sso_data_key_confirms_push_and_resumes_on_enter(self, _mock_input, _mock_interactive):
+        step = MagicMock(spec=login_steps.LoginStepSsoDataKey)
+        ui = console_ui.ConsoleLoginUi()
+        stderr = io.StringIO()
+        with patch('sys.stderr', stderr):
+            ui.on_sso_data_key(step)
+
+        step.request_data_key.assert_called_once_with(login_steps.DataKeyShareChannel.KeeperPush)
+        step.resume.assert_called_once()
+        self.assertIn('Push notification sent.', stderr.getvalue())
 
 
 if __name__ == '__main__':
