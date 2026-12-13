@@ -267,64 +267,74 @@ class ConsoleLoginUi(login_steps.LoginUi):
 
         if mfa_prompt:
             config_expiration = step.get_max_duration()
-            mfa_expiration = step.duration
+            max_allowed = min(channel.max_expiration, config_expiration)
+            mfa_expiration = min(step.duration, max_allowed)
 
-            if mfa_expiration > config_expiration:
-                mfa_expiration = config_expiration
+            duration_options = [
+                ('login', 'everylogin', login_steps.TwoFactorDuration.EveryLogin, 'Require Every Login'),
+                ('12_hours', '12h', login_steps.TwoFactorDuration.Every12Hours, 'Ask Every 12 hours'),
+                ('24_hours', '24h', login_steps.TwoFactorDuration.Every24Hours, 'Ask Every 24 hours'),
+                ('30_days', '30d', login_steps.TwoFactorDuration.Every30Days, 'Ask Every 30 days'),
+                ('forever', 'forever', login_steps.TwoFactorDuration.Forever, 'Save on this Device Forever'),
+            ]
+            allowed_options = [opt for opt in duration_options if opt[2] <= max_allowed]
+            allowed_lookup = {}
+            for canonical, short, dur_enum, _ in allowed_options:
+                allowed_lookup[canonical] = dur_enum
+                allowed_lookup[short] = dur_enum
+            if login_steps.TwoFactorDuration.EveryLogin <= max_allowed:
+                allowed_lookup['every_login'] = login_steps.TwoFactorDuration.EveryLogin
+            duration_labels = {dur_enum: label for _, _, dur_enum, label in duration_options}
+            duration_labels[login_steps.TwoFactorDuration.EveryDay] = 'Ask Every 24 hours'
 
-            allowed_expirations = ['login']     # type: List[str]
-            if channel.max_expiration >= login_steps.TwoFactorDuration.Every12Hours:
-                allowed_expirations.append('12_hours')
-            if channel.max_expiration >= login_steps.TwoFactorDuration.Every24Hours:
-                allowed_expirations.append('24_hours')
-            if channel.max_expiration >= login_steps.TwoFactorDuration.Every30Days:
-                allowed_expirations.append('30_days')
-            if channel.max_expiration >= login_steps.TwoFactorDuration.Forever:
-                allowed_expirations.append('forever')
+            mfa_pattern = re.compile(r'2fa_duration\s*=\s*(.+)', re.IGNORECASE)
+
+            def _parse_duration(raw_value):
+                cleaned = raw_value.strip().lower()
+                m_dur = re.match(mfa_pattern, cleaned)
+                if m_dur:
+                    cleaned = m_dur.group(1).strip().lower()
+                return allowed_lookup.get(cleaned)
+
+            current_label = duration_labels.get(mfa_expiration, 'Ask Every 30 days')
+            _stderr(f'\n2FA duration for this device is currently set to: {current_label}')
+
+            if len(allowed_options) > 1:
+                short_choices = ', '.join(opt[1] for opt in allowed_options)
+                while True:
+                    try:
+                        dur_answer = input(f'Change 2FA duration? Options are: {short_choices} (or press Enter to keep "{current_label}"): ').strip()
+                    except KeyboardInterrupt:
+                        step.cancel()
+                        return
+                    if not dur_answer:
+                        break
+                    parsed = _parse_duration(dur_answer)
+                    if parsed is not None:
+                        mfa_expiration = parsed
+                        _stderr(f'2FA duration for this device set to: {duration_labels[mfa_expiration]}')
+                        break
+                    logging.warning(f'Invalid 2FA duration: {dur_answer}. Allowed: {short_choices}')
 
             otp_code = ''
-            show_duration = True
-            mfa_pattern = re.compile(r'2fa_duration\s*=\s*(.+)', re.IGNORECASE)
             while not otp_code:
-                if show_duration:
-                    show_duration = False
-                    prompt_exp = '\n2FA Code Duration: {0}.\nTo change duration: 2fa_duration={1}'.format(
-                        'Require Every Login' if mfa_expiration == login_steps.TwoFactorDuration.EveryLogin else
-                        'Save on this Device Forever' if mfa_expiration == login_steps.TwoFactorDuration.Forever else
-                        'Ask Every 12 hours' if mfa_expiration == login_steps.TwoFactorDuration.Every12Hours else
-                        'Ask Every 24 hours' if mfa_expiration == login_steps.TwoFactorDuration.Every24Hours else
-                        'Ask Every 30 days',
-                        "|".join(allowed_expirations))
-                    _stderr(prompt_exp)
-
                 try:
-                    answer = input(f'\n{Fore.GREEN}Enter 2FA Code: {Fore.RESET}')
+                    answer = input(f'\n{Fore.GREEN}Enter 2FA Code: {Fore.RESET}').strip()
                 except KeyboardInterrupt:
                     step.cancel()
                     return
 
+                if not answer:
+                    continue
+
                 m_duration = re.match(mfa_pattern, answer)
                 if m_duration:
-                    answer = m_duration.group(1).strip().lower()
-                    if answer not in allowed_expirations:
-                        logging.warning(f'Invalid 2FA Duration: {answer}')
-                        answer = ''
-
-                if answer == 'login':
-                    show_duration = True
-                    mfa_expiration = login_steps.TwoFactorDuration.EveryLogin
-                elif answer == '12_hours':
-                    show_duration = True
-                    mfa_expiration = login_steps.TwoFactorDuration.Every12Hours
-                elif answer == '24_hours':
-                    show_duration = True
-                    mfa_expiration = login_steps.TwoFactorDuration.Every24Hours
-                elif answer == '30_days':
-                    show_duration = True
-                    mfa_expiration = login_steps.TwoFactorDuration.Every30Days
-                elif answer == 'forever':
-                    show_duration = True
-                    mfa_expiration = login_steps.TwoFactorDuration.Forever
+                    parsed = _parse_duration(answer)
+                    if parsed is not None:
+                        mfa_expiration = parsed
+                        _stderr(f'2FA duration for this device set to: {duration_labels[mfa_expiration]}')
+                    else:
+                        logging.warning(f'Invalid 2FA Duration: {m_duration.group(1).strip()}')
                 else:
                     otp_code = answer
 
@@ -341,6 +351,7 @@ class ConsoleLoginUi(login_steps.LoginUi):
             return
         if self._show_password_help:
             _stderr(f'{Fore.CYAN}Enter master password for {Fore.WHITE}{step.username}{Fore.RESET}')
+            _stderr('(Input is hidden — typed or pasted characters will not be displayed)')
 
         if self._failed_password_attempt > 0:
             _stderr(f'{Fore.YELLOW}Forgot password? Type "recover"<Enter>{Fore.RESET}')
