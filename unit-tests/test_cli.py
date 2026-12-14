@@ -68,7 +68,7 @@ class TestCommandLineInterface(TestCase):
                         do_command(params, command)
                 do_command(params, 'server')
                 mock_history.assert_not_called()
-                mock_server_command.assert_called_once()
+                mock_server_command.assert_called_once_with(params, '')
 
             self.assertEqual(cli.stack, [sentinel])
         finally:

@@ -72,7 +72,9 @@ aliases['h'] = 'history'
 aliases['q'] = 'quit'
 
 # These commands operate on the interactive Commander session rather than on
-# vault data, so they must not be grantable through Service Mode.
+# vault data, so they must not be grantable through Service Mode. `server` is
+# intentionally excluded: Service Mode may display the current server, while
+# server_command independently blocks destination/key changes.
 SHELL_ONLY_COMMANDS = frozenset({'clear', 'history', 'quit'})
 
 
@@ -316,6 +318,13 @@ def server_command(params, args):   # type: (KeeperParams, str) -> None
         return
 
     set_key = opts.key_id is not None or opts.public_key or opts.clear_key or opts.insecure
+    # Service Mode keys are scoped to individual commands, but changing the
+    # REST destination (or its trust settings) lets a caller redirect a later
+    # auto-login and credential-bearing request. Block this even when the
+    # current session has expired and session_token is empty.
+    if getattr(params, 'service_mode', False) and (opts.server or set_key):
+        raise CommandError('server', 'Cannot change the Keeper server or its key in Service Mode')
+
     if (opts.server or set_key) and params.session_token:
         logging.warning('Cannot change the Keeper server or its key while logged in')
         return

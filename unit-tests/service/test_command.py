@@ -84,10 +84,12 @@ class TestCommandAPI(TestCase):
                     self.assertEqual(status_code, 403)
                     self.assertIn('Interactive shell/session commands', response['error'])
 
-            # `server` is available in Service Mode; it is not an interactive
-            # session control like history or quit.
+            # `server` is available for read-only display in Service Mode,
+            # while destination/key mutations are rejected by server_command.
             response, status_code = CommandExecutor.execute('server host --insecure')
-            self.assertEqual(status_code, 200)
+            self.assertEqual(status_code, 500)
+            self.assertIn('Cannot change the Keeper server or its key in Service Mode',
+                          response['error'])
 
     @unittest.skip
     def test_command_execution_success(self):

@@ -162,6 +162,7 @@ class TestServiceConfig(unittest.TestCase):
             with self.subTest(command=command):
                 with self.assertRaises(ValidationError):
                     self.service_config.validate_command_list(command, params)
+        self.service_config.validate_command_list('server', params)
 
     @unittest.skip
     @patch.object(ServiceConfig, 'record_handler')
