@@ -128,9 +128,14 @@ def set_file_permissions(file_path):     # type: (str) -> None
             logging.debug(f'Set secure permissions (600) for file: {file_path}')
         else:
             principal = _windows_icacls_principal()
-            subprocess.run(["icacls", file_path, "/inheritance:r"], check=True, capture_output=True)
-            subprocess.run(["icacls", file_path, "/remove", "NT AUTHORITY\\SYSTEM", "BUILTIN\\Administrators"], check=False, capture_output=True)
-            subprocess.run(["icacls", file_path, "/grant", f"{principal}:RW"], check=True, capture_output=True)
+            # One icacls launch: strip inherited ACEs, drop explicit SYSTEM (S-1-5-18) and
+            # Administrators (S-1-5-32-544) ACEs, grant the current user RW. Well-known SIDs
+            # are used instead of account names, which are localized on non-English Windows.
+            subprocess.run(["icacls", file_path,
+                            "/inheritance:r",
+                            "/remove", "*S-1-5-18", "*S-1-5-32-544",
+                            "/grant", f"{principal}:RW"],
+                           check=True, capture_output=True)
             logging.debug(f'Set secure permissions (owner RW only) for Windows file: {file_path}')
     except Exception:
         logging.warning(f'Failed to set file permissions for {file_path}')
