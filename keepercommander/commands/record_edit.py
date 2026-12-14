@@ -163,7 +163,8 @@ The Legacy records define the following field types.
 All records support:
 3. Custom Fields: Any field that is not the pre-defined field is added to custom field section.
    "url.Web URL=https://google.com"
-4. File Attachments:   "file=@<FILE_NAME>"
+4. File Attachments:   "file=@<FILE_NAME>" adds an attachment;
+                       "file.<UID_OR_NAME>=" removes one.
 
 Supported record type field values:
 Field Type        Description            Value Type     Examples
@@ -1416,6 +1417,22 @@ class RecordUpdateCommand(Command, RecordEditMixin, RecordMixin):
         record_name = kwargs.get('record')
         if not record_name:
             raise CommandError('record-update', 'Record parameter is required.')
+
+        # Keep one public update command for both record stores. NSF records
+        # require the v3 DAG update path (not record_management.update_record),
+        # but the caller can use the same field syntax as for classic records.
+        nsf_record_uid = (record_name or '').strip()
+        if nsf_record_uid in (getattr(params, 'nested_share_records', {}) or {}):
+            from .nested_share_folder.record_commands import NestedShareRecordUpdateCommand
+            return NestedShareRecordUpdateCommand().execute(
+                params,
+                record_uids=[nsf_record_uid],
+                title=kwargs.get('title'),
+                record_type=kwargs.get('record_type'),
+                notes=kwargs.get('notes'),
+                fields=kwargs.get('fields', []),
+                force=kwargs.get('force'),
+            )
         
         from ..enforcement import MasterPasswordReentryEnforcer
         if not MasterPasswordReentryEnforcer.check_and_enforce(params, "record_level"):

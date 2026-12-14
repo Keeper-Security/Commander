@@ -1790,16 +1790,52 @@ class TestNestedShareFolderRecordCommands(TestCase):
 
     @patch('keepercommander.commands.nested_share_folder.record_commands._nsf.update_record_v3')
     @patch('keepercommander.commands.nested_share_folder.helpers.check_record_edit_permission')
-    def test_update_empty_file_spec_warns_as_removal(self, mock_perm, mock_update):
+    def test_update_rejects_empty_attachment_selector(self, mock_perm, mock_update):
         from keepercommander.commands.nested_share_folder import NestedShareRecordUpdateCommand
         ruid, params = self._nsf_update_params({
             'type': 'login', 'title': 'Files', 'fields': [], 'custom': [],
         })
-        with self.assertLogs() as cm:
+        with self.assertRaises(CommandError) as ctx:
             NestedShareRecordUpdateCommand().execute(
                 params, record_uids=[ruid], fields=['file='], force=False)
-        self.assertTrue(any('Attachment removal' in line for line in cm.output))
+        self.assertIn('specify an attachment uid or exact name', str(ctx.exception).lower())
         mock_update.assert_not_called()
+
+    @patch('keepercommander.commands.nested_share_folder.record_commands.attachment.upload_attachments')
+    @patch('keepercommander.commands.nested_share_folder.record_commands._nsf.update_record_v3')
+    @patch('keepercommander.commands.nested_share_folder.helpers.check_record_edit_permission')
+    def test_update_replaces_attachment_with_classic_file_field_syntax(
+            self, _mock_perm, mock_update, mock_upload):
+        from keepercommander.commands.nested_share_folder import NestedShareRecordUpdateCommand
+
+        old_uid = utils.generate_uid()
+        new_uid = utils.generate_uid()
+        new_key = utils.generate_aes_key()
+        ruid, params = self._nsf_update_params({
+            'type': 'login', 'title': 'Replace with classic syntax',
+            'fields': [{'type': 'fileRef', 'value': [old_uid]}],
+            'custom': [],
+        })
+        params.enterprise_ec_key = None
+
+        def upload(_params, record, tasks):
+            record.get_typed_field('fileRef').value.append(new_uid)
+            record.linked_keys = {new_uid: new_key}
+
+        mock_upload.side_effect = upload
+        self._stub_update(mock_update, ruid)
+        with tempfile.NamedTemporaryFile() as replacement_file:
+            NestedShareRecordUpdateCommand().execute(
+                params, record_uids=[ruid],
+                fields=[f'file.{old_uid}=', f'file=@{replacement_file.name}'],
+                force=True)
+
+        mock_upload.assert_called_once()
+        call = mock_update.call_args.kwargs
+        self.assertEqual(call['record_links_add'], {new_uid: new_key})
+        self.assertEqual(call['record_links_remove'], [old_uid])
+        file_ref = next(f for f in call['data']['fields'] if f.get('type') == 'fileRef')
+        self.assertEqual(file_ref['value'], [new_uid])
 
     @patch('keepercommander.commands.nested_share_folder.record_commands.attachment.upload_attachments')
     @patch('keepercommander.commands.nested_share_folder.record_commands._nsf.update_record_v3')

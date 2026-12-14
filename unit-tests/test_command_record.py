@@ -858,6 +858,22 @@ class TestRecord(TestCase):
         self.assertEqual(rec.get_typed_field('fileRef').value, [])
         self.assertEqual(cmd.warnings, [])
 
+    def test_record_update_routes_nsf_uid_to_nsf_update_path(self):
+        params = get_synced_params()
+        record_uid = utils.generate_uid()
+        params.nested_share_records[record_uid] = {'record_uid': record_uid}
+        fields = ['file.old-file-uid=', 'file=@/tmp/replacement.png']
+
+        with mock.patch(
+                'keepercommander.commands.nested_share_folder.record_commands.'
+                'NestedShareRecordUpdateCommand.execute') as nsf_update:
+            record_edit.RecordUpdateCommand().execute(
+                params, record=record_uid, fields=fields, force=True)
+
+        nsf_update.assert_called_once_with(
+            params, record_uids=[record_uid], title=None, record_type=None,
+            notes=None, fields=fields, force=True)
+
     def _add_nsf_typed_record(self, params, data=None):
         record_uid = utils.generate_uid()
         params.nested_share_records[record_uid] = {
