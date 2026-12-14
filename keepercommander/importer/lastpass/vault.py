@@ -172,17 +172,20 @@ class Vault(object):
                 print(f'{i + 1}. Found {attachment.name}')
             else:
                 attachment_stream = fetcher.stream_attachment(session, attachment, **kwargs)
-                if attachment_stream:
-                    try:
-                        with attachment_stream as r:
-                            with open(attachment.tmpfile, 'wb') as f:
-                                print(f'{i + 1}. Downloading {attachment.name} ... ', file=sys.stderr, end='', flush=True)
-                                shutil.copyfileobj(r.raw, f)
-                                print('Done')
-                    except Exception as e:
-                        logging.warning(f'Attachment {attachment.name} failed to download: {e}')
-                        skip_bad_attachments.append(i)
-                        continue
+                if not attachment_stream:
+                    # fetcher has already logged the HTTP error
+                    skip_bad_attachments.append(i)
+                    continue
+                try:
+                    with attachment_stream as r:
+                        with open(attachment.tmpfile, 'wb') as f:
+                            print(f'{i + 1}. Downloading {attachment.name} ... ', file=sys.stderr, end='', flush=True)
+                            shutil.copyfileobj(r.raw, f)
+                            print('Done')
+                except Exception as e:
+                    logging.warning(f'Attachment {attachment.name} failed to download: {e}')
+                    skip_bad_attachments.append(i)
+                    continue
 
             if attachment.file_id in decrypted_file_sizes:
                 attachment.size = decrypted_file_sizes[attachment.file_id]
