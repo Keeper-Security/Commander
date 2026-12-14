@@ -60,6 +60,7 @@ FILE_ATTACHMENT_CHUNK = 100
 SERVICE_MODE_EXPORT_MAX_RECORDS = 5000
 SERVICE_MODE_EXPORT_MAX_INPUT_BYTES = 5 * 1024 * 1024
 FILES_DOWNLOAD_BATCH_SIZE = 100
+CYBERARK_FORMATS = frozenset({"cyberark", "cyberark_portal"})
 
 
 STANDARD_RECORD_TYPES = {
@@ -2554,12 +2555,13 @@ def prepare_record_add_or_update(update_flag, no_shortcuts, params, records, fil
        if a unique field match (on title, login, url, and folder) is found, then request a change in password only.
 
     For CyberArk imports (file_format in ('cyberark', 'cyberark_portal')), matching also takes the
-    destination folder into account so re-importing the same CyberArk source doesn't create duplicates
-    per folder. For every other format, matching is folder-agnostic (the pre-#2342 behavior): any
-    existing record whose content matches is treated as a duplicate and a shortcut is created instead.
+    destination folder into account so re-importing the same CyberArk source into the same folder
+    skips the existing record. The same content in a different folder is a new record. For every
+    other format, matching is folder-agnostic (the pre-#2342 behavior): any existing record whose
+    content matches is treated as a duplicate and a shortcut is created instead.
+    ``--no-shortcuts`` still disables matching for every format.
     """
-    no_shortcuts = no_shortcuts or file_format in ('cyberark', 'cyberark_portal')
-    match_folder = False
+    match_folder = file_format in CYBERARK_FORMATS
     preexisting_entire_record_hash = {}
     preexisting_partial_record_hash = {}
 
