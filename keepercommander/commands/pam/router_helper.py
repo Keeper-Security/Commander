@@ -1,7 +1,6 @@
 import asyncio
 import json
 import logging
-import os
 import ssl
 import threading
 from datetime import datetime
@@ -9,14 +8,13 @@ from datetime import datetime
 import requests
 from keeper_secrets_manager_core.utils import bytes_to_base64, url_safe_str_to_bytes
 from requests import ConnectionError
-from urllib.parse import urlparse
 
 import google
 
 from . import gateway_helper
 from .pam_dto import GatewayAction
 from .. import base
-from ... import crypto, utils, rest_api
+from ... import constants, crypto, utils, rest_api
 from ...display import bcolors
 from ...error import CommandError, KeeperApiError
 from ...params import KeeperParams
@@ -30,19 +28,7 @@ from ._layer_b import RouterResponseError
 
 
 def get_router_url(params: KeeperParams):
-    krouter_env_var_name = "KROUTER_URL"
-    if os.getenv(krouter_env_var_name):
-        krouter_server_url = os.getenv(krouter_env_var_name)
-        logging.debug(f"Getting Krouter url from ENV Variable '{krouter_env_var_name}'='{krouter_server_url}'")
-    else:
-        from ...constants import get_router_host
-        base_server_url = params.rest_context.server_base
-        base_server = urlparse(base_server_url).netloc
-        if isinstance(base_server, bytes):
-            base_server = base_server.decode('utf-8')
-        krouter_server_url = 'https://' + get_router_host(base_server)
-
-    return krouter_server_url
+    return constants.get_router_url(params.rest_context.server_base)
 
 
 def get_router_ws_url(params: KeeperParams):

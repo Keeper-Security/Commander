@@ -9,7 +9,7 @@ import requests
 import time
 
 try:  # pragma: no cover
-    from ... import crypto, utils, rest_api
+    from ... import constants, crypto, utils, rest_api
 except ImportError:  # pragma: no cover
     raise Exception("Please install the keepercommander module to use the Commander connection.")
 
@@ -62,26 +62,11 @@ class Connection(ConnectionBase):
         return record.record_key
 
     @property
-    def hostname(self) -> str:
-        return self.get_router_host(self.params.config.get("server"))
-
-    @property
     def dag_server_url(self) -> str:
-
-        # Allow override of the URL. If not set, get the hostname from the config.
-        hostname = os.environ.get("KROUTER_URL", self.hostname)
-        if hostname.startswith('ws') or hostname.startswith('http'):
-            return hostname
-
-        use_ssl = value_to_boolean(os.environ.get("USE_SSL", True))
-        if self.is_ws:
-            prot_pref = 'ws'
-        else:
-            prot_pref = 'http'
-        if use_ssl is True:
-            prot_pref += "s"
-
-        return f'{prot_pref}://{hostname}'
+        url = constants.get_router_url(self.params.rest_context.server_base)
+        if self.is_ws and url.startswith('http'):
+            url = 'ws' + url[len('http'):]
+        return url
 
     def _server_public_key(self):
         # Commander resolves the server key per host: a self-managed deployment has its own key pair, normally under

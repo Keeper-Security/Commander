@@ -21,7 +21,6 @@ import requests
 import time
 from datetime import datetime
 from functools import reduce
-from urllib.parse import urlunparse, urlparse
 
 from typing import Optional, Tuple, Iterable, List, Dict, Any, Union
 
@@ -803,15 +802,7 @@ def execute_router_rest(params: KeeperParams, endpoint: str, payload: Optional[b
         'Authorization': 'KeeperUser ' + base64.b64encode(encrypted_session_token).decode('ascii'),
     }
 
-    if 'ROUTER_URL' in os.environ:
-        up = urlparse(os.environ['ROUTER_URL'])
-        url_comp = (up.scheme, up.netloc, f'api/user/{endpoint}', None, None, None)
-    else:
-        from .constants import get_router_host
-        up = urlparse(params.rest_context.server_base)
-        router_host = get_router_host(up.hostname)
-        url_comp = ('https', router_host, f'api/user/{endpoint}', None, None, None)
-    url = urlunparse(url_comp)
+    url = f'{constants.get_router_url(params.rest_context.server_base)}/api/user/{endpoint}'
 
     if payload is not None:
         payload = crypto.encrypt_aes_v2(payload, transmission_key)

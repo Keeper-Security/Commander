@@ -528,12 +528,23 @@ def get_keeper_host_for_services(server_hostname):
         return 'keepersecurity.us'
     return server_hostname
 
-def get_router_host(server_hostname):
+
+def get_router_url(server):
+    """
+    Return the base URL of the Keeper Router (KRouter), without a trailing slash.
+
+    KROUTER_URL, a full URL such as 'https://connect.example.com', overrides the result.
+    Otherwise the Router is 'https://connect.<Keeper host>'; any port in ``server`` is kept.
+
+    Args:
+        server: The Keeper server as a host, host:port or URL (e.g. ``params.rest_context.server_base``).
+    """
     krouter_url = os.getenv('KROUTER_URL')
     if krouter_url:
-        return krouter_url
-
-    return f'connect.{get_keeper_host_for_services(server_hostname)}'
+        return krouter_url.rstrip('/')
+    if '://' in server:
+        server = urlparse(server).netloc
+    return f'https://connect.{get_keeper_host_for_services(server)}'
 
 
 def get_relay_host(server_hostname):

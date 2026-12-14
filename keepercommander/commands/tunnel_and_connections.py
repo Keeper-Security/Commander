@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 from keeper_secrets_manager_core.utils import bytes_to_base64, base64_to_bytes, url_safe_str_to_bytes
 
 from .base import Command, GroupCommand, dump_report_data, RecordMixin
@@ -34,7 +35,7 @@ from .tunnel.port_forward.tunnel_helpers import find_open_port, is_port_open, ge
     remove_field, start_rust_tunnel, get_tunnel_session, unregister_tunnel_session, CloseConnectionReasons, \
     wait_for_tunnel_connection, create_rust_webrtc_settings, \
     print_above_keeper_prompt
-from .pam.router_helper import get_dag_leafs
+from .pam.router_helper import get_dag_leafs, get_router_url
 from .pam.vault_target import update_pam_record, reload_pam_record_if_nsf_updated, records_in_folder
 from .pam.jit_utils import (ELEVATION_EXPIRY_NOTE, format_elevation_expiry, is_jit_elevation_active,
                             parse_elevation_expiry)
@@ -57,7 +58,7 @@ import json
 from ..params import LAST_RECORD_UID
 from ..subfolder import find_folders, try_resolve_path
 from ..utils import value_to_boolean
-from ..constants import get_relay_host, get_router_host, get_keeper_server_hostname
+from ..constants import get_relay_host, get_keeper_host_for_services
 
 # Per-record map of pending lease-expiry timers. Used by PAMTunnelStartCommand
 # to cancel any prior timer for the same record before scheduling a new one,
@@ -1960,13 +1961,13 @@ class PAMTunnelDiagnoseCommand(Command):
                     pass
 
     @classmethod
-    def _test_websocket(cls, hostname: str, port: int = 443, proxies=None, verify=True) -> Tuple[bool, str, int]:
+    def _test_websocket(cls, url: str, proxies=None, verify=True) -> Tuple[bool, str, int]:
         """HTTP Upgrade probe — any 4xx means the server is reachable."""
         t0 = time.monotonic()
         resp = None
         try:
             resp = requests.get(
-                f'https://{hostname}:{port}/',
+                url.rstrip('/') + '/',
                 headers={
                     'Upgrade': 'websocket',
                     'Connection': 'Upgrade',
@@ -2136,17 +2137,18 @@ class PAMTunnelDiagnoseCommand(Command):
                                '--turn-test / --stun-only requires a record argument: '
                                'pam tunnel diagnose <pamMachine-or-pamDirectory-UID> --turn-test')
 
-        server = 'keepersecurity.us' if params.server == 'govcloud.keepersecurity.us' else params.server
-        server_host = get_keeper_server_hostname(server)
+        server_host = get_keeper_host_for_services(params.server)
         krelay_server = get_relay_host(params.server)
-        connect_host = get_router_host(params.server)
+        connect_url = get_router_url(params)
+        connect_parsed = urlparse(connect_url)
+        connect_host = f'{connect_parsed.hostname}:{connect_parsed.port or (80 if connect_parsed.scheme == "http" else 443)}'
 
         # ── header ────────────────────────────────────────────────────────────
         self._print_header()
         print()
         now = datetime.datetime.utcnow()
-        region_label = 'US' if server == 'keepersecurity.com' else 'GOVCLOUD' if server == 'keepersecurity.us' else server.split('.')[-1].upper()
-        print(self._green(f'  Region  {region_label}  \u00b7  {server}'))
+        region_label = 'US' if server_host == 'keepersecurity.com' else 'GOVCLOUD' if server_host == 'keepersecurity.us' else server_host.split('.')[-1].upper()
+        print(self._green(f'  Region  {region_label}  \u00b7  {server_host}'))
         print(self._green(f'  Date    {now.strftime("%Y-%m-%d  %H:%M")} UTC'))
         if record_name:
             print(self._green(f'  Record  {record_name}'))
@@ -2183,8 +2185,8 @@ class PAMTunnelDiagnoseCommand(Command):
         _record(f'HTTPS  {server_host}:443', passed, detail, ms)
 
         passed, detail, ms = self._test_websocket(
-            connect_host, proxies=params.rest_context.proxies, verify=params.ssl_verify)
-        _record(f'WebSocket  {connect_host}:443', passed, detail, ms)
+            connect_url, proxies=params.rest_context.proxies, verify=params.ssl_verify)
+        _record(f'WebSocket  {connect_host}', passed, detail, ms)
 
         print()
 
