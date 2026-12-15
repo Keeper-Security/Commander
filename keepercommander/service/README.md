@@ -393,27 +393,27 @@ The service includes a comprehensive logging system that tracks:
 
 ### Background Process Logging
 When running in **background mode**, service logs are stored in:
-- **Location**: `keepercommander/service/core/logs/service_subprocess.log`
+- **Location**: `service_logs/service_subprocess.log` in the Commander data folder (`~/.keeper` by default)
 - **Content**: Subprocess output, errors, and service events
 - **Auto-created**: Log directory is automatically created when service starts in background
 
 ### Ngrok Logging
 When ngrok tunneling is enabled, additional logs are maintained:
-- **Location**: `keepercommander/service/core/logs/ngrok_subprocess.log`
+- **Location**: `service_logs/ngrok_subprocess.log` in the Commander data folder (`~/.keeper` by default)
 - **Content**: Ngrok tunnel startup, connection events, public URL generation, and tunnel errors
 - **Includes**: Tunnel establishment, reconnection attempts, and ngrok-specific error messages
 - **Auto-created**: Created automatically when ngrok tunneling is configured and service starts
 
 ### Cloudflare Logging
 When Cloudflare tunneling is enabled, additional logs are maintained:
-- **Location**: `keepercommander/service/core/logs/cloudflare_tunnel_subprocess.log`
+- **Location**: `service_logs/cloudflare_tunnel_subprocess.log` in the Commander data folder (`~/.keeper` by default)
 - **Content**: Cloudflare tunnel startup, connection events, public URL generation, and tunnel errors
 - **Includes**: Tunnel establishment, connection timeout detection, and firewall blocking diagnostics
 - **Auto-created**: Created automatically when Cloudflare tunneling is configured and service starts
 
 ### Tailscale Logging
 When Tailscale Funnel is enabled, additional logs are maintained:
-- **Location**: `keepercommander/service/core/logs/tailscale_subprocess.log`
+- **Location**: `service_logs/tailscale_subprocess.log` in the Commander data folder (`~/.keeper` by default)
 - **Content**: Tailscale CLI authentication attempts, Funnel enable/disable events, and status-check output
 - **Includes**: `tailscale up`/`tailscale funnel` command output (the auth key value is never written to this log)
 - **Auto-created**: Created automatically when Tailscale Funnel is configured and service starts
