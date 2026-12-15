@@ -296,21 +296,27 @@ start_config_monitor() {
 # Stop config.json monitoring
 stop_config_monitor() {
     if [[ -f "${MONITOR_PID_FILE}" ]]; then
-        # Flush the latest config.json back to the KSM record before killing
-        # the monitor: the monitor only uploads on its MONITOR_INTERVAL tick,
-        # so a shutdown between ticks would otherwise lose any change written
-        # since the last tick (notably the clone_code refreshed on each login).
-        if [[ -n "${KSM_CONFIG:-}" || -n "${KSM_TOKEN:-}" ]] \
-            && [[ -n "${RECORD:-}" ]] && [[ -f "${CONFIG_FILE}" ]]; then
-            upload_config_to_ksm "${KSM_CONFIG:-}" "${KSM_TOKEN:-}" "${RECORD}" || true
-        fi
-
         local monitor_pid
         monitor_pid=$(cat "${MONITOR_PID_FILE}")
         if kill -0 "${monitor_pid}" 2>/dev/null; then
             log "Stopping config monitor with PID: ${monitor_pid}"
-            kill "${monitor_pid}" 2>/dev/null || true
-            log "Config monitor stopped successfully"
+            # The monitor only uploads on its MONITOR_INTERVAL tick. SIGTERM makes
+            # it upload config.json once more if it changed since the last tick
+            # (notably the clone_code refreshed on each login), then exit. The
+            # monitor does the flush itself so it never overlaps its own upload.
+            # Wait up to ~7s, inside docker stop's default 10s grace period.
+            kill -TERM "${monitor_pid}" 2>/dev/null || true
+            local i
+            for ((i = 0; i < 70; i++)); do
+                kill -0 "${monitor_pid}" 2>/dev/null || break
+                sleep 0.1
+            done
+            if kill -0 "${monitor_pid}" 2>/dev/null; then
+                log "WARNING: Config monitor did not exit in time; killing it"
+                kill -KILL "${monitor_pid}" 2>/dev/null || true
+            else
+                log "Config monitor stopped successfully"
+            fi
         else
             log "Config monitor process (PID: ${monitor_pid}) not found"
         fi

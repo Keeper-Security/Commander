@@ -10,8 +10,9 @@ import importlib
 import sys
 import os
 import argparse
-import time
 import hashlib
+import signal
+import threading
 from pathlib import Path
 import base64
 import binascii
@@ -610,10 +611,39 @@ def _get_secure_file_hash(file_path):
     except (OSError, IOError):
         return None
 
+def _upload_if_changed(ksm_config_path, ksm_token, record_identifier, config_file_path, last_hash):
+    """
+    Upload config.json if its hash differs from last_hash.
+
+    Returns:
+        str: The hash of the last successfully uploaded content, or None if the file is gone
+    """
+    try:
+        current_hash = _get_secure_file_hash(config_file_path)
+        if current_hash is None:
+            if last_hash is not None:
+                print("Config file was removed, continuing to monitor...")
+            return None
+        if current_hash == last_hash:
+            return last_hash
+
+        print("Config file changed, uploading to KSM record...")
+        if upload_config(ksm_config_path, ksm_token, record_identifier, config_file_path):
+            print("Config upload completed successfully")
+            return current_hash
+        print("Config upload failed, will retry on next change")
+    except Exception as e:
+        print(f"ERROR: Error in config monitor: {e}")
+    return last_hash
+
+
 def monitor_config(ksm_config_path, ksm_token, record_identifier, config_file_path):
     """
     Monitor config.json file for changes and upload when modified.
-    
+
+    On SIGTERM (container stop) the monitor uploads once more if the file
+    changed since the last tick, then exits.
+
     Args:
         ksm_config_path (str): Path to KSM config file (optional)
         ksm_token (str): KSM access token (optional)
@@ -636,39 +666,26 @@ def monitor_config(ksm_config_path, ksm_token, record_identifier, config_file_pa
     
     print("Monitoring config file for changes")
     
+    # SIGTERM wakes the loop for one final upload instead of killing the
+    # process mid-tick. A signal that arrives during an upload only sets the
+    # flag, so the final upload never overlaps a running one.
+    stop_requested = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop_requested.set())
+
     last_hash = _get_secure_file_hash(config_file_path)
     monitor_interval = 30  # Check every 30 seconds
-    
+
     while True:
         try:
-            time.sleep(monitor_interval)
-            
-            current_hash = _get_secure_file_hash(config_file_path)
-            
-            if current_hash is None:
-                if last_hash is not None:
-                    print("Config file was removed, continuing to monitor...")
-                    last_hash = None
-                continue
-            
-            if current_hash != last_hash:
-                print("Config file changed, uploading to KSM record...")
-                upload_success = upload_config(
-                    ksm_config_path, ksm_token, record_identifier, config_file_path
-                )
-                if upload_success:
-                    print("Config upload completed successfully")
-                    # Only update hash on successful upload
-                    last_hash = current_hash
-                else:
-                    print("Config upload failed, will retry on next change")
-                
+            stopping = stop_requested.wait(monitor_interval)
         except KeyboardInterrupt:
-            print("Monitoring stopped by user")
+            stopping = True
+        last_hash = _upload_if_changed(
+            ksm_config_path, ksm_token, record_identifier, config_file_path, last_hash
+        )
+        if stopping:
+            print("Config monitor stopped")
             break
-        except Exception as e:
-            print(f"ERROR: Error in config monitor: {e}")
-            time.sleep(5)
 
 
 # =============================================================================
