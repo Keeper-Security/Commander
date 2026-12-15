@@ -616,17 +616,16 @@ class PAMProjectExportCommand(Command):
         return result
 
     def _build_resources_and_users(self, params, resource_uids, extra_user_uids=None):
-        """Build pam_data for re-import: credentials by title, users nested on each resource.
+        """Build pam_data for re-import: users once in pam_data.users, credential titles on each resource.
 
-        A user who is the admin or launch credential of several resources is copied
-        onto each of those resources (same uid). Top-level users are only folder
-        records that are not linked to any exported resource.
+        Admin and launch users are not nested on resources. Each user record is listed
+        once in pam_data.users. The resource connection keeps administrative_credentials
+        and launch_credentials as title references so import can link them.
         """
         title_index = _LazyUserTitleIndex(lambda: self._build_user_title_index(params))
 
         # Pass 1: load resources and linked user UIDs
         resource_rows = []  # (res_record, pam_settings, linked_uids, admin_acl, launch_acl)
-        linked_user_uids: Set[str] = set()
         acl_map = getattr(self, "_acl_credentials", None) or {}
         for res_uid in resource_uids:
             res_record = load_pam_record(params, res_uid)
@@ -643,9 +642,6 @@ class PAMProjectExportCommand(Command):
             linked_uids = self._extract_user_uids(pam_settings_dict, title_index)
             admin_acl, launch_acl = self._link_acl_users(acl_map, res_record.record_uid, linked_uids)
             resource_rows.append((res_record, pam_settings_dict, linked_uids, admin_acl, launch_acl))
-            for uid in linked_uids:
-                if uid:
-                    linked_user_uids.add(uid)
 
         user_cache: Dict[str, dict] = {}
 
@@ -656,19 +652,26 @@ class PAMProjectExportCommand(Command):
 
         resources_list = []
         top_level_users = []
-        seen_top: Set[str] = set()
+        seen_users: Set[str] = set()
+
+        def add_user(usr_uid: str):
+            if not usr_uid or usr_uid in seen_users:
+                return None
+            user_obj = cached_user(usr_uid)
+            if user_obj is None:
+                return None
+            seen_users.add(usr_uid)
+            top_level_users.append(dict(user_obj))
+            return user_obj
 
         for res_record, pam_settings_dict, linked_uids, admin_acl, launch_acl in resource_rows:
             uid_to_user = {}
-            nested_users = []
             for usr_uid in linked_uids:
                 user_obj = cached_user(usr_uid)
                 if user_obj is None:
                     continue
                 uid_to_user[usr_uid] = user_obj
-                # Admin and launch users are listed on every resource that uses them,
-                # including when the same user is shared. Import creates that record once.
-                nested_users.append(dict(user_obj))
+                add_user(usr_uid)
 
             import_settings = self._rewrite_pam_settings_for_import(
                 pam_settings_dict, uid_to_user,
@@ -677,18 +680,11 @@ class PAMProjectExportCommand(Command):
                 acl_launch_uids=launch_acl,
             )
             resources_list.append(
-                self._load_resource_obj(res_record, import_settings, nested_users)
+                self._load_resource_obj(res_record, import_settings, [])
             )
 
         for usr_uid in extra_user_uids or []:
-            # Orphans only. Linked admin/launch users are already nested on each resource.
-            if usr_uid in seen_top or usr_uid in linked_user_uids:
-                continue
-            user_obj = cached_user(usr_uid)
-            if user_obj is None:
-                continue
-            seen_top.add(usr_uid)
-            top_level_users.append(dict(user_obj))
+            add_user(usr_uid)
 
         return resources_list, top_level_users
 
