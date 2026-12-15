@@ -184,6 +184,10 @@ def _pam_user_kwargs(obj: PamUserObject, folder_uid: str) -> Dict[str, Any]:
         fields.append(f'f.password={obj.password}')
     if obj.privatePEMKey:
         fields.append(f'f.secret.privatePEMKey={obj.privatePEMKey}')
+    if getattr(obj, 'publicPEMKey', None):
+        fields.append(f'f.secret.publicKey={obj.publicPEMKey}')
+    if getattr(obj, 'privateKeyPassphrase', None):
+        fields.append(f'f.secret.privateKeyPassphrase={obj.privateKeyPassphrase}')
     if obj.distinguishedName:
         fields.append(f'f.text.distinguishedName={obj.distinguishedName}')
     if obj.connectDatabase:

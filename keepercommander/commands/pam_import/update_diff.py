@@ -239,6 +239,7 @@ RAW_ATTR: Dict[str, str] = {
     'user_match': 'userMatch',
     'account_identifier': 'accountIdentifier',
     'login': 'login', 'password': 'password', 'private_pem_key': 'privatePEMKey',
+    'public_pem_key': 'publicPEMKey', 'private_key_passphrase': 'privateKeyPassphrase',
     'distinguished_name': 'distinguishedName', 'connect_database': 'connectDatabase', 'managed': 'managed',
 }
 _FAMILY_ATTR_OVERRIDES: Dict[str, Dict[str, str]] = {

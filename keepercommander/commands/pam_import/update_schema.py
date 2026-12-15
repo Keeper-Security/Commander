@@ -198,6 +198,8 @@ USER_ROWS: Dict[str, Target] = {
     'login': _typed('login'),
     'password': _typed('password', secret=True),
     'private_pem_key': _typed('secret', 'privatePEMKey', secret=True),
+    'public_pem_key': _typed('secret', 'publicKey', secret=True),
+    'private_key_passphrase': _typed('secret', 'privateKeyPassphrase', secret=True),
     'distinguished_name': _text('distinguishedName'),
     'connect_database': _text('connectDatabase'),
     'managed': _typed('checkbox', 'managed'),

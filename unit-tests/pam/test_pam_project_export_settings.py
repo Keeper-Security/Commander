@@ -255,6 +255,56 @@ class TestOptions(unittest.TestCase):
         self.assertEqual(es.option_flags_from_meta({}), {})
         self.assertEqual(es.option_flags_from_meta(None), {})
 
+    def test_jit(self):
+        blob = {'createEphemeral': False, 'elevate': True, 'elevationMethod': 'group',
+                'elevationString': 'CN=Admins', 'baseDistinguishedName': 'OU=U,DC=x',
+                'ephemeralAccountType': 'domain', 'useIDPElevation': False}
+        out = es.jit_to_import(blob, {'defaultElevationTime': 86400000}, directory_title='AD')
+        self.assertEqual(out['elevate'], True)
+        self.assertEqual(out['elevation_string'], 'CN=Admins')
+        self.assertEqual(out['default_elevation_time'], '1d')
+        self.assertEqual(out['pam_directory_record'], 'AD')
+        self.assertEqual(es.jit_to_import({'elevate': False, 'elevationMethod': 'group'}, {}), {})
+
+    def test_ai(self):
+        blob = {'version': 'v1.0.0', 'riskLevels': {
+            'critical': {'aiSessionTerminate': True, 'tags': {
+                'allow': [{'tag': 'mount'}], 'deny': [{'tag': 'iptables'}]}}}}
+        out = es.ai_to_import(blob)
+        self.assertEqual(out['risk_levels']['critical']['ai_session_terminate'], True)
+        self.assertEqual(out['risk_levels']['critical']['activities']['deny'][0]['tag'], 'iptables')
+
+
+class TestWorkflow(unittest.TestCase):
+
+    def test_workflow_basic(self):
+        config = {
+            'parameters': {
+                'approvalsNeeded': 2, 'checkoutNeeded': True, 'requireMFA': True,
+                'accessLength': 28800000,
+                'allowedTimes': {'allowedDays': ['MONDAY', 'FRIDAY'], 'timeZone': 'America/New_York',
+                                 'timeRanges': [{'startTime': 540, 'endTime': 1050}]},
+            },
+            'approvers': [{'user': 'a@example.com', 'escalation': False}],
+        }
+        out = es.workflow_to_import(config)
+        self.assertEqual(out['approvals_needed'], 2)
+        self.assertEqual(out['access_duration'], '8h')
+        self.assertEqual(out['allowed_times']['allowed_days'], ['mon', 'fri'])
+        self.assertEqual(out['approvers'][0]['principal']['email'], 'a@example.com')
+
+    def test_real_protobuf_dict_int64_as_string(self):
+        """Router MessageToDict writes int64 accessLength as a string; export must still emit access_duration."""
+        from google.protobuf.json_format import MessageToDict
+        from keepercommander.proto import workflow_pb2
+        msg = workflow_pb2.WorkflowConfig()
+        msg.parameters.checkoutNeeded = True
+        msg.parameters.accessLength = 28800000
+        config = MessageToDict(msg, preserving_proto_field_name=True)
+        self.assertIsInstance(config['parameters']['accessLength'], str)
+        self.assertEqual(es.workflow_to_import(config).get('access_duration'), '8h')
+        self.assertEqual(es.format_duration_ms('3600000'), '1h')
+
 
 if __name__ == '__main__':
     unittest.main()
