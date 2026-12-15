@@ -67,6 +67,7 @@ from ...importer.cyberark.cyberark_pam import (
     RECORD_TYPE_PAM_REMOTE_BROWSER,
     SCHEDULE_ON_DEMAND,
     ROTATION_UNMAPPED,
+    DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT,
 )
 from ...importer.cyberark.pam.idempotency import (
     ExistingRecordIndex,
@@ -177,6 +178,7 @@ class ImportRunOptions:
     use_nsf: bool = False
     raw_kwargs: dict = field(default_factory=dict)
     add_cyberark_users: bool = False
+    api_page_size_limit: int = DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT
 
 
 @dataclass
@@ -561,7 +563,11 @@ class CyberArkImportOrchestrator:
     def _fetch_accounts(self, safe_names: list[str]) -> dict[str, list[dict]]:
         print_formatted_text(HTML(
             f"\nFetching accounts from <b>{len(safe_names)}</b> safes..."))
-        return self.client.fetch_accounts(safe_names, state_filter=self.options.state_filter)
+        return self.client.fetch_accounts(
+            safe_names,
+            state_filter=self.options.state_filter,
+            page_size_limit=self.options.api_page_size_limit,
+        )
 
     @staticmethod
     def _print_estimate(safe_count: int, total_accounts: int):
@@ -1982,6 +1988,23 @@ _DASH_TRANSLATE = str.maketrans({
 })
 
 
+def _positive_int_arg(flag: str):
+    """Argparse type for an integer >= 1. The flag name is included in the error."""
+
+    def parse(value):
+        if isinstance(value, bool):
+            raise argparse.ArgumentTypeError(f"{flag} must be an integer >= 1")
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            raise argparse.ArgumentTypeError(f"{flag} must be an integer >= 1")
+        if number < 1:
+            raise argparse.ArgumentTypeError(f"{flag} must be an integer >= 1")
+        return number
+
+    return parse
+
+
 class CyberArkPAMImportCommand(Command):
     parser = argparse.ArgumentParser(
         prog="pam project cyberark-import",
@@ -2100,6 +2123,11 @@ Examples:
     parser.add_argument("--add-cyberark-users", required=False, dest="add_cyberark_users",
                         action="store_true", default=False,
                         help="Create CybeArk Users in Keeper Admin Console")
+    parser.add_argument('--api-page-size-limit', required=False, dest='api_page_size_limit',
+                        action='store', type=_positive_int_arg('--api-page-size-limit'),
+                        default=DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT,
+                        help='Page size limit for API requests. '
+                             'Currently supported for accounts endpoint. Default: %(default)s.')
 
     def get_parser(self):
         return CyberArkPAMImportCommand.parser
@@ -2126,12 +2154,25 @@ Examples:
         platform_map_file = kwargs.get("platform_map", "")
         state_filter_str = kwargs.get("state_filter", "")
         add_cyberark_users = kwargs.get("add_cyberark_users", False)
+        raw_page_size = kwargs.get("api_page_size_limit")
+        api_page_size_limit = (
+            DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT if raw_page_size is None else raw_page_size
+        )
 
         # Validate batch parameters
         if batch_size < 1:
             raise CommandError("pam project cyberark-import", "--batch-size must be >= 1")
         if batch_delay < 0:
             raise CommandError("pam project cyberark-import", "--batch-delay must be >= 0")
+        if (
+            isinstance(api_page_size_limit, bool)
+            or not isinstance(api_page_size_limit, int)
+            or api_page_size_limit < 1
+        ):
+            raise CommandError(
+                "pam project cyberark-import",
+                "--api-page-size-limit must be an integer >= 1",
+            )
 
         if not server:
             raise CommandError("pam project cyberark-import", "CyberArk PVWA server is required")
@@ -2232,7 +2273,8 @@ Examples:
                 strict_policies=bool(kwargs.get("strict_policies", False)),
                 use_nsf=kwargs.get("use_nsf", False) is True,
                 raw_kwargs=kwargs,
-                add_cyberark_users=add_cyberark_users
+                add_cyberark_users=add_cyberark_users,
+                api_page_size_limit=api_page_size_limit
             )
             CyberArkImportOrchestrator(self, params, client, options).run()
         finally:

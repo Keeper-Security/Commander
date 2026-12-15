@@ -181,8 +181,8 @@ class TestPAMTunnelDiagnose(unittest.TestCase):
 
         with mock.patch('keepercommander.commands.tunnel_and_connections.get_relay_host',
                         return_value='relay.example'), \
-                mock.patch('keepercommander.commands.tunnel_and_connections.get_router_host',
-                           return_value='router.example'), \
+                mock.patch('keepercommander.commands.tunnel_and_connections.get_router_url',
+                           return_value='https://router.example'), \
                 mock.patch('keepercommander.commands.tunnel_and_connections.get_or_create_tube_registry',
                            return_value=None), \
                 mock.patch('keepercommander.commands.tunnel_and_connections.socket.getaddrinfo',
@@ -206,7 +206,7 @@ class TestPAMTunnelDiagnose(unittest.TestCase):
         test_https.assert_called_once_with(
             'keepersecurity.com', proxies=proxies, verify='/path/to/ca.pem')
         test_websocket.assert_called_once_with(
-            'router.example', proxies=proxies, verify='/path/to/ca.pem')
+            'https://router.example', proxies=proxies, verify='/path/to/ca.pem')
 
     def test_https_uses_configured_proxy(self):
         proxies = {'http': 'http://proxy.example:8080', 'https': 'http://proxy.example:8080'}
@@ -232,11 +232,11 @@ class TestPAMTunnelDiagnose(unittest.TestCase):
             mock_get.return_value.status_code = 101
 
             passed, _, _ = PAMTunnelDiagnoseCommand._test_websocket(
-                'router.example', proxies=proxies, verify='/path/to/ca.pem')
+                'https://router.example', proxies=proxies, verify='/path/to/ca.pem')
 
         self.assertTrue(passed)
         mock_get.assert_called_once_with(
-            'https://router.example:443/',
+            'https://router.example/',
             headers={
                 'Upgrade': 'websocket',
                 'Connection': 'Upgrade',

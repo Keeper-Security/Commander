@@ -18,6 +18,7 @@ import json
 import logging
 import warnings
 import ssl
+import threading
 import time
 import sys
 
@@ -419,6 +420,21 @@ def self_managed_key_error(context):   # type: (RestApiContext) -> str
 
 DEFAULT_TIMEOUT = (15, 300)
 
+_http = threading.local()
+
+
+def _http_session():   # type: () -> requests.Session
+    """One requests.Session per thread, so API calls reuse the open HTTPS connection.
+
+    requests.post() opens and closes a new connection every call, which costs a TCP and
+    TLS handshake (several network round trips) on every API request.
+    """
+    session = getattr(_http, 'session', None)
+    if session is None:
+        session = requests.Session()
+        _http.session = session
+    return session
+
 
 def execute_rest(context, endpoint, payload, timeout=None):
     # type: (RestApiContext, str, proto.ApiRequestPayload, ...) -> Optional[Union[bytes, dict]]
@@ -485,9 +501,9 @@ def execute_rest(context, endpoint, payload, timeout=None):
             url = context.server_base + endpoint
 
         try:
-            rs = requests.post(url, data=request_data, headers={'Content-Type': 'application/octet-stream'},
-                               proxies=context.proxies, verify=context.certificate_check,
-                               timeout=timeout or DEFAULT_TIMEOUT)
+            rs = _http_session().post(url, data=request_data, headers={'Content-Type': 'application/octet-stream'},
+                                      proxies=context.proxies, verify=context.certificate_check,
+                                      timeout=timeout or DEFAULT_TIMEOUT)
         except requests.exceptions.SSLError as e:
             doc_url = 'https://docs.keeper.io/keeperpam/commander-cli/troubleshooting-commander-cli#ssl-certificate-errors'
             if len(e.args) > 0:

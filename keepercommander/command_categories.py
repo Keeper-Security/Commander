@@ -86,7 +86,7 @@ COMMAND_CATEGORIES = {
         'service-config-add', 'service-docker-setup', 'terraform-app-setup',
         'service-now-app-setup',
         'slack-app-setup', 'teams-app-setup',
-        'sailpoint-app-setup', 'gchat-app-setup'
+        'sailpoint-app-setup', 'gchat-app-setup', 'zoom-app-setup'
     },
 
     # Email Configuration Commands

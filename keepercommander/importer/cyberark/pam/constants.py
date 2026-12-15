@@ -33,6 +33,7 @@ _DEFAULT_SYSTEM_SAFES = {
 # mutating the module-level constant used by tests as a baseline.
 SYSTEM_SAFES = set(_DEFAULT_SYSTEM_SAFES)
 
+DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT = 500 # Default value for API page size limit for accounts endpoint
 
 def register_system_safes(*names: str) -> None:
     """Dynamically add safe names to the system-safe exclusion set.

@@ -14,22 +14,33 @@ import argparse
 import json
 import logging
 import os.path
+import time
 
 from itertools import chain
 from typing import Any, Dict, Optional, List, Union
 
-from .keeper_ai_settings import set_resource_jit_settings, set_resource_keeper_ai_settings, refresh_meta_to_latest, refresh_link_to_config_to_latest
+from .batch_pipeline import BatchPamImportEngine, assign_uids
+from .batch_nsf import sync_down_after_batch
+from .import_tail import run_import_tail
 from .playground import compute_network_id as _pg_compute_network_id
-from .workflow_apply import apply_workflow, validate_workflow_principals
+from .dry_run_log import log_severity_prefix, print_dry_run_plan
+from .service_files import skip_files_in_service_mode, refuse_sample_data_in_service_mode
+from .eta import print_total_took
+from .port_forward_validation import preflight_port_forward
+from .workflow_apply import validate_workflow_principals
 from .base import (
+    PAM_IMPORT_RESOURCE_TYPES,
     PAM_RESOURCES_RECORD_TYPES,
     PROJECT_IMPORT_JSON_TEMPLATE,
     PamConfigEnvironment,
     PamUserObject,
+    find_invalid_import_values,
     LoginUserObject,
+    SaasConfigurationObject,
     PamMachineObject,
     PamDatabaseObject,
     PamDirectoryObject,
+    PamCloudResourceObject,
     PamRemoteBrowserObject,
     PamRotationParams,
     add_pam_scripts,
@@ -38,14 +49,17 @@ from .base import (
     get_admin_credential,
     get_launch_credential,
     get_sftp_attribute,
-    is_admin_external,
     mark_local_users_allowing_empty_password_for_external_admin,
-    parse_command_options,
     resolve_domain_admin,
     resolve_script_creds,
     set_launch_record_uid,
     set_sftp_uid,
-    set_user_record_uid
+    set_user_record_uid,
+)
+from .rotation_schedule import (
+    CronResolution,
+    EMPTY_CRON_ERROR,
+    resolve_rotation_cron,
 )
 from ..base import Command
 from ..ksm import KSMCommand
@@ -53,28 +67,197 @@ from ..nested_share_folder.helpers import ROOT_FOLDER_UID as NSF_ROOT_FOLDER_UID
 from ..pam import gateway_helper
 from ..pam.config_helper import pam_configurations_get_all
 from ..pam.vault_target import (
-    execute_record_v3_add_in_folder,
     grant_pam_folder_permissions,
     is_nested_share_folder,
-    is_pam_nsf_record,
-    update_pam_record,
 )
 from ..record_edit import RecordUploadAttachmentCommand
 from ..tunnel.port_forward.TunnelGraph import TunnelDAG
 from ..tunnel.port_forward.tunnel_helpers import get_keeper_tokens
-from ..tunnel_and_connections import PAMTunnelEditCommand
-from ... import api, crypto, utils, vault, record_management
+from ... import api, crypto, utils, vault
 from ... import enterprise as _enterprise_module
 from ...display import bcolors
 from ...error import CommandError
 from ...importer import imp_exp
 from ...importer.importer import SharedFolder, Permission
-from ...keeper_dag import EdgeType
-from ...keeper_dag.types import RefType
+from ...nested_share_folder.permissions import ROLE_NAME_MAP
 from ...params import LAST_FOLDER_UID, LAST_SHARED_FOLDER_UID
 from ...proto import record_pb2, APIRequest_pb2, enterprise_pb2
 from ...recordv3 import RecordV3
 from ...subfolder import BaseFolderNode, NestedShareFolderNode
+
+
+_ROTATION_ENABLED_ARGS = {"on": "enable", "off": "disable"}
+
+
+def _base_user_rotation_args(
+    pam_config_uid: str,
+    machine_uid: str,
+    user: PamUserObject,
+    admin_uid: str,
+) -> dict:
+    return {
+        "force": True,
+        "config": pam_config_uid,
+        "record_name": user.uid,
+        "admin": admin_uid,
+        "resource": machine_uid,
+    }
+
+
+def _apply_rotation_enabled_flag(args: dict, user: PamUserObject) -> None:
+    enabled_arg = _ROTATION_ENABLED_ARGS.get(user.rotation_settings.enabled, "")
+    if enabled_arg:
+        args[enabled_arg] = True
+
+
+def _normalized_schedule_type(schedule) -> str:
+    raw_type = schedule.type if schedule and schedule.type else ""
+    return (raw_type or "").lower().replace("_", "-")
+
+
+def _rotation_subject(user: PamUserObject):
+    return getattr(user, 'title', None) or user.uid
+
+
+def _weekly_interval_override(schedule) -> Optional[int]:
+    week_interval = getattr(schedule, 'interval_count', None)
+    if isinstance(week_interval, int) and week_interval > 1:
+        return week_interval
+    return None
+
+
+def _stamp_weekly_interval(item: dict, week_interval: int) -> None:
+    if item.get('type') == 'WEEKLY':
+        item['intervalCount'] = week_interval
+
+
+def _warn_dropped_week_interval(user: PamUserObject, schedule, reason: str) -> None:
+    week_interval = _weekly_interval_override(schedule)
+    if week_interval is None:
+        return
+    logging.warning(
+        '%sRotation schedule for %s: source "every %d weeks" cannot be '
+        'preserved (%s); rotation cadence will differ from source%s',
+        bcolors.WARNING, _rotation_subject(user), week_interval, reason, bcolors.ENDC,
+    )
+
+
+def _stamp_weekly_intervals(keeper_schedules: list, schedule) -> bool:
+    """Stamp the "every N weeks" of *schedule* on the WEEKLY items; False when there is nothing to stamp it on."""
+    week_interval = _weekly_interval_override(schedule)
+    if week_interval is None or not any(item.get('type') == 'WEEKLY' for item in keeper_schedules):
+        return False
+    for item in keeper_schedules:
+        _stamp_weekly_interval(item, week_interval)
+    return True
+
+
+def _apply_weekly_interval(keeper_schedules: list, schedule, user: PamUserObject) -> None:
+    if _weekly_interval_override(schedule) is None:
+        return
+    if not _stamp_weekly_intervals(keeper_schedules, schedule):
+        _warn_dropped_week_interval(user, schedule, 'converted schedule is not WEEKLY')
+
+
+def _is_utc_tz(tz: str) -> bool:
+    return (tz or '').strip().lower() in ('', 'utc', 'etc/utc')
+
+
+def rotation_schedule_items(schedule):
+    """The schedule list the import sends for ``rotation_settings.schedule`` (``PamRotationScheduleObject``).
+
+    The ONE place that decides it - import, extend, the batch engine, ``pam project update`` (compare and write) and
+    the dry-run pre-flight all call it. Returns ``(items, error)``:
+
+    * ``([], None)``   on-demand (the router wants an empty schedule);
+    * ``(items, None)`` the list to send: the Keeper schedule of a UTC cron (with the weekly "every N weeks"), the
+      single verbatim ``CRON`` item of a schedule with its own time zone, or the raw-cron fallback;
+    * ``(None, None)`` no schedule given, nothing to send;
+    * ``(None, error)`` a cron that cannot be applied (*error* says why).
+    """
+    kind = _normalized_schedule_type(schedule)
+    if kind == 'on-demand':
+        return [], None
+    if kind != 'cron':
+        return None, None
+    cron = (schedule.cron or '').strip()
+    tz = (schedule.tz or '').strip()
+    if not _is_utc_tz(tz):
+        # A time zone of its own is stored verbatim (like the Web Vault custom cron); the Keeper-schedule conversion is
+        # UTC only. That path does not validate the cron itself, so it is done here.
+        from ..discoveryrotation import validate_cron_expression      # lazy: circular import at module level
+        valid, why = validate_cron_expression(cron, for_rotation=True) if cron else (False, EMPTY_CRON_ERROR)
+        return ([{'type': 'CRON', 'cron': cron, 'tz': tz}], None) if valid else (None, str(why))
+    resolution = resolve_rotation_cron(cron)
+    if resolution.keeper_schedules is not None:
+        items = [dict(item) for item in resolution.keeper_schedules]
+        _stamp_weekly_intervals(items, schedule)
+        return items, None
+    if resolution.raw_cron:
+        return [{'type': 'CRON', 'cron': resolution.raw_cron, 'tz': 'Etc/UTC'}], None
+    return None, resolution.error
+
+
+def _apply_keeper_schedules(args: dict, user: PamUserObject, keeper_schedules: list) -> None:
+    _apply_weekly_interval(keeper_schedules, user.rotation_settings.schedule, user)
+    args["schedule_json_data"] = [json.dumps(item) for item in keeper_schedules]
+
+
+def _apply_raw_cron(args: dict, user: PamUserObject, resolution: CronResolution) -> None:
+    logging.warning(
+        'Rotation schedule for %s could not be converted to a Keeper '
+        'schedule (%s: %s); sending the cron as-is',
+        _rotation_subject(user), resolution.raw_cron, resolution.unsupported_reason,
+    )
+    _warn_dropped_week_interval(user, user.rotation_settings.schedule, 'raw cron fallback')
+    args["schedule_cron_data"] = [resolution.raw_cron]
+
+
+def _warn_unapplied_cron(user: PamUserObject, raw_cron, error: str) -> None:
+    if error == EMPTY_CRON_ERROR:
+        logging.warning(
+            '%sschedule.type=cron but schedule.cron is empty (skipped)%s',
+            bcolors.WARNING, bcolors.ENDC,
+        )
+        return
+    logging.warning(
+        'Rotation schedule for %s was not applied (%s): %s',
+        _rotation_subject(user), raw_cron, error,
+    )
+
+
+def _apply_cron_rotation(args: dict, user: PamUserObject) -> None:
+    raw_cron = user.rotation_settings.schedule.cron
+    resolution = resolve_rotation_cron(raw_cron)
+    if resolution.keeper_schedules is not None:
+        _apply_keeper_schedules(args, user, resolution.keeper_schedules)
+    elif resolution.raw_cron:
+        _apply_raw_cron(args, user, resolution)
+    else:
+        _warn_unapplied_cron(user, raw_cron, resolution.error)
+
+
+def _apply_on_demand_rotation(args: dict, _user: PamUserObject) -> None:
+    args["on_demand"] = True
+
+
+_SCHEDULE_ROTATION_APPLIERS = {
+    "on-demand": _apply_on_demand_rotation,
+    "cron": _apply_cron_rotation,
+}
+
+
+def _apply_schedule_rotation(args: dict, user: PamUserObject) -> None:
+    schedule = user.rotation_settings.schedule
+    applier = _SCHEDULE_ROTATION_APPLIERS.get(_normalized_schedule_type(schedule))
+    if applier:
+        applier(args, user)
+
+
+def _apply_password_complexity_arg(args: dict, user: PamUserObject) -> None:
+    complexity = user.rotation_settings.password_complexity
+    if complexity:
+        args["pwd_complexity"] = complexity
 
 
 class PAMProjectImportCommand(Command):
@@ -84,9 +267,11 @@ class PAMProjectImportCommand(Command):
     parser.add_argument("--name", "-n", required=False, dest="project_name", action="store", help="Project name.")
     parser.add_argument("--filename", "-f", required=False, dest="file_name", action="store", help="File to load import data from.")
     parser.add_argument("--dry-run", "-d", required=False, dest="dry_run", action="store_true", default=False, help="Test import without modifying vault.")
+    parser.add_argument("--verbose", "-v", required=False, dest="verbose", action="store_true", default=False, help="With --dry-run: also print the dry-run plan (creation tiers, Step 2 dispatch, deferred references, import tail).")
     parser.add_argument("--sample-data", "-s", required=False, dest="sample_data", action="store_true", default=False, help="Generate sample data.")
     parser.add_argument("--show-template", "-t", required=False, dest="show_template", action="store_true", default=False, help="Print JSON template required for manual import.")
     parser.add_argument("--nsf", required=False, dest="use_nsf", action="store_true", default=False, help="Create project folders and records in Nested Share Folders.")
+    parser.add_argument("--lenient", required=False, dest="lenient", action="store_true", default=False, help="Do not abort on invalid values (rotation, enabled, schedule type/cron, on/off/default modes); log them and use defaults.")
     # parser.add_argument("--force", "-e", required=False, dest="force", action="store_true", default=False, help="Force data import (re/configure later)")
     parser.add_argument("--output", "-o", required=False, dest="output", action="store", choices=["token", "base64", "json", "k8s"], default="base64", help="Output format (token: one-time token, config: base64/json/k8s)")
 
@@ -107,12 +292,65 @@ class PAMProjectImportCommand(Command):
 
         args, _ = self.parser.parse_known_args()
         args = vars(args)  # default values here - get actual from kwargs
-        extras = [f"{get_option_name(key)}={kwargs.get(key, value)}" 
+        extras = [f"{get_option_name(key)}={kwargs.get(key, value)}"
                   for i, (key, value) in enumerate(args.items())
                   if key not in excluded and kwargs.get(key, value) != value]
         return extras
 
     def execute(self, params, **kwargs):
+        # warnings and errors that go on get [WARN] / [ERROR] in front (not in Service Mode)
+        t_start = time.monotonic()
+        try:
+            with log_severity_prefix(not bool(getattr(params, "service_mode", False))):    # dry run and real run
+                self.run_import(params, **kwargs)
+        finally:
+            print_total_took("Import", t_start, params, bool(kwargs.get("dry_run", False)))
+
+    @staticmethod
+    def _check_import_values(project: dict) -> None:
+        if project["options"].get("sample_data"):
+            return
+        errors = find_invalid_import_values(project.get("data"))
+        if not errors:
+            return
+        if project["options"].get("lenient"):
+            for error in errors:
+                logging.warning('%s%s (using default)%s', bcolors.WARNING, error, bcolors.ENDC)
+            return
+        raise CommandError(
+            'pam project import',
+            f'{len(errors)} invalid value(s) in import data (re-run with --lenient '
+            'to import with defaults instead):\n  ' + '\n  '.join(errors),
+        )
+
+    @staticmethod
+    def _check_unique_titles(pam_data) -> bool:
+        """False (errors logged) when two records of the import JSON share a title in the same scope.
+
+        Same rule as `pam project extend` / `update` (update_plan.duplicate_title_errors): scope = folder_path or
+        global, titles compare trimmed and case-insensitive, a record with an explicit valid `uid` is left out.
+        The JSON is parsed here once more than the import itself does, so the parser's warnings are muted."""
+        if not isinstance(pam_data, dict):
+            return True
+        from .import_items import load_items
+        from .update_plan import duplicate_title_errors
+        previous = logging.root.manager.disable
+        logging.disable(logging.CRITICAL)
+        try:
+            items, _problems = load_items(pam_data, "")
+        except Exception as err:    # advisory: a JSON the loader cannot read is reported by the import itself
+            logging.debug("duplicate title pre-flight skipped: %s", err)
+            return True
+        finally:
+            logging.disable(previous)
+        errors, _involved = duplicate_title_errors(items)
+        for error in errors:
+            logging.error(error)
+        if errors:
+            logging.error(f"{len(errors)} duplicate title error(s); import aborted. No changes made to vault.")
+        return not errors
+
+    def run_import(self, params, **kwargs) -> Optional[Dict[str, Any]]:
         # Create objects in following order:
         # Shared Folder, KSM Application, Gateway/Controller,
         # PAM Configuration, Records or Examples (if needed).
@@ -121,9 +359,11 @@ class PAMProjectImportCommand(Command):
         project["options"]["project_name"] = kwargs.get("project_name", "") or ""
         project["options"]["file_name"] = kwargs.get("file_name", "") or ""
         project["options"]["dry_run"] = kwargs.get("dry_run", False)
+        project["options"]["verbose"] = kwargs.get("verbose", False)
         project["options"]["sample_data"] = kwargs.get("sample_data", False)
         project["options"]["show_template"] = kwargs.get("show_template", False)
         project["options"]["use_nsf"] = kwargs.get("use_nsf", False)
+        project["options"]["lenient"] = bool(kwargs.get("lenient", False))
         project["options"]["force"] = kwargs.get("force", False)
         project["options"]["output"] = kwargs.get("output", "") or ""
 
@@ -131,13 +371,15 @@ class PAMProjectImportCommand(Command):
         if project["options"]["show_template"] is True:
             print(PROJECT_IMPORT_JSON_TEMPLATE)
             extra = self.get_extra_args(["show_template"], **kwargs)
-            if extra: 
+            if extra:
                 logging.warning(f"{bcolors.WARNING}Warning: --show-template|-t overrides all other options {extra}{bcolors.ENDC}")
             return
 
         # --sample-data|-s is highest priority after --show-template|-t
         # and resets all other options (--show-template|-t is already processed)
         if project["options"]["sample_data"] is True:
+            if refuse_sample_data_in_service_mode(params):    # writes host files: refused before anything is created
+                return
             if not project["options"]["project_name"]:
                 project["options"]["project_name"] = "Discovery Playground"
             project["options"]["file_name"] = ""
@@ -148,13 +390,40 @@ class PAMProjectImportCommand(Command):
                 logging.warning(f"{bcolors.WARNING}Warning: --sample-data|-s overrides other options {extra}{bcolors.ENDC}")
 
         if project["options"]["sample_data"] is False:
-            if project["options"]["file_name"] == "":
-                print("the following arguments are required: --filename/-f")
-                return
+            supplied = kwargs.get('data')
+            if isinstance(supplied, dict):
+                project["data"] = supplied
+            elif project["options"]["file_name"] == "":
+                raise CommandError('pam project import', 'the following arguments are required: --filename/-f')
 
-            if project["options"]["file_name"] != "" and os.path.isfile(project["options"]["file_name"]):
-                with open(project["options"]["file_name"], encoding="utf-8") as f:
-                    project["data"] = json.load(f)
+            elif project["options"]["file_name"] != "" and os.path.isfile(project["options"]["file_name"]):
+                try:
+                    with open(project["options"]["file_name"], encoding="utf-8") as import_file:
+                        project["data"] = json.load(import_file)
+                except json.JSONDecodeError as decode_error:
+                    raise CommandError(
+                        'pam project import',
+                        f"Invalid JSON in file '{project['options']['file_name']}': {decode_error}",
+                    ) from decode_error
+
+                if not isinstance(project["data"], dict):
+                    raise CommandError(
+                        'pam project import',
+                        'Invalid JSON structure: root must be an object/dictionary, '
+                        f"got {type(project['data']).__name__}",
+                    )
+            elif not isinstance(supplied, dict):
+                raise CommandError(
+                    'pam project import',
+                    f"Import file not found: {project['options']['file_name']}",
+                )
+            # Service Mode never reads the host disk: attachment / script files are skipped (as in extend, update)
+            skip_files_in_service_mode(params, project["data"])
+            # the JSON can switch sample data on too ("options": {"generate_sample_data": true})
+            _json_options = project["data"].get("options") if isinstance(project["data"], dict) else None
+            if (isinstance(_json_options, dict) and _json_options.get("generate_sample_data")
+                    and refuse_sample_data_in_service_mode(params)):
+                return
 
         # Verify min required entries - project name, etc.
         # Project name from command line overrides project name from JSON file
@@ -162,13 +431,29 @@ class PAMProjectImportCommand(Command):
         if project["options"]["project_name"] == "":
             project["options"]["project_name"] = project["data"].get("project", "") or ""
         if project["options"]["project_name"] == "":
-            logging.warning(f"{bcolors.FAIL}Project name is required{bcolors.ENDC} - ex. "
-                            f"""command-line option: {bcolors.OKBLUE}--name="Project 1"{bcolors.ENDC} or """
-                            f"""JSON property: {bcolors.OKGREEN}"project"{bcolors.ENDC}: "Project 1" """)
-            return
+            raise CommandError(
+                'pam project import',
+                'Project name is required - command-line option --name="Project 1" '
+                'or JSON property "project": "Project 1"',
+            )
 
         if project["options"].get("dry_run", False) is True:
             print("[DRY RUN] No changes will be made. This is a simulation only.")
+
+        # Fail closed before any vault change: loaders would otherwise log and
+        # silently fall back to defaults for unknown enum values.
+        self._check_import_values(project)
+
+        # pre-flight: validate port_forward (Keeper proxy gates etc.) before ANY vault write
+        # (app / folders / records / DAG) - runs in dry-run too
+        if project["options"]["sample_data"] is False:
+            _pam_data = project["data"].get("pam_data") if isinstance(project["data"], dict) else None
+            if not preflight_port_forward(_pam_data, "pam project import", bcolors):
+                return
+            # pre-flight: `extend` and `update` match records by title, so two records with the same title in the
+            # same scope are rejected here too (before ANY vault write, in dry-run as well)
+            if not self._check_unique_titles(_pam_data):
+                return
 
         # Initialize the caches
         api.sync_down(params)
@@ -181,7 +466,7 @@ class PAMProjectImportCommand(Command):
             return isinstance(perms, list) and len(perms) > 0
 
         def _has_safe_folder_perms():
-            # CyberArk per-safe folders carry their own permission lists.
+            # Per-safe folders may carry their own permission lists.
             # Any non-empty ``permissions`` array means we need enterprise
             # data to resolve the principals before creating folders.
             data = project["data"] if isinstance(project["data"], dict) else {}
@@ -206,15 +491,14 @@ class PAMProjectImportCommand(Command):
         if not params.enterprise and needs_enterprise_data:
             try:
                 _enterprise_module.query_enterprise(params)
-            except Exception as e:
-                logging.debug("query_enterprise failed: %s", e)
+            except Exception as decode_error:
+                logging.debug("query_enterprise failed: %s", decode_error)
             if not params.enterprise:
-                logging.warning(
-                    f"{bcolors.FAIL}pam project import requires an enterprise admin "
-                    f"account with permission to access users and teams {bcolors.ENDC} "
-                    "Your account is either not part of an enterprise or lacks the required role enforcement."
+                raise CommandError(
+                    'pam project import',
+                    'pam project import did not complete: an enterprise admin account '
+                    'with permission to access users and teams is required',
                 )
-                return
 
         # 1. Create Shared Folder for the Project (incl. parent folders)
         project["folders"] = self.process_folders(params, project)
@@ -236,8 +520,13 @@ class PAMProjectImportCommand(Command):
             # + seccomp URL), already printed above - or the dry-run preview.
             # Skip the usual JSON result / docs note.
             return
-        else:
-            self.process_data(params, project)
+        elif self.process_data(params, project) is False:
+            # the project (folders, KSM app, gateway, PAM configuration) exists: no success output, no access token
+            cfg_uid = (project.get("pam_config") or {}).get("pam_config_uid", "")
+            print(f"{bcolors.FAIL}Import aborted - the records were not (completely) imported.{bcolors.ENDC}"
+                  + (f" The project itself was created (PAM Configuration {cfg_uid}); after fixing the cause, add the "
+                     f"missing records with `pam project extend --config={cfg_uid} --filename=<file>`." if cfg_uid else ""))
+            return
 
         if project["options"].get("dry_run", False) is True:
             print("[DRY RUN COMPLETE] No changes were made. All actions were validated but not executed.")
@@ -254,6 +543,7 @@ class PAMProjectImportCommand(Command):
         print("Follow the official Keeper documentation on how to use "
               "the access_token during a Gateway install or reconfiguration: "
               "https://docs.keeper.io/en/keeperpam/privileged-access-manager/getting-started/gateways")
+        return project.get("import_result")
 
     PAM_ROOT_FOLDER_NAME = "PAM Environments"
 
@@ -276,7 +566,7 @@ class PAMProjectImportCommand(Command):
             "resources_folder_uid": "",
             "users_folder": f"""{project["options"]["project_name"]} - Users""",
             "users_folder_uid": "",
-            # CyberArk --folder-mode safe: per-safe folder UID lookup by folder_path.
+            # Optional folder_path → folder UID map (safe_folders layout).
             "safe_folder_map": {},
             "safe_folders": [],
         }
@@ -344,6 +634,7 @@ class PAMProjectImportCommand(Command):
                         fname = fname.strip() or f"""{res["project_folder"]} - Resources"""
                         fperm, rperm = self.get_folder_permissions(users_folder=False, data=project["data"])
                         fuid = self.create_subfolder(params, folder_name=fname, parent_uid=puid, permissions=fperm, use_nsf=use_nsf)
+                        res["resources_folder"] = fname
                         res["resources_folder_uid"] = fuid
 
                         sfn = project["data"].get("shared_folder_users", None)
@@ -351,6 +642,7 @@ class PAMProjectImportCommand(Command):
                         fname = fname.strip() or f"""{res["project_folder"]} - Users"""
                         fperm, uperm = self.get_folder_permissions(users_folder=True, data=project["data"])
                         fuid = self.create_subfolder(params, folder_name=fname, parent_uid=puid, permissions=fperm, use_nsf=use_nsf)
+                        res["users_folder"] = fname
                         res["users_folder_uid"] = fuid
 
                         # add users and teams
@@ -361,15 +653,15 @@ class PAMProjectImportCommand(Command):
 
         if project["options"].get("dry_run", False) is True:
             if res["root_folder_uid"]:
-                print(f"""Will use existing PAM root folder: {res["root_folder_uid"]} {res["root_folder"]}""")
+                print(f"""[DRY RUN] Will use existing PAM root folder: {res["root_folder_uid"]} {res["root_folder"]}""")
             else:
-                print(f"""Will create new {"NSF " if use_nsf else ""}PAM root folder: {res["root_folder_target"]}""")
-            print(f"""Will create new {"NSF " if use_nsf else ""}Project folder: {res["project_folder"]}""")
+                print(f"""[DRY RUN] Will create new {"NSF " if use_nsf else ""}PAM root folder: {res["root_folder_target"]}""")
+            print(f"""[DRY RUN] Will create new {"NSF " if use_nsf else ""}Project folder: {res["project_folder"]}""")
             if use_safe_layout:
                 safe_names = [str(x.get("name") or "").strip()
                               for x in safe_folders_def if isinstance(x, dict)]
                 safe_names = [n for n in safe_names if n]
-                print(f"Will create {len(safe_names) + 1} shared folders under project "
+                print(f"[DRY RUN] Will create {len(safe_names) + 1} shared folders under project "
                       f"(one per safe + 1 admin Config folder)")
                 for n in safe_names:
                     print(f"  • {n}")
@@ -429,11 +721,26 @@ class PAMProjectImportCommand(Command):
                         folder_name,
                     )
                     continue
+                role = item.get("role", None)
+                if role is not None:
+                    if not isinstance(role, str) or not role.strip():
+                        raise CommandError(
+                            "pam project import",
+                            f"Invalid role {role!r} in folder '{folder_name}'",
+                        )
+                    role_norm = role.strip().lower()
+                    if role_norm not in ROLE_NAME_MAP:
+                        raise CommandError(
+                            "pam project import",
+                            f"Unknown role {role!r}; expected one of {sorted(ROLE_NAME_MAP)}",
+                        )
+                    role = role_norm
                 uperm.append({
                     "uid": uid_,
                     "name": name_,
-                    "manage_users": True if str(item.get("manage_users", False)).upper() == "TRUE" else False,
-                    "manage_records": True if str(item.get("manage_records", False)).upper() == "TRUE" else False,
+                    "manage_users": utils.value_to_boolean(item.get("manage_users", False)) is True,
+                    "manage_records": utils.value_to_boolean(item.get("manage_records", False)) is True,
+                    "role": role,
                 })
             all_user_perms.extend(uperm)
             safe_folder_records.append({
@@ -646,7 +953,7 @@ class PAMProjectImportCommand(Command):
         res["app_name"] = app_name
 
         if project["options"].get("dry_run", False) is True:
-            print(f"""Will create new KSM application: {res["app_name"]}""")
+            print(f"""[DRY RUN] Will create new KSM application: {res["app_name"]}""")
             return res
 
         # Create KSM App and share Resources/Users folders (classic SF or NSF).
@@ -662,11 +969,11 @@ class PAMProjectImportCommand(Command):
             restore_nsf_folder_keys(params, preserved)
 
         # The KSM app must have access to every shared folder containing
-        # PAM records. Legacy mode emits exactly two folders (Resources +
-        # Users). Safe-per-folder mode emits one folder per CyberArk safe
-        # plus the admin Config folder; collect them all here (dedup'd in
-        # case the same UID surfaces twice — e.g. config == resources in
-        # safe mode where resources_folder_uid mirrors the config folder).
+        # PAM records. Standard layout emits exactly two folders (Resources +
+        # Users). Safe-folders layout emits one folder per safe entry plus
+        # the admin Config folder; collect them all here (dedup'd in case
+        # the same UID surfaces twice — e.g. config == resources when
+        # resources_folder_uid mirrors the config folder).
         sf_uids_to_grant = []
         seen_sf_uids = set()
 
@@ -741,7 +1048,7 @@ class PAMProjectImportCommand(Command):
         res["gateway_name"] = gw_name
 
         if project["options"].get("dry_run", False) is True:
-            print(f"""Will create new Gateway: {res["gateway_name"]}""")
+            print(f"""[DRY RUN] Will create new Gateway: {res["gateway_name"]}""")
             return res
 
         # Create new Gateway - PAMCreateGatewayCommand()
@@ -826,7 +1133,17 @@ class PAMProjectImportCommand(Command):
         res["pam_config_name"] = pam_name
 
         if project["options"].get("dry_run", False) is True:
-            print(f"""Will create new PAM Configuration: {res["pam_config_name"]}""")
+            print(f"""[DRY RUN] Will create new PAM Configuration: {res["pam_config_name"]}""")
+            # Domain administrator credential: keep the parsed configuration so the dry-run resolves it too
+            # (and warns when it cannot be found) - nothing else of the configuration is used in a dry-run.
+            dry_cfg = project["data"].get("pam_configuration") if isinstance(project["data"], dict) else None
+            if isinstance(dry_cfg, dict) and dry_cfg.get("environment") == "domain":
+                try:
+                    dry_pce = PamConfigEnvironment("", dry_cfg, "", "")
+                    if dry_pce.environment == "domain" and dry_pce.dom_administrative_credential:
+                        res["pam_config_object"] = dry_pce
+                except Exception as err:
+                    logging.debug("dry-run: PAM Configuration not parsed: %s", err)
             return res
 
         # Create new PAM Configuration/Environment: PamConfigEnvironment
@@ -959,22 +1276,56 @@ class PAMProjectImportCommand(Command):
 
         return res
 
+    @staticmethod
+    def _print_dry_run_records(project: dict, resources: list, users: list) -> None:
+        """One line per record that import would create, same layout as the `pam project extend` dry-run."""
+        folders = project.get("folders") or {}
+        res_folder = folders.get("resources_folder") or "resources folder"
+        usr_folder = folders.get("users_folder") or "users folder"
+
+        def line(obj, default_folder, nested_on=""):
+            label = getattr(obj, "title", None) or getattr(obj, "login", None) or ""
+            path = getattr(obj, "folder_path", "") or default_folder
+            otype = getattr(obj, "type", "") or ""
+            suffix = f" (nested on {nested_on})" if nested_on else ""
+            print(f"  [DRY RUN] [new]  folder={path}\trecord={otype}: {label}{suffix}")
+
+        total = 0
+        for mach in resources:
+            line(mach, res_folder)
+            total += 1
+        for usr in users:
+            line(usr, usr_folder)
+            total += 1
+        for mach in resources:
+            for usr in getattr(mach, "users", None) or []:
+                line(usr, usr_folder, getattr(mach, "title", "") or "")
+                total += 1
+        print(f"[DRY RUN] {total} record(s) would be created")
+
     def generate_sample_data(self, params, project: dict):
         # All sample-data logic (records + credentials + docker-compose) lives
         # in playground.py; this method just orchestrates it.
         from .playground import PlaygroundSession, COMPOSE_FILENAME, SECCOMP_URL
+        if refuse_sample_data_in_service_mode(params):    # last line of defence: never write the compose files
+            return
+        session = PlaygroundSession(params, project)
         if project["options"].get("dry_run", False) is True:
-            # Dry-run: no vault writes, no files - just report intent + target paths.
             intended = os.path.abspath(os.path.join(os.getcwd(), COMPOSE_FILENAME))
+            plan = session.simulate()
+            logging.debug("Dry-run plan:\n%s", json.dumps(plan, indent=2))
             print("[DRY RUN] Would generate discovery-playground sample records "
-                  "(MySQL, SSH, VNC, RDP, RBI, PostgreSQL, MariaDB, MSSQL, MongoDB, "
+                  "via BatchPamImportEngine "
+                  "(MySQL, SSH, VNC, RDP, RBI, PostgreSQL, MariaDB, MSSQL, "
                   "Telnet, OpenLDAP) with freshly generated credentials.")
             print(f"[DRY RUN] Would write docker-compose to: {intended}")
             print(f"[DRY RUN] Seccomp profile: {SECCOMP_URL}")
+            print("[DRY RUN COMPLETE] No vault/DAG writes.")
             return
 
-        session = PlaygroundSession(params, project)
-        session.create_all_records()
+        if not session.create_all_records():
+            print(f"{bcolors.FAIL}Sample-data import aborted due to batch vault/DAG failure.{bcolors.ENDC}")
+            return
         gateway_config_b64 = project["gateway"].get("gateway_config_b64", "")
         compose_yaml = session.build_compose(gateway_config_b64)
         session.save_compose_and_seccomp(compose_yaml)
@@ -1069,10 +1420,10 @@ class PAMProjectImportCommand(Command):
             changes = any(map(lambda x: x is not None, perm.values()))
             if changes:
                 fperm = {
-                    "manage_users": True if str(perm["manage_users"]).upper() == "TRUE" else False,
-                    "manage_records": True if str(perm["manage_records"]).upper() == "TRUE" else False,
-                    "can_edit": True if str(perm["can_edit"]).upper() == "TRUE" else False,
-                    "can_share": True if str(perm["can_share"]).upper() == "TRUE" else False
+                    "manage_users": utils.value_to_boolean(perm.get("manage_users", False)) is True,
+                    "manage_records": utils.value_to_boolean(perm.get("manage_records", False)) is True,
+                    "can_edit": utils.value_to_boolean(perm.get("can_edit", False)) is True,
+                    "can_share": utils.value_to_boolean(perm.get("can_share", False)) is True,
                 }
 
             perms = sfu.get("permissions", [])
@@ -1264,6 +1615,177 @@ class PAMProjectImportCommand(Command):
             return None
         return nsf_parent
 
+    @staticmethod
+    def _collect_pam_folder_paths(pam_data: dict) -> list:
+        """Unique non-empty folder_path values from resources, nested users, and global users."""
+        paths = set()
+        for r in pam_data.get("resources") or []:
+            if not isinstance(r, dict):
+                continue
+            fp = r.get("folder_path")
+            if isinstance(fp, str) and fp.strip():
+                paths.add(fp.strip())
+            for u in r.get("users") or []:
+                if not isinstance(u, dict):
+                    continue
+                ufp = u.get("folder_path")
+                if isinstance(ufp, str) and ufp.strip():
+                    paths.add(ufp.strip())
+        # global users and SaaS configuration records (pam_data.saas_configurations[]) are created the same way
+        for u in list(pam_data.get("users") or []) + list(pam_data.get("saas_configurations") or []):
+            if not isinstance(u, dict):
+                continue
+            fp = u.get("folder_path")
+            if isinstance(fp, str) and fp.strip():
+                paths.add(fp.strip())
+        return sorted(paths)
+
+    @staticmethod
+    def _folder_path_owners(pam_data: dict) -> dict:
+        """{folder_path: [titles of the records that use it]} (resources, nested users, global users, saas configs)."""
+        owners = {}
+
+        def add(item):
+            if not isinstance(item, dict):
+                return
+            fp = item.get("folder_path")
+            if isinstance(fp, str) and fp.strip():
+                owners.setdefault(fp.strip(), []).append(str(item.get("title") or item.get("login") or "(untitled)"))
+
+        for r in pam_data.get("resources") or []:
+            add(r)
+            for u in (r.get("users") or []) if isinstance(r, dict) else []:
+                add(u)
+        for u in list(pam_data.get("users") or []) + list(pam_data.get("saas_configurations") or []):
+            add(u)
+        return owners
+
+    def _find_child_folder(self, params, parent_uid: str, name: str):
+        """Find any child folder (shared / user / shared-folder-folder / NSF) by name."""
+        folders = params.folder_cache if params and params.folder_cache else {}
+        if isinstance(folders, dict):
+            for v in folders.values():
+                if getattr(v, "parent_uid", None) == parent_uid and getattr(v, "name", None) == name:
+                    return v
+        for uid, nsf in getattr(params, "nested_share_folders", {}).items():
+            if (nsf.get("parent_uid") or None) == parent_uid and nsf.get("name") == name:
+                nsf_folder = NestedShareFolderNode()
+                nsf_folder.uid = uid
+                nsf_folder.name = nsf.get("name")
+                nsf_folder.parent_uid = nsf.get("parent_uid")
+                return nsf_folder
+        return None
+
+    def _materialize_folder_paths(self, params, project: dict, pam_data: dict) -> dict:
+        """Build folder_path → UID map; create nested folders for explicit paths.
+
+        Starts from ``safe_folder_map`` (per-safe layout) and project Resources/Users
+        roots. Any ``folder_path`` in pam_data that is not yet mapped is walked and
+        missing segments are created under the matching root. Unresolvable roots
+        are left unmapped so stamping falls back to type defaults.
+        """
+        from .extend import split_folder_path
+
+        folders = project.get("folders") or {}
+        path_map = dict(folders.get("safe_folder_map") or {})
+        path_map.update(folders.get("path_to_folder_uid") or {})
+
+        for name_key, uid_key in (
+            ("resources_folder", "resources_folder_uid"),
+            ("users_folder", "users_folder_uid"),
+            ("config_folder", "config_folder_uid"),
+        ):
+            name = (folders.get(name_key) or "").strip()
+            uid = folders.get(uid_key) or ""
+            if name and not uid and project.get("options", {}).get("dry_run", False) is True:
+                uid = "dry-run"          # the folder is only planned: its name is a valid root for folder_path
+            if name and uid:
+                path_map.setdefault(name, uid)
+
+        for sf in folders.get("safe_folders") or []:
+            if not isinstance(sf, dict):
+                continue
+            name = (sf.get("name") or "").strip()
+            uid = sf.get("uid") or ""
+            if name and uid:
+                path_map.setdefault(name, uid)
+
+        paths = self._collect_pam_folder_paths(pam_data)
+        owners = self._folder_path_owners(pam_data)
+        dry_run = project.get("options", {}).get("dry_run", False) is True
+        use_nsf = project.get("options", {}).get("use_nsf", False) is True
+        created = 0
+        new_nsf_uids = []        # NSF subfolders created here: process_ksm_app ran before and could not grant them
+
+        for path in paths:
+            if path in path_map:
+                continue
+            parts = split_folder_path(path)
+            if not parts:
+                continue
+            parent_uid = None
+            cumulative = ""
+            for i, part in enumerate(parts):
+                cumulative = part if i == 0 else f"{cumulative}/{part}"
+                if cumulative in path_map:
+                    parent_uid = path_map[cumulative]
+                    continue
+                if i == 0:
+                    titles = owners.get(path) or []
+                    shown = ", ".join('"%s"' % t for t in titles[:5]) + (" ..." if len(titles) > 5 else "")
+                    logging.warning(
+                        'folder_path "%s": root folder "%s" not found among project '
+                        "folders; records with this path use type-based Users/Resources defaults (%s)",
+                        path, part, shown or "no record title",
+                    )
+                    break
+                child = self._find_child_folder(params, parent_uid, part)
+                if child is not None:
+                    path_map[cumulative] = child.uid
+                    parent_uid = child.uid
+                    continue
+                if dry_run:
+                    new_uid = api.generate_record_uid()
+                else:
+                    new_uid = self.create_subfolder(
+                        params, part, parent_uid, use_nsf=use_nsf,
+                    )
+                    if is_nested_share_folder(params, new_uid):
+                        new_nsf_uids.append(new_uid)
+                path_map[cumulative] = new_uid
+                parent_uid = new_uid
+                created += 1
+
+        if created and not dry_run:
+            # Plain sync_down drops NSF folder keys; batch helper preserves them when NSF is in play.
+            sync_down_after_batch(params, project)
+            if new_nsf_uids:
+                self._grant_new_nsf_folders(params, project, new_nsf_uids)
+
+        folders["path_to_folder_uid"] = path_map
+        return path_map
+
+    def _grant_new_nsf_folders(self, params, project: dict, folder_uids: list) -> list:
+        """Register NSF subfolders created after the KSM application (``folder_path``) on that application.
+
+        NSF shares are not recursive: records in a folder that has no direct application grant are invisible to the
+        Gateway and to KSM. ``process_ksm_app`` granted only the folders that existed when it ran; ``extend`` does the
+        same for the folders it creates. Returns the UIDs that were granted.
+        """
+        from .nsf_helpers import grant_nsf_folders_to_ksm_app
+        app_uid = ((project.get("ksm_app") or {}).get("app_uid") or "").strip()
+        if not app_uid:
+            logging.warning("KSM Application UID unavailable - new Nested Share Folders "
+                            "were not registered on the application")
+            return []
+        granted = grant_nsf_folders_to_ksm_app(params, app_uid, folder_uids, editable=True)
+        if len(granted) != len(folder_uids):
+            logging.warning("%d of %d new Nested Share Folder(s) could not be registered on KSM Application %s; "
+                            "records in them will not be visible to the Gateway - add them with "
+                            "`secrets-manager share add --app %s --secret <folder uid>`",
+                            len(folder_uids) - len(granted), len(folder_uids), app_uid, app_uid)
+        return granted
+
     def create_ksm_app(self, params, app_name) -> str:
         app_record_data = {
             "title": app_name,
@@ -1315,7 +1837,7 @@ class PAMProjectImportCommand(Command):
         api.load_available_teams(params)
         for item in users_and_teams:
             name = item.get("name", "")
-            teams = [] 
+            teams = []
             # do not use params.team_cache:
             for team in params.available_team_cache or []:
                 team = api.Team(team_uid=team.get("team_uid", ""), name=team.get("team_name", ""))
@@ -1345,10 +1867,8 @@ class PAMProjectImportCommand(Command):
                     logging.debug(f"Matches from team/user lookup: {msg}")
 
 
-    def process_data(self, params, project):
-        """Process project data (JSON)"""
-        # Local import to avoid circular import with discoveryrotation
-        from ..discoveryrotation import PAMCreateRecordRotationCommand
+    def process_data(self, params, project) -> bool:
+        """Process project data (JSON). Returns False when the import was aborted (nothing is reported as a success)."""
         # users section is mostly RBI login users, but occasional "disconnected"
         # PAM User (ex. NOOP rotation) requires explicit record type to be set
         # also for shared users b/n ssh, vnc, rdp on same host (one pamMachine each)
@@ -1370,45 +1890,54 @@ class PAMProjectImportCommand(Command):
 
         shfres = project["folders"].get("resources_folder_uid", "")
         shfusr = project["folders"].get("users_folder_uid", "")
-        # Per-safe folder routing (CyberArk --folder-mode safe); empty for legacy layout.
-        safe_folder_map = project["folders"].get("safe_folder_map") or {}
+        # Explicit folder_path → UID map (safe_folder_map + nested paths under
+        # Resources/Users). Type defaults apply only when folder_path is unset.
+        folder_path_map = self._materialize_folder_paths(params, project, pam_data)
 
         def _resolve_folder_uid(obj, default_uid: str) -> str:
-            if not safe_folder_map:
-                return default_uid
             fp = getattr(obj, "folder_path", None) or ""
             fp = fp.strip() if isinstance(fp, str) else ""
             if not fp:
                 return default_uid
-            return safe_folder_map.get(fp, default_uid)
+            return folder_path_map.get(fp) or default_uid
 
         usrs = pam_data["users"] if "users" in pam_data and isinstance(pam_data["users"], list) else []
         rsrs = pam_data["resources"] if "resources" in pam_data and isinstance(pam_data["resources"], list) else []
 
         for user in usrs:
             rt = str(user.get("type", "")) if isinstance(user, dict) else ""
-            rt = next((x for x in ("login", "pamUser") if x.lower() == rt.lower()), rt)
-            if rt not in ("login", "pamUser") and isinstance(user, dict):
+            rt = next((x for x in ("login", "pamUser", "saasConfiguration") if x.lower() == rt.lower()), rt)
+            if rt not in ("login", "pamUser", "saasConfiguration") and isinstance(user, dict):
                 pam_keys = ("private_pem_key", "distinguished_name", "connect_database", "managed", "scripts", "rotation_settings")
                 if "url" in user: rt = "login"  # RBI login record
                 elif any(key in user for key in pam_keys): rt = "pamUser"
-            rt = next((x for x in ("login", "pamUser") if x.lower() == rt.lower()), "login")
+            rt = next((x for x in ("login", "pamUser", "saasConfiguration") if x.lower() == rt.lower()), "login")
             # If not found default to "login" which can be changed later
 
             if rt == "login":
                 usr = LoginUserObject.load(user)
+            elif rt == "saasConfiguration":
+                usr = SaasConfigurationObject.load(user)
             else:
-                usr = PamUserObject.load(user)
+                usr = PamUserObject.load(user, rotation_params)
             if usr:
                 users.append(usr)
+
+        # SaaS configuration records (regular vault records, rotation: saas) - created with the other global users
+        saas_cfgs = pam_data.get("saas_configurations") if isinstance(pam_data.get("saas_configurations"), list) else []
+        for cfg in saas_cfgs:
+            if isinstance(cfg, dict):
+                usr = SaasConfigurationObject.load(cfg)
+                if usr:
+                    users.append(usr)
 
         # each machine has its own users list of pamUser
         for machine in rsrs:
             rt = str(machine.get("type", "")).strip() if isinstance(machine, dict) else ""
-            if rt.lower() not in (x.lower() for x in PAM_RESOURCES_RECORD_TYPES):
+            if rt.lower() not in (x.lower() for x in PAM_IMPORT_RESOURCE_TYPES):
                 prefix = "Incorrect " if rt else "Missing "
                 title = str(machine.get("title", "")).strip() if isinstance(machine, dict) else ""
-                logging.error(f"""{prefix} record type "{rt}" - should be one of {PAM_RESOURCES_RECORD_TYPES}, "{title}" record skipped.""")
+                logging.error(f"""{prefix} record type "{rt}" - should be one of {PAM_IMPORT_RESOURCE_TYPES}, "{title}" record skipped.""")
                 continue
 
             obj = None
@@ -1421,42 +1950,35 @@ class PAMProjectImportCommand(Command):
                 obj = PamMachineObject.load(machine, rotation_params)
             elif rt == "pamRemoteBrowser".lower():
                 obj = PamRemoteBrowserObject.load(machine, rotation_params)
+            elif rt == "pamCloudResource".lower():
+                obj = PamCloudResourceObject.load(machine, rotation_params)
             else:
                 logging.warning(f"""Skipping unknown resource type "{rt}" """)
 
             if obj:
                 resources.append(obj)
 
-        # generate record UIDs used for DAG links
-        for obj in chain(resources, users):
-            # preserve any valid UID from JSON otherwise generate new UID
-            if not(isinstance(obj.uid, str) and RecordV3.is_valid_ref_uid(obj.uid)):
-                obj.uid = utils.generate_uid()
-            if hasattr(obj, "users") and isinstance(obj.users, list):
-                for usr in obj.users:
-                    if not(isinstance(usr.uid, str) and RecordV3.is_valid_ref_uid(usr.uid)):
-                        usr.uid = utils.generate_uid()
+        assign_uids(chain(resources, users), only_new=False)
 
         # Detect and reject duplicate UIDs to prevent graph ambiguity
-        _all_assigned_uids: list[str] = []
+        _seen_uids: set[str] = set()
+        _duplicate_uids: set[str] = set()
         for _obj in chain(resources, users):
-            _all_assigned_uids.append(_obj.uid)
+            if _obj.uid in _seen_uids:
+                _duplicate_uids.add(_obj.uid)
+            _seen_uids.add(_obj.uid)
             if hasattr(_obj, 'users') and isinstance(_obj.users, list):
                 for _usr in _obj.users:
-                    _all_assigned_uids.append(_usr.uid)
-        _seen_uids: set[str] = set()
-        _duplicate_uids: list[str] = []
-        for _uid in _all_assigned_uids:
-            if _uid in _seen_uids:
-                _duplicate_uids.append(_uid)
-            _seen_uids.add(_uid)
+                    if _usr.uid in _seen_uids:
+                        _duplicate_uids.add(_usr.uid)
+                    _seen_uids.add(_usr.uid)
         if _duplicate_uids:
             print(
                 f"{bcolors.FAIL}pam project import: duplicate uid values detected in import JSON: "
                 f"{', '.join(sorted(set(_duplicate_uids)))}. "
                 f"Each resource and user must have a unique uid. Import aborted.{bcolors.ENDC}"
             )
-            return
+            return False
 
         # resolve linked object UIDs (machines and users)
         # pam_settings.connection.administrative_credentials must reference
@@ -1563,6 +2085,12 @@ class PAMProjectImportCommand(Command):
                     matches = matches or [x for x in users if getattr(x, "login", None) == cred]
                     if len(matches) != 1:
                         logging.warning(f"{bcolors.WARNING}{len(matches)} matches found for RBI record {mach.title}.{bcolors.ENDC} ")
+                    if (isinstance(mach, PamCloudResourceObject) and matches
+                            and not isinstance(matches[0], PamUserObject)):
+                        # the Gateway standalone launch actions read the credential through the PAM record types only
+                        logging.warning(f"{bcolors.WARNING}PAM Cloud {mach.title}: autofill_credentials '{cred}' is not a "
+                                        f"pamUser - use a pamUser record (not resolved).{bcolors.ENDC}")
+                        matches = []
                     uid = getattr(matches[0], "uid", "") if matches else ""
                     if uid:
                         mach.rbi_settings.connection.httpCredentialsUid = [uid]
@@ -1598,239 +2126,83 @@ class PAMProjectImportCommand(Command):
         # resolve domain admin if Domain PAM Config
         # Domain users are the equivalent to cloud users, IAM/Azure users. The parent of the pamUser is the configuration record.
         # The user does not belong to a machine, database or directory resource.
-        # so check global users[] only
+        # so the global users[] are searched first, then "Resource.User", then the users of the pamDirectory
+        # resources and of any other resource (see resolve_domain_admin)
         if pce and pce.environment == "domain" and pce.dom_administrative_credential:
-            resolve_domain_admin(pce, users)
+            resolve_domain_admin(pce, users, resources=resources)
         # only resolve here - create after machine and user creation
+
+        # Stamp resolved_folder_uid for batch routing.
+        # Explicit folder_path from import JSON wins (via folder_path_map).
+        # When unspecified: pamUser/login → Users; resource types → Resources.
+        for user in users:
+            user.resolved_folder_uid = _resolve_folder_uid(user, shfusr)
+        for mach in resources:
+            mach.resolved_folder_uid = _resolve_folder_uid(mach, shfres)
+            for user in getattr(mach, "users", None) or []:
+                user.resolved_folder_uid = _resolve_folder_uid(user, shfusr)
 
         # pre-flight: validate workflow team UIDs before any vault writes (runs in dry-run too)
         validate_workflow_principals(params, resources)
 
-        # dry run
+        # dry run — simulate batch plan without vault writes
         if project["options"].get("dry_run", False) is True:
-            print("Will import file data here...")
-            return
+            engine = BatchPamImportEngine(
+                params, project, users, resources,
+                users_folder_uid=shfusr,
+                resources_folder_uid=shfres,
+                pam_cfg_uid=pam_cfg_uid,
+                extend_mode=False,
+            )
+            plan = engine.simulate()  # pre-flight messages are logged by simulate()
+            logging.debug("Dry-run plan:\n%s", json.dumps(plan, indent=2))
+            self._print_dry_run_records(project, resources, users)
+            print_dry_run_plan(plan, bool(project["options"].get("verbose")))
+            # "[DRY RUN COMPLETE]" is printed once by execute()
+            return True
 
-        # if errors > 0:
-        #     logging.warning(f"{bcolors.WARNING}{errors} errors found.{bcolors.ENDC} ")
-        #     if project["options"]["force"] is True:
-        #         print("Starting data import (--force option present)")
-        #     else:
-        #         print("Exiting. If you want to continue use --force option")
-        #         return
         print("Started importing data...")
+
+        engine = BatchPamImportEngine(
+            params, project, users, resources,
+            users_folder_uid=shfusr,
+            resources_folder_uid=shfres,
+            pam_cfg_uid=pam_cfg_uid,
+            extend_mode=False,
+        )
+        if not engine.run():
+            print(f"{bcolors.FAIL}Import aborted due to batch vault/DAG failure.{bcolors.ENDC}")
+            return False
 
         encrypted_session_token, encrypted_transmission_key, transmission_key = get_keeper_tokens(params)
         tdag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, pam_cfg_uid, True,
                          transmission_key=transmission_key)
-        pte = PAMTunnelEditCommand()
-        prc = PAMCreateRecordRotationCommand()
 
-        pdelta = 10  # progress delta (update progress stats every pdelta items)
-        msg = "Start data processing "
-        msg += f" {len(resources)} resources" if resources else ""
-        msg += f" {len(users)} external users" if users else ""
-        msg += " - This could take a while..." if len(resources) + len(users) > 0 else ""
-        logging.warning(msg)
+        # Import tail: config cred scripts, then domain admin (NSF-aware).
+        run_import_tail(
+            params, pam_cfg_uid, pce, tdag,
+            project_options=project.get("options") or {},
+            users_folder_uid=(project.get("folders") or {}).get("users_folder_uid", ""),
+        )
 
-        # Create records
-        if users:
-            logging.warning(f"Processing external users: {len(users)}")
-            for n, user in enumerate(users):  # standalone users
-                user.create_record(params, _resolve_folder_uid(user, shfusr))
-                if user.uid and user.uid not in (getattr(params, 'record_cache', None) or {}):
-                    from .nsf_helpers import sync_down_preserving_nsf_keys
-                    sync_down_preserving_nsf_keys(params)
-                if n % pdelta == 0: print(f"{n}/{len(users)}")
-            print(f"{len(users)}/{len(users)}\n")
-
-        # we need pamDirectory first in case AD Admin user is used in Local pamMachine
-        resources.sort(key=lambda r: r.type != "pamDirectory")
-        if resources: logging.warning(f"Processing resources: {len(resources)}")
-        for n, mach in enumerate(resources):
-            if n % pdelta == 0: print(f"{n}/{len(resources)}")
-            # Machine - create machine first to avoid error:
-            # Resource <UID> does not belong to the configuration
-            admin_uid = get_admin_credential(mach, True)
-            mach_folder_uid = _resolve_folder_uid(mach, shfres)
-            mach.create_record(params, mach_folder_uid)
-            # NSF creates with sync_after=False; pam tunnel edit resolves from
-            # record_cache, so sync once when the new UID is not loaded yet.
-            if mach.uid and mach.uid not in (getattr(params, 'record_cache', None) or {}):
-                from .nsf_helpers import sync_down_preserving_nsf_keys
-                sync_down_preserving_nsf_keys(params)
-            tdag.link_resource_to_config(mach.uid)
-            if isinstance(mach, PamRemoteBrowserObject): # RBI
-                args = parse_command_options(mach, True)
-                pte.execute(params, config=pam_cfg_uid, silent=True, **args)
-                args = parse_command_options(mach, False)
-                # bugfix: RBI=True also needs connections=True to enable RBI (in web vault)
-                if args.get("remote_browser_isolation", False) is True:
-                    args["connections"] = True
-                args["v_type"] = RefType.PAM_BROWSER
-                tdag.set_resource_allowed(**args)
-                rbi_wf = getattr(getattr(mach, 'rbi_settings', None), 'workflow', None)
-                if rbi_wf:
-                    apply_workflow(params, mach.uid, mach.title or '', rbi_wf)
-            else: # machine/db/directory
-                args = parse_command_options(mach, True)
-                if admin_uid: args["admin"] = admin_uid
-                pte.execute(params, config=pam_cfg_uid, silent=True, **args)
-                if admin_uid and is_admin_external(mach):
-                    tdag.link_user_to_resource(admin_uid, mach.uid, is_admin=True, belongs_to=False)
-                args = parse_command_options(mach, False)
-                args["meta_version"] = 1
-                _rtype = (getattr(mach, "type", "") or "").lower()
-                args["v_type"] = RefType.PAM_DIRECTORY if _rtype == "pamdirectory" else RefType.PAM_DATABASE if _rtype == "pamdatabase" else RefType.PAM_MACHINE
-                tdag.set_resource_allowed(**args)
-
-                # After setting allowedSettings, save JIT settings if present
-                # JIT settings don't apply to RBI records (only machine/db/directory); RBI has rbi_settings, no pam_settings.jit_settings
-                ps = getattr(mach, "pam_settings", None)
-                jit = getattr(ps, "jit_settings", None) if ps else None
-                ai = getattr(ps, "ai_settings", None) if ps else None
-                if jit:
-                    jit_dag_dict = jit.to_dag_dict()
-                    if jit_dag_dict:  # Only save if not empty
-                        set_resource_jit_settings(params, mach.uid, jit_dag_dict, pam_cfg_uid)
-
-                # After setting allowedSettings, save AI settings if present
-                # AI settings don't apply to RBI records (only machine/db/directory)
-                if ai:
-                    user_id = ""
-                    if getattr(params, "account_uid_bytes", None):
-                        user_id = utils.base64_url_encode(params.account_uid_bytes)
-                    elif getattr(params, "user", ""):
-                        user_id = params.user
-                    ai_dag_dict = ai.to_dag_dict(user_id=user_id)
-                    if ai_dag_dict:  # Only save if not empty
-                        set_resource_keeper_ai_settings(params, mach.uid, ai_dag_dict, pam_cfg_uid)
-
-                # Web vault UI visualizer shows only latest and meta is most wanted path.
-                # Note: DAG may take a while to sync in web vault
-                # Dummy update to meta so it is latest among DATA (after jit/ai).
-                if jit or ai:
-                    refresh_meta_to_latest(params, mach.uid, pam_cfg_uid)
-                # Bump LINK to config only when AI is present (AI adds the encryption KEY).
-                if ai:
-                    refresh_link_to_config_to_latest(params, mach.uid, pam_cfg_uid)
-
-                ps_wf = getattr(getattr(mach, 'pam_settings', None), 'workflow', None)
-                if ps_wf:
-                    apply_workflow(params, mach.uid, mach.title or '', ps_wf)
-
-            # Machine - create its users (if any)
-            users = getattr(mach, "users", [])
-            users = users if isinstance(users, list) else []
-            for user in users:
-                if (isinstance(user, PamUserObject) and user.rotation_settings and
-                    user.rotation_settings.rotation.lower() == "general"):
-                    user.rotation_settings.resourceUid = mach.uid # DAG only
-                # Nested users default to the same safe folder as their
-                # owning machine so safe-level permissions apply uniformly
-                # to every record originating from that CyberArk safe.
-                user_folder_uid = _resolve_folder_uid(user, mach_folder_uid)
-                user.create_record(params, user_folder_uid)
-                if user.uid and user.uid not in (getattr(params, 'record_cache', None) or {}):
-                    from .nsf_helpers import sync_down_preserving_nsf_keys
-                    sync_down_preserving_nsf_keys(params)
-                if isinstance(user, PamUserObject):  # rotation setup
-                    tdag.link_user_to_resource(user.uid, mach.uid, admin_uid==user.uid, True)
-                    if user.rotation_settings:
-                        args = {"force": True, "config": pam_cfg_uid, "record_name": user.uid, "admin": admin_uid, "resource": mach.uid}
-                        enabled = user.rotation_settings.enabled # on|off|default
-                        key = {"on": "enable", "off": "disable"}.get(enabled, "")
-                        if key: args[key] = True
-                        # args["schedule_config"] = True  # Schedule from Configuration
-                        # Schedule type is case-insensitive; CyberArk
-                        # importer emits "CRON" (uppercase) per Keeper's
-                        # on-the-wire convention, while older import paths
-                        # use "cron" (lowercase). Compare in lowercase so
-                        # both shapes are honored.
-                        schedule_type = user.rotation_settings.schedule.type if user.rotation_settings.schedule and user.rotation_settings.schedule.type else ""
-                        schedule_type_lc = (schedule_type or "").lower().replace("_", "-")
-                        if schedule_type_lc == "on-demand":
-                            args["on_demand"] = True
-                        elif schedule_type_lc == "cron":
-                            if user.rotation_settings.schedule.cron:
-                                # Must be a list for parse_schedule_data (CLI uses action=append).
-                                args["schedule_cron_data"] = [user.rotation_settings.schedule.cron]
-                            else:
-                                logging.warning(f"{bcolors.WARNING}schedule.type=cron but schedule.cron is empty (skipped){bcolors.ENDC} ")
-                        if user.rotation_settings.password_complexity:
-                            args["pwd_complexity"]=user.rotation_settings.password_complexity
-                        prc.execute(params, silent=True, **args)
-            # Launch credentials: link for pamMachine, pamDatabase, pamDirectory (not RBI)
-            # Also runs for admin-only (no launch): re-asserts the admin as the last write,
-            # after the JIT/AI/meta writes and after nested users are created.
-            launch_uid = get_launch_credential(mach, True)
-            if (launch_uid or admin_uid) and not isinstance(mach, PamRemoteBrowserObject):
-                tdag.set_launch_credentials(mach.uid, launch_uid=(launch_uid or None), admin_uid=(admin_uid or None))
-        if resources: print(f"{len(resources)}/{len(resources)}\n")
-
-        # link machine -> pamDirectory (LINK, path=domain) for jit_settings.pam_directory_uid
-        # RBI has rbi_settings only (no pam_settings.jit_settings)
-        jit_domain_links_added = False
-        for mach in resources:
-            ps = getattr(mach, "pam_settings", None)
-            jit = getattr(ps, "jit_settings", None) if ps else None
-            if not (mach and jit):
-                continue
-            dir_uid = getattr(jit, "pam_directory_uid", None)
-            if not dir_uid:
-                continue
-            dag = tdag.linking_dag
-            machine_vertex = dag.get_vertex(mach.uid)
-            dir_vertex = dag.get_vertex(dir_uid)
-            if machine_vertex and dir_vertex:
-                machine_vertex.belongs_to(dir_vertex, EdgeType.LINK, path="domain", content={})
-                jit_domain_links_added = True
-        if jit_domain_links_added:
-            tdag.linking_dag.save()
-
-        # add scripts with resolved additional credentials - owner records must exist
-        if pce and pce.scripts and pce.scripts.scripts:
-            refs = [x for x in pce.scripts.scripts if x.record_refs]
-            if refs:
-                api.sync_down(params)
-                add_pam_scripts(params, pam_cfg_uid, refs)
-
-        # PAM Domain Config - update domain admin creds
-        if pce and pce.environment == "domain":
-            if pce.admin_credential_ref:
-                from .record_loader import load_pam_record
-                pcuid = project["pam_config"].get("pam_config_uid")
-                pcrec = load_pam_record(params, pcuid) if pcuid else None
-                if pcrec and isinstance(pcrec, vault.TypedRecord) and pcrec.version == 6:
-                    if pcrec.record_type == "pamDomainConfiguration":
-                        prf = pcrec.get_typed_field('pamResources')
-                        if not prf:
-                            prf = vault.TypedField.new_field('pamResources', {})
-                            pcrec.fields.append(prf)
-                        prf.value = prf.value or [{}]
-                        if isinstance(prf.value[0], dict):
-                            prf.value[0]["adminCredentialRef"] = pce.admin_credential_ref
-                            users_folder_uid = (project.get("folders") or {}).get("users_folder_uid", "")
-                            force_nsf = (
-                                project["options"].get("use_nsf", False) is True
-                                or is_nested_share_folder(params, users_folder_uid)
-                                or is_pam_nsf_record(params, pcuid)
-                            )
-                            if force_nsf:
-                                update_pam_record(
-                                    params, pcrec, command='pam-project-import', force_nsf=True)
-                            else:
-                                record_management.update_record(params, pcrec)
-                            tdag.link_user_to_config_with_options(pce.admin_credential_ref, is_admin='on')
-                        else:
-                            logging.error(f"Unable to add adminCredentialRef - bad pamResources field in PAM Config {pcuid}")
-            else:
-                logging.debug(f"Unable to resolve domain admin '{pce.dom_administrative_credential}' for PAM Domain configuration.")
-
-        # One sync after bulk NSF record creates (create_record uses sync_after=False).
-        use_nsf = project["options"].get("use_nsf", False) is True
-        if use_nsf or is_nested_share_folder(params, shfres) or is_nested_share_folder(params, shfusr):
-            from .nsf_helpers import sync_down_preserving_nsf_keys
-            sync_down_preserving_nsf_keys(params)
-
+        # Result for programmatic callers of run_import (e.g. delinea-import): folder path -> UID, (folder UID, title)
+        # -> record UID of every record the batch engine created, and the users whose rotation could not be set.
+        created_records: Dict[tuple, str] = {}
+        for obj in chain(resources, users, *(getattr(m, "users", None) or [] for m in resources)):
+            title = str(getattr(obj, "title", "") or "").strip().casefold()
+            if obj.uid and title:
+                created_records[(getattr(obj, "resolved_folder_uid", "") or "", title)] = obj.uid
+        rotation_failures = []
+        for line in engine.dag_errors:
+            if line.startswith("rotation of "):
+                who, _sep, err = line[len("rotation of "):].partition(": ")
+                rotation_failures.append((who, err))
+        project["import_result"] = {
+            "folder_map": dict(folder_path_map),
+            "record_uids": created_records,
+            "rotation_failures": [
+                {'user': who, 'error': err} for who, err in rotation_failures
+            ],
+        }
         logging.debug("Done processing project data.")
+        return True

@@ -29,6 +29,7 @@ import requests as _requests_module
 from urllib3.exceptions import InsecureRequestWarning
 
 from .constants import (
+    DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT,
     MAX_FETCH_RECORDS,
     VALID_LOGON_TYPES,
     IDENTITY_LOGIN_SUCCESS,
@@ -106,6 +107,7 @@ class CyberArkPVWAClient:
                 logging.warning("SSL certificate verification is disabled for self-hosted PVWA. "
                                 "This is insecure and vulnerable to man-in-the-middle attacks.")
         self.auth_token = None
+        self.incomplete_pagination = set()  # urls whose pagination stopped on an error
         timeout_env = environ.get("KEEPER_CYBERARK_TIMEOUT") or environ.get("_CYBERARK_TIMEOUT")
         if timeout_env:
             try:
@@ -1152,6 +1154,7 @@ class CyberArkPVWAClient:
             response = self._get(next_url, params=page_params)
             if response is None:
                 logging.warning('Paginated fetch failed: %s (no response)', next_url)
+                self.incomplete_pagination.add(url)
                 break
             if response.status_code != 200:
                 print_formatted_text(HTML(
@@ -1168,15 +1171,18 @@ class CyberArkPVWAClient:
                     'Paginated fetch failed: %s status %d',
                     next_url, response.status_code,
                 )
+                self.incomplete_pagination.add(url)
                 break
             try:
                 data = response.json()
             except (ValueError, KeyError):
                 logging.warning('Paginated fetch returned invalid JSON: %s', next_url)
+                self.incomplete_pagination.add(url)
                 break
 
             if not isinstance(data, dict):
                 logging.warning('Paginated fetch returned a non-object JSON value: %s', next_url)
+                self.incomplete_pagination.add(url)
                 break
             batch = data.get(items_key, [])
             if not isinstance(batch, list):
@@ -1184,6 +1190,7 @@ class CyberArkPVWAClient:
                     'Paginated fetch returned a non-list %s field: %s',
                     items_key, next_url,
                 )
+                self.incomplete_pagination.add(url)
                 break
 
             next_link = self._get_next_link(data)
@@ -1627,16 +1634,25 @@ class CyberArkPVWAClient:
         return None
 
     def fetch_accounts(self, safe_names: List[str], query_params: Optional[dict] = None,
-                       state_filter: Optional[List[str]] = None) -> Dict[str, List[dict]]:
+                       state_filter: Optional[List[str]] = None, page_size_limit: Optional[int] = None) -> Dict[str, List[dict]]:
         """Fetch accounts for given safes with pagination. Returns {safe_name: [account_dicts]}."""
         result = {}
         base_params = query_params or self.query_params or {}
+        if page_size_limit is None:
+            page_size_limit = DEFAULT_ACCOUNTS_API_PAGE_SIZE_LIMIT
         for safe in safe_names:
             params = dict(base_params, filter=f"safeName eq {safe}")
+            accounts_url = self._get_url("accounts")
             accounts = self._paginate(
-                self._get_url("accounts"), params=params,
-                limit=500,  # CyberArk max for accounts endpoint
+                accounts_url, params=params,
+                limit=page_size_limit,
             )
+            if accounts_url in self.incomplete_pagination:
+                print_formatted_text(HTML(
+                    f"<ansired>Accounts for safe {_esc(safe)} may be incomplete: a page request failed "
+                    f"(offset {len(accounts)}). Re-run, optionally with a smaller --api-page-size-limit.</ansired>"
+                ))
+                self.incomplete_pagination.discard(accounts_url)
             if not accounts:
                 print_formatted_text(HTML(f"<ansiyellow>No accounts in safe {_esc(safe)}</ansiyellow>"))
                 continue

@@ -122,10 +122,7 @@ class ConfigFormatHandler:
         config_path = self.config_path
         if not config_path.exists():
             raise FileNotFoundError(f"Configuration file not found: {config_path}")
-        
-        from ... import utils
-        utils.ensure_config_permissions(str(config_path))
-        
+
         format_type = self.get_config_format()
         try:
             if format_type == 'json':
@@ -225,6 +222,8 @@ class ConfigFormatHandler:
         encrypted_content = ConfigFormatHandler.encrypted_content(config_path.read_text(), config_path, config_dir)
         with open(config_path, 'wb') as encrypted_file:
             encrypted_file.write(encrypted_content)
+        from ... import utils
+        utils.set_file_permissions(str(config_path))
         logger.debug(f" {config_path} File encryption success. ")
 
     @staticmethod

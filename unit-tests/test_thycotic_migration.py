@@ -267,7 +267,8 @@ class TestSecretServerVersion(unittest.TestCase):
 
     def test_version_lookup_is_cached_only_when_it_completes(self):
         # An unreadable answer (unknown text, 403, 404, non-JSON) is remembered as v2.
-        # A request error, 401, 408, 429, or 5xx is not remembered, so the next read asks again.
+        # A request error, 401, 408, 429, or 5xx is not a version. The next read
+        # skips the probe for about a minute so a down server is not hit on every secret.
         rate_limited = _response(429, 'slow down')
         rate_limited.headers = {}
         cases = (
@@ -288,11 +289,37 @@ class TestSecretServerVersion(unittest.TestCase):
                 self.assertIs(auth._supports_v2_secrets, cached)
                 if cached is None:
                     self.assertGreaterEqual(first_calls, 1)
-                    self.assertGreaterEqual(second_calls, 1)
+                    self.assertEqual(second_calls, 0)
+                    self.assertIsNotNone(auth._version_probe_failed_at)
                 else:
                     self.assertEqual(first_calls, 1)
                     self.assertEqual(second_calls, 0)
                 self.assertTrue(secret_urls[0].split('?', 1)[0].endswith('/api/v2/secrets/42'))
+
+    def test_failed_version_probe_is_retried_after_a_minute(self):
+        auth = self._auth_with_unknown_version()
+        secret_body = _response(200, '{"id": 42}', {'id': 42})
+        version_calls = []
+
+        def get(url, **kwargs):
+            if _is_version_url(url):
+                version_calls.append(url)
+                if len(version_calls) == 1:
+                    raise requests.exceptions.ConnectionError('blip')
+                return _version_response('11.0.000000')
+            return secret_body
+
+        with mock.patch(REQUESTS_GET, side_effect=get), mock.patch(
+            'keepercommander.importer.thycotic.thycotic.time.time',
+            side_effect=[0, 30, 91],
+        ):
+            self.assertEqual(auth.read_secret(42), ReadSecretResult.ok({'id': 42}))
+            self.assertEqual(auth.read_secret(43), ReadSecretResult.ok({'id': 42}))
+            self.assertEqual(len(version_calls), 1)
+            self.assertIsNone(auth._supports_v2_secrets)
+            self.assertEqual(auth.read_secret(44), ReadSecretResult.ok({'id': 42}))
+        self.assertEqual(len(version_calls), 2)
+        self.assertIs(auth._supports_v2_secrets, False)
 
     def test_select_secret_read_endpoint_dispatch_and_mock_fallback(self):
         from keepercommander.importer.thycotic.thycotic import select_secret_read_endpoint

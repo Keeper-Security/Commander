@@ -79,6 +79,10 @@ class TestGetVertexContent(unittest.TestCase):
     def test_none_vertex(self):
         self.assertIsNone(tg.get_vertex_content(None))
 
+    def test_non_object_meta_is_ignored(self):
+        vertex = _resource_vertex(_new_dag(), [('meta', ['malformed', 'meta'])])
+        self.assertIsNone(tg.get_vertex_content(vertex))
+
 
 @unittest.skipIf(skip_tests, skip_reason)
 class TestSetResourceAllowedWithJitSettings(unittest.TestCase):
@@ -120,6 +124,38 @@ class TestSetResourceAllowedWithJitSettings(unittest.TestCase):
         self.assertTrue(sent['allowedSettings']['connections'])
         for jit_key in JIT:
             self.assertNotIn(jit_key, sent)
+
+    def test_list_meta_does_not_break_allowed_setting_update(self):
+        tdag = self._tunnel_dag([('meta', ['malformed', 'meta'])])
+        configure = self._run(tdag, connections='on')
+        configure.assert_called_once()
+        request = configure.call_args[0][1]
+        import json
+        sent = json.loads(request.meta.decode())
+        self.assertTrue(sent['allowedSettings']['connections'])
+
+    def test_list_allowed_settings_does_not_break_allowed_setting_update(self):
+        malformed_meta = {'allowedSettings': ['malformed', 'settings']}
+        tdag = self._tunnel_dag([('meta', malformed_meta)])
+        configure = self._run(tdag, connections='on')
+        configure.assert_called_once()
+        request = configure.call_args[0][1]
+        import json
+        sent = json.loads(request.meta.decode())
+        self.assertTrue(sent['allowedSettings']['connections'])
+
+    def test_check_if_resource_allowed_ignores_malformed_meta(self):
+        tdag = self._tunnel_dag([('meta', {'allowedSettings': ['malformed']})])
+        self.assertFalse(tdag.check_if_resource_allowed(RESOURCE_UID, 'connections'))
+
+    def test_check_tunneling_enabled_config_ignores_malformed_settings(self):
+        tdag = self._tunnel_dag([])
+        config_vertex = tdag.linking_dag.add_vertex(uid=tdag.record.record_uid,
+                                                    vertex_type=RefType.PAM_NETWORK)
+        config_vertex.belongs_to(tdag.linking_dag.get_root, EdgeType.LINK)
+        config_vertex.add_data(content={'allowedSettings': ['malformed']},
+                               path='meta', needs_encryption=False)
+        self.assertFalse(tdag.check_tunneling_enabled_config(enable_connections=True))
 
 
 if __name__ == '__main__':

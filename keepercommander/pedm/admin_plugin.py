@@ -130,8 +130,8 @@ class PedmPlugin(IPedmAdmin):
         auth = self.loader.keeper_auth
 
 
-        if 'ROUTER_URL' in os.environ:
-            router_url = os.environ['ROUTER_URL']
+        if 'KROUTER_URL' in os.environ:
+            router_url = os.environ['KROUTER_URL']
         else:
             router_url = f'https://{auth.keeper_endpoint.get_router_server()}'
         up = urlparse(router_url)

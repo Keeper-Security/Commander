@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 from keeper_secrets_manager_core.utils import bytes_to_base64, base64_to_bytes, url_safe_str_to_bytes
 
 from .base import Command, GroupCommand, dump_report_data, RecordMixin
@@ -34,8 +35,10 @@ from .tunnel.port_forward.tunnel_helpers import find_open_port, is_port_open, ge
     remove_field, start_rust_tunnel, get_tunnel_session, unregister_tunnel_session, CloseConnectionReasons, \
     wait_for_tunnel_connection, create_rust_webrtc_settings, \
     print_above_keeper_prompt
-from .pam.router_helper import get_dag_leafs
+from .pam.router_helper import get_dag_leafs, get_router_url
 from .pam.vault_target import update_pam_record, reload_pam_record_if_nsf_updated, records_in_folder
+from .pam.jit_utils import (ELEVATION_EXPIRY_NOTE, format_elevation_expiry, is_jit_elevation_active,
+                            parse_elevation_expiry)
 from .pam_import.keeper_ai_settings import get_resource_jit_settings
 from .pam_import.nsf_helpers import sync_down_preserving_nsf_keys
 from .pam_launch.terminal_connection import _extract_user_record_credentials
@@ -55,7 +58,7 @@ import json
 from ..params import LAST_RECORD_UID
 from ..subfolder import find_folders, try_resolve_path
 from ..utils import value_to_boolean
-from ..constants import get_relay_host, get_router_host, get_keeper_server_hostname
+from ..constants import get_relay_host, get_keeper_host_for_services
 
 # Per-record map of pending lease-expiry timers. Used by PAMTunnelStartCommand
 # to cancel any prior timer for the same record before scheduling a new one,
@@ -626,11 +629,11 @@ class PAMTunnelEditCommand(Command):
 
             tmp_dag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, config_uid,
                                 transmission_key=transmission_key)
-            old_dag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, existing_config_uid,
-                                transmission_key=transmission_key)
-
             if config_uid and existing_config_uid != config_uid:
-                old_dag.remove_from_dag(record_uid)
+                if existing_config_uid:
+                    old_dag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key,
+                                        existing_config_uid, transmission_key=transmission_key)
+                    old_dag.remove_from_dag(record_uid)
                 tmp_dag.link_resource_to_config(record_uid)
 
             if tmp_dag is None or not tmp_dag.linking_dag.has_graph:
@@ -724,17 +727,19 @@ class PAMTunnelEditCommand(Command):
                     record.custom.append(pam_settings)
                 if not pam_settings.value:
                     pam_settings.value.append({"connection": {}, "portForward": {}})
-                if "connection" not in pam_settings.value[0]:
-                    pam_settings.value[0]["connection"] = {}
-                current_value = pam_settings.value[0]["connection"].get('allowKeeperDBProxy')
+                # The DB gate lives in portForward (as in the Web Vault); the legacy
+                # connection.allowKeeperDBProxy is neither read, moved nor deleted here.
+                if not isinstance(pam_settings.value[0].get("portForward"), dict):
+                    pam_settings.value[0]["portForward"] = {}
+                current_value = pam_settings.value[0]["portForward"].get('allowKeeperDBProxy')
                 if keeper_db_proxy == 'on' and current_value is not True:
-                    pam_settings.value[0]["connection"]["allowKeeperDBProxy"] = True
+                    pam_settings.value[0]["portForward"]["allowKeeperDBProxy"] = True
                     dirty = True
                 elif keeper_db_proxy == 'off' and current_value is not False:
-                    pam_settings.value[0]["connection"]["allowKeeperDBProxy"] = False
+                    pam_settings.value[0]["portForward"]["allowKeeperDBProxy"] = False
                     dirty = True
                 elif keeper_db_proxy == 'default' and current_value is not None:
-                    pam_settings.value[0]["connection"].pop('allowKeeperDBProxy', None)
+                    pam_settings.value[0]["portForward"].pop('allowKeeperDBProxy', None)
                     dirty = True
 
             # Handle --keeper-proxy: generalized on/off/default that auto-selects the
@@ -752,7 +757,7 @@ class PAMTunnelEditCommand(Command):
                 proxy_bucket = None
                 if record_type == 'pamDatabase' or protocol in PAMConnectionEditCommand.db_protocols:
                     proxy_key = 'allowKeeperDBProxy'
-                    proxy_bucket = 'connection'
+                    proxy_bucket = 'portForward'  # moved from connection (legacy, left untouched)
                 elif protocol == 'rdp':
                     proxy_key = 'allowKeeperRDPProxy'
                     proxy_bucket = 'portForward'
@@ -1956,13 +1961,13 @@ class PAMTunnelDiagnoseCommand(Command):
                     pass
 
     @classmethod
-    def _test_websocket(cls, hostname: str, port: int = 443, proxies=None, verify=True) -> Tuple[bool, str, int]:
+    def _test_websocket(cls, url: str, proxies=None, verify=True) -> Tuple[bool, str, int]:
         """HTTP Upgrade probe — any 4xx means the server is reachable."""
         t0 = time.monotonic()
         resp = None
         try:
             resp = requests.get(
-                f'https://{hostname}:{port}/',
+                url.rstrip('/') + '/',
                 headers={
                     'Upgrade': 'websocket',
                     'Connection': 'Upgrade',
@@ -2132,17 +2137,18 @@ class PAMTunnelDiagnoseCommand(Command):
                                '--turn-test / --stun-only requires a record argument: '
                                'pam tunnel diagnose <pamMachine-or-pamDirectory-UID> --turn-test')
 
-        server = 'keepersecurity.us' if params.server == 'govcloud.keepersecurity.us' else params.server
-        server_host = get_keeper_server_hostname(server)
+        server_host = get_keeper_host_for_services(params.server)
         krelay_server = get_relay_host(params.server)
-        connect_host = get_router_host(params.server)
+        connect_url = get_router_url(params)
+        connect_parsed = urlparse(connect_url)
+        connect_host = f'{connect_parsed.hostname}:{connect_parsed.port or (80 if connect_parsed.scheme == "http" else 443)}'
 
         # ── header ────────────────────────────────────────────────────────────
         self._print_header()
         print()
         now = datetime.datetime.utcnow()
-        region_label = 'US' if server == 'keepersecurity.com' else 'GOVCLOUD' if server == 'keepersecurity.us' else server.split('.')[-1].upper()
-        print(self._green(f'  Region  {region_label}  \u00b7  {server}'))
+        region_label = 'US' if server_host == 'keepersecurity.com' else 'GOVCLOUD' if server_host == 'keepersecurity.us' else server_host.split('.')[-1].upper()
+        print(self._green(f'  Region  {region_label}  \u00b7  {server_host}'))
         print(self._green(f'  Date    {now.strftime("%Y-%m-%d  %H:%M")} UTC'))
         if record_name:
             print(self._green(f'  Record  {record_name}'))
@@ -2179,8 +2185,8 @@ class PAMTunnelDiagnoseCommand(Command):
         _record(f'HTTPS  {server_host}:443', passed, detail, ms)
 
         passed, detail, ms = self._test_websocket(
-            connect_host, proxies=params.rest_context.proxies, verify=params.ssl_verify)
-        _record(f'WebSocket  {connect_host}:443', passed, detail, ms)
+            connect_url, proxies=params.rest_context.proxies, verify=params.ssl_verify)
+        _record(f'WebSocket  {connect_host}', passed, detail, ms)
 
         print()
 
@@ -2436,7 +2442,11 @@ class PAMTunnelDiagnoseCommand(Command):
                                 print(f'      {self._green("portForward.port"):<36}{_val(pf.get("port"))}')
                                 print(f'      {self._green("connection.port"):<36}{_val(cn.get("port"))}')
                                 print(f'      {self._green("connection.protocol"):<36}{_val(cn.get("protocol"))}')
-                                print(f'      {self._green("connection.allowKeeperDBProxy"):<36}{_val(cn.get("allowKeeperDBProxy"))}')
+                                print(f'      {self._green("portForward.allowKeeperDBProxy"):<36}{_val(pf.get("allowKeeperDBProxy"))}')
+                                if cn.get("allowKeeperDBProxy") is not None:
+                                    print(f'      {self._green("connection.allowKeeperDBProxy (legacy)"):<36}{_val(cn.get("allowKeeperDBProxy"))}')
+                                print(f'      {self._green("portForward.allowKeeperRDPProxy"):<36}{_val(pf.get("allowKeeperRDPProxy"))}')
+                                print(f'      {self._green("portForward.allowKeeperSSHProxy"):<36}{_val(pf.get("allowKeeperSSHProxy"))}')
                                 print(f'      {self._green("connection.recordingIncludeKeys"):<36}{_val(cn.get("recordingIncludeKeys"))}')
                                 print(f'      {self._green("connection.security"):<36}{_val(cn.get("security"))}')
                                 print(f'      {self._green("connection.ignoreCert"):<36}{_val(cn.get("ignoreCert"))}')
@@ -3167,6 +3177,15 @@ class PAMConnectionEditCommand(Command):
                         choices=['any', 'nla', 'tls', 'vmconnect', 'rdp', 'default'],
                         help='RDP Security Mode (any/nla/tls/vmconnect/rdp, or default to unset). '
                              'Supported for rdp protocol only.')
+    parser.add_argument('--allow-copy', required=False, dest='allow_copy', choices=choices,
+                        help='Allow copying from remote session (on/off/default). '
+                             'Supported for rdp, vnc, ssh, telnet, mysql, postgresql, and sql-server.')
+    parser.add_argument('--allow-paste', required=False, dest='allow_paste', choices=choices,
+                        help='Allow pasting into remote session (on/off/default). '
+                             'Supported for rdp, vnc, ssh, telnet, mysql, postgresql, and sql-server.')
+    parser.add_argument('--sftp', required=False, dest='sftp', choices=choices,
+                        help='Enable SFTP file transfer on connection (on/off/default). '
+                             'Supported for ssh, rdp, and vnc protocols.')
     parser.add_argument('--rotate-on-termination', required=False, dest='rotate_on_termination',
                         choices=['on', 'off'],
                         help='Rotate launch credentials when the PAM session ends (DAG resource meta)')
@@ -3193,6 +3212,20 @@ class PAMConnectionEditCommand(Command):
             except ValueError:
                 raise CommandError('connection edit', '--connections-override-port must be an integer')
 
+        protocol_arg = kwargs.get('protocol')
+        if ((protocol_arg is not None or kwargs.get('connections_override_port') is not None)
+                and kwargs.get('connections') not in ('on', True)):
+            options = []
+            if protocol_arg is not None:
+                options.append('--protocol')
+            if kwargs.get('connections_override_port') is not None:
+                options.append('--connections-override-port')
+            raise CommandError(
+                'pam connection edit',
+                f'{bcolors.FAIL}{" and ".join(options)} must be used with --connections=on in the same command.'
+                f'{bcolors.ENDC}'
+            )
+
         record_name = kwargs.get('record')
         if not record_name:
             raise CommandError('pam connection edit', 'Record parameter is required.')
@@ -3209,18 +3242,28 @@ class PAMConnectionEditCommand(Command):
         # config parameter is optional and maybe (auto)resolved from PAM record
         config_name = kwargs.get('config', None)
         cfg_rec = RecordMixin.resolve_single_record(params, config_name)
-        if not cfg_rec and record.version == 6:
+        if (not cfg_rec and record.version == 6
+                and record.record_type in ('pamNetworkConfiguration', 'pamAwsConfiguration',
+                                           'pamAzureConfiguration')):
             cfg_rec = record  # trying to edit PAM Config itself
         config_uid = cfg_rec.record_uid if cfg_rec else None
 
         record_uid = record.record_uid
         record_type = record.record_type
         if record_type not in ("pamMachine pamDatabase pamDirectory pamNetworkConfiguration pamAwsConfiguration "
-                               "pamRemoteBrowser pamAzureConfiguration").split():
+                               "pamRemoteBrowser pamAzureConfiguration pamCloudResource").split():
             raise CommandError('', f"{bcolors.FAIL}This record's type is not supported for connections. "
                                    f"Connections are only supported on pamMachine, pamDatabase, pamDirectory, "
-                                   f"pamRemoteBrowser, pamNetworkConfiguration pamAwsConfiguration, and "
-                                   f"pamAzureConfiguration records{bcolors.ENDC}")
+                                   f"pamRemoteBrowser, pamNetworkConfiguration, pamAwsConfiguration, "
+                                   f"pamAzureConfiguration, and pamCloudResource records{bcolors.ENDC}")
+
+        if record_type == 'pamRemoteBrowser' and kwargs.get('typescriptrecording') is not None:
+            raise CommandError(
+                'pam connection edit',
+                f'{bcolors.FAIL}--typescript-recording is not supported for pamRemoteBrowser records. '
+                f'For browser session recording, use `pam rbi edit --record {record_uid} '
+                f'--connections-recording on` instead.{bcolors.ENDC}'
+            )
 
         # Effective protocol (existing, or the one being set by this same call via
         # --connections=on --protocol) — shared by --scrollback, --ignore-server-cert,
@@ -3302,7 +3345,95 @@ class PAMConnectionEditCommand(Command):
                     f'"{effective_protocol or "(unset)"}" on {record_type} records. '
                     f'Allowed protocols: rdp.{bcolors.ENDC}')
 
+        # --allow-copy / --allow-paste: validate record type + effective protocol before any mutation
+        allow_copy_arg = kwargs.get('allow_copy', None)
+        allow_paste_arg = kwargs.get('allow_paste', None)
+        clipboard_protocols = {'rdp', 'vnc', 'telnet', 'ssh', 'sql-server', 'mysql', 'postgresql'}
+        for flag_name, flag_val in (('--allow-copy', allow_copy_arg), ('--allow-paste', allow_paste_arg)):
+            if flag_val is not None:
+                if record_type not in pam_settings_record_types:
+                    raise CommandError('pam connection edit',
+                        f'{bcolors.FAIL}{flag_name} is only supported for pamMachine, pamDatabase, and '
+                        f'pamDirectory records. Record "{record_uid}" is of type "{record_type}".{bcolors.ENDC}')
+                effective_protocol = _get_effective_protocol()
+                if effective_protocol not in clipboard_protocols:
+                    raise CommandError('pam connection edit',
+                        f'{bcolors.FAIL}{flag_name} is not supported for protocol '
+                        f'"{effective_protocol or "(unset)"}" on {record_type} records. '
+                        f'Allowed protocols: {", ".join(sorted(clipboard_protocols))}.{bcolors.ENDC}')
+
+        # --sftp: validate record type + effective protocol before any mutation
+        sftp_arg = kwargs.get('sftp', None)
+        sftp_protocols = {'ssh', 'rdp', 'vnc'}
+        if sftp_arg is not None:
+            if record_type not in pam_settings_record_types:
+                raise CommandError('pam connection edit',
+                    f'{bcolors.FAIL}--sftp is only supported for pamMachine, pamDatabase, and '
+                    f'pamDirectory records. Record "{record_uid}" is of type "{record_type}".{bcolors.ENDC}')
+            effective_protocol = _get_effective_protocol()
+            if effective_protocol not in sftp_protocols:
+                raise CommandError('pam connection edit',
+                    f'{bcolors.FAIL}--sftp is not supported for protocol '
+                    f'"{effective_protocol or "(unset)"}" on {record_type} records. '
+                    f'Allowed protocols: {", ".join(sorted(sftp_protocols))}.{bcolors.ENDC}')
+
         encrypted_session_token, encrypted_transmission_key, transmission_key = get_keeper_tokens(params)
+        cloud_key_events_dirty = False
+        key_events = kwargs.get('key_events')
+        if record_type == 'pamCloudResource' and key_events is not None:
+            # Key-Events on Cloud Resources live in pamRemoteBrowserSettings.
+            # Preserve the existing connection-edit path when the caller also
+            # asks to change connection or DAG settings.
+            if key_events == 'default':
+                settings_field = record.get_typed_field('pamRemoteBrowserSettings')
+                settings_value = settings_field.value[0] if (
+                    settings_field and settings_field.value) else None
+                connection = settings_value.get('connection') if isinstance(settings_value, dict) else None
+                changed = isinstance(connection, dict) and 'recordingIncludeKeys' in connection
+                if changed:
+                    connection.pop('recordingIncludeKeys')
+            elif key_events in ('on', 'off'):
+                settings_field = record.get_typed_field('pamRemoteBrowserSettings')
+                changed = False
+                if not settings_field:
+                    settings_field = vault.TypedField.new_field(
+                        'pamRemoteBrowserSettings', {"connection": {}}, "")
+                    record.fields.append(settings_field)
+                    changed = True
+                if not settings_field.value:
+                    settings_field.value.append({"connection": {}})
+                    changed = True
+                if not isinstance(settings_field.value[0], dict):
+                    settings_field.value[0] = {"connection": {}}
+                    changed = True
+                if not isinstance(settings_field.value[0].get("connection"), dict):
+                    settings_field.value[0]["connection"] = {}
+                    changed = True
+                connection = settings_field.value[0]["connection"]
+                target_value = key_events == 'on'
+                if connection.get('recordingIncludeKeys') != target_value:
+                    connection['recordingIncludeKeys'] = target_value
+                    changed = True
+            else:
+                changed = False
+            cloud_key_events_dirty = changed
+
+            other_options = (
+                'config', 'admin', 'launch_user', 'clear_launch_user',
+                'protocol', 'connections', 'recording', 'typescriptrecording',
+                'connections_override_port', 'scrollback', 'ignore_server_cert',
+                'security_mode', 'rotate_on_termination',
+            )
+            has_other_options = any(
+                kwargs.get(name) is not None and kwargs.get(name) is not False
+                for name in other_options
+            )
+            if not has_other_options:
+                if cloud_key_events_dirty:
+                    was_nsf = update_pam_record(params, record, command='pam connection edit')
+                    reload_pam_record_if_nsf_updated(params, record, record_uid, was_nsf)
+                return
+
         if record_type in "pamNetworkConfiguration pamAwsConfiguration pamAzureConfiguration".split():
             tdag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, record_uid, is_config=True,
                              transmission_key=transmission_key)
@@ -3312,7 +3443,7 @@ class PAMConnectionEditCommand(Command):
             traffic_encryption_key = record.get_typed_field('trafficEncryptionSeed')
             # Generate a 256-bit (32-byte) random seed
             seed = os.urandom(32)
-            dirty = False
+            dirty = cloud_key_events_dirty
             if not traffic_encryption_key or not traffic_encryption_key.value:
                 base64_seed = bytes_to_base64(seed)
                 record_seed = vault.TypedField.new_field('trafficEncryptionSeed', base64_seed, "")
@@ -3335,9 +3466,6 @@ class PAMConnectionEditCommand(Command):
                         pre_settings["connection"]["port"] = connection_override_port
                     if protocol:
                         pre_settings["connection"]["protocol"] = protocol
-                elif protocol or connection_override_port:
-                    logging.warning(f'Connection override port and protocol can be set only when connections are enabled '
-                            f'with {bcolors.OKGREEN}--connections=on{bcolors.ENDC} option')
                 if pre_settings:
                     pam_settings = vault.TypedField.new_field('pamSettings', pre_settings, "")
                     record.custom.append(pam_settings)
@@ -3363,34 +3491,36 @@ class PAMConnectionEditCommand(Command):
                     elif protocol is not None:  # empty string means remove protocol
                         pam_settings.value[0]["connection"].pop("protocol", None)
                     dirty = True
-                elif protocol or connection_override_port:
-                    logging.warning(f'Connection override port and protocol can be set only when connections are enabled '
-                            f'with {bcolors.OKGREEN}--connections=on{bcolors.ENDC} option')
 
-            # pam_settings.value already initialized above
-            key_events = kwargs.get('key_events')  # on/off/default
-            if key_events:
-                psv = pam_settings.value[0] if pam_settings and pam_settings.value else {}
-                vcon = psv.get('connection', {}) if isinstance(psv, dict) else {}
-                rik = vcon.get('recordingIncludeKeys') if isinstance(vcon, dict) else None
+            # pam_settings.value is initialized above for the supported
+            # resource types handled by this shared path.
+            if key_events and record_type != 'pamCloudResource':
+                # This command updates pamRemoteBrowser's legacy pamSettings
+                # field; RBI-specific settings are handled by `pam rbi edit`.
+                settings_field = pam_settings
+                if not settings_field.value:
+                    settings_field.value.append({"connection": {}})
+                if not isinstance(settings_field.value[0], dict):
+                    settings_field.value[0] = {"connection": {}}
+                if not isinstance(settings_field.value[0].get("connection"), dict):
+                    settings_field.value[0]["connection"] = {}
+                connection = settings_field.value[0]["connection"]
                 if key_events == 'default':
-                    if rik is not None:
-                        pam_settings.value[0]["connection"].pop('recordingIncludeKeys', None)
+                    if 'recordingIncludeKeys' in connection:
+                        connection.pop('recordingIncludeKeys')
                         dirty = True
                     else:
                         logging.debug(f'recordingIncludeKeys is already set to "default" on record={record_uid}')
-                elif key_events == 'on':
-                    if value_to_boolean(key_events) != value_to_boolean(rik):
-                        pam_settings.value[0]["connection"]["recordingIncludeKeys"] = True
+                elif key_events in ('on', 'off'):
+                    target_value = key_events == 'on'
+                    if connection.get('recordingIncludeKeys') != target_value:
+                        connection['recordingIncludeKeys'] = target_value
                         dirty = True
                     else:
-                        logging.debug(f'recordingIncludeKeys is already enabled on record={record_uid}')
-                elif key_events == 'off':
-                    if value_to_boolean(key_events) != value_to_boolean(rik):
-                        pam_settings.value[0]["connection"]["recordingIncludeKeys"] = False
-                        dirty = True
-                    else:
-                        logging.debug(f'recordingIncludeKeys is already disabled on record={record_uid}')
+                        logging.debug(
+                            f'recordingIncludeKeys is already '
+                            f'{"enabled" if target_value else "disabled"} on record={record_uid}'
+                        )
                 else:
                     logging.debug(f'Unexpected value for --key-events {key_events} (ignored)')
 
@@ -3452,6 +3582,42 @@ class PAMConnectionEditCommand(Command):
                     else:
                         logging.debug(f'security is already {target_sec} on record={record_uid}')
 
+            # --allow-copy / --allow-paste: apply inverted disableCopy / disablePaste
+            for field_name, arg_val in (('disableCopy', allow_copy_arg), ('disablePaste', allow_paste_arg)):
+                if arg_val is not None:
+                    psv = pam_settings.value[0] if pam_settings and pam_settings.value else {}
+                    vcon = psv.get('connection', {}) if isinstance(psv, dict) else {}
+                    current_val = vcon.get(field_name) if isinstance(vcon, dict) else None
+                    if arg_val == 'default':
+                        if current_val is not None:
+                            pam_settings.value[0]["connection"].pop(field_name, None)
+                            dirty = True
+                    else:
+                        target_val = False if arg_val == 'on' else True
+                        if current_val != target_val:
+                            pam_settings.value[0]["connection"][field_name] = target_val
+                            dirty = True
+
+            # --sftp: apply sftp.enableSftp
+            if sftp_arg is not None:
+                psv = pam_settings.value[0] if pam_settings and pam_settings.value else {}
+                vcon = psv.get('connection', {}) if isinstance(psv, dict) else {}
+                sftp_dict = vcon.get('sftp') if isinstance(vcon, dict) and isinstance(vcon.get('sftp'), dict) else {}
+                current_sftp = sftp_dict.get('enableSftp')
+                if sftp_arg == 'default':
+                    if 'enableSftp' in sftp_dict:
+                        sftp_dict.pop('enableSftp', None)
+                        if not sftp_dict:
+                            pam_settings.value[0]["connection"].pop('sftp', None)
+                        dirty = True
+                else:
+                    target_sftp = True if sftp_arg == 'on' else False
+                    if current_sftp != target_sftp:
+                        if not isinstance(pam_settings.value[0]["connection"].get('sftp'), dict):
+                            pam_settings.value[0]["connection"]['sftp'] = {}
+                        pam_settings.value[0]["connection"]['sftp']['enableSftp'] = target_sftp
+                        dirty = True
+
             if dirty:
                 was_nsf = update_pam_record(params, record, command='pam connection edit')
                 record = reload_pam_record_if_nsf_updated(params, record, record_uid, was_nsf)
@@ -3494,11 +3660,11 @@ class PAMConnectionEditCommand(Command):
 
             tdag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, config_uid,
                              transmission_key=transmission_key)
-            old_dag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, existing_config_uid,
-                                transmission_key=transmission_key)
-
             if config_uid and existing_config_uid != config_uid:
-                old_dag.remove_from_dag(record_uid)
+                if existing_config_uid:
+                    old_dag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key,
+                                        existing_config_uid, transmission_key=transmission_key)
+                    old_dag.remove_from_dag(record_uid)
                 tdag.link_resource_to_config(record_uid)
 
             if tdag is None or not tdag.linking_dag.has_graph:
@@ -3629,7 +3795,7 @@ class PAMConnectionJitCommand(Command):
         prog='pam connection jit',
         description='Configure Just-In-Time (JIT) ephemeral user creation or privilege elevation on a PAM resource.')
     parser.add_argument('record', type=str, action='store',
-                        help='Record UID, path, or title (pamMachine, pamDatabase, or pamDirectory)')
+                        help='Record UID, path, or title (pamMachine, pamDatabase, pamDirectory, or pamCloudResource)')
     parser.add_argument('--configuration', '-c', type=str, dest='configuration', action='store', default=None,
                         help='PAM Configuration UID or title (required when record is linked to 2+ configs)')
     parser.add_argument('--create-ephemeral', type=str, dest='create_ephemeral', action='store', default=None,
@@ -3640,6 +3806,12 @@ class PAMConnectionJitCommand(Command):
                         help='Elevation method (group or role)')
     parser.add_argument('--elevation-string', dest='elevation_string', type=str, action='store', default=None,
                         help='Elevation string')
+    parser.add_argument('--elevation-expiry', dest='elevation_expiry', type=str, action='store', default=None,
+                        metavar='DURATION',
+                        help='Expire privilege after, e.g. 30, 30m, 2h, 1d, 1d12h30m (5 minutes to 365 days). '
+                             'Requires elevate to be true. It is cleared by --elevate false and by --remove '
+                             '(IdP elevation keeps it). '
+                             f'{ELEVATION_EXPIRY_NOTE}')
     parser.add_argument('--base-distinguished-name', dest='base_distinguished_name', type=str, action='store',
                         default=None, help='Base distinguished name')
     parser.add_argument('--ephemeral-account-type', dest='ephemeral_account_type',
@@ -3653,6 +3825,10 @@ class PAMConnectionJitCommand(Command):
     parser.add_argument('--show', dest='show', action='store_true', default=False,
                         help='Show current JIT settings')
 
+    # Options stored in the encrypted jit_settings blob (--elevation-expiry is stored on the resource meta instead).
+    JIT_SETTING_KEYS = ('create_ephemeral', 'elevate', 'elevation_method', 'elevation_string',
+                        'base_distinguished_name', 'ephemeral_account_type', 'pam_directory_record')
+
     def get_parser(self):
         return PAMConnectionJitCommand.parser
 
@@ -3662,8 +3838,7 @@ class PAMConnectionJitCommand(Command):
         remove_flag = kwargs.get('remove', False)
         show_flag = kwargs.get('show', False)
 
-        jit_option_keys = ['create_ephemeral', 'elevate', 'elevation_method', 'elevation_string',
-                           'base_distinguished_name', 'ephemeral_account_type', 'pam_directory_record']
+        jit_option_keys = list(self.JIT_SETTING_KEYS) + ['elevation_expiry']
         jit_options_provided = any(kwargs.get(k) is not None for k in jit_option_keys)
 
         # Mutual exclusion checks
@@ -3676,10 +3851,17 @@ class PAMConnectionJitCommand(Command):
         if not remove_flag and not show_flag and not jit_options_provided:
             raise CommandError('', f'{bcolors.FAIL}Provide at least one JIT option, --remove, or --show.{bcolors.ENDC}')
 
+        # Validate --elevation-expiry up front so a bad value fails before any lookup or write.
+        if kwargs.get('elevation_expiry') is not None:
+            try:
+                kwargs['elevation_expiry_ms'] = parse_elevation_expiry(kwargs['elevation_expiry'])
+            except ValueError as e:
+                raise CommandError('', f'{bcolors.FAIL}{e}{bcolors.ENDC}')
+
         # 1. Resolve record: try UID/path first, then title search across PAM resource types
         record = RecordMixin.resolve_single_record(params, record_name)
         if record is None:
-            pam_resource_types = {'pamMachine', 'pamDatabase', 'pamDirectory'}
+            pam_resource_types = {'pamMachine', 'pamDatabase', 'pamDirectory', 'pamCloudResource'}
             matches = []
             for uid in params.record_cache:
                 rec = vault.KeeperRecord.load(params, uid)
@@ -3694,10 +3876,10 @@ class PAMConnectionJitCommand(Command):
 
         # 2. Record type check
         if not isinstance(record, vault.TypedRecord) or \
-                record.record_type not in ('pamMachine', 'pamDatabase', 'pamDirectory'):
+                record.record_type not in ('pamMachine', 'pamDatabase', 'pamDirectory', 'pamCloudResource'):
             raise CommandError('',
                 f'{bcolors.FAIL}JIT settings are only supported on pamMachine, pamDatabase, '
-                f'and pamDirectory records.{bcolors.ENDC}')
+                f'pamDirectory, and pamCloudResource records.{bcolors.ENDC}')
 
         record_uid = record.record_uid
 
@@ -3745,13 +3927,23 @@ class PAMConnectionJitCommand(Command):
             self._do_set(params, kwargs, record_uid, config_uid)
 
     def _do_show(self, params, record, record_uid, config_uid):
-        from .pam_import.keeper_ai_settings import get_resource_jit_settings, get_resource_domain_dir_uid
+        from .pam_import.keeper_ai_settings import (get_resource_jit_settings, get_resource_domain_dir_uid,
+                                                     get_resource_elevation_expiry)
 
         settings = get_resource_jit_settings(params, record_uid, config_uid)
+        # The elevation expiry lives on the resource meta, not in the JIT settings, so it can be set
+        # while JIT settings are empty (and --remove leaves it in place).
+        expiry_ms = get_resource_elevation_expiry(params, record_uid, config_uid)
+
+        elevation_active = is_jit_elevation_active(settings)
 
         print(f'\nJIT Settings for {bcolors.OKBLUE}{record.title}{bcolors.ENDC} ({record_uid}):')
         if not settings:
-            print(f'  {bcolors.WARNING}No JIT settings configured.{bcolors.ENDC}\n')
+            print(f'  {bcolors.WARNING}No JIT settings configured.{bcolors.ENDC}')
+            if expiry_ms is not None:
+                print(f'  Elevation Expiry: {format_elevation_expiry(expiry_ms)}')
+                self._print_stale_expiry_hint(record_uid)
+            print()
             return
 
         field_labels = [
@@ -3765,6 +3957,14 @@ class PAMConnectionJitCommand(Command):
         for key, label in field_labels:
             if key in settings:
                 print(f'  {label}: {settings[key]}')
+            if key == 'elevationString':
+                if expiry_ms is not None:
+                    print(f'  Elevation Expiry: {format_elevation_expiry(expiry_ms)}')
+                elif elevation_active:
+                    print('  Elevation Expiry: not set')
+
+        if expiry_ms is not None and not elevation_active:
+            self._print_stale_expiry_hint(record_uid)
 
         if settings.get('ephemeralAccountType') == 'domain':
             domain_dir_uid = get_resource_domain_dir_uid(params, record_uid, config_uid)
@@ -3784,9 +3984,35 @@ class PAMConnectionJitCommand(Command):
         else:
             print(f'{bcolors.WARNING}No JIT settings found or removal failed.{bcolors.ENDC}')
 
+        # The elevation expiry (resource meta) must go with the JIT settings: KRouter cannot see that elevation
+        # is off and would keep ending sessions when the time runs out. Also runs when the removal above
+        # reported nothing to remove, so a resource left with a stale expiry can be repaired.
+        self._clear_elevation_expiry(params, record_uid, config_uid, jit_saved=ok,
+                                     retry_command=f'pam connection jit {record_uid} --remove')
+
+    @staticmethod
+    def _print_stale_expiry_hint(record_uid):
+        print(f'  {bcolors.WARNING}Elevation is off but an elevation expiry is still stored: connections to this '
+              f'resource are ended when it runs out. Clear it with: pam connection jit {record_uid} --elevate false '
+              f'(or --remove).{bcolors.ENDC}')
+
+    def _clear_elevation_expiry(self, params, record_uid, config_uid, jit_saved, retry_command=None):
+        from .pam_import.keeper_ai_settings import clear_resource_elevation_expiry, get_resource_elevation_expiry
+
+        stored_ms = get_resource_elevation_expiry(params, record_uid, config_uid)
+        if stored_ms is None:
+            return
+        if not clear_resource_elevation_expiry(params, record_uid, config_uid):
+            raise CommandError('',
+                f'{bcolors.FAIL}Failed to clear the elevation expiry ({format_elevation_expiry(stored_ms)})'
+                f'{" (the JIT settings were saved)" if jit_saved else ""}. While it is set, sessions on this '
+                f'resource are ended when it runs out. The KRouter must support the elevation expiry '
+                f'setting; run with --debug for details.'
+                f'{f" Retry: {retry_command}" if retry_command else ""}{bcolors.ENDC}')
+        print(f'{bcolors.OKGREEN}Elevation expiry ({format_elevation_expiry(stored_ms)}) cleared.{bcolors.ENDC}')
+
     def _do_set(self, params, kwargs, record_uid, config_uid):
-        from .pam_import.keeper_ai_settings import (get_resource_jit_settings, set_resource_jit_settings,
-                                                     set_resource_domain_dir)
+        from .pam_import.keeper_ai_settings import get_resource_jit_settings
 
         # Merge provided CLI args into existing settings
         existing = get_resource_jit_settings(params, record_uid, config_uid) or {}
@@ -3815,6 +4041,52 @@ class PAMConnectionJitCommand(Command):
         ephemeral_type = kwargs.get('ephemeral_account_type')
         if ephemeral_type is not None:
             jit_dict['ephemeralAccountType'] = ephemeral_type
+
+        # The elevation expiry only applies when elevation is on (existing setting or set in this same command).
+        expiry_ms = kwargs.get('elevation_expiry_ms')
+        if expiry_ms is not None and not is_jit_elevation_active(jit_dict):
+            raise CommandError('',
+                f'{bcolors.FAIL}--elevation-expiry requires elevate to be true: pass --elevate true '
+                f'(with this command or an earlier one).{bcolors.ENDC}')
+
+        jit_saved = any(kwargs.get(k) is not None for k in self.JIT_SETTING_KEYS)
+        if jit_saved:
+            self._save_jit_settings(params, kwargs, record_uid, config_uid, jit_dict)
+
+        if expiry_ms is not None:
+            self._save_elevation_expiry(params, record_uid, config_uid, expiry_ms, jit_saved)
+        elif kwargs.get('elevate') is not None and not value_to_boolean(kwargs.get('elevate')):
+            if is_jit_elevation_active(jit_dict):
+                # IdP elevation (useIDPElevation) stays on, so the expiry still applies and is kept.
+                print(f'IdP elevation is still on; the elevation expiry was not changed. To clear it, turn off '
+                      f'"Use Identity Provider Elevation" in the Web Vault and run this command again, or run '
+                      f'pam connection jit {record_uid} --remove (removes all JIT settings).')
+            else:
+                # Elevation switched off: clear the expiry too (stored on the resource meta, which KRouter reads
+                # without knowing elevation is off), otherwise sessions are ended when it runs out.
+                self._clear_elevation_expiry(params, record_uid, config_uid, jit_saved=jit_saved,
+                                             retry_command=f'pam connection jit {record_uid} --elevate false')
+        elif jit_saved and not is_jit_elevation_active(jit_dict):
+            # Another option was changed on a resource whose elevation is off: report a stale expiry left behind
+            # (e.g. by the Web Vault) instead of silently leaving sessions to be ended.
+            from .pam_import.keeper_ai_settings import get_resource_elevation_expiry
+            stale_ms = get_resource_elevation_expiry(params, record_uid, config_uid)
+            if stale_ms is not None:
+                self._print_stale_expiry_hint(record_uid)
+
+    def _save_elevation_expiry(self, params, record_uid, config_uid, expiry_ms, jit_saved):
+        from .pam_import.keeper_ai_settings import set_resource_elevation_expiry
+
+        if not set_resource_elevation_expiry(params, record_uid, expiry_ms, config_uid):
+            raise CommandError('',
+                f'{bcolors.FAIL}Failed to save the elevation expiry'
+                f'{" (the other JIT settings were saved)" if jit_saved else ""}. The KRouter must support the '
+                f'elevation expiry setting; run with --debug for details.{bcolors.ENDC}')
+        print(f'{bcolors.OKGREEN}Elevation expiry set to {format_elevation_expiry(expiry_ms)}.{bcolors.ENDC}')
+        print(ELEVATION_EXPIRY_NOTE)
+
+    def _save_jit_settings(self, params, kwargs, record_uid, config_uid, jit_dict):
+        from .pam_import.keeper_ai_settings import set_resource_jit_settings, set_resource_domain_dir
 
         # Validate domain requires --pam-directory-record
         pam_dir_record = kwargs.get('pam_directory_record')
@@ -3863,6 +4135,11 @@ class PAMConnectionJitCommand(Command):
         if not ok:
             raise CommandError('', f'{bcolors.FAIL}Failed to save JIT settings.{bcolors.ENDC}')
 
+        # The jit_settings write is now the newest DATA edge; re-add `meta` so it stays the newest one
+        # (same as `pam connection ai`) for every reader that takes the last-written edge.
+        from .pam_import.keeper_ai_settings import refresh_meta_to_latest
+        refresh_meta_to_latest(params, record_uid, config_uid)
+
         # Add/replace domain LINK edge if pamDirectory provided
         if pam_dir_uid:
             set_resource_domain_dir(params, record_uid, pam_dir_uid, config_uid)
@@ -3875,10 +4152,16 @@ _PAM_CONNECTION_AI_RESOURCE_TYPES = frozenset({
     'pamDatabase',
     'pamDirectory',
     'pamRemoteBrowser',
+    'pamCloudResource',
 })
 _PAM_CONNECTION_AI_RESOURCE_TYPES_LABEL = (
-    'pamMachine, pamDatabase, pamDirectory, or pamRemoteBrowser'
+    'pamMachine, pamDatabase, pamDirectory, pamRemoteBrowser, or pamCloudResource'
 )
+# KeeperAI can only analyze resources when both supported session recording
+# streams are enabled by the linked PAM Configuration.  This mirrors the
+# Web Vault's prerequisite warning; the AI setting is still written so the
+# command remains consistent with the Vault behavior.
+_KEEPER_AI_REQUIRED_RECORDING_SETTINGS = ('sessionRecording', 'typescriptRecording')
 
 
 class PAMConnectionAiCommand(Command):
@@ -4099,6 +4382,15 @@ class PAMConnectionAiCommand(Command):
                 f'Use: pam connection edit {record_uid} --config <ConfigUID> --connections=on '
                 f'(list configs: pam config list).{bcolors.ENDC}')
 
+        if enabled == 'on':
+            recording_types_enabled = all(
+                tdag.get_resource_setting(config_uid, 'allowedSettings', setting) == 'on'
+                for setting in _KEEPER_AI_REQUIRED_RECORDING_SETTINGS
+            )
+            if not recording_types_enabled:
+                print(f'{bcolors.WARNING}All session recording types are required to enable KeeperAI.'
+                      f'{bcolors.ENDC}')
+
         tdag.set_resource_allowed(
             resource_uid=record_uid,
             ai_enabled=enabled,
@@ -4189,7 +4481,7 @@ class PAMRbiEditCommand(Command):
 
     # Record and Configuration
     parser.add_argument('--record', '-r', type=str, required=True, dest='record', action='store',
-                        help='The record UID or path of the RBI record.')
+                        help='The record UID or path of the RBI record (pamRemoteBrowser or pamCloudResource).')
     parser.add_argument('--configuration', '-c', required=False, dest='config', action='store',
                         help='The PAM Configuration UID or path to use for connections. '
                         'Use command `pam config list` to view available PAM Configurations.')
@@ -4249,6 +4541,8 @@ class PAMRbiEditCommand(Command):
     parser.add_argument('--session-persistence', '-sp', dest='session_persistence',
                         choices=['none', 'user', 'resource', 'default'],
                         help='RBI session persistence (none/user/resource; default = unset)')
+    parser.add_argument('--url', '-u', dest='url', type=str, action='store',
+                        help='Set the target URL (rbiUrl) on the RBI record')
 
     # Utility
     parser.add_argument('--silent', '-s', required=False, dest='silent', action='store_true',
@@ -4268,6 +4562,7 @@ class PAMRbiEditCommand(Command):
         rbi = kwargs.get('rbi')  # on/off/default
         recording = kwargs.get('recording')  # on/off/default
         silent = kwargs.get('silent') or False
+        url = kwargs.get('url')  # str or None
 
         # New RBI settings (Phase 1 - KC-1034)
         allow_url_navigation = kwargs.get('allow_url_navigation')  # on/off/default/None
@@ -4298,6 +4593,7 @@ class PAMRbiEditCommand(Command):
 
         # Check if any setting argument is provided
         has_new_settings = any([
+            url is not None,
             allow_url_navigation is not None,
             ignore_server_cert is not None,
             allow_file_uploads is not None,
@@ -4328,10 +4624,11 @@ class PAMRbiEditCommand(Command):
 
         record_uid = record.record_uid
         record_type = record.record_type
-        if record_type != "pamRemoteBrowser":
+        if record_type not in ("pamRemoteBrowser", "pamCloudResource"):
             raise CommandError('pam rbi edit', f"{bcolors.FAIL}Record {record_uid} of type {record_type} "
                                "cannot be set up for RBI connections. "
-                               f"RBI connection records must be of type: pamRemoteBrowser{bcolors.ENDC}")
+                               f"RBI connection records must be of type: pamRemoteBrowser or pamCloudResource"
+                               f"{bcolors.ENDC}")
 
         # record data (JSON) manipulations: autofill, key_events
         dirty = False
@@ -4362,6 +4659,19 @@ class PAMRbiEditCommand(Command):
         if (isinstance(rbs_fld, vault.TypedField) and rbs_fld.value
                 and isinstance(rbs_fld.value[0], dict)):
             if _coerce_settings_subdicts(rbs_fld.value[0], 'connection'):
+                dirty = True
+
+        if url is not None:
+            rbi_url_fld = record.get_typed_field('rbiUrl')
+            if not rbi_url_fld:
+                rbi_url_fld = record.get_typed_field('url')
+            target_url_values = [url] if url else []
+            if rbi_url_fld:
+                if rbi_url_fld.value != target_url_values:
+                    rbi_url_fld.value = target_url_values
+                    dirty = True
+            elif url:
+                record.fields.append(vault.TypedField.new_field('rbiUrl', url, ''))
                 dirty = True
 
         if autofill:

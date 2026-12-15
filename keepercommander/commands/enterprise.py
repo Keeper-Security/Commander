@@ -17,6 +17,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import string
 import time
 from argparse import RawTextHelpFormatter
@@ -40,7 +41,8 @@ from .aram import ActionReportCommand, API_EVENT_SUMMARY_ROW_LIMIT
 from .base import user_choice, suppress_exit, raise_parse_exception, dump_report_data, Command, field_to_title, \
     report_output_parser
 from .enterprise_common import EnterpriseCommand
-from .helpers.enterprise import is_valid_name_length, simplify_batch_responses
+from .helpers.enterprise import execute_batch_confirming_ksm_cascade, is_valid_name_length, \
+    simplify_batch_responses
 from .automator import AutomatorListCommand
 from .enterprise_push import EnterprisePushCommand, enterprise_push_parser
 from .transfer_account import EnterpriseTransferUserCommand, transfer_user_parser
@@ -150,6 +152,9 @@ enterprise_info_parser.add_argument('pattern', nargs='?', type=str,
 
 enterprise_node_parser = argparse.ArgumentParser(prog='enterprise-node', description='Manage an enterprise node')
 enterprise_node_parser.add_argument('-f', '--force', dest='force', action='store_true', help='do not prompt for confirmation')
+enterprise_node_parser.add_argument('--force-remove-share', dest='force_remove_share', action='store_true',
+                         help='confirm that removing team access may lock or delete Keeper Secrets Manager '
+                              'devices (no prompt)')
 enterprise_node_parser.add_argument('--wipe-out', dest='wipe_out', action='store_true', help='wipe out node content')
 enterprise_node_parser.add_argument('--add', dest='add', action='store_true', help='create node')
 enterprise_node_parser.add_argument('--parent', dest='parent', action='store', help='Parent Node Name or ID')
@@ -167,6 +172,9 @@ enterprise_node_parser.exit = suppress_exit
 
 enterprise_user_parser = argparse.ArgumentParser(prog='enterprise-user', description='Manage an enterprise user')
 enterprise_user_parser.add_argument('-f', '--force', dest='force', action='store_true', help='do not prompt for confirmation')
+enterprise_user_parser.add_argument('--force-remove-share', dest='force_remove_share', action='store_true',
+                         help='confirm that removing team access may lock or delete Keeper Secrets Manager '
+                              'devices (no prompt)')
 enterprise_user_parser.add_argument('-v', '--verbose', dest='verbose', action='store_true', help='print ids')
 enterprise_user_parser.add_argument('--expire', dest='expire', action='store_true', help='expire master password')
 enterprise_user_parser.add_argument('--extend', dest='extend', action='store_true',
@@ -195,9 +203,14 @@ enterprise_user_parser.error = raise_parse_exception
 enterprise_user_parser.exit = suppress_exit
 
 
-enterprise_role_parser = argparse.ArgumentParser(prog='enterprise-role', description='Manage an enterprise role policy')
+enterprise_role_parser = argparse.ArgumentParser(
+    prog='enterprise-role', description='Manage an enterprise role policy',
+    epilog='ip_gold_list: IPv4 addresses or ranges exempt from Impossible Travel (maximum geographic distance) '
+           'checks when resuming or validating a session. This does not override IP allowlist or country restrictions.',
+)
 enterprise_role_parser.add_argument('-f', '--force', dest='force', action='store_true', help='do not prompt for confirmation')
-enterprise_role_parser.add_argument('-v', '--verbose', dest='verbose', action='store_true', help='print ids')
+enterprise_role_parser.add_argument('-v', '--verbose', dest='verbose', action='store_true',
+                                    help='print IDs and list enforcement keys, including unset policies')
 enterprise_role_parser.add_argument('--format', dest='format', action='store', choices=['text', 'json'],
                                     default='table', help='output format.')
 enterprise_role_parser.add_argument('--output', dest='output', action='store',
@@ -221,7 +234,8 @@ enterprise_role_parser.add_argument('-ap', '--add-privilege', dest='add_privileg
 enterprise_role_parser.add_argument('-rp', '--remove-privilege', dest='remove_privilege', action='append',
                                     metavar='PRIVILEGE', help='remove privilege from managed node')
 enterprise_role_parser.add_argument('--enforcement', dest='enforcements', action='append', metavar='KEY:VALUE',
-                                    help='sets role enforcement')
+                                     help='set a role enforcement; an empty VALUE removes it. For boolean keys, '
+                                          'true sets the policy and false removes it')
 enterprise_role_parser.add_argument('--cascade', dest='cascade', action='store', choices=['on', 'off'],
                                     help='apply to the children nodes. \'add-admin\' only')
 enterprise_role_parser.add_argument('role', type=str, nargs='+', help='Role Name or ID. Can be repeated.')
@@ -231,6 +245,9 @@ enterprise_role_parser.exit = suppress_exit
 
 enterprise_team_parser = argparse.ArgumentParser(prog='enterprise-team', description='Manage an enterprise team')
 enterprise_team_parser.add_argument('-f', '--force', dest='force', action='store_true', help='do not prompt for confirmation')
+enterprise_team_parser.add_argument('--force-remove-share', dest='force_remove_share', action='store_true',
+                         help='confirm that removing team access may lock or delete Keeper Secrets Manager '
+                              'devices (no prompt)')
 enterprise_team_parser.add_argument('-v', '--verbose', dest='verbose', action='store_true', help='print ids')
 enterprise_team_parser.add_argument('--add', dest='add', action='store_true', help='create team')
 enterprise_team_parser.add_argument('--approve', dest='approve', action='store_true', help='approve queued team')
@@ -943,6 +960,8 @@ class EnterpriseInfoCommand(EnterpriseCommand):
                 supported_columns = SUPPORTED_ROLE_COLUMNS
                 if len(columns) == 0:
                     columns.update(('default_role', 'admin', 'node', 'user_count'))
+                    if kwargs.get('format') == 'json' and kwargs.get('verbose'):
+                        columns.add('enforcements')
                 else:
                     wc = columns.difference(supported_columns, BASE_ROLE_COLUMNS)
                     if len(wc) > 0:
@@ -1598,7 +1617,8 @@ class EnterpriseNodeCommand(EnterpriseCommand):
                         request_batch.append(rq)
 
         if request_batch:
-            rss = api.execute_batch(params, request_batch)
+            rss = execute_batch_confirming_ksm_cascade(
+                params, request_batch, kwargs.get('force_remove_share'))
             simplify_batch_responses(rss)
             for rq, rs in zip(request_batch, rss):
                 command = rq.get('command')
@@ -2068,7 +2088,8 @@ class EnterpriseUserCommand(EnterpriseCommand):
 
         results = None
         if request_batch:
-            results = api.execute_batch(params, request_batch)
+            results = execute_batch_confirming_ksm_cascade(
+                params, request_batch, kwargs.get('force_remove_share'))
             simplify_batch_responses(results)
             for rq, rs in zip(request_batch, results):
                 command = rq.get('command')
@@ -2508,11 +2529,13 @@ class EnterpriseRoleCommand(EnterpriseCommand):
             add_team, remove_team = kwargs.get('add_team'), kwargs.get('remove_team')
             add_user, remove_user = kwargs.get('add_user'), kwargs.get('remove_user')
 
+            is_delete_or_copy = bool(kwargs.get('delete') or kwargs.get('copy') or kwargs.get('clone'))
+
             if kwargs.get('delete'):
                 for role in matched_roles:
                     request_batch.append({ "command": "role_delete", "role_id": role['role_id'] })
 
-            elif add_team or remove_team or add_user or remove_user:
+            if not is_delete_or_copy and (add_team or remove_team or add_user or remove_user):
                 if add_team or remove_team:
                     team_msgs, blocked_admin = self.change_role_teams(params, matched_roles, add_team, remove_team)
                     non_batch_update_msgs += team_msgs
@@ -2524,11 +2547,11 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                         params, matched_roles, add_user, remove_user, kwargs.get('force')
                     )
 
-            elif kwargs.get('enforcements'):
+            if not is_delete_or_copy and kwargs.get('enforcements'):
                 skip_display = True
                 file_prefix = '$FILE='
                 for enforcement in kwargs['enforcements']:
-                    tokens = enforcement.split(':')
+                    tokens = enforcement.split(':', 1)
                     if len(tokens) != 2:
                         logging.warning('Enforcement %s is skipped. Expected format:  KEY:[VALUE]', enforcement)
                         continue
@@ -2594,6 +2617,21 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                                 continue
                         elif enforcement_type == 'string':
                             pass
+                        elif enforcement_type == 'country_list':
+                            countries = ','.join(x.strip() for x in enforcement_value.split(','))
+                            if not re.fullmatch(r'(ALLOW|BLOCK)(,(?:[A-Z]{2}|UNKNOWN))+', countries, re.I | re.ASCII):
+                                logging.warning('Enforcement %s expects ALLOW,<country codes> or BLOCK,<country codes>', key)
+                                continue
+                            enforcement_value = countries.upper()
+                        elif enforcement_type == 'json':
+                            try:
+                                enforcement_value = json.loads(enforcement_value)
+                            except ValueError:
+                                logging.warning('Enforcement %s expects a JSON object', key)
+                                continue
+                            if not isinstance(enforcement_value, dict):
+                                logging.warning('Enforcement %s expects a JSON object', key)
+                                continue
                         elif enforcement_type.startswith('ternary_'):
                             enforcement_value = enforcement_value.lower()
                             if enforcement_value in {'e', 'enforce'}:
@@ -2626,7 +2664,9 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                             for i in range(len(ip_ranges)):
                                 range_str = ip_ranges[i]
                                 ranges = range_str.split('-')
-                                if len(ranges) == 2:
+                                if ':' in range_str:
+                                    all_resolved = False  # KeeperApp's IP whitelist format supports IPv4 only.
+                                elif len(ranges) == 2:
                                     try:
                                         ip_addr1 = ipaddress.ip_address(ranges[0])
                                         ip_addr2 = ipaddress.ip_address(ranges[1])
@@ -2778,7 +2818,7 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                     for role in matched_roles:
                         role_id = role['role_id']
                         enforcements = next((x['enforcements'] for x in role_enforcements if x['role_id'] == role_id), None)
-                        existing_enforcement = enforcements.get(key) if enforcements else None
+                        existing_enforcement = key in (enforcements or {})
                         if enforcement_value is not None:
                             rq = {
                                 'command': 'role_enforcement_update' if existing_enforcement else 'role_enforcement_add',
@@ -2803,7 +2843,7 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                             else:
                                 logging.warning('Enforcement \"%s\" is not set for role %d. Skipping', key, role_id)
 
-            elif kwargs.get('add_admin') or kwargs.get('remove_admin'):
+            if not is_delete_or_copy and (kwargs.get('add_admin') or kwargs.get('remove_admin')):
                 skip_display = True
                 node_lookup = {}
                 if 'nodes' in params.enterprise:
@@ -2838,24 +2878,39 @@ class EnterpriseRoleCommand(EnterpriseCommand):
 
                 for role in matched_roles:
                     role_id = role['role_id']
-                    for node_id in node_changes:
-                        is_add, node_name = node_changes[node_id]
-                        is_update = is_add and self.is_node_managed_by_role(params, node_id, role_id)
+                    for managed_node_id in node_changes:
+                        is_add, node_name = node_changes[managed_node_id]
+                        is_update = is_add and self.is_node_managed_by_role(params, managed_node_id, role_id)
                         command = 'role_managed_node_remove' if not is_add \
                             else 'role_managed_node_update' if is_update \
                             else 'role_managed_node_add'
                         rq = {
                             "command": command,
                             "role_id": role_id,
-                            "managed_node_id": node_id
+                            "managed_node_id": managed_node_id
                         }
                         if is_add:
                             rq['cascade_node_management'] = (kwargs.get('cascade') == 'on') or False
                             if not is_update:
                                 rq['tree_keys'] = []
-                                if 'role_users' in params.enterprise:
-                                    for user_id in [x['enterprise_user_id'] for x in params.enterprise['role_users'] if x['role_id'] == role_id]:
-                                        email = next((x['username'] for x in params.enterprise['users'] if x['enterprise_user_id'] == user_id), None)
+                                role_user_ids = {
+                                    x['enterprise_user_id']
+                                    for x in params.enterprise.get('role_users', [])
+                                    if x['role_id'] == role_id
+                                }
+                                role_user_ids.update(
+                                    x['enterprise_user_id']
+                                    for x in request_batch
+                                    if x.get('command') == 'role_user_add' and x.get('role_id') == role_id
+                                )
+                                role_user_ids.difference_update(
+                                    x['enterprise_user_id']
+                                    for x in request_batch
+                                    if x.get('command') == 'role_user_remove' and x.get('role_id') == role_id
+                                )
+                                if role_user_ids:
+                                    for user_id in sorted(role_user_ids):
+                                        email = next((x['username'] for x in params.enterprise.get('users', []) if x['enterprise_user_id'] == user_id), None)
                                         if email:
                                             api.load_user_public_keys(params, [email], False)
                                             public_keys = params.key_cache.get(email)
@@ -2881,7 +2936,7 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                                                     continue
                         request_batch.append(rq)
 
-            elif kwargs.get('add_privilege') or kwargs.get('remove_privilege'):
+            if not is_delete_or_copy and (kwargs.get('add_privilege') or kwargs.get('remove_privilege')):
                 if len(matched_roles) != 1:
                     logging.warning('Add/Remove managed node privilege command expects exactly one role.')
                     return
@@ -2892,6 +2947,11 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                 role_id = matched_roles[0]['role_id']
                 node = next((x for x in params.enterprise.get('managed_nodes', [])
                              if x['role_id'] == role_id and x['managed_node_id'] == node_id), None)
+                if not node:
+                    node = next((x for x in request_batch
+                                 if x.get('command') == 'role_managed_node_add'
+                                 and x.get('role_id') == role_id
+                                 and x.get('managed_node_id') == node_id), None)
                 if not node:
                     logging.warning('Role "%d" does not manage node "%d"', role_id, node_id)
                     return
@@ -2991,7 +3051,7 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                                                         })
                             request_batch.append(rq)
 
-            elif kwargs.get('copy') or kwargs.get('clone'):
+            if not kwargs.get('delete') and (kwargs.get('copy') or kwargs.get('clone')):
                 role_name = kwargs.get('name')
                 role = matched_roles[0]
                 if not role_name:
@@ -3062,7 +3122,9 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                             }
                             request_batch.append(rq)
 
-            elif node_id or kwargs.get('visible_below') or kwargs.get('new_user') or kwargs.get('name'):
+            has_priv_change = bool(kwargs.get('add_privilege') or kwargs.get('remove_privilege'))
+            role_node_id = node_id if not has_priv_change else None
+            if not is_delete_or_copy and (role_node_id or kwargs.get('visible_below') or kwargs.get('new_user') or kwargs.get('name')):
                 if kwargs.get('name') and len(matched_roles) > 1:
                     logging.warning('Cannot assign the same name to %s roles', len(matched_roles))
                     kwargs['name'] = None
@@ -3070,7 +3132,7 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                 if kwargs.get('name') and not is_valid_name_length(kwargs.get('name'), 'Role name', 'enterprise-role'):
                     kwargs['name'] = None
 
-                if not (node_id or kwargs.get('visible_below') or kwargs.get('new_user') or kwargs.get('name')):
+                if not (role_node_id or kwargs.get('visible_below') or kwargs.get('new_user') or kwargs.get('name')):
                     return
 
                 for role in matched_roles:
@@ -3083,7 +3145,7 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                     rq = {
                         "command": "role_update",
                         "role_id": role['role_id'],
-                        "node_id": node_id or role['node_id'],
+                        "node_id": role_node_id or role['node_id'],
                         "encrypted_data": encrypted_data
                     }
                     if kwargs.get('visible_below'):
@@ -3370,13 +3432,10 @@ class EnterpriseRoleCommand(EnterpriseCommand):
 
                 dump_report_data(table, headers, title='Managed Node Privileges')
 
-        if 'role_enforcements' in params.enterprise:
-            enforcements = None
-            for e in params.enterprise['role_enforcements']:
-                if role_id == e['role_id']:
-                    enforcements = e['enforcements']
-                    break
-            if enforcements:
+        if is_verbose or 'role_enforcements' in params.enterprise:
+            enforcements = next((e['enforcements'] for e in params.enterprise.get('role_enforcements', [])
+                                 if role_id == e['role_id']), {})
+            if enforcements or is_verbose:
                 print('\n{0:>24s}: '.format('Role Enforcements'))
                 enforcement_list = constants.enforcement_list()
                 if not is_verbose:
@@ -3387,7 +3446,7 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                         last_group = e[0]
                         print('\n{0}'.format(last_group))
                     value = enforcements.get(e[1])
-                    if value:
+                    if value is not None:
                         value_type = e[2]
                         if value_type == 'record_types':
                             try:
@@ -3816,7 +3875,8 @@ class EnterpriseTeamCommand(EnterpriseCommand):
                     request_batch.append(rq)
 
         if request_batch:
-            rss = api.execute_batch(params, request_batch)
+            rss = execute_batch_confirming_ksm_cascade(
+                params, request_batch, kwargs.get('force_remove_share'))
             simplify_batch_responses(rss)
             for rq, rs in zip(request_batch, rss):
                 command = rq.get('command')

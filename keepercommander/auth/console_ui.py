@@ -3,6 +3,8 @@ import getpass
 import logging
 import pyperclip
 import re
+import shutil
+import subprocess
 import sys
 import webbrowser
 from typing import Optional, List
@@ -11,6 +13,16 @@ from colorama import Fore, Style
 from . import login_steps
 from .. import utils
 from ..error import KeeperApiError
+
+
+def _mask_phone(phone):
+    """Mask a phone number so at most the last 2 digits are shown."""
+    if not phone:
+        return ''
+    digits = re.sub(r'\D', '', str(phone))
+    if len(digits) <= 2:
+        return str(phone)
+    return f'****{digits[-2:]}'
 
 
 def _stderr(msg=''):
@@ -43,6 +55,36 @@ def _fail_headless_auth(step):
     step.cancel()
 
 
+def _has_default_linux_browser() -> bool:
+    """Return whether Linux has a configured default browser.
+
+    On WSL, Python's ``webbrowser`` module can select ``xdg-open`` even when
+    no Windows/Linux browser integration is configured.  Calling
+    ``open_new_tab`` in that state can block indefinitely.  Keep the probe
+    bounded and treat an unavailable ``xdg-settings`` executable as unknown,
+    preserving the existing behavior on minimal non-WSL Linux installations.
+    """
+    if not sys.platform.startswith('linux'):
+        return True
+
+    xdg_settings = shutil.which('xdg-settings')
+    if not xdg_settings:
+        return True
+
+    try:
+        result = subprocess.run(
+            [xdg_settings, 'get', 'default-web-browser'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        return result.returncode == 0 and bool(result.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 class ConsoleLoginUi(login_steps.LoginUi):
     def __init__(self):
         self._show_device_approval_help = True
@@ -59,21 +101,21 @@ class ConsoleLoginUi(login_steps.LoginUi):
         if self._show_device_approval_help:
             _stderr(f"\n{Fore.YELLOW}Device Approval Required{Fore.RESET}\n")
             _stderr(f"{Fore.CYAN}Select an approval method:{Fore.RESET}")
-            _stderr(f"  {Fore.GREEN}1{Fore.RESET}. Email - Send approval link to your email")
-            _stderr(f"  {Fore.GREEN}2{Fore.RESET}. Keeper Push - Send notification to an approved device")
-            _stderr(f"  {Fore.GREEN}3{Fore.RESET}. 2FA Push - Send code via your 2FA method")
+            _stderr(f"  {Fore.GREEN}1{Fore.RESET}. Email - Send an approval link/code to your email")
+            _stderr(f"  {Fore.GREEN}2{Fore.RESET}. Keeper Push - Send an approval notification to an already approved Keeper device")
+            _stderr(f"  {Fore.GREEN}3{Fore.RESET}. 2FA Push - Send a verification code via your configured 2FA method")
             _stderr("")
-            _stderr(f"  {Fore.GREEN}c{Fore.RESET}. Enter code - Enter a verification code")
+            _stderr(f"  {Fore.GREEN}c{Fore.RESET}. Enter Code - Enter a verification code from your email or 2FA method")
             _stderr(f"  {Fore.GREEN}q{Fore.RESET}. Cancel login")
             _stderr("")
             self._show_device_approval_help = False
         else:
             _stderr(f"\n{Fore.YELLOW}Waiting for device approval.{Fore.RESET}")
             _stderr(f"{Fore.CYAN}Check email, SMS, or push notification on the approved device.{Fore.RESET}")
-            _stderr(f"Enter {Fore.GREEN}c <code>{Fore.RESET} to submit a verification code.\n")
+            _stderr(f"Enter {Fore.GREEN}c <code>{Fore.RESET} to submit a verification code, or press Enter to check status.\n")
 
         try:
-            selection = input(f'{Fore.GREEN}Selection{Fore.RESET} (or Enter to check status): ').strip().lower()
+            selection = input(f'{Fore.GREEN}Selection{Fore.RESET} (1, 2, 3, c, q, or press Enter to check approval status): ').strip().lower()
 
             if selection == '1' or selection == 'email_send' or selection == 'es':
                 step.send_push(login_steps.DeviceApprovalChannel.Email)
@@ -161,16 +203,31 @@ class ConsoleLoginUi(login_steps.LoginUi):
             _stderr(f"{Fore.CYAN}Select your 2FA method:{Fore.RESET}")
             for i in range(len(channels)):
                 channel = channels[i]
-                _stderr(f"  {Fore.GREEN}{i+1}{Fore.RESET}. {ConsoleLoginUi.two_factor_channel_to_desc(channel.channel_type)} {channel.channel_name} {channel.phone}")
+                parts = [
+                    ConsoleLoginUi.two_factor_channel_to_desc(channel.channel_type),
+                    channel.channel_name,
+                    _mask_phone(channel.phone),
+                ]
+                channel_label = ' '.join(str(p) for p in parts if p)
+                _stderr(f"  {Fore.GREEN}{i+1}{Fore.RESET}. {channel_label}")
             _stderr(f"  {Fore.GREEN}q{Fore.RESET}. Cancel login")
             _stderr("")
-            self._show_device_approval_help = False
+            self._show_two_factor_help = False
 
         channel = None    # type: Optional[login_steps.TwoFactorChannelInfo]
+        selection_range = f'1-{len(channels)}' if len(channels) > 1 else '1'
+        selection_hint = f'{selection_range}, Enter for 1, or q to cancel' if len(channels) > 1 else 'Enter for 1, or q to cancel'
         while channel is None:
-            selection = input(f'{Fore.GREEN}Selection: {Fore.RESET}')
+            try:
+                selection = input(f'{Fore.GREEN}Selection{Fore.RESET} ({selection_hint}): ').strip().lower()
+            except KeyboardInterrupt:
+                step.cancel()
+                return
             if selection == 'q':
-                raise KeyboardInterrupt()
+                step.cancel()
+                return
+            if selection == '' and len(channels) > 0:
+                selection = '1'
 
             if selection.isnumeric():
                 idx = int(selection)
@@ -178,9 +235,9 @@ class ConsoleLoginUi(login_steps.LoginUi):
                     channel = channels[idx-1]
                     logging.debug(f"Selected {idx}. {ConsoleLoginUi.two_factor_channel_to_desc(channel.channel_type)}")
                 else:
-                    logging.warning("Invalid entry, additional factors of authentication shown may be configured if not currently enabled.")
+                    logging.warning(f"Invalid selection. Enter a number ({selection_range}), or 'q' to cancel.")
             else:
-                logging.warning("Invalid entry, additional factors of authentication shown may be configured if not currently enabled.")
+                logging.warning(f"Invalid selection. Enter a number ({selection_range}), or 'q' to cancel.")
 
         mfa_prompt = False
 
@@ -235,64 +292,74 @@ class ConsoleLoginUi(login_steps.LoginUi):
 
         if mfa_prompt:
             config_expiration = step.get_max_duration()
-            mfa_expiration = step.duration
+            max_allowed = min(channel.max_expiration, config_expiration)
+            mfa_expiration = min(step.duration, max_allowed)
 
-            if mfa_expiration > config_expiration:
-                mfa_expiration = config_expiration
+            duration_options = [
+                ('login', 'everylogin', login_steps.TwoFactorDuration.EveryLogin, 'Require Every Login'),
+                ('12_hours', '12h', login_steps.TwoFactorDuration.Every12Hours, 'Ask Every 12 hours'),
+                ('24_hours', '24h', login_steps.TwoFactorDuration.Every24Hours, 'Ask Every 24 hours'),
+                ('30_days', '30d', login_steps.TwoFactorDuration.Every30Days, 'Ask Every 30 days'),
+                ('forever', 'forever', login_steps.TwoFactorDuration.Forever, 'Save on this Device Forever'),
+            ]
+            allowed_options = [opt for opt in duration_options if opt[2] <= max_allowed]
+            allowed_lookup = {}
+            for canonical, short, dur_enum, _ in allowed_options:
+                allowed_lookup[canonical] = dur_enum
+                allowed_lookup[short] = dur_enum
+            if login_steps.TwoFactorDuration.EveryLogin <= max_allowed:
+                allowed_lookup['every_login'] = login_steps.TwoFactorDuration.EveryLogin
+            duration_labels = {dur_enum: label for _, _, dur_enum, label in duration_options}
+            duration_labels[login_steps.TwoFactorDuration.EveryDay] = 'Ask Every 24 hours'
 
-            allowed_expirations = ['login']     # type: List[str]
-            if channel.max_expiration >= login_steps.TwoFactorDuration.Every12Hours:
-                allowed_expirations.append('12_hours')
-            if channel.max_expiration >= login_steps.TwoFactorDuration.Every24Hours:
-                allowed_expirations.append('24_hours')
-            if channel.max_expiration >= login_steps.TwoFactorDuration.Every30Days:
-                allowed_expirations.append('30_days')
-            if channel.max_expiration >= login_steps.TwoFactorDuration.Forever:
-                allowed_expirations.append('forever')
+            mfa_pattern = re.compile(r'2fa_duration\s*=\s*(.+)', re.IGNORECASE)
+
+            def _parse_duration(raw_value):
+                cleaned = raw_value.strip().lower()
+                m_dur = re.match(mfa_pattern, cleaned)
+                if m_dur:
+                    cleaned = m_dur.group(1).strip().lower()
+                return allowed_lookup.get(cleaned)
+
+            current_label = duration_labels.get(mfa_expiration, 'Ask Every 30 days')
+            _stderr(f'\n2FA duration for this device is currently set to: {current_label}')
+
+            if len(allowed_options) > 1:
+                short_choices = ', '.join(opt[1] for opt in allowed_options)
+                while True:
+                    try:
+                        dur_answer = input(f'Change 2FA duration? Options are: {short_choices} (or press Enter to keep "{current_label}"): ').strip()
+                    except KeyboardInterrupt:
+                        step.cancel()
+                        return
+                    if not dur_answer:
+                        break
+                    parsed = _parse_duration(dur_answer)
+                    if parsed is not None:
+                        mfa_expiration = parsed
+                        _stderr(f'2FA duration for this device set to: {duration_labels[mfa_expiration]}')
+                        break
+                    logging.warning(f'Invalid 2FA duration: {dur_answer}. Allowed: {short_choices}')
 
             otp_code = ''
-            show_duration = True
-            mfa_pattern = re.compile(r'2fa_duration\s*=\s*(.+)', re.IGNORECASE)
             while not otp_code:
-                if show_duration:
-                    show_duration = False
-                    prompt_exp = '\n2FA Code Duration: {0}.\nTo change duration: 2fa_duration={1}'.format(
-                        'Require Every Login' if mfa_expiration == login_steps.TwoFactorDuration.EveryLogin else
-                        'Save on this Device Forever' if mfa_expiration == login_steps.TwoFactorDuration.Forever else
-                        'Ask Every 12 hours' if mfa_expiration == login_steps.TwoFactorDuration.Every12Hours else
-                        'Ask Every 24 hours' if mfa_expiration == login_steps.TwoFactorDuration.Every24Hours else
-                        'Ask Every 30 days',
-                        "|".join(allowed_expirations))
-                    _stderr(prompt_exp)
-
                 try:
-                    answer = input(f'\n{Fore.GREEN}Enter 2FA Code: {Fore.RESET}')
+                    answer = input(f'\n{Fore.GREEN}Enter 2FA Code: {Fore.RESET}').strip()
                 except KeyboardInterrupt:
                     step.cancel()
                     return
 
+                if not answer:
+                    continue
+
                 m_duration = re.match(mfa_pattern, answer)
                 if m_duration:
-                    answer = m_duration.group(1).strip().lower()
-                    if answer not in allowed_expirations:
-                        logging.warning(f'Invalid 2FA Duration: {answer}')
-                        answer = ''
-
-                if answer == 'login':
-                    show_duration = True
-                    mfa_expiration = login_steps.TwoFactorDuration.EveryLogin
-                elif answer == '12_hours':
-                    show_duration = True
-                    mfa_expiration = login_steps.TwoFactorDuration.Every12Hours
-                elif answer == '24_hours':
-                    show_duration = True
-                    mfa_expiration = login_steps.TwoFactorDuration.Every24Hours
-                elif answer == '30_days':
-                    show_duration = True
-                    mfa_expiration = login_steps.TwoFactorDuration.Every30Days
-                elif answer == 'forever':
-                    show_duration = True
-                    mfa_expiration = login_steps.TwoFactorDuration.Forever
+                    parsed = _parse_duration(answer)
+                    if parsed is not None:
+                        mfa_expiration = parsed
+                        _stderr(f'2FA duration for this device set to: {duration_labels[mfa_expiration]}')
+                    else:
+                        logging.warning(f'Invalid 2FA Duration: {m_duration.group(1).strip()}')
                 else:
                     otp_code = answer
 
@@ -309,6 +376,7 @@ class ConsoleLoginUi(login_steps.LoginUi):
             return
         if self._show_password_help:
             _stderr(f'{Fore.CYAN}Enter master password for {Fore.WHITE}{step.username}{Fore.RESET}')
+            _stderr('(Input is hidden — typed or pasted characters will not be displayed)')
 
         if self._failed_password_attempt > 0:
             _stderr(f'{Fore.YELLOW}Forgot password? Type "recover"<Enter>{Fore.RESET}')
@@ -331,60 +399,64 @@ class ConsoleLoginUi(login_steps.LoginUi):
             _fail_headless_auth(step)
             return
         try:
-            wb = webbrowser.get()
+            wb = None if not _has_default_linux_browser() else webbrowser.get()
             wrappers = set('xdg-open|gvfs-open|gnome-open|x-www-browser|www-browser'.split('|'))
             browsers = set(webbrowser._browsers if hasattr(webbrowser, '_browsers') else {})
             standalones = browsers - wrappers
-            if browsers and not standalones:     # show browser-launch option only if effectively supported
+            if not wb or (browsers and not standalones):
+                # Do not expose the option when only xdg-open is available
+                # without a configured default browser.
                 wb = None
-        except:
+        except Exception:
             wb = None
 
         sp_url = step.sso_login_url
         _stderr(f'\n{Fore.CYAN}SSO Login URL:{Fore.RESET}\n{sp_url}\n')
         if self._show_sso_redirect_help:
-            _stderr(f'{Fore.CYAN}Navigate to SSO Login URL with your browser and complete login.{Fore.RESET}')
-            _stderr(f'{Fore.CYAN}Copy the returned SSO Token and paste it here.{Fore.RESET}')
-            _stderr(f'{Fore.YELLOW}TIP: Click "Copy login token" button on the SSO Connect page.{Fore.RESET}')
+            _stderr(f'{Fore.CYAN}Navigate to the SSO Login URL in your browser and complete login.{Fore.RESET}')
+            _stderr(f'{Fore.CYAN}Copy the returned SSO Login Token and paste it below.{Fore.RESET}')
+            _stderr(f'{Fore.YELLOW}TIP: Click the "Copy login token" button on the SSO Connect page.{Fore.RESET}')
             _stderr('')
-            _stderr(f'  {Fore.GREEN}a{Fore.RESET}. SSO User with a Master Password')
-            _stderr(f'  {Fore.GREEN}c{Fore.RESET}. Copy SSO Login URL to clipboard')
+            _stderr(f'  {Fore.GREEN}a{Fore.RESET}. Master Password - Sign in with your Master Password instead of SSO')
+            _stderr(f'  {Fore.GREEN}c{Fore.RESET}. Copy URL - Copy the SSO Login URL to your clipboard')
             if wb:
-                _stderr(f'  {Fore.GREEN}o{Fore.RESET}. Open SSO Login URL in web browser')
-            _stderr(f'  {Fore.GREEN}p{Fore.RESET}. Paste SSO Token from clipboard')
+                _stderr(f'  {Fore.GREEN}o{Fore.RESET}. Open Browser - Open the SSO Login URL in your web browser')
+            _stderr(f'  {Fore.GREEN}p{Fore.RESET}. Paste Token - Paste the SSO Login Token from your clipboard')
             _stderr(f'  {Fore.GREEN}q{Fore.RESET}. Cancel SSO login')
             _stderr('')
             self._show_sso_redirect_help = False
 
         while True:
             try:
-                token = input(f'{Fore.GREEN}Selection: {Fore.RESET}')
+                raw_input = input(f'{Fore.GREEN}Selection{Fore.RESET} (or paste SSO Token directly): ').strip()
             except KeyboardInterrupt:
                 step.cancel()
                 return
-            if token == 'q':
+            cmd = raw_input.lower()
+            token = raw_input
+            if cmd == 'q':
                 step.cancel()
                 return
-            if token == 'a':
+            if cmd == 'a':
                 step.login_with_password()
                 return
-            if token == 'c':
+            if cmd == 'c':
                 token = None
                 try:
                     pyperclip.copy(sp_url)
-                    _stderr('SSO Login URL is copied to clipboard.')
+                    _stderr('SSO Login URL copied to clipboard.')
                 except:
                     logging.warning('Failed to copy SSO Login URL to clipboard.')
-            elif token == 'o':
+            elif cmd == 'o':
                 token = None
                 if wb:
                     try:
                         wb.open_new_tab(sp_url)
                     except:
                         logging.warning('Failed to open web browser.')
-            elif token == 'p':
+            elif cmd == 'p':
                 try:
-                    token = pyperclip.paste()
+                    token = pyperclip.paste().strip()
                 except:
                     token = ''
                 if len(token) < 10:
@@ -394,7 +466,7 @@ class ConsoleLoginUi(login_steps.LoginUi):
                         token = ''
             else:
                 if len(token) < 10:
-                    logging.warning(f'Unsupported menu option: {token}')
+                    logging.warning(f'Unsupported menu option: {raw_input}')
                     token = None
             if token:
                 step.set_sso_token(token)
@@ -407,29 +479,39 @@ class ConsoleLoginUi(login_steps.LoginUi):
         if self._show_sso_data_key_help:
             _stderr(f'\n{Fore.YELLOW}Device Approval Required for SSO{Fore.RESET}\n')
             _stderr(f'{Fore.CYAN}Select an approval method:{Fore.RESET}')
-            _stderr(f'  {Fore.GREEN}1{Fore.RESET}. Keeper Push - Send a push notification to your device')
-            _stderr(f'  {Fore.GREEN}2{Fore.RESET}. Admin Approval - Request your admin to approve this device')
+            _stderr(f'  {Fore.GREEN}1{Fore.RESET}. Keeper Push - Send an approval notification to an already approved Keeper device')
+            _stderr(f'  {Fore.GREEN}2{Fore.RESET}. Admin Approval - Request your Keeper Enterprise Admin to approve this device')
             _stderr('')
-            _stderr(f'  {Fore.GREEN}r{Fore.RESET}. Resume SSO login after device is approved')
+            _stderr(f'  {Fore.GREEN}r{Fore.RESET}. Resume - Check approval status and resume SSO login (or press Enter)')
             _stderr(f'  {Fore.GREEN}q{Fore.RESET}. Cancel SSO login')
             _stderr('')
             self._show_sso_data_key_help = False
 
         while True:
             try:
-                answer = input(f'{Fore.GREEN}Selection: {Fore.RESET}')
+                answer = input(f'{Fore.GREEN}Selection{Fore.RESET} (1, 2, r, q, or press Enter to check approval status): ').strip().lower()
             except KeyboardInterrupt:
                 answer = 'q'
 
             if answer == 'q':
                 step.cancel()
                 break
-            elif answer == 'r':
+            elif answer in ('', 'r'):
                 step.resume()
                 break
             elif answer == '1':
-                step.request_data_key(login_steps.DataKeyShareChannel.KeeperPush)
+                try:
+                    step.request_data_key(login_steps.DataKeyShareChannel.KeeperPush)
+                    _stderr(f'\n{Fore.GREEN}Push notification sent.{Fore.RESET}')
+                    _stderr("Approve on your device, then press Enter or 'r' to resume.\n")
+                except KeeperApiError as kae:
+                    logging.warning(f'{Fore.YELLOW}{kae.message}{Fore.RESET}')
             elif answer == '2':
-                step.request_data_key(login_steps.DataKeyShareChannel.AdminApproval)
+                try:
+                    step.request_data_key(login_steps.DataKeyShareChannel.AdminApproval)
+                    _stderr(f'\n{Fore.GREEN}Admin approval requested.{Fore.RESET}')
+                    _stderr("Once approved by your admin, press Enter or 'r' to resume.\n")
+                except KeeperApiError as kae:
+                    logging.warning(f'{Fore.YELLOW}{kae.message}{Fore.RESET}')
             else:
-                logging.warning(f'Action \"{answer}\" is not supported.')
+                logging.warning(f'Invalid selection "{answer}". Enter 1, 2, r, q, or press Enter.')

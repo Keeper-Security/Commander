@@ -64,7 +64,7 @@ class TestThrottleRetry(unittest.TestCase):
     """Tests for the bounded retry with exponential backoff on 403 throttle."""
 
     @patch('keepercommander.rest_api.time.sleep')
-    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.Session.post')
     def test_normal_request_unaffected(self, mock_post, mock_sleep):
         """Non-throttled 200 response should pass through with no retries."""
         mock_post.return_value = make_success_response()
@@ -75,7 +75,7 @@ class TestThrottleRetry(unittest.TestCase):
         mock_sleep.assert_not_called()
 
     @patch('keepercommander.rest_api.time.sleep')
-    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.Session.post')
     def test_retries_then_succeeds(self, mock_post, mock_sleep):
         """Throttle twice, succeed on 3rd attempt."""
         mock_post.side_effect = [
@@ -94,7 +94,7 @@ class TestThrottleRetry(unittest.TestCase):
         self.assertEqual(calls, [30, 60])
 
     @patch('keepercommander.rest_api.time.sleep')
-    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.Session.post')
     def test_raises_after_max_retries(self, mock_post, mock_sleep):
         """Always throttled — should raise KeeperApiError after 3 retries."""
         mock_post.return_value = make_throttle_response("try again in 1 minute")
@@ -107,7 +107,7 @@ class TestThrottleRetry(unittest.TestCase):
         self.assertEqual(mock_sleep.call_count, 3)
 
     @patch('keepercommander.rest_api.time.sleep')
-    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.Session.post')
     def test_fail_on_throttle_skips_retry(self, mock_post, mock_sleep):
         """--fail-on-throttle should return error immediately with no retries."""
         mock_post.return_value = make_throttle_response()
@@ -121,7 +121,7 @@ class TestThrottleRetry(unittest.TestCase):
         mock_sleep.assert_not_called()
 
     @patch('keepercommander.rest_api.time.sleep')
-    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.Session.post')
     def test_parses_seconds_hint(self, mock_post, mock_sleep):
         """Server says 'try again in 45 seconds' — wait should be 45s."""
         mock_post.side_effect = [
@@ -135,7 +135,7 @@ class TestThrottleRetry(unittest.TestCase):
         mock_sleep.assert_called_once_with(45)
 
     @patch('keepercommander.rest_api.time.sleep')
-    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.Session.post')
     def test_parses_minutes_hint(self, mock_post, mock_sleep):
         """Server says 'try again in 2 minutes' — wait should be 120s."""
         mock_post.side_effect = [
@@ -149,7 +149,7 @@ class TestThrottleRetry(unittest.TestCase):
         mock_sleep.assert_called_once_with(120)
 
     @patch('keepercommander.rest_api.time.sleep')
-    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.Session.post')
     def test_caps_server_wait_at_300s(self, mock_post, mock_sleep):
         """Server says 'try again in 49 minutes' — capped to 300s."""
         mock_post.side_effect = [
@@ -163,7 +163,7 @@ class TestThrottleRetry(unittest.TestCase):
         mock_sleep.assert_called_once_with(300)
 
     @patch('keepercommander.rest_api.time.sleep')
-    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.Session.post')
     def test_exponential_backoff_progression(self, mock_post, mock_sleep):
         """Verify backoff doubles: 30s, 60s, 120s when server hint is small."""
         mock_post.return_value = make_throttle_response("try again in 10 seconds")
@@ -176,7 +176,7 @@ class TestThrottleRetry(unittest.TestCase):
         self.assertEqual(calls, [30, 60, 120])
 
     @patch('keepercommander.rest_api.time.sleep')
-    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.Session.post')
     def test_no_message_defaults_to_60s(self, mock_post, mock_sleep):
         """Missing 'try again' text defaults to 60s server hint."""
         mock_post.side_effect = [

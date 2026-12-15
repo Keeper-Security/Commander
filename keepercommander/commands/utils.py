@@ -63,9 +63,14 @@ is_windows = sys.platform.startswith('win')
 
 TFA_EXPIRATION_VALUES = {
     'login': APIRequest_pb2.TWO_FA_EXP_IMMEDIATELY,
+    'everylogin': APIRequest_pb2.TWO_FA_EXP_IMMEDIATELY,
+    'every_login': APIRequest_pb2.TWO_FA_EXP_IMMEDIATELY,
     '12_hours': APIRequest_pb2.TWO_FA_EXP_12_HOURS,
+    '12h': APIRequest_pb2.TWO_FA_EXP_12_HOURS,
     '24_hours': APIRequest_pb2.TWO_FA_EXP_24_HOURS,
+    '24h': APIRequest_pb2.TWO_FA_EXP_24_HOURS,
     '30_days': APIRequest_pb2.TWO_FA_EXP_30_DAYS,
+    '30d': APIRequest_pb2.TWO_FA_EXP_30_DAYS,
     'forever': APIRequest_pb2.TWO_FA_EXP_NEVER,
 }
 
@@ -555,7 +560,7 @@ class ThisDeviceCommand(Command):
             if action in ('timeout', 'to'):
                 logging.error(f"Usage: this-device timeout <duration>  (e.g., 10m, 1h, 7d, 30d)")
             elif action == '2fa_expiration':
-                logging.error(f"Usage: this-device 2fa_expiration <duration>  (e.g., login, 12h, 24h, 30d, forever)")
+                logging.error(f"Usage: this-device 2fa_expiration <duration>  (e.g., everylogin, 12h, 24h, 30d, forever)")
             elif action in ('persistent_login', 'persistent-login', 'pl'):
                 logging.error(f"Usage: this-device persistent-login <on|off>")
             elif action in ('ip_auto_approve', 'ip-auto-approve', 'iaa'):
@@ -1335,7 +1340,7 @@ class WhoamiCommand(Command):
         return data
 
     def execute(self, params, **kwargs):
-        json_output = kwargs.get('json_output', False)
+        json_output = kwargs.get('json_output', False) or kwargs.get('json', False) or kwargs.get('format') == 'json'
         verbose = kwargs.get('verbose', False)
         
         if json_output:
@@ -1410,16 +1415,28 @@ class WhoamiCommand(Command):
                         paid = x.get('paid') is True
                         if paid:
                             exp = x.get('expiration')
-                            if exp > 0:
-                                dt = datetime.datetime.fromtimestamp(exp // 1000) + datetime.timedelta(days=1)
-                                n = datetime.datetime.now()
-                                td = (dt - n).days
-                                expires = str(dt.date())
-                                if td > 0:
-                                    expires += f' (in {td} days)'
-                                else:
-                                    expires += ' (expired)'
-                                license_info['license_expires'] = expires
+                            try:
+                                exp_seconds = int(exp) // 1000
+                            except (TypeError, ValueError):
+                                exp_seconds = 0
+                            if exp_seconds > 0:
+                                try:
+                                    dt = datetime.datetime.fromtimestamp(exp_seconds)
+                                except (OSError, OverflowError, ValueError):
+                                    try:
+                                        dt = datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=exp_seconds)
+                                    except (OverflowError, ValueError):
+                                        dt = None
+                                if dt:
+                                    dt = dt + datetime.timedelta(days=1)
+                                    n = datetime.datetime.now()
+                                    td = (dt - n).days
+                                    expires = str(dt.date())
+                                    if td > 0:
+                                        expires += f' (in {td} days)'
+                                    else:
+                                        expires += ' (expired)'
+                                    license_info['license_expires'] = expires
                         
                         license_info['user_licenses'] = {
                             'plan': x.get("number_of_seats", ""),
@@ -1433,7 +1450,7 @@ class WhoamiCommand(Command):
                         
                         addons = []
                         addon_lookup = {a[0]: a[1] for a in constants.MSP_ADDONS}
-                        for ao in x.get('add_ons'):
+                        for ao in (x.get('add_ons') or ()):
                             if isinstance(ao, dict):
                                 enabled = ao.get('enabled') is True
                                 if enabled:
@@ -1461,7 +1478,9 @@ class WhoamiCommand(Command):
             
             # Output JSON
             import json
-            print(json.dumps(data, indent=2))
+            output = json.dumps(data, indent=2)
+            print(output)
+            return output
         else:
             # Clean formatted output
             DIM = Fore.WHITE
@@ -1628,7 +1647,7 @@ class VersionCommand(Command):
             print('{0:>20s}: {1}'.format('Operating System', loginv3.CommonHelperMethods.get_os() + '(' + platform.release() + ')'))
             print('{0:>20s}: {1}'.format('Working directory', os.getcwd()))
             print('{0:>20s}: {1}'.format('Package directory', os.path.dirname(api.__file__)))
-            print('{0:>20s}: {1}'.format('Config. File', params.config_filename))
+            print('{0:>20s}: {1}'.format('Config. File', os.path.realpath(params.config_filename)))
             print('{0:>20s}: {1}'.format('Executable', sys.executable))
 
         if logging.getLogger().isEnabledFor(logging.DEBUG) or show_packages:
@@ -1770,6 +1789,22 @@ class LoginCommand(Command):
             msp.current_mc_id = None
             msp.mc_params_dict.clear()
 
+        # `server` refuses changes while logged in. Apply the same protection
+        # to `login --server`, which otherwise changes the REST destination
+        # before the login flow sends device/session credentials. Service Mode
+        # must also reject this option when logged out: a scoped API key could
+        # otherwise set a custom host and have a later auto-login send secrets
+        # there.
+        server = kwargs.get('server')
+        if server:
+            resolved_server = resolve_server(server)
+            if not resolved_server:
+                raise CommandError('login', invalid_server_message(server))
+            if getattr(params, 'service_mode', False):
+                raise CommandError('login', 'The --server option is not available in Service Mode')
+            if params.session_token:
+                raise CommandError('login', 'Cannot change the Keeper server while logged in')
+
         if params.federated_login:
             try:
                 params.federated_login.login(params)
@@ -1785,13 +1820,9 @@ class LoginCommand(Command):
                     api.query_enterprise(params, True)
             return
 
-        # Handle --server option to change data center (or point at a
-        # custom/self-hosted Keeper server address).
-        server = kwargs.get('server')
+        # Handle an allowed --server option to change data center (or point at
+        # a custom/self-hosted Keeper server address).
         if server:
-            resolved_server = resolve_server(server)
-            if not resolved_server:
-                raise CommandError('login', invalid_server_message(server))
             params.server = resolved_server
             logging.info(f'Keeper server set to {params.server}')
 
@@ -1873,12 +1904,17 @@ class LoginCommand(Command):
                     Fore.YELLOW, Fore.RESET
                 )
 
+        previous_session_token = params.session_token
         try:
             api.login(params, new_login=new_login)
         except Exception as exc:
             logging.warning(str(exc))
 
-        if params.session_token and not skip_sync:
+        # A failed or cancelled login can leave an earlier session token in
+        # params. Only sync when the login produced a new session token; this
+        # prevents a stale token from being used after an unsuccessful login.
+        login_succeeded = bool(params.session_token) and params.session_token != previous_session_token
+        if login_succeeded and not skip_sync:
             params.enterprise = None
             params.enterprise_loader = None
             params._pedm_plugin = None
@@ -2502,6 +2538,7 @@ class ResetPasswordCommand(Command):
 
         new_password = kwargs.get('new_password')
         if not new_password:
+            print('(Input is hidden — typed or pasted characters will not be displayed)', file=sys.stderr)
             password1 = getpass.getpass(prompt='{0:>24}: '.format('New Password'), stream=None).strip()
             password2 = getpass.getpass(prompt='{0:>24}: '.format('Re-enter New Password'), stream=None).strip()
             print('')

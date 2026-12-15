@@ -37,8 +37,13 @@ ssh_parser = argparse.ArgumentParser(prog='ssh', description='Establishes connec
                                      parents=[report_output_parser])
 ssh_parser.add_argument('-d', '--destination', action='store', metavar='LOGIN@HOST[:PORT]',
                         help='SSH endpoint')
+ssh_parser.add_argument('-u', '--user', dest='user', action='store', metavar='USER',
+                        help='SSH user name (PAM machine records connecting via an active PAM tunnel)')
+ssh_parser.add_argument('--direct', dest='direct', action='store_true',
+                        help='PAM machine records: connect using the login/host stored on the record, '
+                             'ignoring any active PAM tunnel')
 ssh_parser.add_argument('record', nargs='?', type=str, action='store',
-                        help='record path, UID or hostname. Record types: "SSH Key", "Server"')
+                        help='record path, UID or hostname. Record types: "SSH Key", "Server", "PAM Machine"')
 ssh_parser.add_argument('command', nargs='*', type=str, action='store',
                         help='Remote command')
 
@@ -325,6 +330,11 @@ class ConnectSshCommand(BaseConnectCommand):
             raise CommandError('ssh', f'Record \"{record.title}\" type is not supported.')
 
         dst = kwargs.get('destination', '')
+        if not dst and not kwargs.get('direct') and \
+                isinstance(record, TypedRecord) and record.record_type == 'pamMachine':
+            # PAM machines go through their active PAM tunnel; -d or --direct select the generic path.
+            return self.execute_pam_machine(params, record, **kwargs)
+
         if dst:
             login, at, host = dst.partition('@')
             if at != '@':
@@ -396,6 +406,146 @@ class ConnectSshCommand(BaseConnectCommand):
 
         self.command = shlex.join(command)
         logging.info('Connecting to "%s" ...', record.title)
+        self.execute_shell(record=record, stage='ssh')
+
+    @staticmethod
+    def find_active_pam_tunnels(params, record_uid):
+        # type: (KeeperParams, str) -> List[Tuple[str, int]]
+        """Return distinct (host, port) local endpoints of active PAM tunnels for the record."""
+        endpoints = []    # type: List[Tuple[str, int]]
+
+        def add(host, port):
+            try:
+                port = int(port)
+            except (TypeError, ValueError):
+                return
+            if port <= 0:
+                return
+            host = (host or '').strip()
+            if host in ('', '0.0.0.0', '::', 'localhost'):
+                host = '127.0.0.1'
+            if (host, port) not in endpoints:
+                endpoints.append((host, port))
+
+        try:
+            from .tunnel.port_forward.tunnel_helpers import get_all_tunnel_sessions, get_or_create_tube_registry
+            live_tubes = None
+            try:
+                tube_registry = get_or_create_tube_registry(params)
+                if tube_registry:
+                    live_tubes = set(tube_registry.all_tube_ids()) if tube_registry.has_active_tubes() else set()
+            except Exception as e:
+                logging.debug('Cannot query tube registry: %s', e)
+            for tube_id, session in get_all_tunnel_sessions().items():
+                if getattr(session, 'record_uid', None) != record_uid:
+                    continue
+                if live_tubes is not None and tube_id not in live_tubes:
+                    continue
+                add(session.host, session.port)
+        except Exception as e:
+            logging.debug('Cannot read in-process PAM tunnel sessions: %s', e)
+
+        try:
+            from .tunnel_registry import list_registered_tunnels
+            for entry in list_registered_tunnels():
+                if entry.get('record_uid') == record_uid:
+                    add(entry.get('host'), entry.get('port'))
+        except Exception as e:
+            logging.debug('Cannot read PAM tunnel registry: %s', e)
+
+        return endpoints
+
+    @staticmethod
+    def resolve_pam_launch_users(params, record_uid):
+        # type: (KeeperParams, str) -> List[str]
+        """Return distinct logins of pamUser records linked to the machine as launch credentials.
+
+        Only the login name is read - passwords and private keys are never touched.
+        """
+        users = []    # type: List[str]
+        try:
+            from .tunnel.port_forward.TunnelGraph import TunnelDAG
+            from .tunnel.port_forward.tunnel_helpers import get_keeper_tokens
+            session_token, transmission_key_enc, transmission_key = get_keeper_tokens(params)
+            dag = TunnelDAG(params, session_token, transmission_key_enc, record_uid,
+                            transmission_key=transmission_key)
+            for user_uid in dag.get_launch_credentials(record_uid):
+                user_record = KeeperRecord.load(params, user_uid)
+                if not isinstance(user_record, TypedRecord):
+                    continue
+                login = BaseConnectCommand.get_record_field(user_record, 'login')
+                if login and login not in users:
+                    users.append(login)
+        except Exception as e:
+            logging.debug('Cannot resolve PAM launch credential for %s: %s', record_uid, e)
+        return users
+
+    @staticmethod
+    def is_keeper_ssh_proxy(record):
+        # type: (TypedRecord) -> bool
+        """True when KeeperSSH Proxy is enabled: the gateway supplies credentials, any SSH user is accepted."""
+        field = record.get_typed_field('pamSettings')
+        value = field.get_default_value() if field else None
+        if not isinstance(value, dict):
+            return False
+        protocol = ((value.get('connection') or {}).get('protocol') or '').strip().lower()
+        return protocol == 'ssh' and bool((value.get('portForward') or {}).get('allowKeeperSSHProxy'))
+
+    def execute_pam_machine(self, params, record, **kwargs):
+        # type: (KeeperParams, TypedRecord, ...) -> None
+        """Connect to a PAM machine through its active local PAM tunnel endpoint."""
+        uid = record.record_uid
+        endpoints = self.find_active_pam_tunnels(params, uid)
+        if not endpoints:
+            msg = ('Record "%s" is a PAM machine and has no active PAM tunnel.\n'
+                   'Option 1 - start a tunnel, then retry:\n'
+                   '  pam tunnel start %s --background\n'
+                   '  ssh %s' % (record.title, uid, uid))
+            if BaseConnectCommand.get_record_field(record, 'login') and \
+                    BaseConnectCommand.get_record_field(record, 'host'):
+                msg += '\nOption 2 - connect directly using the login/host stored on the record:\n' \
+                       '  ssh --direct %s' % uid
+            logging.warning(msg)
+            return
+        if len(endpoints) > 1:
+            listing = ', '.join(f'{h}:{p}' for h, p in endpoints)
+            logging.warning('Record "%s" has several active PAM tunnels (%s).\n'
+                            'Select one explicitly: ssh -d USER@HOST:PORT %s', record.title, listing, uid)
+            return
+        host, port = endpoints[0]
+
+        login = kwargs.get('user')
+        if not login:
+            users = self.resolve_pam_launch_users(params, uid)
+            if len(users) == 1:
+                login = users[0]
+            elif len(users) > 1:
+                logging.warning('Record "%s" has several launch credentials (%s).\n'
+                                'Specify one: ssh --user USER %s', record.title, ', '.join(users), uid)
+                return
+            else:
+                login = BaseConnectCommand.get_record_field(record, 'login')
+            if not login and not self.is_keeper_ssh_proxy(record):
+                logging.warning('Cannot determine SSH user name for record "%s".\n'
+                                'Specify it: ssh --user USER %s', record.title, uid)
+                return
+
+        self.run_at_the_end.clear()
+        command = ['ssh']
+        options = self.get_extra_options(params, record, 'ssh')
+        if options:
+            command.extend(shlex.split(options.strip(), posix=False))
+        command.append(f'{login}@{host}' if login else host)
+        command.extend(['-p', str(port)])
+
+        cmd = kwargs.get('command')
+        if isinstance(cmd, list) and len(cmd) > 0:
+            command.append('--')
+            command.extend(cmd)
+
+        # Credentials stay with the PAM tunnel / gateway: no keys, passwords or agent changes here.
+        self.command = shlex.join(command)
+        logging.info('Connecting to "%s" via PAM tunnel %s:%d ...', record.title, host, port)
         self.execute_shell(record=record, stage='ssh')
 
 

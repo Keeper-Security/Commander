@@ -28,6 +28,7 @@ _PINNED_RECORD_UID_ENVS: Dict[str, str] = {
     'GCHAT_RECORD': '<GChat config record>',
     'SAILPOINT_RECORD': '<SailPoint config record>',
     'SERVICENOW_RECORD': '<ServiceNow config record>',
+    'ZOOM_RECORD': '<Zoom Chat config record>',
 }
 
 # uid-keyed caches resolve_single_record/load_pam_record fall back to when a UID isn't in record_cache.
@@ -77,6 +78,7 @@ def _protected_titles() -> Tuple[str, ...]:
     from ..commands.integrations.teams_app_setup import TeamsAppSetupCommand
     from ..commands.integrations.sailpoint_app_setup import SailPointAppSetupCommand
     from ..commands.service_now_app_setup import ServiceNowSetupConstants
+    from ..commands.integrations.zoom_app_setup import ZoomAppSetupCommand
     from ..docker.models import DockerSetupConstants, GChatConstants
     return (
         *SERVICE_CONFIG_RECORD_TITLES,
@@ -87,6 +89,7 @@ def _protected_titles() -> Tuple[str, ...]:
         TeamsAppSetupCommand().get_default_record_name(),
         SailPointAppSetupCommand().get_default_record_name(),
         ServiceNowSetupConstants.DEFAULT_RECORD_NAME,
+        ZoomAppSetupCommand().get_default_record_name(),
     )
 
 

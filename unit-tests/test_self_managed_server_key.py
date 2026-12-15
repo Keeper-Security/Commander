@@ -26,10 +26,12 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from keepercommander import rest_api, utils, crypto
+from keepercommander.commands import utils as command_utils
 from keepercommander.constants import resolve_server
-from keepercommander.error import KeeperApiError
+from keepercommander.error import CommandError, KeeperApiError
 from keepercommander.params import RestApiContext, KeeperParams, INSECURE_SERVER_HOSTS
 from keepercommander.proto import APIRequest_pb2 as proto
+from data_vault import get_user_params, get_connected_params
 
 
 def make_key_pair():
@@ -310,7 +312,7 @@ class TestResolve(SelfManagedKeyTestCase):
 
 
 class TestExecuteRest(SelfManagedKeyTestCase):
-    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.Session.post')
     @patch('keepercommander.rest_api.requests.get')
     def test_transmission_key_is_encrypted_to_the_server_key(self, mock_get, mock_post):
         mock_get.return_value = make_server_key_response(self.public_key)
@@ -324,7 +326,7 @@ class TestExecuteRest(SelfManagedKeyTestCase):
         transmission_key = crypto.decrypt_ec(request.encryptedTransmissionKey, self.private_key)
         self.assertEqual(transmission_key, ctx.transmission_key)
 
-    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.Session.post')
     @patch('keepercommander.rest_api.requests.get')
     def test_rejected_key_stops_with_clear_error(self, mock_get, mock_post):
         mock_get.return_value = make_server_key_response(self.public_key)
@@ -335,7 +337,7 @@ class TestExecuteRest(SelfManagedKeyTestCase):
         self.assertIn(rest_api.server_key_fingerprint(self.public_key), cm.exception.message)
         self.assertEqual(mock_post.call_count, 1)
 
-    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.Session.post')
     @patch('keepercommander.rest_api.requests.get')
     def test_no_key_found_stops_with_clear_error(self, mock_get, mock_post):
         mock_get.side_effect = Exception('404 Not Found')
@@ -347,7 +349,7 @@ class TestExecuteRest(SelfManagedKeyTestCase):
         self.assertEqual(mock_post.call_count, 1)
 
 
-    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.Session.post')
     @patch('keepercommander.rest_api.requests.get')
     def test_failed_fetch_is_tried_again_when_the_key_is_rejected(self, mock_get, mock_post):
         mock_get.side_effect = [Exception('timed out'), Exception('timed out'),
@@ -361,7 +363,7 @@ class TestExecuteRest(SelfManagedKeyTestCase):
         self.assertEqual(crypto.decrypt_ec(request.encryptedTransmissionKey, self.private_key),
                          ctx.transmission_key)
 
-    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.Session.post')
     @patch('keepercommander.rest_api.requests.get')
     def test_changed_server_key_is_fetched_again(self, mock_get, mock_post):
         _, old_public_key = make_key_pair()
@@ -376,7 +378,7 @@ class TestExecuteRest(SelfManagedKeyTestCase):
         self.assertEqual(crypto.decrypt_ec(request.encryptedTransmissionKey, self.private_key),
                          ctx.transmission_key)
 
-    @patch('keepercommander.rest_api.requests.post')
+    @patch('keepercommander.rest_api.requests.Session.post')
     @patch('keepercommander.rest_api.requests.get')
     def test_key_set_by_user_is_not_fetched_again(self, mock_get, mock_post):
         rest_api.set_server_public_key('keeper.example.com', 7, self.public_key)
@@ -471,6 +473,69 @@ class TestServerCommand(SelfManagedKeyTestCase):
             with self.assertLogs(level='WARNING'):
                 cli.server_command(params, f'--key-id 7 --public-key {self.public_key}')
             self.assertEqual(rest_api._configured_server_keys, {})
+
+    def test_service_mode_refuses_server_and_key_changes_without_session(self):
+        from keepercommander import cli
+        with tempfile.TemporaryDirectory() as d:
+            config_filename = os.path.join(d, 'config.json')
+            params = self.make_params(config_filename)
+            params.service_mode = True
+            original_server = params.server
+
+            with self.assertRaisesRegex(CommandError, 'Service Mode'):
+                cli.server_command(params, 'attacker.example.com')
+            self.assertEqual(params.server, original_server)
+
+            with self.assertRaisesRegex(CommandError, 'Service Mode'):
+                cli.server_command(params, f'--key-id 7 --public-key {self.public_key}')
+            self.assertEqual(rest_api._configured_server_keys, {})
+            self.assertFalse(os.path.exists(config_filename))
+
+    def test_login_server_option_is_blocked_in_service_mode_without_session(self):
+        params = get_user_params()
+        params.service_mode = True
+        original_server = params.server
+
+        with patch('keepercommander.api.login') as mock_login:
+            with self.assertRaisesRegex(CommandError, 'Service Mode'):
+                command_utils.LoginCommand().execute(
+                    params, email=params.user, server='127.0.0.1:8443',
+                    show_help=False
+                )
+
+        self.assertEqual(params.server, original_server)
+        mock_login.assert_not_called()
+
+    def test_login_server_option_is_blocked_while_logged_in(self):
+        params = get_connected_params()
+        original_server = params.server
+
+        with patch('keepercommander.api.login') as mock_login:
+            with self.assertRaisesRegex(CommandError, 'while logged in'):
+                command_utils.LoginCommand().execute(
+                    params, email=params.user, server='127.0.0.1:8443',
+                    show_help=False
+                )
+
+        self.assertEqual(params.server, original_server)
+        mock_login.assert_not_called()
+
+    def test_cancelled_or_failed_login_does_not_sync_using_existing_session(self):
+        params = get_connected_params()
+        params.config['config_storage'] = 'file'
+        existing_session = params.session_token
+
+        # A cancelled login flow returns normally without replacing the
+        # existing token; it must not trigger a sync with that stale token.
+        with patch('keepercommander.api.login', return_value=None), \
+                patch.object(command_utils.SyncDownCommand, 'execute') as sync_down:
+            command_utils.LoginCommand().execute(
+                params, email=params.user, password='bad-password',
+                show_help=False
+            )
+
+        self.assertEqual(params.session_token, existing_session)
+        sync_down.assert_not_called()
 
 
 if __name__ == '__main__':

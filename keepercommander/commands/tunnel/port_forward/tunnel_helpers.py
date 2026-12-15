@@ -864,6 +864,8 @@ def get_config_uid_from_local_vault(params, record_uid):
 
 
 def get_config_uid(params, encrypted_session_token, encrypted_transmission_key, record_uid):
+    if not record_uid:
+        return None
     # Tier 1: local vault scan (fastest, no network) — Web Vault parity.
     local_config_uid = get_config_uid_from_local_vault(params, record_uid)
     if local_config_uid:
