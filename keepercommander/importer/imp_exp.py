@@ -33,6 +33,7 @@ from typing import Iterator, List, Optional, Union, Dict, Tuple, Set, Iterable
 
 from urllib.parse import urlparse, parse_qs
 
+from .direct_shares import shares_for_records
 from .encryption_reader import EncryptionReader
 from .importer import (importer_for_format, exporter_for_format, path_components, PathDelimiter, normalize_folder_path, BaseExporter,
                        BaseImporter, Record as ImportRecord, RecordField as ImportRecordField, Folder as ImportFolder, EmptyFolder as ImportEmptyFolder,
@@ -561,6 +562,17 @@ def export(params, file_format, filename, **kwargs):
         #         to_export.append(file)
 
     rec_count = len(to_export) - sf_count
+
+    if kwargs.get('include_record_shares') is True:
+        if file_format != 'json':
+            logging.warning('--include-record-shares applies to JSON export only; %s export will not include record shares', file_format)
+        else:
+            exported_records = [item for item in to_export if isinstance(item, ImportRecord) and item.uid]
+            by_uid = shares_for_records(params, [item.uid for item in exported_records])
+            for item in exported_records:
+                shares = by_uid.get(item.uid)
+                if shares:
+                    item.shares = shares
 
     if kwargs.get('include_empty_folders'):
         if exporter.has_empty_folders():

@@ -21,6 +21,7 @@ from typing import List, Optional, Any, Dict
 from contextlib import contextmanager
 
 from .. import imp_exp
+from ..direct_shares import iter_direct_record_shares
 from ..importer import (BaseFileImporter, BaseExporter, Record, RecordField, RecordSchemaField, RecordReferences,
                         Folder, SharedFolder, EmptyFolder, Permission, ensure_file_format, Team, Attachment, RecordShare,
                         BaseDownloadMembership, BaseDownloadRecordType, RecordType, RecordTypeField)
@@ -145,6 +146,19 @@ class KeeperJsonMixin:
                 record.shares.append(RecordShare(
                     name, bool(share.get('can_edit')), bool(share.get('can_share'))))
         return record
+
+
+def _shares_json(shares):
+    """JSON shares from RecordShare. can_edit and can_share are already bool on the class."""
+    if not shares:
+        return []
+    payload = []
+    for share in shares:
+        if not isinstance(share, RecordShare):
+            logging.debug('Skipped a record share that is not a RecordShare')
+            continue
+        payload.append(share.to_dict())
+    return payload
 
 
 class ZipAttachment(Attachment):
@@ -363,6 +377,11 @@ class KeeperJsonExporter(BaseExporter):
         rs = []
         atta = {}
         for r in records:
+            if getattr(r, 'shares_only', False):
+                shares = _shares_json(r.shares)
+                if r.uid and shares:
+                    rs.append({'uid': r.uid, 'shares': shares})
+                continue
             ro = {
                 'title': r.title or ''
             }
@@ -424,12 +443,9 @@ class KeeperJsonExporter(BaseExporter):
                         ro['references'][ref_name] = refs
                     refs.extend(ref.uids)
 
-            if r.shares:
-                ro['shares'] = [{
-                    'name': share.name,
-                    'can_edit': bool(share.can_edit),
-                    'can_share': bool(share.can_share),
-                } for share in r.shares if getattr(share, 'name', None)]
+            shares = _shares_json(r.shares)
+            if shares:
+                ro['shares'] = shares
 
             if r.folders:
                 ro['folders'] = []
@@ -547,37 +563,39 @@ class KeeperMembershipDownload(BaseDownloadMembership):
                         sf.permissions.append(perm)
                 yield sf
 
-        folders_only = kwargs.get('folders_only') is True
-        if folders_only is True:
-            return
+        if kwargs.get('folders_only') is not True:
+            enterprise_teams = {}    # type: Dict[int, List[str]]
+            if params.enterprise:
+                users = {x['enterprise_user_id']: x['username'] for x in params.enterprise.get('users', [])
+                         if x.get('status') == 'active'}
+                if 'team_users' in params.enterprise:
+                    for tu in params.enterprise['team_users']:
+                        team_uid = tu.get('team_uid')
+                        user_id = tu.get('enterprise_user_id')
+                        if team_uid and user_id:
+                            if user_id in users:
+                                if team_uid not in enterprise_teams:
+                                    enterprise_teams[team_uid] = []
+                                enterprise_teams[team_uid].append(users[user_id])
 
-        enterprise_teams = {}    # type: Dict[int, List[str]]
-        if params.enterprise:
-            users = {x['enterprise_user_id']: x['username'] for x in params.enterprise.get('users', [])
-                     if x.get('status') == 'active'}
-            if 'team_users' in params.enterprise:
-                for tu in params.enterprise['team_users']:
-                    team_uid = tu.get('team_uid')
-                    user_id = tu.get('enterprise_user_id')
-                    if team_uid and user_id:
-                        if user_id in users:
-                            if team_uid not in enterprise_teams:
-                                enterprise_teams[team_uid] = []
-                            enterprise_teams[team_uid].append(users[user_id])
+            if teams and params.enterprise_ec_key:
+                for team_uid in teams:
+                    t = Team()
+                    t.uid = team_uid
+                    t.name = teams[team_uid]
+                    if team_uid in enterprise_teams:
+                        t.members = list(enterprise_teams[team_uid])
+                    else:
+                        rq = enterprise_pb2.GetTeamMemberRequest()
+                        rq.teamUid = utils.base64_url_decode(team_uid)
+                        rs = api.communicate_rest(params, rq, 'vault/get_team_members', rs_type=enterprise_pb2.GetTeamMemberResponse)
+                        t.members = [x.email for x in rs.enterpriseUser]
+                    yield t
 
-        if teams and params.enterprise_ec_key:
-            for team_uid in teams:
-                t = Team()
-                t.uid = team_uid
-                t.name = teams[team_uid]
-                if team_uid in enterprise_teams:
-                    t.members = list(enterprise_teams[team_uid])
-                else:
-                    rq = enterprise_pb2.GetTeamMemberRequest()
-                    rq.teamUid = utils.base64_url_decode(team_uid)
-                    rs = api.communicate_rest(params, rq, 'vault/get_team_members', rs_type=enterprise_pb2.GetTeamMemberResponse)
-                    t.members = [x.email for x in rs.enterpriseUser]
-                yield t
+        if kwargs.get('include_record_shares') is True:
+            yield from iter_direct_record_shares(params)
+        else:
+            logging.debug('Keeper record shares omitted; pass --include-record-shares to include them')
 
 
 class KeeperRecordTypeDownload(BaseDownloadRecordType):
