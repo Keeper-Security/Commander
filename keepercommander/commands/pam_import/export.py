@@ -29,6 +29,7 @@ from ...display import bcolors
 from ...recordv3 import RecordV3
 from ...subfolder import find_folders as find_record_folders
 from ...keeper_dag import EdgeType
+from .export_settings import options_from_graph, pam_settings_to_import, workflow_to_import
 
 
 _RECORD_TYPE_TO_ENV = {
@@ -67,7 +68,23 @@ _RESOURCE_FIELD_MAP = {
     "usessl": "use_ssl",
 }
 
+_RBI_RECORD_TYPES = ("pamRemoteBrowser", "pamCloudResource")
+
 _USER_RECORD_TYPES = ("pamUser", "login")
+
+# (field type, label, import JSON key) of the user fields exported besides login / password.
+# private_pem_key / public_pem_key / private_key_passphrase are secrets: the export file must be treated as sensitive.
+_USER_EXTRA_FIELDS = (
+    ("secret", "privatePEMKey", "private_pem_key"),
+    ("secret", "publicKey", "public_pem_key"),
+    ("secret", "privateKeyPassphrase", "private_key_passphrase"),
+    ("text", "distinguishedName", "distinguished_name"),
+    ("text", "connectDatabase", "connect_database"),
+    ("checkbox", "managed", "managed"),
+    ("oneTimeCode", None, "otp"),
+    ("url", None, "url"),
+)
+_USER_SECRET_KEYS = ("password", "private_pem_key", "public_pem_key", "private_key_passphrase", "otp")
 _PAM_ROOT_FOLDER_NAME = "pam environments"
 _BOOL_EXPORT_KEYS = ("ssl_verification", "use_ssl")
 
@@ -143,6 +160,9 @@ class PAMProjectExportCommand(Command):
         # resource uid -> {"admin": [user uid], "launch": [user uid]} from DAG ACL edges.
         # Vault stores admin/launch on those edges, not in pamSettings.connection.
         self._acl_credentials = {}
+        # PAM graph edges (vault_reader.GraphState): option flags, JIT and KeeperAI settings live there
+        self._graph_state = None
+        self._workflow_read_failed = False
 
         if not project_uid:
             logging.warning(f"{bcolors.FAIL}--project-uid is required{bcolors.ENDC}")
@@ -170,6 +190,7 @@ class PAMProjectExportCommand(Command):
         facade.record = config_record
 
         allowed_settings, dag_resource_uids = self._load_dag_context(params, project_uid)
+        self._graph_state = self._load_graph_state(params, project_uid)
         resource_uids, folder_user_uids, resources_folder_uid, users_folder_uid = (
             self._discover_project_record_uids(
                 params, facade, project_uid, dag_resource_uids
@@ -219,11 +240,14 @@ class PAMProjectExportCommand(Command):
 
     @staticmethod
     def _export_contains_password(resources_list, top_level_users) -> bool:
-        if any(u.get("password") for u in top_level_users):
+        def has_secret(user) -> bool:
+            return any(user.get(key) for key in _USER_SECRET_KEYS)
+
+        if any(has_secret(u) for u in top_level_users):
             return True
         for res in resources_list:
             for user in res.get("users") or []:
-                if user.get("password"):
+                if has_secret(user):
                     return True
         return False
 
@@ -404,6 +428,29 @@ class PAMProjectExportCommand(Command):
                 f"using default pam_configuration flags ({exc}){bcolors.ENDC}"
             )
         return allowed, resource_uids
+
+    def _load_graph_state(self, params, config_uid):
+        """Current edges of the PAM graph (meta, jit_settings, ai_settings, links) or None when unreadable.
+
+        Same reader as `pam project update`: JIT / KeeperAI blobs are encrypted with each resource's own record key
+        and are decrypted locally from the vault cache.
+        """
+        try:
+            from ...keeper_dag.types import PamGraphId
+            from .vault_reader import build_graph_state, make_dag_loader
+
+            config_record = load_pam_record(params, config_uid)
+            if config_record is None:
+                return None
+            graph_id = PamGraphId.PAM.value
+            dag, raw_items = make_dag_loader(params, config_record)(graph_id)
+            return build_graph_state(graph_id, raw_items, dag, params)
+        except Exception as exc:
+            logging.warning(
+                f"{bcolors.WARNING}Export: could not read the PAM graph; pam_settings.options "
+                f"(flags, jit_settings, ai_settings) will be missing from the export ({exc}){bcolors.ENDC}"
+            )
+            return None
 
     @staticmethod
     def _acl_credentials_from_graph(linking_dag) -> Dict[str, Dict[str, List[str]]]:
@@ -676,6 +723,7 @@ class PAMProjectExportCommand(Command):
                 acl_admin_uids=admin_acl,
                 acl_launch_uids=launch_acl,
             )
+            import_settings = self._finalize_pam_settings(params, res_record, import_settings)
             resources_list.append(
                 self._load_resource_obj(res_record, import_settings, nested_users)
             )
@@ -733,6 +781,80 @@ class PAMProjectExportCommand(Command):
                 resource_title or "(unknown resource)", len(uids or []),
             )
         return names
+
+    @staticmethod
+    def _referenced_user_uids(pam_settings_dict) -> List[str]:
+        """UIDs of the users a connection names directly: RBI autofill login and SFTP user."""
+        conn = (pam_settings_dict or {}).get("connection")
+        if not isinstance(conn, dict):
+            return []
+        uids = [conn.get("httpCredentialsUid")]
+        sftp = conn.get("sftp")
+        if isinstance(sftp, dict):
+            uids.append(sftp.get("sftpUserUid"))
+        return [uid for uid in uids if isinstance(uid, str) and uid]
+
+    @staticmethod
+    def _record_title(params, uid: str) -> str:
+        """Title of a vault record, '' when it cannot be loaded."""
+        if not uid:
+            return ""
+        try:
+            rec = load_pam_record(params, uid)
+        except Exception as exc:
+            logging.debug("Export: cannot load record %s for a reference: %s", uid, exc)
+            return ""
+        return (getattr(rec, "title", None) or "").strip() if rec else ""
+
+    def _finalize_pam_settings(self, params, res_record, import_settings):
+        """Vault-shaped settings (credentials already titles) -> the import `pam_settings` object.
+
+        Converts the key names and values to what `pam project import` reads, then adds `options`: the option flags,
+        JIT and KeeperAI settings from the PAM graph and the workflow from the Router.
+        """
+        is_rbi = res_record.record_type in _RBI_RECORD_TYPES
+
+        def title_of(uid: str) -> str:
+            return self._record_title(params, uid)
+
+        settings = pam_settings_to_import(import_settings, title_of, is_rbi)
+        options = options_from_graph(
+            getattr(self, "_graph_state", None), res_record.record_uid, is_rbi, title_of
+        )
+        if options.pop("_rotate_on_termination", False):
+            conn = settings.get("connection")
+            if isinstance(conn, dict) and conn.get("protocol"):
+                conn["rotate_creds_on_session_termination"] = True
+        workflow = self._workflow_for(params, res_record)
+        if workflow:
+            options["workflow"] = workflow
+        if options:
+            settings["options"] = options
+        return settings
+
+    def _workflow_for(self, params, res_record) -> dict:
+        """Workflow of one resource from the Router ({} when none). A read failure is warned about once."""
+        # No graph = the Router is not reachable either (the graph read already warned about it)
+        if getattr(self, "_workflow_read_failed", False) or getattr(self, "_graph_state", None) is None:
+            return {}
+        try:
+            from .workflow_apply import read_workflow_config
+
+            config = read_workflow_config(params, res_record.record_uid, res_record.title or "")
+        except Exception as exc:
+            self._workflow_read_failed = True
+            logging.warning(
+                f"{bcolors.WARNING}Export: could not read workflow settings; workflow is not exported "
+                f"({exc}){bcolors.ENDC}"
+            )
+            return {}
+
+        def warn(message: str) -> None:
+            logging.warning(
+                f"{bcolors.WARNING}Export: resource '{res_record.title}': {message}{bcolors.ENDC}"
+            )
+
+        return workflow_to_import(config, warn)
 
     def _rewrite_pam_settings_for_import(
         self, pam_settings_dict, uid_to_user: Dict[str, dict], resource_title: str = "",
@@ -836,7 +958,8 @@ class PAMProjectExportCommand(Command):
 
     @staticmethod
     def _extract_pam_settings(res_record):
-        field = res_record.get_typed_field("pamSettings")
+        # machines / databases / directories: `pamSettings`; remote browsers: `pamRemoteBrowserSettings`
+        field = res_record.get_typed_field("pamSettings") or res_record.get_typed_field("pamRemoteBrowserSettings")
         if not field or not isinstance(field.value, list) or not field.value:
             return {}
         first = field.value[0]
@@ -852,6 +975,12 @@ class PAMProjectExportCommand(Command):
         }
         if res_record.notes:
             obj["notes"] = res_record.notes
+
+        if res_record.record_type in _RBI_RECORD_TYPES:
+            url_field = res_record.get_typed_field("rbiUrl")
+            url = url_field.get_default_value() if url_field else None
+            if url is not None and str(url).strip():
+                obj["url"] = str(url).strip()
 
         host_field = res_record.get_typed_field("pamHostname")
         if host_field:
@@ -961,4 +1090,24 @@ class PAMProjectExportCommand(Command):
             raw = pwd_field.get_default_value()
             if raw is not None and str(raw) != "":
                 obj["password"] = str(raw)
+
+        # pamUser extras the import reads: SSH key pair + passphrase, AD / DB fields, managed flag, OTP.
+        # (type, label) in the vault -> key of the import JSON
+        for ftype, label, key in _USER_EXTRA_FIELDS:
+            if key in ("url",) and usr_record.record_type != "login":
+                continue
+            if key not in ("url", "otp") and usr_record.record_type != "pamUser":
+                continue
+            field = usr_record.get_typed_field(ftype, label)
+            if not field:
+                continue
+            raw = field.get_default_value()
+            if raw is None or raw == "":
+                continue
+            if ftype == "checkbox":
+                coerced = utils.value_to_boolean(raw)
+                if coerced is not None:
+                    obj[key] = coerced
+            else:
+                obj[key] = str(raw)
         return obj
