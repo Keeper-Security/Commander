@@ -51,11 +51,11 @@ def encrypt_qrc(transmission_key: bytes, client_ec_private_key: ec.EllipticCurve
 def _mlkem_encapsulation(server_mlkem_public_key: bytes) -> Tuple[bytes, bytes]:
     """Encapsulate using ML-KEM-1024. Returns: (shared_secret, ciphertext)"""
     try:
-        from mlkem import MLKEM_1024_PARAMETERS, ML_KEM
+        from cryptography.hazmat.primitives.asymmetric import mlkem
         if len(server_mlkem_public_key) != MLKEM_1024_KEY_SIZE:
             raise ValueError(f"Invalid ML-KEM-1024 key size: {len(server_mlkem_public_key)} bytes")
-        ml_kem = ML_KEM(MLKEM_1024_PARAMETERS)
-        return ml_kem.encaps(server_mlkem_public_key)
+        public_key = mlkem.MLKEM1024PublicKey.from_public_bytes(server_mlkem_public_key)
+        return public_key.encapsulate()
     except ImportError as e:
         raise RuntimeError(f"ML-KEM implementation not available: {e}")
     except Exception as e:

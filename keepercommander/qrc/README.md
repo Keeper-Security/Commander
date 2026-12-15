@@ -60,8 +60,7 @@ QRC gracefully falls back to EC-only encryption when:
 
 | Trigger | Behavior |
 |---------|----------|
-| Python < 3.11 | Skip QRC, use EC |
-| `keeper-mlkem` not installed | Skip QRC, use EC |
+| `cryptography` has no ML-KEM support | Disable QRC for session, retry with EC |
 | Server returns key mismatch | Disable QRC for session, retry with EC |
 | ML-KEM encapsulation error | Disable QRC for session, retry with EC |
 | Server HTTP 400/500 during QRC | Disable QRC for session, retry with EC |
@@ -70,10 +69,9 @@ All fallbacks are logged and transparent—connections continue uninterrupted.
 
 ## Requirements
 
-- **Python 3.11+** (required for ML-KEM C extension)
-- **keeper-mlkem** package ([PyPI](https://pypi.org/project/keeper-mlkem/))
+- **cryptography 48.0.0+** ([PyPI](https://pypi.org/project/cryptography/)), installed automatically as a Commander dependency
 
-The `keeper-mlkem` package provides NIST FIPS 203 ML-KEM implementation with optimized C extensions for performance. It's installed automatically as a Commander dependency.
+ML-KEM-1024 (NIST FIPS 203) comes from `cryptography`, which uses the OpenSSL bundled in its wheels (OpenSSL 3.5 or later is required). A `cryptography` built against an older system OpenSSL has no ML-KEM, and Commander falls back to EC.
 
 ## Implementation
 
@@ -83,7 +81,7 @@ qrc/
 └── README.md        # This file
 
 External dependency:
-└── keeper-mlkem     # ML-KEM-1024 implementation (PyPI package)
+└── cryptography     # ML-KEM-1024, ECDH, HKDF and AES-GCM (PyPI package)
 ```
 
 ## Security Properties
@@ -93,10 +91,10 @@ External dependency:
 | **Quantum Resistance** | ML-KEM-1024 protects against Shor's algorithm |
 | **Hybrid Defense** | If ML-KEM or ECDH is broken, the other still protects |
 | **Forward Secrecy** | Ephemeral EC keys ensure past sessions stay secure |
-| **Constant-Time** | C extension avoids timing side-channels |
+| **Constant-Time** | ML-KEM runs in OpenSSL's constant-time implementation |
 
 ## References
 
 - [NIST FIPS 203](https://csrc.nist.gov/pubs/fips/203/final) - ML-KEM Standard
 - [RFC 9180](https://datatracker.ietf.org/doc/html/rfc9180) - Hybrid Public Key Encryption (HPKE)
-- [keeper-mlkem](https://pypi.org/project/keeper-mlkem/) - ML-KEM Python package
+- [cryptography ML-KEM](https://cryptography.io/en/latest/hazmat/primitives/asymmetric/mlkem/) - ML-KEM Python API
