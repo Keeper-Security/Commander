@@ -166,9 +166,11 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
                     shared_folder = params.shared_folder_cache[shared_folder_uid]
                     if 'teams' in shared_folder:
                         shared_folder['teams'] = [x for x in shared_folder['teams'] if x['team_uid'] != team_uid]
-                # remove team from KSM app membership caches
-                for app_teams in params.ksm_app_teams.values():
-                    app_teams.pop(team_uid, None)
+                # remove team from KSM app membership caches; an app record unlocked through the team
+                # must resolve its key again
+                for app_record_uid, app_teams in params.ksm_app_teams.items():
+                    if app_teams.pop(team_uid, None) is not None:
+                        delete_record_key(app_record_uid)
                 if team_uid in params.team_cache:
                     del params.team_cache[team_uid]
 
@@ -645,6 +647,9 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
                     params.ksm_app_users[app_record_uid] = app_users
                 if au.removed:
                     app_users.pop(au.username, None)
+                    # The removed member may be this user, under any form of identity, so the app record's key
+                    # is resolved again from the access that remains.
+                    delete_record_key(app_record_uid)
                 else:
                     entry = {
                         'app_record_uid': app_record_uid,
@@ -668,6 +673,7 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
                 team_uid = utils.base64_url_encode(at.teamUid)
                 if at.removed:
                     app_teams.pop(team_uid, None)
+                    delete_record_key(app_record_uid)
                 else:
                     entry = {
                         'app_record_uid': app_record_uid,
