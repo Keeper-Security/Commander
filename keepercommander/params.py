@@ -107,6 +107,10 @@ class RestApiContext:
                 'qa.keepersecurity.com': 107,
                 'staging.keepersecurity.com': 124,
                 'keepersecurity.com': 136,
+                'keepersecurity.eu': 136,
+                'keepersecurity.com.au': 136,
+                'keepersecurity.ca': 136,
+                'keepersecurity.jp': 136,
             }
             # EC key the server pairs with each ML-KEM key
             qrc_ec_key_map = {
