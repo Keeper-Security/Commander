@@ -643,54 +643,33 @@ class PAMProjectExportCommand(Command):
             admin_acl, launch_acl = self._link_acl_users(acl_map, res_record.record_uid, linked_uids)
             resource_rows.append((res_record, pam_settings_dict, linked_uids, admin_acl, launch_acl))
 
-        user_cache: Dict[str, dict] = {}
-
-        def cached_user(uid: str):
-            if uid not in user_cache:
-                user_cache[uid] = self._load_user_obj(params, uid)
-            return user_cache[uid]
-
-        resources_list = []
         top_level_users = []
+        user_cache: Dict[str, dict] = {}
         seen_users: Set[str] = set()
 
-        def add_user(usr_uid: str):
-            if not usr_uid or usr_uid in seen_users:
-                return None
-            user_obj = cached_user(usr_uid)
-            if user_obj is None:
-                return None
-            seen_users.add(usr_uid)
-            top_level_users.append(dict(user_obj))
-            return user_obj
-
-        for res_record, pam_settings_dict, linked_uids, admin_acl, launch_acl in resource_rows:
-            uid_to_user = {}
-            for usr_uid in linked_uids:
-                user_obj = cached_user(usr_uid)
-                if user_obj is None:
-                    continue
-                uid_to_user[usr_uid] = user_obj
-                add_user(usr_uid)
-
-            import_settings = self._rewrite_pam_settings_for_import(
-                pam_settings_dict, uid_to_user,
-                resource_title=res_record.title or res_record.record_uid,
-                acl_admin_uids=admin_acl,
-                acl_launch_uids=launch_acl,
-            )
-            resources_list.append(
-                self._load_resource_obj(res_record, import_settings, [])
-            )
-
-        for usr_uid in extra_user_uids or []:
-            add_user(usr_uid)
+        resources_list = self._process_resource_rows(params, resource_rows, user_cache, seen_users, top_level_users)
+        self._process_extra_users(params, extra_user_uids, seen_users, user_cache, top_level_users)
 
         return resources_list, top_level_users
 
     @staticmethod
     def _user_ref_name(user_obj: dict) -> str:
         return (user_obj.get("title") or user_obj.get("login") or user_obj.get("uid") or "").strip()
+
+    def _resolve_credential_name(self, uid: str, uid_to_user: Dict[str, dict], role: AclCredentialRole, warn_unresolved: Callable[[str, str], None]) -> Optional[str]:
+        """Resolve a single credential UID to a name, or None if invalid."""
+        if not isinstance(uid, str) or not uid:
+            return None
+        user_obj = uid_to_user.get(uid)
+        if not user_obj:
+            labels = {
+                AclCredentialRole.ADMIN: ACL_LABEL_ADMIN,
+                AclCredentialRole.LAUNCH: ACL_LABEL_LAUNCH,
+            }
+            warn_unresolved(labels[role], uid)
+            return None
+        name = self._user_ref_name(user_obj)
+        return name if name else None
 
     def _acl_credential_names(
         self,
@@ -701,23 +680,13 @@ class PAMProjectExportCommand(Command):
         resource_title: str = "",
     ) -> List[str]:
         """Resolve ACL user UIDs to export titles for one credential role."""
-        labels = {
-            AclCredentialRole.ADMIN: ACL_LABEL_ADMIN,
-            AclCredentialRole.LAUNCH: ACL_LABEL_LAUNCH,
-        }
         first_only_flags = {
             AclCredentialRole.ADMIN: ACL_FIRST_ONLY_ADMIN,
             AclCredentialRole.LAUNCH: ACL_FIRST_ONLY_LAUNCH,
         }
         names: List[str] = []
         for uid in uids or []:
-            if not isinstance(uid, str) or not uid:
-                continue
-            user_obj = uid_to_user.get(uid)
-            if not user_obj:
-                warn_unresolved(labels[role], uid)
-                continue
-            name = self._user_ref_name(user_obj)
+            name = self._resolve_credential_name(uid, uid_to_user, role, warn_unresolved)
             if not name or name in names:
                 continue
             names.append(name)
@@ -925,6 +894,51 @@ class PAMProjectExportCommand(Command):
             if uid and uid not in user_uids:
                 user_uids.append(uid)
         return user_uids
+
+    def _process_resource_rows(self, params, resource_rows, user_cache: Dict[str, dict], seen_users: Set[str], top_level_users: List[dict]) -> List[dict]:
+        resources_list = []
+        for res_record, pam_settings_dict, linked_uids, admin_acl, launch_acl in resource_rows:
+            uid_to_user = self._process_linked_users(params, linked_uids, user_cache, seen_users, top_level_users)
+
+            import_settings = self._rewrite_pam_settings_for_import(
+                pam_settings_dict, uid_to_user,
+                resource_title=res_record.title or res_record.record_uid,
+                acl_admin_uids=admin_acl,
+                acl_launch_uids=launch_acl,
+            )
+            resources_list.append(
+                self._load_resource_obj(res_record, import_settings, [])
+            )
+        return resources_list
+
+    def _process_extra_users(self, params, extra_user_uids: Optional[List[str]], seen_users: Set[str], user_cache: Dict[str, dict], top_level_users: List[dict]) -> None:
+        for usr_uid in extra_user_uids or []:
+            self._add_user(params, usr_uid, seen_users, user_cache, top_level_users)
+
+    def _process_linked_users(self, params, linked_uids: List[str], user_cache: Dict[str, dict], seen_users: Set[str], top_level_users: List[dict]) -> Dict[str, dict]:
+        uid_to_user = {}
+        for usr_uid in linked_uids:
+            user_obj = self._cached_user(params, usr_uid, user_cache)
+            if user_obj is None:
+                continue
+            uid_to_user[usr_uid] = user_obj
+            self._add_user(params, usr_uid, seen_users, user_cache, top_level_users)
+        return uid_to_user
+
+    def _cached_user(self, params, uid: str, user_cache: Dict[str, dict]) -> Optional[dict]:
+        if uid not in user_cache:
+            user_cache[uid] = self._load_user_obj(params, uid)
+        return user_cache[uid]
+
+    def _add_user(self, params, usr_uid: str, seen_users: Set[str], user_cache: Dict[str, dict], top_level_users: List[dict]) -> Optional[dict]:
+        if not usr_uid or usr_uid in seen_users:
+            return None
+        user_obj = self._cached_user(params, usr_uid, user_cache)
+        if user_obj is None:
+            return None
+        seen_users.add(usr_uid)
+        top_level_users.append(dict(user_obj))
+        return user_obj
 
     def _load_user_obj(self, params, usr_uid):
         usr_record = load_pam_record(params, usr_uid)

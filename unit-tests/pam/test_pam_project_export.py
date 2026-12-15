@@ -1089,5 +1089,76 @@ class TestAclCredentialExport(unittest.TestCase):
         self.assertNotIn("other-res", found)
 
 
+class TestExtractedMethods(unittest.TestCase):
+    """Test newly extracted helper methods for user and resource processing."""
+
+    def setUp(self):
+        from keepercommander.commands.pam_import.export import PAMProjectExportCommand
+        self.cmd = PAMProjectExportCommand()
+        self.params = MagicMock()
+        self.params.record_cache = {uid: {} for uid in _RECORDS}
+
+    def test_cached_user_caches_and_deduplicates(self):
+        """_cached_user should cache loaded user objects."""
+        user_cache = {}
+        with patch("keepercommander.commands.pam_import.export.load_pam_record",
+                   side_effect=_fake_load):
+            user1 = self.cmd._cached_user(self.params, USER1_UID, user_cache)
+            user1_again = self.cmd._cached_user(self.params, USER1_UID, user_cache)
+            self.assertIs(user1, user1_again)
+
+    def test_add_user_tracking(self):
+        """_add_user should track users and avoid duplicates."""
+        user_cache = {}
+        seen_users = set()
+        top_level_users = []
+        with patch("keepercommander.commands.pam_import.export.load_pam_record",
+                   side_effect=_fake_load):
+            self.cmd._add_user(self.params, USER1_UID, seen_users, user_cache, top_level_users)
+            self.assertIn(USER1_UID, seen_users)
+            self.assertEqual(len(top_level_users), 1)
+            # Duplicate should be skipped
+            result = self.cmd._add_user(self.params, USER1_UID, seen_users, user_cache, top_level_users)
+            self.assertIsNone(result)
+            self.assertEqual(len(top_level_users), 1)
+
+    def test_process_linked_users_builds_mapping(self):
+        """_process_linked_users should build uid->user mapping."""
+        user_cache = {}
+        seen_users = set()
+        top_level_users = []
+        with patch("keepercommander.commands.pam_import.export.load_pam_record",
+                   side_effect=_fake_load):
+            uid_to_user = self.cmd._process_linked_users(
+                self.params, [USER1_UID, USER2_UID], user_cache, seen_users, top_level_users
+            )
+            self.assertEqual(len(uid_to_user), 2)
+            self.assertEqual(len(top_level_users), 2)
+
+    def test_resolve_credential_name(self):
+        """_resolve_credential_name should resolve UIDs and warn on missing."""
+        from keepercommander.commands.pam_import.export import AclCredentialRole
+        warn_fn = MagicMock()
+        uid_to_user = {USER1_UID: {"title": "Admin User", "uid": USER1_UID}}
+        name = self.cmd._resolve_credential_name(USER1_UID, uid_to_user, AclCredentialRole.ADMIN, warn_fn)
+        self.assertEqual(name, "Admin User")
+        # Test missing user warning
+        warn_fn.reset_mock()
+        name = self.cmd._resolve_credential_name(USER2_UID, uid_to_user, AclCredentialRole.ADMIN, warn_fn)
+        self.assertIsNone(name)
+        warn_fn.assert_called_once()
+
+    def test_process_extra_users_deduplication(self):
+        """_process_extra_users should add and deduplicate folder users."""
+        user_cache = {}
+        seen_users = {USER1_UID}
+        top_level_users = []
+        with patch("keepercommander.commands.pam_import.export.load_pam_record",
+                   side_effect=_fake_load):
+            self.cmd._process_extra_users(self.params, [USER1_UID, USER2_UID], seen_users, user_cache, top_level_users)
+            self.assertEqual(len(top_level_users), 1)
+            self.assertEqual(top_level_users[0]["uid"], USER2_UID)
+
+
 if __name__ == "__main__":
     unittest.main()
