@@ -223,6 +223,10 @@ class DockerSetupPrinter:
                 )
 
             print(
+                f"  Optional: Access Service Mode locally at "
+                f"http://localhost:{port} (on the machine running kubectl):"
+            )
+            print(
                 f"  {bcolors.OKGREEN}kubectl port-forward service/{commander_deployment} "
                 f"{port}:{port} -n {namespace}{bcolors.ENDC}"
             )
