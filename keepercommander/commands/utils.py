@@ -1633,7 +1633,7 @@ class VersionCommand(Command):
             print('{0:>20s}: {1}'.format('Operating System', loginv3.CommonHelperMethods.get_os() + '(' + platform.release() + ')'))
             print('{0:>20s}: {1}'.format('Working directory', os.getcwd()))
             print('{0:>20s}: {1}'.format('Package directory', os.path.dirname(api.__file__)))
-            print('{0:>20s}: {1}'.format('Config. File', params.config_filename))
+            print('{0:>20s}: {1}'.format('Config. File', os.path.realpath(params.config_filename)))
             print('{0:>20s}: {1}'.format('Executable', sys.executable))
 
         if logging.getLogger().isEnabledFor(logging.DEBUG) or show_packages:
