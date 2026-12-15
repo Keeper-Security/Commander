@@ -433,6 +433,11 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
                 'kubectl port-forward service/commander 8900:8900',
                 output.getvalue(),
             )
+            self.assertIn(
+                'Optional: Access Service Mode locally at http://localhost:8900 '
+                '(on the machine running kubectl)',
+                output.getvalue(),
+            )
             self.assertNotIn('kind: Secret', manifest)
             self.assertIn('export KSM_CONFIG="$(cat ', output.getvalue())
             self.assertIn('rm -r ', output.getvalue())
