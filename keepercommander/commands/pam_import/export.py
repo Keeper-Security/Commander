@@ -17,6 +17,7 @@ import json
 import logging
 import os
 from enum import Enum
+from functools import partial
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from .base import PAM_CONFIG_TYPES, PAM_RESOURCES_RECORD_TYPES
@@ -68,7 +69,7 @@ _RESOURCE_FIELD_MAP = {
     "usessl": "use_ssl",
 }
 
-_RBI_RECORD_TYPES = ("pamRemoteBrowser", "pamCloudResource")
+_RBI_RECORD_TYPES = frozenset({"pamRemoteBrowser", "pamCloudResource"})
 
 _USER_RECORD_TYPES = ("pamUser", "login")
 
@@ -84,7 +85,9 @@ _USER_EXTRA_FIELDS = (
     ("oneTimeCode", None, "otp"),
     ("url", None, "url"),
 )
-_USER_SECRET_KEYS = ("password", "private_pem_key", "public_pem_key", "private_key_passphrase", "otp")
+_USER_SECRET_KEYS = frozenset({
+    "password", "private_pem_key", "public_pem_key", "private_key_passphrase", "otp",
+})
 _PAM_ROOT_FOLDER_NAME = "pam environments"
 _BOOL_EXPORT_KEYS = ("ssl_verification", "use_ssl")
 
@@ -239,17 +242,18 @@ class PAMProjectExportCommand(Command):
         print(f"{bcolors.OKGREEN}PAM project exported to: {path}{bcolors.ENDC}")
 
     @staticmethod
-    def _export_contains_password(resources_list, top_level_users) -> bool:
-        def has_secret(user) -> bool:
-            return any(user.get(key) for key in _USER_SECRET_KEYS)
+    def _user_has_secret(user: dict) -> bool:
+        return any(user.get(key) for key in _USER_SECRET_KEYS)
 
-        if any(has_secret(u) for u in top_level_users):
+    @classmethod
+    def _export_contains_password(cls, resources_list, top_level_users) -> bool:
+        if any(cls._user_has_secret(u) for u in top_level_users):
             return True
-        for res in resources_list:
-            for user in res.get("users") or []:
-                if has_secret(user):
-                    return True
-        return False
+        return any(
+            cls._user_has_secret(user)
+            for res in resources_list
+            for user in res.get("users") or []
+        )
 
     def _discover_project_record_uids(self, params, facade, config_uid, dag_resource_uids):
         """Merge resourceRef + DAG + folder-tree UIDs under the project wrapper."""
@@ -813,10 +817,7 @@ class PAMProjectExportCommand(Command):
         JIT and KeeperAI settings from the PAM graph and the workflow from the Router.
         """
         is_rbi = res_record.record_type in _RBI_RECORD_TYPES
-
-        def title_of(uid: str) -> str:
-            return self._record_title(params, uid)
-
+        title_of = partial(self._record_title, params)
         settings = pam_settings_to_import(import_settings, title_of, is_rbi)
         options = options_from_graph(
             getattr(self, "_graph_state", None), res_record.record_uid, is_rbi, title_of
@@ -832,6 +833,12 @@ class PAMProjectExportCommand(Command):
             settings["options"] = options
         return settings
 
+    @staticmethod
+    def _workflow_warn(resource_title: str, message: str) -> None:
+        logging.warning(
+            f"{bcolors.WARNING}Export: resource '{resource_title}': {message}{bcolors.ENDC}"
+        )
+
     def _workflow_for(self, params, res_record) -> dict:
         """Workflow of one resource from the Router ({} when none). A read failure is warned about once."""
         # No graph = the Router is not reachable either (the graph read already warned about it)
@@ -839,7 +846,6 @@ class PAMProjectExportCommand(Command):
             return {}
         try:
             from .workflow_apply import read_workflow_config
-
             config = read_workflow_config(params, res_record.record_uid, res_record.title or "")
         except Exception as exc:
             self._workflow_read_failed = True
@@ -848,13 +854,7 @@ class PAMProjectExportCommand(Command):
                 f"({exc}){bcolors.ENDC}"
             )
             return {}
-
-        def warn(message: str) -> None:
-            logging.warning(
-                f"{bcolors.WARNING}Export: resource '{res_record.title}': {message}{bcolors.ENDC}"
-            )
-
-        return workflow_to_import(config, warn)
+        return workflow_to_import(config, partial(self._workflow_warn, res_record.title))
 
     def _rewrite_pam_settings_for_import(
         self, pam_settings_dict, uid_to_user: Dict[str, dict], resource_title: str = "",
