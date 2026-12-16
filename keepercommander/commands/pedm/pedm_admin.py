@@ -817,6 +817,8 @@ class PedmDeploymentDownloadCommand(base.ArgparseCommand):
                 raise base.CommandError(f'"{filename}" is a directory. Please provide a full file path, e.g. "{os.path.join(filename, "deployment-token.txt")}"')
             with open(filename, 'wt') as f:
                 f.write(token)
+            # The token holds the deployment private key; owner-only like other secret files
+            utils.set_file_permissions(filename)
             utils.get_logger().info('Deployment token saved to: %s', os.path.abspath(filename))
             return None
 
