@@ -167,6 +167,11 @@ class Vault(object):
 
         for i, attachment in enumerate(self.attachments):
             tmp_filename = attachment.file_id
+            # The ID comes from the downloaded vault; never let it act as a path
+            if not tmp_filename or os.path.basename(tmp_filename) != tmp_filename or tmp_filename in ('.', '..'):
+                logging.warning('Attachment %s has an invalid ID and is skipped', attachment.name)
+                skip_bad_attachments.append(i)
+                continue
             attachment.tmpfile = os.path.join(self.tmpdir, tmp_filename)
             if os.path.isfile(attachment.tmpfile) and os.path.getsize(attachment.tmpfile) == attachment.lastpass_size:
                 print(f'{i + 1}. Found {attachment.name}')
