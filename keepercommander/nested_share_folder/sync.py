@@ -237,6 +237,17 @@ def _process_nested_share_folder_sync(params, acc):
 
 
 
+def decrypt_restored(params):
+    """Derive keys and decrypt NSF caches that were restored from the local database (offline vault).
+
+    Same steps as the end of ``process``; the caches already hold the raw data, so there is nothing to accumulate.
+    """
+    _ensure_nested_share_folder_attrs(params)
+    _purge_orphaned_records(params)
+    _decrypt_nested_share_folder_keys(params)
+    _reconstruct_nested_share_folder_entities(params)
+
+
 def _process_users(params, users):
     """Populate ``params.user_cache`` from Nested Share Folder ``Users`` records."""
     for user in users:

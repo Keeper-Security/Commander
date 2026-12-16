@@ -458,11 +458,15 @@ class LoginV3Flow:
             decrypted_data_key = \
                 utils.decrypt_encryption_params(resp.encryptedDataKey, params.password)
             params._offline_password_blob = bytes(resp.encryptedDataKey)   # for the master-password offline vault
+            params._offline_password_kdf = None
             login_type_message = bcolors.UNDERLINE + "Master Password"
 
         elif resp.encryptedDataKeyType == APIRequest_pb2.BY_ALTERNATE:
             decryption_key = crypto.derive_keyhash_v2('data_key', params.password, params.salt, params.iterations)
             decrypted_data_key = crypto.decrypt_aes_v2(resp.encryptedDataKey, decryption_key)
+            # master password of an SSO user: kept for the master-password offline vault
+            params._offline_password_blob = bytes(resp.encryptedDataKey)
+            params._offline_password_kdf = (bytes(params.salt), int(params.iterations))
             login_type_message = bcolors.UNDERLINE + "Master Password"
 
         elif resp.encryptedDataKeyType == APIRequest_pb2.NO_KEY \

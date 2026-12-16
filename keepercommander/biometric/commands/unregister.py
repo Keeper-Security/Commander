@@ -51,7 +51,11 @@ class BiometricUnregisterCommand(BiometricCommand):
             delete_success = self._delete_biometric_flag(params.user)  
             try:
                 from .. import offline
-                offline.delete_snapshot(params)     # the offline vault depends on biometric login
+                if offline.on_biometric_removed(params):    # the offline vault stays, now unlocked by the master password
+                    if offline._pw_slot(params).is_usable():
+                        print('The offline vault stays enabled and unlocks with your master password.')
+                    else:
+                        print('The offline vault stays enabled. Log in with your master password once to refresh it.')
             except Exception as e:
                 import logging
                 logging.debug("Offline vault cleanup: %s", e)

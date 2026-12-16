@@ -104,6 +104,19 @@ class BiometricRegisterCommand(BiometricCommand):
         """Finalize registration and report success"""
         friendly_name = credential['friendly_name']
         self._report_success(friendly_name, params.user)
+        self._upgrade_offline_vault(params)
+
+    @staticmethod
+    def _upgrade_offline_vault(params):
+        """An offline vault enabled with the master password now also unlocks with the new biometric."""
+        try:
+            from .. import offline
+            if offline.is_enabled(params) and not offline._bio_slot(params).exists():
+                offline.refresh_snapshot(params)
+                if offline._bio_slot(params).exists():
+                    print('The offline vault now unlocks with biometric authentication.')
+        except Exception as e:
+            logging.debug('Offline vault biometric upgrade: %s', e)
 
     def _report_success(self, friendly_name: str, username: str):
         """Report successful registration"""

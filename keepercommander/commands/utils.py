@@ -243,7 +243,7 @@ whoami_parser.error = raise_parse_exception
 whoami_parser.exit = suppress_exit
 
 
-this_device_available_command_verbs = ['rename', 'register', 'persistent-login', 'ip-auto-approve', 'no-yubikey-pin', 'timeout', '2fa_expiration']
+this_device_available_command_verbs = ['rename', 'register', 'persistent-login', 'ip-auto-approve', 'no-yubikey-pin', 'timeout', '2fa_expiration', 'offline']
 this_device_help_epilog = """
 Sub-commands:
 
@@ -272,6 +272,12 @@ Sub-commands:
   this-device no-yubikey-pin <on|off>
       Skip PIN prompt for YubiKey/security key authentication
       Example: this-device no-yubikey-pin on
+
+  this-device offline <enable|disable|status>
+      Keep an encrypted copy of your vault on this device, so "login --offline" works without a connection.
+      enable also needs biometric login set up on this device, or a login with your master password.
+      The copy is refreshed on every sync while it is enabled; disable deletes it.
+      Example: this-device offline enable
 
   this-device 2fa_expiration <duration>
       Set how long 2FA approval is remembered
@@ -577,6 +583,8 @@ class ThisDeviceCommand(Command):
                 logging.error(f"Usage: this-device no-yubikey-pin <on|off>")
             elif action in ('rename', 'ren'):
                 logging.error(f"Usage: this-device rename <name>")
+            elif action == 'offline':
+                logging.error(f"Usage: this-device offline <enable|disable|status>")
             else:
                 logging.error(f"Unknown sub-command: {action}")
             logging.error(f"Run {Fore.GREEN}this-device -h{Fore.RESET} for detailed help.")
@@ -649,6 +657,9 @@ class ThisDeviceCommand(Command):
             dispay_value = 'default value' if timeout_delta == timedelta(0) else format_timeout(timeout_delta)
             logging.info(f'Successfully set "logout_timer" to {dispay_value}.')
 
+        elif action == 'offline':
+            ThisDeviceCommand.offline_vault(params, ops[1].lower())
+
         elif action == '2fa_expiration':
             value = ops[1]
             mfa_expiration = TFA_EXPIRATION_VALUES.get(value.lower())
@@ -663,6 +674,40 @@ class ThisDeviceCommand(Command):
 
         else:
             raise Exception("Unknown sub-command " + action + ". Available sub-commands: ", ", ".join(this_device_available_command_verbs))
+
+    @staticmethod
+    def offline_vault_enabled(params):  # type: (KeeperParams) -> bool
+        try:
+            from ..biometric import offline
+            return bool(params.user) and offline.is_enabled(params)
+        except ImportError:     # optional biometric dependencies are not installed
+            return False
+
+    @staticmethod
+    def offline_vault(params, value):  # type: (KeeperParams, str) -> None
+        try:
+            from ..biometric import offline
+        except ImportError as e:
+            raise CommandError('this-device', f'The offline vault needs optional dependencies that are missing: {e}')
+        if value == 'status':
+            if offline.is_enabled(params):
+                logging.info('Offline vault: ' + bcolors.OKGREEN + 'ENABLED' + bcolors.ENDC + ' on this device')
+            else:
+                logging.info('Offline vault: ' + bcolors.FAIL + 'DISABLED' + bcolors.ENDC +
+                             ' (run "this-device offline enable")')
+        elif value in ('enable', 'on'):
+            try:
+                methods = offline.enable(params)
+            except offline.OfflineError as e:
+                raise CommandError('this-device', str(e))
+            logging.info(bcolors.OKGREEN + 'Offline vault ENABLED' + bcolors.ENDC +
+                         f' (unlock with: {", ".join(methods)}). It is refreshed on every sync. '
+                         'Use "login --offline" to open it without a connection.')
+        elif value in ('disable', 'off'):
+            offline.disable(params)
+            logging.info(bcolors.OKGREEN + 'Offline vault DISABLED' + bcolors.ENDC + ' and deleted from this device')
+        else:
+            raise CommandError('this-device', 'Usage: this-device offline <enable|disable|status>')
 
     @staticmethod
     def is_persistent_login_disabled(params):  # type: (KeeperParams) -> bool
@@ -782,6 +827,7 @@ class ThisDeviceCommand(Command):
         # JSON output
         if output_format == 'json':
             import json
+            device_info['offline_vault'] = ThisDeviceCommand.offline_vault_enabled(params)
             print(json.dumps(device_info))
             return
 
@@ -819,6 +865,8 @@ class ThisDeviceCommand(Command):
             print(label_value('Effective Timeout', effective_timeout_str))
 
         print(label_value('Is SSO User', str(is_sso_user)))
+        ov_display = f"{Fore.GREEN}ON{Fore.RESET}" if ThisDeviceCommand.offline_vault_enabled(params) else f"{Fore.RED}OFF{Fore.RESET}"
+        print(label_value('Offline Vault', ov_display))
         print(label_value('Config file', config_file))
         print()
         print(f"  For usage details, type {Fore.GREEN}this-device -h{Fore.RESET}")
@@ -1823,8 +1871,10 @@ class LoginCommand(Command):
 
         saved_at = getattr(params, '_offline_saved_at', None)
         saved = datetime.datetime.fromtimestamp(saved_at).strftime('%Y-%m-%d %H:%M') if saved_at else 'unknown'
-        logging.warning(f'{Fore.YELLOW}Offline mode{Fore.RESET}: vault loaded from the local copy last synced {saved}. '
-                        f'Read-only; commands that need Keeper will fail. Use "logout" and "login" to go online.')
+        # One-shot commands (keeper ls --offline) print only their own output: keep the notice off the console.
+        notice = logging.info if params.batch_mode else logging.warning
+        notice(f'{Fore.YELLOW}Offline mode{Fore.RESET}: vault loaded from the local copy last synced {saved}. '
+               f'Read-only; commands that need Keeper will fail. Use "logout" and "login" to go online.')
         if kwargs.get('show_help', True) and not params.batch_mode:
             post_login_summary(record_count=getattr(params, '_sync_record_count', 0), breachwatch_count=0)
 

@@ -691,6 +691,97 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
 
     params.revision = revision
 
+    decrypt_vault_caches(params, nsf_acc if nsf_enabled else None)
+
+    # Populate/update cache record security data
+    for sec_data in resp_sec_data_recs:
+        record_uid = utils.base64_url_encode(sec_data.recordUid)
+        params.breach_watch_security_data[record_uid] = {'revision': sec_data.revision}
+
+    # Populate/update security score data
+    for sec_score_rec in resp_sec_scores:
+        record_uid = utils.base64_url_encode(sec_score_rec.recordUid or b'')
+        record = KeeperRecord.load(params, record_uid)
+        if not record:
+            continue
+        revision = sec_score_rec.revision
+        data = sec_score_rec.data
+        try:
+            if data:
+                data = crypto.decrypt_aes_v2(sec_score_rec.data, record.record_key).decode()
+                data = json.loads(data)
+            else:
+                data = dict()
+        except:
+            data = dict()
+        params.security_score_data.update({record_uid: dict(record_uid=record_uid, data=data, revision=revision)})
+
+    # Populate/update cache BreachWatch records data
+    for p_bwr in resp_bw_recs:
+        record_uid = utils.base64_url_encode(p_bwr.recordUid)
+        if not record_uid:
+            continue
+        record = params.record_cache.get(record_uid)
+        if not record:
+            continue
+        if 'record_key_unencrypted' not in record:
+            continue
+        try:
+            bwr = {
+                'record_uid': utils.base64_url_encode(p_bwr.recordUid),
+                'data': utils.base64_url_encode(p_bwr.data),
+                'type': 'RECORD' if p_bwr.type == breachwatch_pb2.RECORD else 'ALTERNATE_PASSWORD',
+                'revision': p_bwr.revision,
+                'scanned_by_account_uid': utils.base64_url_encode(p_bwr.scannedByAccountUid or params.account_uid_bytes)
+            }
+            if len(p_bwr.data) > 0:
+                data = crypto.decrypt_aes_v2(p_bwr.data, record['record_key_unencrypted'])
+                data_obj = client_pb2.BreachWatchData()
+                data_obj.ParseFromString(data)
+                bwr['data_unencrypted'] = google.protobuf.json_format.MessageToDict(data_obj)
+            params.breach_watch_records[record_uid] = bwr
+        except Exception as e:
+            logging.debug('Decrypt bw data: %s', e)
+
+    if full_sync or record_types:
+        # Record V3 types cache population
+        record_types_rs = _sync_record_types(params)
+        if len(record_types_rs.recordTypes) > 0:
+            params.record_type_cache = {}
+            for rt in record_types_rs.recordTypes:
+                type_id = rt.recordTypeId
+                type_id += rt.scope * 1000000
+                params.record_type_cache[type_id] = rt.content
+
+    if full_sync:
+        convert_keys.change_key_types(params)
+
+        # Count breachwatch issues and store on params for summary display
+        breachwatch_count = 0
+        if params.breach_watch:
+            for _ in params.breach_watch.get_records_by_status(params, ['WEAK', 'BREACHED']):
+                breachwatch_count += 1
+        params._sync_breachwatch_count = breachwatch_count
+
+        # Count records and store on params for summary display
+        record_count = 0
+        valid_versions = {2, 3}
+        for r in params.record_cache.values():
+            if r.get('version', 0) in valid_versions:
+                record_count += 1
+        params._sync_record_count = record_count
+
+
+
+
+def decrypt_vault_caches(params, nsf_acc=None, nsf_restored=False):   # type: (KeeperParams, Any, bool) -> None
+    """Resolve keys and decrypt the raw caches (records, shared folders, teams, folders, non-shared data).
+
+    Idempotent: entries that already carry their ``*_unencrypted`` values are not decrypted again. Used after
+    sync_down and when restoring the offline vault. ``nsf_acc`` is the nested-share-folder accumulator of a
+    sync_down response; it is None when restoring from the local database, where ``nsf_restored`` tells that the
+    NSF caches were already filled from it.
+    """
     for sf in params.shared_folder_cache.values():
         owner = sf.get('owner_username')
         if not owner:
@@ -891,8 +982,10 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
 
     # NSF folder keys may be wrapped with team keys (ENCRYPTED_BY_TEAM_KEY /
     # folderAccesses). Decrypt only after team keys are available.
-    if nsf_enabled:
+    if nsf_acc is not None:
         nested_share_folder_sync.process(params, nsf_acc)
+    elif nsf_restored:
+        nested_share_folder_sync.decrypt_restored(params)
 
     logging.debug('Decrypting shared folder keys')
     for shared_folder_uid, shared_folder in params.shared_folder_cache.items():
@@ -1129,86 +1222,6 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
                         logging.debug('Error decrypting shared folder folder %s data: %s', sf['folder_uid'], e)
 
     prepare_folder_tree(params)
-
-    # Populate/update cache record security data
-    for sec_data in resp_sec_data_recs:
-        record_uid = utils.base64_url_encode(sec_data.recordUid)
-        params.breach_watch_security_data[record_uid] = {'revision': sec_data.revision}
-
-    # Populate/update security score data
-    for sec_score_rec in resp_sec_scores:
-        record_uid = utils.base64_url_encode(sec_score_rec.recordUid or b'')
-        record = KeeperRecord.load(params, record_uid)
-        if not record:
-            continue
-        revision = sec_score_rec.revision
-        data = sec_score_rec.data
-        try:
-            if data:
-                data = crypto.decrypt_aes_v2(sec_score_rec.data, record.record_key).decode()
-                data = json.loads(data)
-            else:
-                data = dict()
-        except:
-            data = dict()
-        params.security_score_data.update({record_uid: dict(record_uid=record_uid, data=data, revision=revision)})
-
-    # Populate/update cache BreachWatch records data
-    for p_bwr in resp_bw_recs:
-        record_uid = utils.base64_url_encode(p_bwr.recordUid)
-        if not record_uid:
-            continue
-        record = params.record_cache.get(record_uid)
-        if not record:
-            continue
-        if 'record_key_unencrypted' not in record:
-            continue
-        try:
-            bwr = {
-                'record_uid': utils.base64_url_encode(p_bwr.recordUid),
-                'data': utils.base64_url_encode(p_bwr.data),
-                'type': 'RECORD' if p_bwr.type == breachwatch_pb2.RECORD else 'ALTERNATE_PASSWORD',
-                'revision': p_bwr.revision,
-                'scanned_by_account_uid': utils.base64_url_encode(p_bwr.scannedByAccountUid or params.account_uid_bytes)
-            }
-            if len(p_bwr.data) > 0:
-                data = crypto.decrypt_aes_v2(p_bwr.data, record['record_key_unencrypted'])
-                data_obj = client_pb2.BreachWatchData()
-                data_obj.ParseFromString(data)
-                bwr['data_unencrypted'] = google.protobuf.json_format.MessageToDict(data_obj)
-            params.breach_watch_records[record_uid] = bwr
-        except Exception as e:
-            logging.debug('Decrypt bw data: %s', e)
-
-    if full_sync or record_types:
-        # Record V3 types cache population
-        record_types_rs = _sync_record_types(params)
-        if len(record_types_rs.recordTypes) > 0:
-            params.record_type_cache = {}
-            for rt in record_types_rs.recordTypes:
-                type_id = rt.recordTypeId
-                type_id += rt.scope * 1000000
-                params.record_type_cache[type_id] = rt.content
-
-    if full_sync:
-        convert_keys.change_key_types(params)
-
-        # Count breachwatch issues and store on params for summary display
-        breachwatch_count = 0
-        if params.breach_watch:
-            for _ in params.breach_watch.get_records_by_status(params, ['WEAK', 'BREACHED']):
-                breachwatch_count += 1
-        params._sync_breachwatch_count = breachwatch_count
-
-        # Count records and store on params for summary display
-        record_count = 0
-        valid_versions = {2, 3}
-        for r in params.record_cache.values():
-            if r.get('version', 0) in valid_versions:
-                record_count += 1
-        params._sync_record_count = record_count
-
-
 
 
 def decrypt_team_private_keys(team, team_key):    # type: (dict, bytes) -> None

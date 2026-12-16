@@ -15,7 +15,7 @@ class TableSchema:
         self.primary_key = []           # type: List[str]
         self.indexes = None             # type: Optional[Dict[str, List[str]]]
         self.owner_column = None        # type: Optional[str]
-        self.owner_column_type = None   # type: Union[Type[int], Type[str], None]
+        self.owner_column_type = None   # type: Union[Type[int], Type[str], Type[bytes], None]
         self.class_fields = {}          # type: Dict[str, FieldSchema]
 
     @classmethod
@@ -82,8 +82,8 @@ class TableSchema:
                 raise ValueError(f'Owner: Table {schema.table_name} contains owner column {owner_column}')
             schema.owner_column = owner_column
             schema.owner_column_type = str
-            if owner_type and owner_type == int:
-                schema.owner_column_type = int
+            if owner_type in (int, bytes):
+                schema.owner_column_type = owner_type
 
         return schema
 

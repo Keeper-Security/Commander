@@ -509,6 +509,10 @@ def main(from_package=False):
 
         # `keeper shell --offline` (no explicit login sub-command): unlock the offline vault at startup.
         offline_startup = bool(opts.offline and opts.command in {'shell', None, ''} and not original_args_after_command)
+        # `keeper ls --offline` (any command or script): the first command that needs a session unlocks the offline
+        # vault instead of logging in online, then the command runs on it and Commander exits.
+        params._offline_requested = bool(opts.offline and opts.command and opts.command != 'login'
+                                         and not offline_startup)
         errno = cli.loop(params, new_login=opts.new_login, offline=offline_startup)
 
     sys.exit(errno)

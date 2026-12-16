@@ -565,7 +565,9 @@ def do_command(params, command_line):
                             # Some commands (like logout) need auth but not sync
                             skip_sync = getattr(command, 'skip_sync_on_auth', False)
                             # Auto-login for commands - don't show help text (show_help=False)
-                            LoginCommand().execute(params, email=params.user, password=params.password, new_login=False, skip_sync=skip_sync, show_help=False)
+                            LoginCommand().execute(params, email=params.user, password=params.password, new_login=False,
+                                                   skip_sync=skip_sync, show_help=False,
+                                                   offline=params._offline_requested)
                         except KeyboardInterrupt:
                             logging.info('Canceled')
                         if not params.session_token:
