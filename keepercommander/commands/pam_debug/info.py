@@ -1,5 +1,6 @@
 from __future__ import annotations
 import argparse
+import hashlib
 from ..discover import PAMGatewayActionDiscoverCommandBase, GatewayContext
 from ...display import bcolors
 from . import load_pam_record
@@ -119,7 +120,9 @@ class PAMDebugInfoCommand(PAMGatewayActionDiscoverCommandBase):
         print(f"  {self._b('Record Title')}: {record.title}")
         print(f"  {self._b('Record Type')}: {record.record_type}")
         print(f"  {self._b('Configuration UID')}: {configuration_record.record_uid}")
-        print(f"  {self._b('Configuration Key Bytes Hex')}: {configuration_record.record_key.hex()}")
+        # A fingerprint is enough to compare keys; the key itself decrypts the configuration and its graphs
+        print(f"  {self._b('Configuration Key Fingerprint')}: "
+              f"{hashlib.sha256(configuration_record.record_key).hexdigest()[:16]}")
         if resource_uid is not None:
             print(f"  {self._b('Resource UID')}: {resource_uid}")
 
