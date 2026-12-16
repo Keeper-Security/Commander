@@ -632,7 +632,9 @@ def v2_execute(context, rq):
             rs = json.loads(rs_data.decode('utf-8'))
             logger = logging.getLogger()
             if logger.level <= logging.DEBUG:
-                logger.debug('>>> Request JSON: [%s]', json.dumps(rq, sort_keys=True, indent=4))
+                # The session token is the one secret in these requests; the vault data is already encrypted
+                logged_rq = {k: v for k, v in rq.items() if k != 'session_token'}
+                logger.debug('>>> Request JSON: [%s]', json.dumps(logged_rq, sort_keys=True, indent=4))
                 logger.debug('<<< Response JSON: [%s]', json.dumps(rs, sort_keys=True, indent=4))
             return rs
 
