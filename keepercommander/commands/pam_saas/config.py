@@ -6,11 +6,10 @@ import re
 from ..pam.pam_dto import GatewayAction
 from ..discover import PAMGatewayActionDiscoverCommandBase, GatewayContext, MultiConfigurationException, multi_conf_msg
 from ...display import bcolors
-from . import get_plugins_map, make_script_signature, SaasCatalog, get_field_input
+from . import get_plugins_map, make_script_signature, safe_temp_file, SaasCatalog, get_field_input
 from ... import utils, vault, attachment
 from ...api import sync_down
 from tempfile import TemporaryDirectory
-import os
 import json
 import requests
 from typing import TYPE_CHECKING
@@ -330,6 +329,13 @@ class PAMActionSaasConfigCommand(PAMGatewayActionDiscoverCommandBase):
         # If this is not a built-in or custom script, we need to attach it to the config record.
         if plugin_code_bytes is not None and plugin.file_name:
 
+            # Verify the signature before writing anything to disk. (The signature is an
+            # integrity check, not an authentication boundary; see make_script_signature.)
+            if plugin.file_sig:
+                script_signature = make_script_signature(plugin_code_bytes)
+                if script_signature != plugin.file_sig:
+                    raise ValueError("The plugin signature in catalog does not match what was downloaded.")
+
             with TemporaryDirectory() as temp_dir:
                 if is_nested_share_folder(params, shared_folder_uid):
                     sync_down_preserving_nsf_keys(params)
@@ -341,18 +347,15 @@ class PAMActionSaasConfigCommand(PAMGatewayActionDiscoverCommandBase):
                     print(f"{bcolors.FAIL}Could not load the config record {record.record_uid} to attach script.")
                     return
 
-                temp_file = os.path.join(temp_dir, plugin.file_name)
+                # Confine the script to the temporary directory; plugin.file_name may come
+                # from an untrusted Gateway.
+                temp_file = safe_temp_file(temp_dir, plugin.file_name)
                 with open(temp_file, "wb") as fh:
                     fh.write(plugin_code_bytes)
                     fh.close()
                 task = attachment.FileUploadTask(temp_file)
                 task.title = f"{plugin.name} Script"
                 task.mime_type = "text/x-python"
-
-                if plugin.file_sig:
-                    script_signature = make_script_signature(plugin_code_bytes)
-                    if script_signature != plugin.file_sig:
-                        raise ValueError("The plugin signature in catalog does not match what was downloaded.")
 
                 attachment.upload_attachments(params, existing_record, [task])
 

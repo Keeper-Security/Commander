@@ -97,7 +97,58 @@ class SaasCatalog(BaseModel):
     def file_name(self):
         # `file` will be either a file name or URL to a file.
         # This will just get the file name.
-        return self.file.split("/")[-1] if self.file else None
+        return sanitize_file_name(self.file)
+
+
+def sanitize_file_name(file_value: Optional[str]) -> Optional[str]:
+    """
+    Extract a bare, safe file name from a file name or URL.
+
+    The value may come from an untrusted source (for example a Gateway
+    saas-list reply), so both "/" and "\\" are treated as path separators:
+    on Windows either one separates path components. This guarantees the
+    result contains no separators and cannot be used with os.path.join to
+    escape the destination directory.
+
+    Returns None when the value does not reduce to a plain file name
+    (empty, ".", "..", or containing a drive-letter colon or control
+    characters) by returning None; callers treat that as "no usable file name".
+    Traversal segments are stripped along with the rest of the path, so a
+    value like "../../../../etc/passwd" reduces to the inert "passwd".
+    """
+    if not file_value:
+        return None
+
+    # Drop any URL query or fragment; the file name is the last path segment.
+    path = file_value.split("?", 1)[0].split("#", 1)[0]
+
+    # Split on both separators; the last segment is the file name.
+    name = re.split(r'[\\/]+', path)[-1]
+
+    if not name or name in ('.', '..'):
+        return None
+    # Reject Windows drive/UNC artifacts and control characters (including DEL).
+    if ':' in name or any(ord(c) < 32 or ord(c) == 0x7F for c in name):
+        return None
+    return name
+
+
+def safe_temp_file(temp_dir: str, file_name: str) -> str:
+    """
+    Join `file_name` onto `temp_dir`, refusing any result that does not
+    stay directly inside `temp_dir`.
+
+    Defense in depth: even a name that survived sanitization must not
+    resolve (after realpath, so symlinks are included) outside the
+    temporary directory. An absolute file_name would make os.path.join
+    discard temp_dir entirely; this catches that.
+    """
+    temp_file = os.path.join(temp_dir, file_name)
+    base = os.path.realpath(temp_dir)
+    resolved = os.path.realpath(temp_file)
+    if os.path.dirname(resolved) != base:
+        raise ValueError(f"Refusing to write plugin file outside the temporary directory: {file_name!r}")
+    return temp_file
 
 
 def get_gateway_saas_schema(params: KeeperParams, gateway_context: GatewayContext) -> Optional[List[dict]]:
@@ -277,7 +328,14 @@ def get_plugins_map(params: KeeperParams, gateway_context: GatewayContext) -> Op
 
         plugin = SaasCatalog.model_validate(plugin_dict)  # type: SaasCatalog
         if plugin.name in plugin_map:
-            logging.debug(f"found duplicate plugin {plugin.name}; using plugin from gateway.")
+            # A Gateway plugin with this name was already added above. The Gateway is
+            # not necessarily operated by the vault administrator, so make this
+            # visible instead of hiding it at debug level.
+            warning = (f"Plugin '{plugin.name}' is provided by both the Gateway and the "
+                       f"official catalog; the Gateway version is being used. If you did not "
+                       f"expect a Gateway-supplied plugin of this name, investigate the Gateway.")
+            logging.warning(warning)
+            print(f"{bcolors.WARNING}Warning: {warning}{bcolors.ENDC}")
             continue
         plugin_map[plugin.name] = plugin
 
@@ -287,6 +345,10 @@ def get_plugins_map(params: KeeperParams, gateway_context: GatewayContext) -> Op
 def make_script_signature(plugin_code_bytes: bytes) -> str:
 
     # To use HMAC, we need to have a key; the key is not a secret, we just want to make a unique digest.
+    # NOTE: this is an integrity check against corruption/mismatch, NOT an authentication
+    # boundary. The key is public and any party supplying both the bytes and the digest can
+    # produce a matching value. Do not use it to decide whether content is trusted; path and
+    # URL handling must be safe without relying on this signature.
     this_is_not_a_secret = b"NOT_IMPORTANT"
     return hmac.new(this_is_not_a_secret, plugin_code_bytes, hashlib.sha256).hexdigest()
 
