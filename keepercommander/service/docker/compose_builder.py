@@ -11,7 +11,12 @@
 
 """docker-compose.yml generation."""
 import json
+import os
 from typing import Dict, Any, List
+
+from .models import DockerLoginMode, DockerSetupConstants, OidcTokenSource
+
+KSM_CONFIG_PLACEHOLDER = '${KSM_CONFIG:?KSM_CONFIG_required}'
 
 # containerboot swaps ${TS_CERT_DOMAIN} for the node's cert domain and re-applies on
 # change. `$$` so Compose emits a literal `$` instead of interpolating it away.
@@ -79,11 +84,41 @@ class DockerComposeBuilder:
             'restart': 'unless-stopped'
         }
 
-        if self.commander_environment:
-            service['environment'] = dict(self.commander_environment)
+        commander_environment = dict(self.commander_environment)
+        commander_environment[DockerSetupConstants.LOGIN_MODE_ENV] = (
+            DockerLoginMode.OIDC.value
+            if getattr(self.setup_result, 'login_mode', DockerLoginMode.KSM)
+            is DockerLoginMode.OIDC
+            else DockerLoginMode.KSM.value
+        )
+        commander_volumes: List[Any] = list(self._volumes)
+        if getattr(self.setup_result, 'login_mode', DockerLoginMode.KSM) == DockerLoginMode.OIDC:
+            token_source = getattr(
+                self.setup_result, 'oidc_token_source', OidcTokenSource.KEEPER_RECORD
+            )
+            commander_environment.update({
+                DockerSetupConstants.FEDERATED_CONFIG_ENV:
+                    DockerSetupConstants.FEDERATED_CONFIG_CONTAINER_PATH,
+                DockerSetupConstants.OIDC_TOKEN_ENV:
+                    DockerSetupConstants.OIDC_TOKEN_CONTAINER_PATH,
+                DockerSetupConstants.OIDC_TOKEN_SOURCE_ENV:
+                    token_source.value,
+            })
+            if token_source is OidcTokenSource.RUNTIME_MOUNT:
+                mount_source = getattr(self.setup_result, 'oidc_token_mount_source', None)
+                if not mount_source:
+                    raise ValueError('Mounted OIDC token source directory is missing')
+                commander_volumes.append({
+                    'type': 'bind',
+                    'source': os.path.abspath(mount_source),
+                    'target': DockerSetupConstants.OIDC_MOUNTED_TOKEN_CONTAINER_DIRECTORY,
+                    'read_only': True,
+                })
+        if commander_environment:
+            service['environment'] = commander_environment
         
-        if self._volumes:
-            service['volumes'] = self._volumes
+        if commander_volumes:
+            service['volumes'] = commander_volumes
         
         return service
     
@@ -97,7 +132,7 @@ class DockerComposeBuilder:
         if ports:
             service['ports'] = ports
         service['environment'] = {
-            'KSM_CONFIG': self.setup_result.b64_config,
+            'KSM_CONFIG': KSM_CONFIG_PLACEHOLDER,
             'COMMANDER_RECORD': self.setup_result.record_uid,
             record_env_key: record_uid
         }
@@ -167,7 +202,7 @@ class DockerComposeBuilder:
     def _add_docker_options(self) -> None:
         self._service_cmd_parts.extend([
             f"-ur {self.setup_result.record_uid}",
-            f"--ksm-config {self.setup_result.b64_config}",
+            f"--ksm-config {KSM_CONFIG_PLACEHOLDER}",
             f"--record {self.setup_result.record_uid}"
         ])
 
