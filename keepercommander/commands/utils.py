@@ -2519,7 +2519,8 @@ class ResetPasswordCommand(Command):
                 rs = api.communicate_rest(params, rq, 'authentication/validate_master_password',
                                           rs_type=APIRequest_pb2.MasterPasswordReentryResponse, payload_version=1)
                 if rs.status != APIRequest_pb2.MP_SUCCESS:
-                    logging.info('Failed to change password')
+                    logging.warning('Current password incorrect')
+                    return
             except:
                 logging.warning('Current password incorrect')
                 return
