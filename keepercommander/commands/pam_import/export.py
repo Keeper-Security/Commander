@@ -1034,10 +1034,11 @@ class PAMProjectExportCommand(Command):
                 acl_admin_uids=admin_acl,
                 acl_launch_uids=launch_acl,
             )
+            import_settings = self._finalize_pam_settings(params, res_record, import_settings)
+
             resources_list.append(
                 self._load_resource_obj(res_record, import_settings, [])
             )
-            import_settings = self._finalize_pam_settings(params, res_record, import_settings)
 
         return resources_list
 
