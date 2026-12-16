@@ -668,6 +668,7 @@ def apply_nsf_record_permissions(
     all_record_shares: List[Dict[str, Any]] = []
     records_with_shares = 0
     already_granted = 0
+    failed = 0
     owner = (params.user or '').strip().lower()
     for record in records:
         if not record.nsf_record_shares:
@@ -724,11 +725,10 @@ def apply_nsf_record_permissions(
         logging.debug(
             'apply_nsf_record_permissions: %d record(s) had shares in import, 0 actionable grants (%d already present)',
             records_with_shares, already_granted)
-        return GrantResult(skipped=already_granted)
+        return GrantResult(skipped=already_granted, failed=failed)
 
     granted = 0
     skipped = already_granted
-    failed = 0
     if dry_run:
         granted = len(all_record_shares)
         for share in all_record_shares:
