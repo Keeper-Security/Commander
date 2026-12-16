@@ -12,11 +12,13 @@
 from __future__ import annotations
 import argparse
 import copy
+import dataclasses
 import itertools
 import json
 import logging
 import os
-from typing import Dict, List, Optional, Set, Tuple
+from enum import Enum
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from .base import PAM_CONFIG_TYPES, PAM_RESOURCES_RECORD_TYPES
 from ..base import Command
@@ -27,7 +29,9 @@ from ... import utils, vault
 from ...display import bcolors
 from ...recordv3 import RecordV3
 from ...subfolder import find_folders as find_record_folders
-
+from ...keeper_dag import EdgeType
+from ..tunnel.port_forward.tunnel_helpers import get_keeper_tokens
+from ..tunnel.port_forward.TunnelGraph import TunnelDAG, get_vertex_content
 
 _RECORD_TYPE_TO_ENV = {
     "pamNetworkConfiguration": "local",
@@ -79,6 +83,31 @@ _DEFAULT_ALLOWED_SETTINGS = {
     "ai_threat_detection": "off",
     "ai_terminate_session_on_detection": "off",
 }
+
+
+class AclCredentialRole(Enum):
+    """Admin and launch roles stored on a PAM graph ACL edge.
+
+    Launch is a single import slot (first_only); admin can list several users.
+    """
+
+    ADMIN = ("admin", "is_admin", "administrative", False)
+    LAUNCH = ("launch", "is_launch_credential", "launch", True)
+
+    def __init__(self, role_key: str, edge_flag: str, label: str, first_only: bool):
+        self.role_key = role_key
+        self.edge_flag = edge_flag
+        self.label = label
+        self.first_only = first_only
+
+
+@dataclasses.dataclass
+class _ExportUserBook:
+    """Tracks user records already emitted for an export, plus their loaded objects."""
+
+    user_cache: Dict[str, Optional[dict]] = dataclasses.field(default_factory=dict)
+    exported_uids: Set[str] = dataclasses.field(default_factory=set)
+    top_level_users: List[dict] = dataclasses.field(default_factory=list)
 
 
 class _LazyUserTitleIndex:
@@ -144,14 +173,15 @@ class PAMProjectExportCommand(Command):
         facade = PamConfigurationRecordFacade()
         facade.record = config_record
 
-        allowed_settings, dag_resource_uids = self._load_dag_context(params, project_uid)
+        allowed_settings, dag_resource_uids, acl_credentials = self._load_dag_context(params, project_uid)
         resource_uids, folder_user_uids, resources_folder_uid, users_folder_uid = (
             self._discover_project_record_uids(
                 params, facade, project_uid, dag_resource_uids
             )
         )
         resources_list, top_level_users = self._build_resources_and_users(
-            params, resource_uids, extra_user_uids=folder_user_uids
+            params, resource_uids, extra_user_uids=folder_user_uids,
+            acl_credentials=acl_credentials,
         )
 
         result = {
@@ -338,13 +368,16 @@ class PAMProjectExportCommand(Command):
             stack.extend(self._child_folder_uids(params, fuid))
 
     def _load_dag_context(self, params, config_uid):
-        """Load allowed settings and linked resource UIDs from TunnelDAG (best-effort)."""
+        """Load allowed settings, linked resource UIDs, and ACL credentials from TunnelDAG (best-effort).
+
+        Returns (allowed_settings, resource_uids, acl_credentials). acl_credentials maps
+        resource UID -> {"admin": [user UID], "launch": [user UID]} from active ACL edges.
+        """
         allowed = dict(_DEFAULT_ALLOWED_SETTINGS)
         resource_uids: List[str] = []
+        acl_credentials: Dict[str, Dict[str, List[str]]] = {}
         try:
-            from ...keeper_dag import EdgeType
-            from ..tunnel.port_forward.tunnel_helpers import get_keeper_tokens
-            from ..tunnel.port_forward.TunnelGraph import TunnelDAG, get_vertex_content
+
 
             encrypted_session_token, encrypted_transmission_key, transmission_key = get_keeper_tokens(params)
             tmp_dag = TunnelDAG(
@@ -352,10 +385,11 @@ class PAMProjectExportCommand(Command):
                 config_uid, is_config=True, transmission_key=transmission_key,
             )
             tmp_dag.linking_dag.load()
+            acl_credentials = self._extract_acl_credentials_from_graph(tmp_dag.linking_dag)
             vertex = tmp_dag.linking_dag.get_vertex(config_uid)
             if not vertex:
                 logging.debug("PAMProjectExportCommand: no DAG vertex for config %s", config_uid)
-                return allowed, resource_uids
+                return allowed, resource_uids, acl_credentials
 
             content = get_vertex_content(vertex) or {}
             dag_allowed = content.get("allowedSettings") or {}
@@ -377,7 +411,95 @@ class PAMProjectExportCommand(Command):
                 f"{bcolors.WARNING}Export: could not load DAG context; "
                 f"using default pam_configuration flags ({exc}){bcolors.ENDC}"
             )
-        return allowed, resource_uids
+        return allowed, resource_uids, acl_credentials
+
+    @staticmethod
+    def _extract_acl_credentials_from_graph(linking_dag) -> Dict[str, Dict[str, List[str]]]:
+        """Map each resource UID to admin and launch user UIDs from active ACL edges.
+
+        The tail of an ACL edge is the user; the head is the resource. Flags live on
+        the edge content (``is_admin``, ``is_launch_credential``), not on the record.
+        """
+        found: Dict[str, Dict[str, List[str]]] = {}
+        for vertex in getattr(linking_dag, "vertices", None) or []:
+            PAMProjectExportCommand._collect_vertex_acl_edges(vertex, found)
+        return PAMProjectExportCommand._filter_populated_acl_credentials(found)
+
+    @staticmethod
+    def _collect_vertex_acl_edges(vertex, found: Dict[str, Dict[str, List[str]]]) -> None:
+        """Record credential roles from each ACL edge on one user vertex."""
+        tail_uid = getattr(vertex, "uid", None)
+        if not tail_uid:
+            return
+        for edge in getattr(vertex, "edges", None) or []:
+            head_uid = PAMProjectExportCommand._get_acl_edge_resource_uid(edge, tail_uid)
+            if not head_uid:
+                continue
+            content = PAMProjectExportCommand._get_acl_edge_content(edge, tail_uid, head_uid)
+            if content is None:
+                continue
+            PAMProjectExportCommand._record_acl_roles(found, head_uid, tail_uid, content)
+
+    @staticmethod
+    def _is_active_acl_edge(edge) -> bool:
+        if getattr(edge, "edge_type", None) != EdgeType.ACL:
+            return False
+        return getattr(edge, "active", True) is not False
+
+    @staticmethod
+    def _get_acl_edge_resource_uid(edge, tail_uid: str) -> str:
+        """Resource UID for an active ACL edge, or '' when the edge does not apply."""
+        if not PAMProjectExportCommand._is_active_acl_edge(edge):
+            return ""
+        head_uid = getattr(edge, "head_uid", None)
+        if not head_uid or head_uid == tail_uid:
+            return ""
+        return head_uid
+
+    @staticmethod
+    def _get_acl_edge_content(edge, tail_uid: str, head_uid: str) -> Optional[dict]:
+        try:
+            content = edge.content_as_dict or {}
+        except Exception as exc:
+            logging.debug(
+                "Export: skip ACL edge %s -> %s (%s)", tail_uid, head_uid, exc
+            )
+            return None
+        if not isinstance(content, dict):
+            return None
+        return content
+
+    @staticmethod
+    def _record_acl_roles(found: Dict[str, Dict[str, List[str]]], head_uid: str, tail_uid: str, content: dict) -> None:
+        resource_acl = found.setdefault(head_uid, {role.role_key: [] for role in AclCredentialRole})
+        for role in AclCredentialRole:
+            if not content.get(role.edge_flag):
+                continue
+            uids = resource_acl[role.role_key]
+            if tail_uid not in uids:
+                uids.append(tail_uid)
+
+    @staticmethod
+    def _filter_populated_acl_credentials(found: Dict[str, Dict[str, List[str]]]) -> Dict[str, Dict[str, List[str]]]:
+        return {
+            uid: flags for uid, flags in found.items()
+            if any(flags[role.role_key] for role in AclCredentialRole)
+        }
+
+    @staticmethod
+    def _get_acl_role_uids(acl_map: Dict[str, Dict[str, List[str]]], record_uid: str, role: AclCredentialRole) -> List[str]:
+        """User UIDs holding one ACL role on a resource, in edge order."""
+        acl = (acl_map or {}).get(record_uid) or {}
+        return [uid for uid in (acl.get(role.role_key) or []) if uid]
+
+    @staticmethod
+    def _merge_missing_uids(linked_uids: List[str], extra_uids: List[str]) -> List[str]:
+        """Return a new list: linked_uids followed by extra_uids not already present."""
+        merged = list(linked_uids)
+        for uid in extra_uids:
+            if uid not in merged:
+                merged.append(uid)
+        return merged
 
     def _collect_folder_record_types(self, params, folder_uid, seen_folders: Optional[Set[str]] = None):
         """Return ([(uid, record_type), ...], skipped_unloadable_count)."""
@@ -501,13 +623,21 @@ class PAMProjectExportCommand(Command):
             result["permissions"].append(entry)
         return result
 
-    def _build_resources_and_users(self, params, resource_uids, extra_user_uids=None):
-        """Build pam_data for re-import: one full user object per user, credentials by title."""
+    def _build_resources_and_users(self, params, resource_uids, extra_user_uids=None, acl_credentials=None):
+        """Build pam_data for re-import: users once in pam_data.users, credential titles on each resource.
+
+        Each user record is listed once in pam_data.users. The resource connection keeps
+        administrative_credentials and launch_credentials as title references so import can
+        link them. The one exception: a user linked to a single resource whose title is shared
+        with another exported user is nested under that resource, because import resolves
+        titles per resource first and would otherwise link the wrong record.
+        """
         title_index = _LazyUserTitleIndex(lambda: self._build_user_title_index(params))
 
         # Pass 1: load resources and linked user UIDs
-        resource_rows = []  # (res_record, pam_settings, linked_uids)
-        user_link_count: Dict[str, int] = {}
+        resource_rows = []  # (res_record, pam_settings, linked_uids, admin_acl, launch_acl)
+        link_counts: Dict[str, int] = {}
+        acl_map = acl_credentials or {}
         for res_uid in resource_uids:
             res_record = load_pam_record(params, res_uid)
             if not res_record or not isinstance(res_record, vault.TypedRecord):
@@ -520,67 +650,85 @@ class PAMProjectExportCommand(Command):
                 )
                 continue
             pam_settings_dict = self._extract_pam_settings(res_record)
-            linked_uids = self._extract_user_uids(pam_settings_dict, title_index)
-            resource_rows.append((res_record, pam_settings_dict, linked_uids))
+            admin_acl = self._get_acl_role_uids(acl_map, res_record.record_uid, AclCredentialRole.ADMIN)
+            launch_acl = self._get_acl_role_uids(acl_map, res_record.record_uid, AclCredentialRole.LAUNCH)
+            linked_uids = self._merge_missing_uids(
+                self._extract_user_uids(pam_settings_dict, title_index), admin_acl + launch_acl
+            )
             for uid in linked_uids:
-                user_link_count[uid] = user_link_count.get(uid, 0) + 1
+                link_counts[uid] = link_counts.get(uid, 0) + 1
+            resource_rows.append((res_record, pam_settings_dict, linked_uids, admin_acl, launch_acl))
 
-        user_cache: Dict[str, dict] = {}
+        user_book = _ExportUserBook()
+        extra_uids = list(extra_user_uids or [])
+        nested_uids = self._find_nested_user_uids(
+            params, [uid for row in resource_rows for uid in row[2]] + extra_uids, link_counts, user_book
+        )
+        resources_list = self._process_resource_rows(params, resource_rows, user_book, nested_uids)
+        self._process_extra_users(params, extra_uids, user_book)
 
-        def cached_user(uid: str):
-            if uid not in user_cache:
-                user_cache[uid] = self._load_user_obj(params, uid)
-            return user_cache[uid]
+        return resources_list, user_book.top_level_users
 
-        resources_list = []
-        top_level_users = []
-        seen_top: Set[str] = set()
-
-        for res_record, pam_settings_dict, linked_uids in resource_rows:
-            uid_to_user = {}
-            nested_users = []
-            for usr_uid in linked_uids:
-                user_obj = cached_user(usr_uid)
-                if user_obj is None:
-                    continue
-                uid_to_user[usr_uid] = user_obj
-                # Single-resource users live fully under the resource; shared → top-level only.
-                if user_link_count.get(usr_uid, 0) == 1:
-                    nested_users.append(dict(user_obj))
-                elif usr_uid not in seen_top:
-                    seen_top.add(usr_uid)
-                    top_level_users.append(dict(user_obj))
-
-            import_settings = self._rewrite_pam_settings_for_import(
-                pam_settings_dict, uid_to_user, resource_title=res_record.title or res_record.record_uid
-            )
-            resources_list.append(
-                self._load_resource_obj(res_record, import_settings, nested_users)
-            )
-
-        for usr_uid in extra_user_uids or []:
-            # Orphans only: already-linked users are nested (count==1) or top-level (count>=2).
-            if usr_uid in seen_top or usr_uid in user_link_count:
-                continue
-            user_obj = cached_user(usr_uid)
-            if user_obj is None:
-                continue
-            seen_top.add(usr_uid)
-            top_level_users.append(dict(user_obj))
-
-        return resources_list, top_level_users
+    def _find_nested_user_uids(self, params, candidate_uids: List[str], link_counts: Dict[str, int], user_book: _ExportUserBook) -> Set[str]:
+        """UIDs linked to exactly one resource whose title is shared by another exported user."""
+        uids_by_title: Dict[str, Set[str]] = {}
+        for uid in candidate_uids:
+            user_obj = self._get_cached_user(params, uid, user_book)
+            title = (user_obj or {}).get("title") or ""
+            if title:
+                uids_by_title.setdefault(title, set()).add(uid)
+        ambiguous = {uid for uids in uids_by_title.values() if len(uids) > 1 for uid in uids}
+        return {uid for uid in ambiguous if link_counts.get(uid) == 1}
 
     @staticmethod
-    def _user_ref_name(user_obj: dict) -> str:
+    def _get_user_ref_name(user_obj: dict) -> str:
         return (user_obj.get("title") or user_obj.get("login") or user_obj.get("uid") or "").strip()
 
+    def _resolve_credential_name(self, uid: str, uid_to_user: Dict[str, dict], role: AclCredentialRole, warn_unresolved: Callable[[str, str], None]) -> Optional[str]:
+        """Resolve a single credential UID to a name, or None if invalid."""
+        if not isinstance(uid, str) or not uid:
+            return None
+        user_obj = uid_to_user.get(uid)
+        if not user_obj:
+            warn_unresolved(role.label, uid)
+            return None
+        name = self._get_user_ref_name(user_obj)
+        return name if name else None
+
+    def _resolve_acl_credential_names(
+        self,
+        uids: Optional[List[str]],
+        uid_to_user: Dict[str, dict],
+        role: AclCredentialRole,
+        warn_unresolved: Callable[[str, str], None],
+        resource_title: str = "",
+    ) -> List[str]:
+        """Resolve ACL user UIDs to export titles for one credential role."""
+        names: List[str] = []
+        for uid in uids or []:
+            name = self._resolve_credential_name(uid, uid_to_user, role, warn_unresolved)
+            if not name or name in names:
+                continue
+            names.append(name)
+            if role.first_only:
+                break
+        if role.first_only and names and len(uids or []) > 1:
+            logging.debug(
+                "Export: resource '%s' has %d launch ACL edges; exporting the first",
+                resource_title or "(unknown resource)", len(uids or []),
+            )
+        return names
+
     def _rewrite_pam_settings_for_import(
-        self, pam_settings_dict, uid_to_user: Dict[str, dict], resource_title: str = ""
+        self, pam_settings_dict, uid_to_user: Dict[str, dict], resource_title: str = "",
+        acl_admin_uids: Optional[List[str]] = None,
+        acl_launch_uids: Optional[List[str]] = None,
     ):
-        """Convert vault wire keys (userRecords UIDs) to import JSON credential titles."""
+        """Convert vault wire keys and ACL credential UIDs to import JSON titles."""
         settings = copy.deepcopy(pam_settings_dict) if pam_settings_dict else {}
-        conn = settings.get("connection")
-        if not isinstance(conn, dict):
+        had_conn = isinstance(settings.get("connection"), dict)
+        conn = settings.get("connection") if had_conn else {}
+        if not had_conn and not acl_admin_uids and not acl_launch_uids:
             return settings
         res_label = resource_title or "(unknown resource)"
 
@@ -597,7 +745,7 @@ class PAMProjectExportCommand(Command):
             if RecordV3.is_valid_ref_uid(ref):
                 user_obj = uid_to_user.get(ref)
                 if user_obj:
-                    return self._user_ref_name(user_obj)
+                    return self._get_user_ref_name(user_obj)
                 warn_unresolved(kind, ref)
                 return ""
             return ref
@@ -610,7 +758,7 @@ class PAMProjectExportCommand(Command):
             if not user_obj:
                 warn_unresolved("administrative", uid)
                 continue
-            name = self._user_ref_name(user_obj)
+            name = self._get_user_ref_name(user_obj)
             if name and name not in admin_names:
                 admin_names.append(name)
 
@@ -630,22 +778,35 @@ class PAMProjectExportCommand(Command):
             if not isinstance(uid, str) or not uid:
                 continue
             if uid in uid_to_user:
-                name = self._user_ref_name(uid_to_user[uid])
+                name = self._get_user_ref_name(uid_to_user[uid])
                 if name and name not in admin_names:
                     admin_names.append(name)
             else:
                 warn_unresolved("administrative", uid)
 
+        for name in self._resolve_acl_credential_names(
+            acl_admin_uids, uid_to_user, AclCredentialRole.ADMIN, warn_unresolved, res_label
+        ):
+            if name not in admin_names:
+                admin_names.append(name)
+
+        # DAG ACL edge is the vault's source of truth for launch; pamSettings is a fallback.
         launch_name = ""
-        launch_ref = conn.get("launch_credentials")
-        if isinstance(launch_ref, list):
-            # Import's get_launch_credential uses the first non-empty entry only.
-            launch_ref = next(
-                (item for item in launch_ref if isinstance(item, str) and item.strip()),
-                "",
-            )
-        if isinstance(launch_ref, str) and launch_ref.strip():
-            launch_name = resolve_ref(launch_ref, "launch")
+        resolved_launch = self._resolve_acl_credential_names(
+            acl_launch_uids, uid_to_user, AclCredentialRole.LAUNCH, warn_unresolved, res_label
+        )
+        if resolved_launch:
+            launch_name = resolved_launch[0]
+        else:
+            launch_ref = conn.get("launch_credentials")
+            if isinstance(launch_ref, list):
+                # Import's get_launch_credential uses the first non-empty entry only.
+                launch_ref = next(
+                    (item for item in launch_ref if isinstance(item, str) and item.strip()),
+                    "",
+                )
+            if isinstance(launch_ref, str) and launch_ref.strip():
+                launch_name = resolve_ref(launch_ref, "launch")
 
         conn.pop("userRecords", None)
         if admin_names:
@@ -657,7 +818,9 @@ class PAMProjectExportCommand(Command):
         else:
             conn.pop("launch_credentials", None)
 
-        settings["connection"] = conn
+        # Do not invent an empty connection block for a resource that had none.
+        if had_conn or conn:
+            settings["connection"] = conn
         return settings
 
     @staticmethod
@@ -755,6 +918,58 @@ class PAMProjectExportCommand(Command):
             if uid and uid not in user_uids:
                 user_uids.append(uid)
         return user_uids
+
+    def _process_resource_rows(self, params, resource_rows, user_book: _ExportUserBook, nested_uids: Set[str]) -> List[dict]:
+        resources_list = []
+        for res_record, pam_settings_dict, linked_uids, admin_acl, launch_acl in resource_rows:
+            uid_to_user, nested_users = self._process_linked_users(params, linked_uids, user_book, nested_uids)
+
+            import_settings = self._rewrite_pam_settings_for_import(
+                pam_settings_dict, uid_to_user,
+                resource_title=res_record.title or res_record.record_uid,
+                acl_admin_uids=admin_acl,
+                acl_launch_uids=launch_acl,
+            )
+            resources_list.append(
+                self._load_resource_obj(res_record, import_settings, nested_users)
+            )
+        return resources_list
+
+    def _process_extra_users(self, params, extra_user_uids: Optional[List[str]], user_book: _ExportUserBook) -> None:
+        for usr_uid in extra_user_uids or []:
+            self._add_top_level_user(params, usr_uid, user_book)
+
+    def _process_linked_users(self, params, linked_uids: List[str], user_book: _ExportUserBook, nested_uids: Set[str]) -> Tuple[Dict[str, dict], List[dict]]:
+        """Return (uid -> user object, user objects nested under this resource)."""
+        uid_to_user: Dict[str, dict] = {}
+        nested_users: List[dict] = []
+        for usr_uid in linked_uids:
+            user_obj = self._get_cached_user(params, usr_uid, user_book)
+            if user_obj is None:
+                continue
+            uid_to_user[usr_uid] = user_obj
+            if usr_uid in nested_uids:
+                if usr_uid not in user_book.exported_uids:
+                    user_book.exported_uids.add(usr_uid)
+                    nested_users.append(dict(user_obj))
+            else:
+                self._add_top_level_user(params, usr_uid, user_book)
+        return uid_to_user, nested_users
+
+    def _get_cached_user(self, params, uid: str, user_book: _ExportUserBook) -> Optional[dict]:
+        if uid not in user_book.user_cache:
+            user_book.user_cache[uid] = self._load_user_obj(params, uid)
+        return user_book.user_cache[uid]
+
+    def _add_top_level_user(self, params, usr_uid: str, user_book: _ExportUserBook) -> Optional[dict]:
+        if not usr_uid or usr_uid in user_book.exported_uids:
+            return None
+        user_obj = self._get_cached_user(params, usr_uid, user_book)
+        if user_obj is None:
+            return None
+        user_book.exported_uids.add(usr_uid)
+        user_book.top_level_users.append(dict(user_obj))
+        return user_obj
 
     def _load_user_obj(self, params, usr_uid):
         usr_record = load_pam_record(params, usr_uid)
