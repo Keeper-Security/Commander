@@ -30,7 +30,8 @@ from ...display import bcolors
 from ...recordv3 import RecordV3
 from ...subfolder import find_folders as find_record_folders
 from ...keeper_dag import EdgeType
-
+from ..tunnel.port_forward.tunnel_helpers import get_keeper_tokens
+from ..tunnel.port_forward.TunnelGraph import TunnelDAG, get_vertex_content
 
 _RECORD_TYPE_TO_ENV = {
     "pamNetworkConfiguration": "local",
@@ -376,8 +377,7 @@ class PAMProjectExportCommand(Command):
         resource_uids: List[str] = []
         acl_credentials: Dict[str, Dict[str, List[str]]] = {}
         try:
-            from ..tunnel.port_forward.tunnel_helpers import get_keeper_tokens
-            from ..tunnel.port_forward.TunnelGraph import TunnelDAG, get_vertex_content
+
 
             encrypted_session_token, encrypted_transmission_key, transmission_key = get_keeper_tokens(params)
             tmp_dag = TunnelDAG(
