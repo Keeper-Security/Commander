@@ -19,7 +19,9 @@ from .... import vault
 from ....display import bcolors
 from ....error import CommandError
 from ....utils import is_email
-from ...docker import DockerComposeBuilder, DockerSetupPrinter, SailPointConfig, SetupResult, ServiceConfig
+from ...docker import (
+    DockerComposeBuilder, DockerSetupPrinter, SailPointConfig, SetupResult, ServiceConfig, write_compose_file,
+)
 from .integration_setup_base import IntegrationSetupCommand
 from .sailpoint.command_policy import SailPointCommandPolicy
 from .sailpoint.config_fields import read_capabilities
@@ -201,8 +203,7 @@ class SailPointAppSetupCommand(IntegrationSetupCommand):
                     self.get_record_env_key(): record_uid,
                 },
             )
-            with open(compose_file, 'w') as f:
-                f.write(builder.build())
+            write_compose_file(compose_file, builder.build())
             DockerSetupPrinter.print_success(
                 'docker-compose.yml regenerated successfully'
                 if compose_exists else 'docker-compose.yml created successfully'

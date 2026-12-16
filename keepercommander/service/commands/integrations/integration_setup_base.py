@@ -27,7 +27,7 @@ from ..service_docker_setup import ServiceDockerSetupCommand
 from ...config.config_validation import ConfigValidator, ValidationError
 from ...docker import (
     SetupResult, DockerSetupPrinter, DockerSetupConstants,
-    ServiceConfig, DockerComposeBuilder, DockerSetupBase, ApprovalsConfig,
+    ServiceConfig, DockerComposeBuilder, DockerSetupBase, ApprovalsConfig, write_compose_file,
 )
 from .approvals_setup import ApprovalsChannelProfile, collect_approvals_config, is_valid_keeper_uid
 from .approvals_sync import merge_approvals_custom_fields, run_approvals_sync_down
@@ -493,8 +493,7 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
                 ports=self.get_integration_service_ports(config)
             ).build()
 
-            with open(compose_file, 'w') as f:
-                f.write(yaml_content)
+            write_compose_file(compose_file, yaml_content)
 
             DockerSetupPrinter.print_success(
                 "docker-compose.yml regenerated successfully" if compose_exists else "docker-compose.yml created successfully"
