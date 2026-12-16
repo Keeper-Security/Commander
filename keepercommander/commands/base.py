@@ -991,13 +991,20 @@ class RecordMixin:
 
     @staticmethod
     def load_record_history(params, record_uid):  # type: (KeeperParams, str) -> Optional[list]
-        current_rec = params.record_cache[record_uid]
+        current_rec = (getattr(params, 'nested_share_records', {}) or {}).get(record_uid)
+        if current_rec is None:
+            current_rec = params.record_cache.get(record_uid)
+        if current_rec is None:
+            return None
+
         if record_uid in params.record_history:
             history = params.record_history[record_uid]
-            if history[0].get('revision') < current_rec['revision']:
+            if history and history[0].get('revision', 0) < current_rec.get('revision', 0):
                 del params.record_history[record_uid]
 
-        record_key = current_rec['record_key_unencrypted']
+        record_key = current_rec.get('record_key_unencrypted')
+        if record_key is None:
+            return None
 
         if record_uid not in params.record_history:
             rq = {
@@ -1011,7 +1018,9 @@ class RecordMixin:
             for rec in history:
                 rec['record_key_unencrypted'] = record_key
                 if 'data' in rec:
-                    data = utils.base64_url_decode(rec['data'])
+                    data = rec['data']
+                    if isinstance(data, str):
+                        data = utils.base64_url_decode(data)
                     version = rec.get('version') or 0
                     try:
                         if version <= 2:
