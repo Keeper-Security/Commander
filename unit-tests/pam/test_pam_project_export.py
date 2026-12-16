@@ -211,22 +211,24 @@ class TestPAMProjectExportCommand(unittest.TestCase):
                          "top-level user UIDs must be unique (de-duplicated)")
 
     def test_top_level_users_count(self):
-        # All linked users are nested on each resource; no top-level users (no orphans in fixture)
+        # Linked users are listed once in pam_data.users (USER1 is shared by both resources)
         parsed = json.loads(self._execute())
-        self.assertEqual(len(parsed["pam_data"]["users"]), 0)
+        self.assertEqual(len(parsed["pam_data"]["users"]), 2)
 
-    def test_single_resource_user_nested_with_password_keys(self):
-        # All linked users are nested on each resource they're linked to
+    def test_linked_users_exported_once_at_top_level(self):
         parsed = json.loads(self._execute())
         by_uid = {r["uid"]: r for r in parsed["pam_data"]["resources"]}
-        machine_uids = {u["uid"] for u in by_uid[MACHINE_UID]["users"]}
-        db_uids = {u["uid"] for u in by_uid[DB_UID]["users"]}
-        # USER1 is linked to both resources, so nested on both
-        self.assertEqual(machine_uids, {USER1_UID})
-        self.assertEqual(db_uids, {USER1_UID, USER2_UID})
-        for user in by_uid[DB_UID]["users"]:
+        self.assertEqual(by_uid[MACHINE_UID]["users"], [])
+        self.assertEqual(by_uid[DB_UID]["users"], [])
+        top_uids = [u["uid"] for u in parsed["pam_data"]["users"]]
+        self.assertEqual(top_uids, [USER1_UID, USER2_UID])
+        for user in parsed["pam_data"]["users"]:
             for key in ("uid", "type", "title", "login"):
                 self.assertIn(key, user)
+        machine_conn = by_uid[MACHINE_UID]["pam_settings"]["connection"]
+        db_conn = by_uid[DB_UID]["pam_settings"]["connection"]
+        self.assertEqual(machine_conn["administrative_credentials"], "Admin User")
+        self.assertEqual(db_conn["administrative_credentials"], ["Admin User", "DB User"])
 
     def test_user_records_rewritten_to_administrative_credentials(self):
         parsed = json.loads(self._execute())
@@ -413,10 +415,15 @@ class TestKCMImportRoundTrip(unittest.TestCase):
         resources = parsed["pam_data"]["resources"]
         self.assertEqual(len(resources), 1, "expected one KCM resource")
         res = resources[0]
-        self.assertEqual(len(res["users"]), 1,
-                         "KCM resource must export 1 user (resolved by title)")
-        self.assertEqual(res["users"][0]["uid"], self.KCM_USR)
-        self.assertEqual(res["users"][0]["title"], "KCM User - prod-db")
+        self.assertEqual(res["users"], [])
+        self.assertEqual(len(parsed["pam_data"]["users"]), 1,
+                         "KCM user must export once in pam_data.users (resolved by title)")
+        self.assertEqual(parsed["pam_data"]["users"][0]["uid"], self.KCM_USR)
+        self.assertEqual(parsed["pam_data"]["users"][0]["title"], "KCM User - prod-db")
+        self.assertEqual(
+            res["pam_settings"]["connection"]["launch_credentials"],
+            "KCM User - prod-db",
+        )
 
     def test_title_index_built_for_non_uid_credential_ref(self):
         with patch("keepercommander.commands.pam_import.export.load_pam_record",
@@ -437,11 +444,11 @@ class TestKCMImportRoundTrip(unittest.TestCase):
         conn = parsed["pam_data"]["resources"][0]["pam_settings"]["connection"]
         self.assertEqual(conn["launch_credentials"], "KCM User - prod-db")
 
-    def test_single_resource_user_not_duplicated_at_top_level(self):
+    def test_single_resource_user_exported_once_at_top_level(self):
         parsed = json.loads(self._execute())
-        self.assertEqual(parsed["pam_data"]["users"], [])
+        self.assertEqual(parsed["pam_data"]["resources"][0]["users"], [])
         self.assertEqual(
-            parsed["pam_data"]["resources"][0]["users"][0]["uid"], self.KCM_USR
+            [u["uid"] for u in parsed["pam_data"]["users"]], [self.KCM_USR]
         )
 
     def test_pam_settings_preserved_for_round_trip(self):
@@ -470,7 +477,8 @@ class TestKCMImportRoundTrip(unittest.TestCase):
         ps["connection"]["launch_credentials"] = uid_22
         parsed = json.loads(self._execute())
         resource = parsed["pam_data"]["resources"][0]
-        users = resource["users"]
+        self.assertEqual(resource["users"], [])
+        users = parsed["pam_data"]["users"]
         self.assertEqual(len(users), 1)
         self.assertEqual(users[0]["uid"], uid_22)
         self.assertEqual(
@@ -554,10 +562,10 @@ class TestPAMProjectExportNSF(unittest.TestCase):
         res = parsed["pam_data"]["resources"][0]
         self.assertEqual(res["uid"], self.NSF_MACHINE)
         self.assertEqual(res["type"], "pamMachine")
-        self.assertEqual(len(res["users"]), 1)
-        self.assertEqual(res["users"][0]["uid"], self.NSF_USER)
-        self.assertEqual(res["users"][0]["login"], "root")
-        self.assertEqual(parsed["pam_data"]["users"], [])
+        self.assertEqual(res["users"], [])
+        self.assertEqual(len(parsed["pam_data"]["users"]), 1)
+        self.assertEqual(parsed["pam_data"]["users"][0]["uid"], self.NSF_USER)
+        self.assertEqual(parsed["pam_data"]["users"][0]["login"], "root")
         conn = res["pam_settings"]["connection"]
         self.assertNotIn("userRecords", conn)
         self.assertEqual(conn["administrative_credentials"], "NSF Admin")
@@ -691,14 +699,14 @@ class TestPAMProjectExportFolderDiscovery(unittest.TestCase):
 
     def test_folder_users_exported_including_orphan(self):
         parsed = json.loads(self._execute())
-        # Linked admin lives under the resource; orphan stays top-level only.
+        # Linked admin and the unlinked folder user both live in pam_data.users.
         self.assertEqual(
-            {u["login"] for u in parsed["pam_data"]["users"]},
-            {"orphan"},
+            [u["login"] for u in parsed["pam_data"]["users"]],
+            ["root", "orphan"],
         )
         res = parsed["pam_data"]["resources"][0]
-        self.assertEqual(len(res["users"]), 1)
-        root = res["users"][0]
+        self.assertEqual(res["users"], [])
+        root = parsed["pam_data"]["users"][0]
         self.assertEqual(root["login"], "root")
         self.assertEqual(root.get("password"), "s3cret")
         conn = res["pam_settings"]["connection"]
@@ -817,8 +825,12 @@ class TestPAMProjectExportFolderDiscovery(unittest.TestCase):
         uids = {r["uid"] for r in parsed["pam_data"]["resources"]}
         self.assertEqual(uids, {safe_machine})
         res = next(r for r in parsed["pam_data"]["resources"] if r["uid"] == safe_machine)
-        self.assertEqual(res["users"][0]["login"], "safeadmin")
-        self.assertEqual(parsed["pam_data"]["users"], [])
+        self.assertEqual(res["users"], [])
+        self.assertEqual(parsed["pam_data"]["users"][0]["login"], "safeadmin")
+        self.assertEqual(
+            res["pam_settings"]["connection"]["administrative_credentials"],
+            "Safe Admin",
+        )
 
     def test_unloadable_folder_records_warn_once(self):
         missing_uid = "fold-missing-rec"
@@ -893,6 +905,7 @@ class TestExportImportParseContract(unittest.TestCase):
             PamDatabaseObject,
             PamMachineObject,
             PamUserObject,
+            find_user,
             get_admin_credential,
         )
 
@@ -902,16 +915,20 @@ class TestExportImportParseContract(unittest.TestCase):
             "pamDatabase": PamDatabaseObject.load,
         }
 
+        loaded_users = []
+        for user in parsed["pam_data"]["users"]:
+            payload = dict(user)
+            payload.pop("uid", None)
+            loaded = PamUserObject.load(payload)
+            self.assertEqual(loaded.title, user["title"])
+            self.assertTrue(loaded.password, f"top-level user {loaded.title} missing password")
+            loaded_users.append(loaded)
+
         for res in parsed["pam_data"]["resources"]:
             # Import regenerates UIDs; drop export UIDs so validators don't fire on fixtures.
             payload = dict(res)
             payload.pop("uid", None)
-            nested = []
-            for user in payload.get("users") or []:
-                u = dict(user)
-                u.pop("uid", None)
-                nested.append(u)
-            payload["users"] = nested
+            self.assertEqual(payload.get("users") or [], [])
 
             obj = loaders[res["type"]](payload)
             admin = get_admin_credential(obj)
@@ -923,25 +940,13 @@ class TestExportImportParseContract(unittest.TestCase):
                 "userRecords",
                 (res.get("pam_settings") or {}).get("connection") or {},
             )
-            for nested_user in obj.users or []:
-                self.assertTrue(
-                    nested_user.password,
-                    f"nested user {nested_user.title} missing password",
-                )
+            conn = (res.get("pam_settings") or {}).get("connection") or {}
+            self.assertIn("administrative_credentials", conn)
+            self.assertEqual(len(find_user(obj, loaded_users, admin)), 1)
 
-        for user in parsed["pam_data"]["users"]:
-            payload = dict(user)
-            payload.pop("uid", None)
-            loaded = PamUserObject.load(payload)
-            self.assertEqual(loaded.title, user["title"])
-            self.assertTrue(loaded.password, f"top-level user {loaded.title} missing password")
-
-        # All linked users are nested on each resource; no top-level users (no orphans in fixture)
-        self.assertEqual({u["uid"] for u in parsed["pam_data"]["users"]}, set())
-        machine = next(r for r in parsed["pam_data"]["resources"] if r["uid"] == MACHINE_UID)
-        db = next(r for r in parsed["pam_data"]["resources"] if r["uid"] == DB_UID)
-        self.assertEqual({u["uid"] for u in machine["users"]}, {USER1_UID})
-        self.assertEqual({u["uid"] for u in db["users"]}, {USER1_UID, USER2_UID})
+        self.assertEqual({u["uid"] for u in parsed["pam_data"]["users"]}, {USER1_UID, USER2_UID})
+        for res in parsed["pam_data"]["resources"]:
+            self.assertEqual(res["users"], [])
 
 
 class TestAclCredentialExport(unittest.TestCase):
@@ -1000,8 +1005,11 @@ class TestAclCredentialExport(unittest.TestCase):
         self.assertEqual(conn["administrative_credentials"], "Domain Admin")
         self.assertEqual(conn["launch_credentials"], "RDP Launch")
         self.assertNotIn("userRecords", conn)
-        nested = {u["uid"] for u in parsed["pam_data"]["resources"][0]["users"]}
-        self.assertEqual(nested, {self.ADMIN_UID, self.LAUNCH_UID})
+        self.assertEqual(parsed["pam_data"]["resources"][0]["users"], [])
+        self.assertEqual(
+            {u["uid"] for u in parsed["pam_data"]["users"]},
+            {self.ADMIN_UID, self.LAUNCH_UID},
+        )
 
     def test_same_user_is_both_admin_and_launch(self):
         parsed = self._execute(acl={
@@ -1010,8 +1018,9 @@ class TestAclCredentialExport(unittest.TestCase):
         conn = parsed["pam_data"]["resources"][0]["pam_settings"]["connection"]
         self.assertEqual(conn["administrative_credentials"], "Domain Admin")
         self.assertEqual(conn["launch_credentials"], "Domain Admin")
+        self.assertEqual(parsed["pam_data"]["resources"][0]["users"], [])
         self.assertEqual(
-            [u["uid"] for u in parsed["pam_data"]["resources"][0]["users"]],
+            [u["uid"] for u in parsed["pam_data"]["users"]],
             [self.ADMIN_UID],
         )
 
@@ -1023,7 +1032,11 @@ class TestAclCredentialExport(unittest.TestCase):
         conn = parsed["pam_data"]["resources"][0]["pam_settings"]["connection"]
         self.assertEqual(conn["administrative_credentials"], "Domain Admin")
         self.assertNotIn("launch_credentials", conn)
-        self.assertEqual([u["uid"] for u in parsed["pam_data"]["users"]], [self.ORPHAN_UID])
+        self.assertEqual(parsed["pam_data"]["resources"][0]["users"], [])
+        self.assertEqual(
+            [u["uid"] for u in parsed["pam_data"]["users"]],
+            [self.ADMIN_UID, self.ORPHAN_UID],
+        )
 
     def test_acl_admin_not_duplicated_when_userrecords_already_names_them(self):
         machine = self.records[self.DIR_UID]
@@ -1074,6 +1087,77 @@ class TestAclCredentialExport(unittest.TestCase):
         self.assertEqual(found[self.DIR_UID]["admin"], [self.ADMIN_UID, self.LAUNCH_UID])
         self.assertEqual(found[self.DIR_UID]["launch"], [self.LAUNCH_UID])
         self.assertNotIn("other-res", found)
+
+
+class TestExtractedMethods(unittest.TestCase):
+    """Test newly extracted helper methods for user and resource processing."""
+
+    def setUp(self):
+        from keepercommander.commands.pam_import.export import PAMProjectExportCommand
+        self.cmd = PAMProjectExportCommand()
+        self.params = MagicMock()
+        self.params.record_cache = {uid: {} for uid in _RECORDS}
+
+    def test_cached_user_caches_and_deduplicates(self):
+        """_cached_user should cache loaded user objects."""
+        user_cache = {}
+        with patch("keepercommander.commands.pam_import.export.load_pam_record",
+                   side_effect=_fake_load):
+            user1 = self.cmd._cached_user(self.params, USER1_UID, user_cache)
+            user1_again = self.cmd._cached_user(self.params, USER1_UID, user_cache)
+            self.assertIs(user1, user1_again)
+
+    def test_add_user_tracking(self):
+        """_add_user should track users and avoid duplicates."""
+        user_cache = {}
+        seen_users = set()
+        top_level_users = []
+        with patch("keepercommander.commands.pam_import.export.load_pam_record",
+                   side_effect=_fake_load):
+            self.cmd._add_user(self.params, USER1_UID, seen_users, user_cache, top_level_users)
+            self.assertIn(USER1_UID, seen_users)
+            self.assertEqual(len(top_level_users), 1)
+            # Duplicate should be skipped
+            result = self.cmd._add_user(self.params, USER1_UID, seen_users, user_cache, top_level_users)
+            self.assertIsNone(result)
+            self.assertEqual(len(top_level_users), 1)
+
+    def test_process_linked_users_builds_mapping(self):
+        """_process_linked_users should build uid->user mapping."""
+        user_cache = {}
+        seen_users = set()
+        top_level_users = []
+        with patch("keepercommander.commands.pam_import.export.load_pam_record",
+                   side_effect=_fake_load):
+            uid_to_user = self.cmd._process_linked_users(
+                self.params, [USER1_UID, USER2_UID], user_cache, seen_users, top_level_users
+            )
+            self.assertEqual(len(uid_to_user), 2)
+            self.assertEqual(len(top_level_users), 2)
+
+    def test_resolve_credential_name(self):
+        """_resolve_credential_name should resolve UIDs and warn on missing."""
+        from keepercommander.commands.pam_import.export import AclCredentialRole
+        warn_fn = MagicMock()
+        uid_to_user = {USER1_UID: {"title": "Admin User", "uid": USER1_UID}}
+        name = self.cmd._resolve_credential_name(USER1_UID, uid_to_user, AclCredentialRole.ADMIN, warn_fn)
+        self.assertEqual(name, "Admin User")
+        # Test missing user warning
+        warn_fn.reset_mock()
+        name = self.cmd._resolve_credential_name(USER2_UID, uid_to_user, AclCredentialRole.ADMIN, warn_fn)
+        self.assertIsNone(name)
+        warn_fn.assert_called_once()
+
+    def test_process_extra_users_deduplication(self):
+        """_process_extra_users should add and deduplicate folder users."""
+        user_cache = {}
+        seen_users = {USER1_UID}
+        top_level_users = []
+        with patch("keepercommander.commands.pam_import.export.load_pam_record",
+                   side_effect=_fake_load):
+            self.cmd._process_extra_users(self.params, [USER1_UID, USER2_UID], seen_users, user_cache, top_level_users)
+            self.assertEqual(len(top_level_users), 1)
+            self.assertEqual(top_level_users[0]["uid"], USER2_UID)
 
 
 if __name__ == "__main__":
