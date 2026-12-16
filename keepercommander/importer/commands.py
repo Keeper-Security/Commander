@@ -11,11 +11,13 @@
 
 
 import argparse
+import copy
 import importlib
 import json
 import logging
 import os
-from typing import Optional, List, Dict
+import sys
+from typing import Optional, List, Dict, Tuple
 
 from . import imp_exp
 from .. import api, record_types
@@ -32,6 +34,7 @@ from ..error import CommandError
 from ..nested_share_folder.common import MAX_NESTED_SHARE_FOLDER_DEPTH
 from ..params import KeeperParams
 from ..proto import record_pb2
+from ..subfolder import BaseFolderNode
 
 
 def register_commands(commands):
@@ -613,7 +616,7 @@ class DownloadMembershipCommand(Command):
 
         # process shared sub folders
         sub_folder_action = kwargs.get('sub_folder') or 'ignore'
-        sf = {x.path.lower(): x for x in added_folders if x.path}
+        sf = {x.uid.lower(): x for x in added_folders if x.path}
         paths = list(sf.keys())
         paths.sort()
         pos = 0
@@ -682,6 +685,180 @@ class DownloadMembershipCommand(Command):
         else:
             logging.info('No folder memberships downloaded.')
 
+def _build_classic_folder_lookup(folder_cache, nsf_folders):
+    """Build (casefolded_name, parent_uid) -> [(uid, folder_type)] for non-NSF folders."""
+    nsf_uids = set(nsf_folders.keys()) if isinstance(nsf_folders, dict) else set()
+    lookup = {}  # type: Dict[Tuple[str, str], List[Tuple[str, str]]]
+
+    for folder_uid, folder in folder_cache.items():
+        folder_type = getattr(folder, 'type', None)
+        if folder_type == BaseFolderNode.NestedShareFolderType or folder_uid in nsf_uids:
+            continue
+
+        name_cf = (getattr(folder, 'name', None) or '').casefold().strip()
+        parent_uid = getattr(folder, 'parent_uid', None) or ''
+        lookup.setdefault((name_cf, parent_uid), []).append((folder_uid, folder_type))
+
+    return lookup
+
+def _collect_matching_classic_shared_folder_uids(folder_lookup, path_parts, shared_folder_cache):
+    """Walk path_parts using O(1) (name, parent_uid) lookups and return matching classic shared folder UIDs."""
+    if not path_parts:
+        return []
+
+    current_parent_uids = ['']
+    for folder_name in path_parts[:-1]:
+        name_cf = folder_name.casefold()
+        next_parent_uids = []
+        seen_parents = set()
+        for parent_uid in current_parent_uids:
+            for child_uid, _ in folder_lookup.get((name_cf, parent_uid), ()):
+                if child_uid not in seen_parents:
+                    seen_parents.add(child_uid)
+                    next_parent_uids.append(child_uid)
+        if not next_parent_uids:
+            return []
+        current_parent_uids = next_parent_uids
+
+    leaf_name_cf = path_parts[-1].casefold()
+    matched_uids = []
+    seen_matches = set()
+    for parent_uid in current_parent_uids:
+        for child_uid, folder_type in folder_lookup.get((leaf_name_cf, parent_uid), ()):
+            if folder_type != BaseFolderNode.SharedFolderType:
+                continue
+            if child_uid not in shared_folder_cache or child_uid in seen_matches:
+                continue
+            seen_matches.add(child_uid)
+            matched_uids.append(child_uid)
+
+    return matched_uids
+
+def find_classic_shared_folder_matches(params, folder_path, excluded_uids=None, folder_lookup=None):
+    """Return all classic (non-NSF) shared folder (uid, display_path) matches for folder_path."""
+    folder_cache = getattr(params, 'folder_cache', None)
+    shared_folder_cache = getattr(params, 'shared_folder_cache', None)
+    nsf_folders = getattr(params, 'nested_share_folders', None)
+
+    if not isinstance(folder_cache, dict) or not isinstance(shared_folder_cache, dict) or not folder_path:
+        return []
+
+    path_parts = [part.strip() for part in path_components(folder_path) if part and part.strip()]
+    if not path_parts:
+        return []
+
+    if folder_lookup is None:
+        folder_lookup = _build_classic_folder_lookup(folder_cache, nsf_folders)
+
+    matched_uids = _collect_matching_classic_shared_folder_uids(
+        folder_lookup, path_parts, shared_folder_cache
+    )
+    if excluded_uids:
+        matched_uids = [uid for uid in matched_uids if uid not in excluded_uids]
+
+    return [
+        (uid, imp_exp.get_folder_path(params, uid) or folder_path)
+        for uid in matched_uids
+    ]
+
+def _prompt_for_target_folder(folder_path, matching_folders, input_fn=input):
+    """Prompt the user to pick one classic shared folder UID or skip."""
+    print(f'Multiple classic shared folders match path "{folder_path}":')
+    for idx, (uid, display_path) in enumerate(matching_folders, start=1):
+        print(f'  {idx}) {display_path}  [UID: {uid}]')
+    print('  s) Skip this folder')
+
+    prompt = f'Select target folder (1-{len(matching_folders)}, or s to skip): '
+    while True:
+        try:
+            choice = (input_fn(prompt) or '').strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        if choice in ('s', 'skip'):
+            return None
+        if choice.isdigit():
+            idx = int(choice)
+            if 1 <= idx <= len(matching_folders):
+                return matching_folders[idx - 1][0]
+        print(f'Invalid selection. Enter a number from 1 to {len(matching_folders)}, or "s" to skip.')
+
+def _pin_folder_uid(folder, target_uid):
+    """Return a shallow copy of folder pinned to target_uid with an empty path.
+
+    Clearing ``path`` ensures ``imp_exp.import_user_permissions`` applies
+    permissions directly to ``target_uid`` without overwriting it via
+    single-value path lookup.
+    """
+    pinned = copy.copy(folder)
+    pinned.uid = target_uid
+    pinned.path = ''
+    return pinned
+
+def resolve_duplicate_shared_folders(params, shared_folders, input_fn=None):
+    """Disambiguate duplicate classic shared folders before import_user_permissions."""
+    folder_cache = getattr(params, 'folder_cache', None)
+    shared_folder_cache = getattr(params, 'shared_folder_cache', None)
+    if not shared_folders or not isinstance(folder_cache, dict) or not isinstance(shared_folder_cache, dict):
+        return shared_folders
+
+    nsf_folders = getattr(params, 'nested_share_folders', None)
+    folder_lookup = _build_classic_folder_lookup(folder_cache, nsf_folders)
+
+    is_batch = bool(getattr(params, 'batch_mode', False))
+    can_prompt = (not is_batch) and (input_fn is not None or (hasattr(sys.stdin, 'isatty') and sys.stdin.isatty()))
+    # Tracks UIDs already claimed so duplicate entries don't reuse the same folder.
+    # Entries whose UID already exists in this vault claim that folder up front.
+    selected_uids = {f.uid for f in shared_folders if getattr(f, 'uid', None) and f.uid in shared_folder_cache}
+
+    resolved_folders = []
+    for folder in shared_folders:
+        if getattr(folder, 'uid', None) and folder.uid in shared_folder_cache:
+            # Pin so import_user_permissions' single-value path lookup can't redirect it to a same-named folder
+            resolved_folders.append(_pin_folder_uid(folder, folder.uid))
+            continue
+
+        all_matches = find_classic_shared_folder_matches(
+            params, getattr(folder, 'path', None), folder_lookup=folder_lookup
+        )
+        available_matches = [m for m in all_matches if m[0] not in selected_uids]
+
+        if len(all_matches) == 0:
+            resolved_folders.append(folder)
+            continue
+
+        if len(all_matches) == 1:
+            resolved_folders.append(_pin_folder_uid(folder, all_matches[0][0]))
+            continue
+
+        if len(available_matches) == 1:
+            remaining_uid = available_matches[0][0]
+            selected_uids.add(remaining_uid)
+            resolved_folders.append(_pin_folder_uid(folder, remaining_uid))
+            continue
+
+        if len(available_matches) == 0:
+            logging.warning(
+                'All classic shared folders matching path "%s" were already selected. Skipping.',
+                folder.path,
+            )
+            continue
+
+        if not can_prompt:
+            uids_str = ', '.join(uid for uid, _ in available_matches)
+            logging.warning(
+                'Multiple classic shared folders match path "%s" (UIDs: %s). Skipping in non-interactive mode.',
+                folder.path, uids_str,
+            )
+            continue
+
+        selected_uid = _prompt_for_target_folder(folder.path, available_matches, input_fn=input_fn or input)
+        if selected_uid:
+            selected_uids.add(selected_uid)
+            resolved_folders.append(_pin_folder_uid(folder, selected_uid))
+        else:
+            logging.info('Skipped ambiguous shared folder "%s".', folder.path)
+
+    return resolved_folders
 
 class ApplyMembershipCommand(Command):
     def get_parser(self):
@@ -730,6 +907,8 @@ class ApplyMembershipCommand(Command):
 
         full_sync = kwargs.get('full_sync') is True
         unsafe = kwargs.get('unsafe') is True
+        if len(shared_folders) > 0:
+            shared_folders = resolve_duplicate_shared_folders(params, shared_folders)
         if len(shared_folders) > 0:
             imp_exp.import_user_permissions(params, shared_folders, full_sync, unsafe)
 

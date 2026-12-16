@@ -2904,7 +2904,10 @@ def prepare_folder_permission(params, folders, full_sync, unsafe=False):
     emails_to_add = set()
     teams_to_add = set()
     for fol in folders:
-        shared_folder_uid = shared_folder_lookup.get(fol.path)
+        shared_folder_uid = (
+            fol.uid if (fol.uid and fol.uid in params.shared_folder_cache)
+            else shared_folder_lookup.get(fol.path)
+        )
         if not shared_folder_uid:
             logging.debug('Cannot resolve shared folder UID by path: %s', fol.path)
             continue
@@ -2968,7 +2971,10 @@ def prepare_folder_permission(params, folders, full_sync, unsafe=False):
 
     folder_permissions = []
     for fol in folders:
-        shared_folder_uid = shared_folder_lookup.get(fol.path)
+        shared_folder_uid = (
+            fol.uid if (fol.uid and fol.uid in params.shared_folder_cache)
+            else shared_folder_lookup.get(fol.path)
+        )
         if not shared_folder_uid:
             continue
         shared_folder = params.shared_folder_cache.get(shared_folder_uid)
