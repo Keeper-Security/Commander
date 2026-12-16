@@ -1,4 +1,5 @@
-"""Regression tests for ssh option injection in the SSH key rotation plugin."""
+"""Regression tests for the SSH key rotation plugin: ssh option injection, host key checking,
+and failed host updates."""
 
 import unittest
 from unittest import mock
@@ -27,14 +28,16 @@ def _record(login, hosts=('example.com',)):
 
 
 class _FakeChild:
-    def __init__(self, out=b''):
+    def __init__(self, out=b'', returncode=0, err=b''):
         self.out = out
+        self.returncode = returncode
+        self.err = err
 
     def communicate(self, timeout=None):
-        return self.out, b''
+        return self.out, self.err
 
     def poll(self):
-        return 0
+        return self.returncode
 
 
 class TestSshKeyRotationArgv(unittest.TestCase):
@@ -91,6 +94,44 @@ class TestSshKeyRotationArgv(unittest.TestCase):
         result, popen = self._rotate(_record('svc account', hosts=()))
         self.assertTrue(result)
         popen.assert_not_called()
+
+
+class TestSshKeyRotationHostChecks(unittest.TestCase):
+    def _rotate(self, record, *children):
+        with mock.patch.object(sshkey.subprocess, 'Popen', side_effect=list(children)) as popen:
+            result = sshkey.rotate(record, 'new-pass')
+        return result, popen
+
+    @staticmethod
+    def _private_key(record):
+        return next(x.value for x in record.custom if x.name == 'cmdr:private_key')
+
+    def test_unknown_hosts_are_accepted_but_changed_host_keys_are_not(self):
+        result, popen = self._rotate(_record('root'), _FakeChild(), _FakeChild())
+        self.assertTrue(result)
+        for call in popen.call_args_list:
+            argv = call.args[0]
+            self.assertIn('StrictHostKeyChecking=accept-new', argv)
+            self.assertIn('BatchMode=yes', argv)
+            self.assertNotIn('StrictHostKeyChecking=no', argv)
+
+    def test_failed_read_keeps_the_old_key(self):
+        """An ssh failure (host key mismatch, access denied) must not save the new key,
+        or the record would hold a key the host does not accept."""
+        record = _record('root')
+        old_key = self._private_key(record)
+        result, popen = self._rotate(record, _FakeChild(returncode=255, err=b'Host key verification failed.'))
+        self.assertFalse(result)
+        self.assertEqual(popen.call_count, 1)
+        self.assertEqual(self._private_key(record), old_key)
+
+    def test_failed_update_keeps_the_old_key(self):
+        record = _record('root')
+        old_key = self._private_key(record)
+        result, popen = self._rotate(record, _FakeChild(), _FakeChild(returncode=1, err=b'Permission denied'))
+        self.assertFalse(result)
+        self.assertEqual(popen.call_count, 2)
+        self.assertEqual(self._private_key(record), old_key)
 
 
 if __name__ == '__main__':
