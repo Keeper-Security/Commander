@@ -19,6 +19,7 @@ from ...display import bcolors
 from ...error import CommandError, KeeperApiError
 from ...params import KeeperParams
 from ...proto import pam_pb2, router_pb2
+from ...sanitization import sanitize_protobuf_json
 
 
 # `RouterResponseError` lives in `_layer_b` to avoid the pre-existing circular
@@ -48,7 +49,7 @@ def router_get_connected_gateways(params):  # type: (KeeperParams) -> pam_pb2.PA
         pam_online_controllers = pam_pb2.PAMOnlineControllers()
         pam_online_controllers.ParseFromString(rs)
         if logging.getLogger().level <= logging.DEBUG:
-            js = google.protobuf.json_format.MessageToJson(pam_online_controllers)
+            js = sanitize_protobuf_json(google.protobuf.json_format.MessageToJson(pam_online_controllers))
             logging.debug('>>> [GW RS] %s: %s', 'get_controllers', js)
 
         return pam_online_controllers
@@ -159,7 +160,7 @@ def _post_request_to_router(params, path, rq_proto=None, rs_type=None, method='p
 
     if rq_proto:
         if logging.getLogger().level <= logging.DEBUG:
-            js = google.protobuf.json_format.MessageToJson(rq_proto)
+            js = sanitize_protobuf_json(google.protobuf.json_format.MessageToJson(rq_proto))
             logging.debug('>>> [GW RQ] %s: %s', path, js)
         encrypted_payload = crypto.encrypt_aes_v2(rq_proto.SerializeToString(), transmission_key)
 
@@ -211,7 +212,7 @@ def _post_request_to_router(params, path, rq_proto=None, rs_type=None, method='p
                     rs_proto = rs_type()
                     rs_proto.ParseFromString(payload_decrypted)
                     if logging.getLogger().level <= logging.DEBUG:
-                        js = google.protobuf.json_format.MessageToJson(rs_proto)
+                        js = sanitize_protobuf_json(google.protobuf.json_format.MessageToJson(rs_proto))
                         logging.debug('>>> [GW RS] %s: %s', 'get_rotation_schedules', js)
                     return rs_proto
                 else:
