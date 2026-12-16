@@ -76,10 +76,11 @@ smtp_group.add_argument('--smtp-port', type=int, default=587, help='SMTP port (d
 smtp_group.add_argument('--smtp-username', help='SMTP username')
 smtp_group.add_argument('--smtp-password', help='SMTP password')
 tls_group = smtp_group.add_mutually_exclusive_group()
-tls_group.add_argument('--smtp-use-tls', dest='smtp_use_tls', action='store_true', default=None,
-                       help='Use TLS (STARTTLS on port 587)')
+tls_group.add_argument('--smtp-use-tls', dest='smtp_use_tls', action='store_true', default=True,
+                       help='Use TLS (STARTTLS on port 587); this is the default')
 tls_group.add_argument('--smtp-no-tls', dest='smtp_use_tls', action='store_false',
-                       help='Disable TLS (for testing/local servers)')
+                       help='Disable TLS, sending the SMTP password and messages in clear text '
+                            '(for testing/local servers)')
 smtp_group.add_argument('--smtp-use-ssl', dest='smtp_use_ssl', action='store_true',
                        help='Use SSL (port 465)')
 
@@ -282,7 +283,8 @@ def load_email_config_from_record(params: KeeperParams, record_uid: str) -> Emai
         config.smtp_port = int(provider_data.get('smtp_port', 587))
         config.smtp_username = login or provider_data.get('smtp_username')
         config.smtp_password = password or provider_data.get('smtp_password')
-        config.smtp_use_tls = provider_data.get('smtp_use_tls', 'true').lower() == 'true'
+        # Only an explicit "false" disables TLS; configs saved as "none" by the old default get TLS
+        config.smtp_use_tls = provider_data.get('smtp_use_tls', 'true').lower() != 'false'
         config.smtp_use_ssl = provider_data.get('smtp_use_ssl', 'false').lower() == 'true'
 
     elif provider == 'ses':
@@ -513,6 +515,8 @@ class EmailConfigCreateCommand(Command):
             config.smtp_password = kwargs.get('smtp_password')
             config.smtp_use_tls = kwargs.get('smtp_use_tls', True)
             config.smtp_use_ssl = kwargs.get('smtp_use_ssl', False)
+            if not config.smtp_use_tls and not config.smtp_use_ssl:
+                logging.warning('SMTP without TLS: the password and messages are sent in clear text')
 
         elif provider == 'ses':
             config.aws_region = kwargs.get('aws_region')
