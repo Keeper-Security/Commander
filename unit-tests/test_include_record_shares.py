@@ -114,11 +114,12 @@ class TestIncludeRecordSharesFlag(TestCase):
         plugin = mock.Mock()
         plugin.download_membership.return_value = iter([])
         module = SimpleNamespace(MembershipDownload=lambda: plugin)
-        file_name = os.path.join(tempfile.mkdtemp(), 'membership.json')
-        with mock.patch.object(commands.importlib, 'import_module', return_value=module), \
-                self.assertLogs(level='WARNING') as logs:
-            commands.DownloadMembershipCommand().execute(
-                mock.Mock(), source='cyberark', name=file_name, include_record_shares=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            file_name = os.path.join(tmpdir, 'membership.json')
+            with mock.patch.object(commands.importlib, 'import_module', return_value=module), \
+                    self.assertLogs(level='WARNING') as logs:
+                commands.DownloadMembershipCommand().execute(
+                    mock.Mock(), source='cyberark', name=file_name, include_record_shares=True)
         self.assertTrue(any('not supported for cyberark' in line for line in logs.output))
 
     def test_export_accepts_the_flag_and_rejects_the_singular_typo(self):
@@ -471,15 +472,7 @@ class TestKeeperRecordShares(TestCase):
         record.uid = 'UID-SHARED'
         record.shares_only = True
         record.shares = [RecordShare('view@example.com', False, False)]
-        exporter = KeeperJsonExporter()
-        handle = tempfile.NamedTemporaryFile(suffix='.json', delete=False)
-        handle.close()
-        try:
-            exporter.do_export(handle.name, [record])
-            with open(handle.name, encoding='utf-8') as source:
-                payload = json.load(source)
-        finally:
-            os.remove(handle.name)
+        payload = _export([record])
         self.assertEqual(list(payload), ['records'])
         _assert_records_array(self, payload['records'])
         self.assertEqual(payload['records'], [{
@@ -539,3 +532,215 @@ class TestKeeperRecordShares(TestCase):
             {'name': 'view@example.com', 'can_edit': False, 'can_share': False},
         ])
         self.assertNotIn('shares', by_title['Mine'])
+
+    def test_non_json_export_warns_and_skips_record_share_lookup(self):
+        from keepercommander.importer import imp_exp
+        params = _params()
+        params.subfolder_record_cache = {}
+        params.folder_cache = {}
+        params.record_cache = {}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = os.path.join(tmpdir, 'out.csv')
+            with mock.patch.object(imp_exp.sync_down, 'sync_down'), \
+                    mock.patch('keepercommander.importer.direct_shares.api.communicate_rest') as share_api, \
+                    self.assertLogs(level='WARNING') as logs:
+                imp_exp.export(params, 'csv', out_path, include_record_shares=True)
+        self.assertFalse(share_api.called)
+        self.assertTrue(any('JSON export only' in line for line in logs.output))
+
+
+class TestMembershipMergeAndApply(TestCase):
+    def test_incremental_download_membership_preserves_other_uid_only_records(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            file_name = os.path.join(tmpdir, 'membership.json')
+            initial = {
+                'records': [
+                    {'uid': 'UID-KEEP', 'shares': [{'name': 'keep@example.com', 'can_edit': False, 'can_share': False}]},
+                    {'uid': 'UID-UPDATE', 'shares': [{'name': 'old@example.com', 'can_edit': False, 'can_share': False}]},
+                ]
+            }
+            with open(file_name, 'w', encoding='utf-8') as handle:
+                json.dump(initial, handle)
+
+            updated = Record()
+            updated.uid = 'UID-UPDATE'
+            updated.shares_only = True
+            updated.shares = [RecordShare('new@example.com', True, False)]
+
+            plugin = mock.Mock()
+            plugin.download_membership.return_value = iter([updated])
+            module = SimpleNamespace(MembershipDownload=lambda: plugin)
+            with mock.patch.object(commands.importlib, 'import_module', return_value=module):
+                commands.DownloadMembershipCommand().execute(
+                    mock.Mock(), source='keeper', name=file_name, include_record_shares=True)
+
+            with open(file_name, encoding='utf-8') as handle:
+                payload = json.load(handle)
+
+        _assert_records_array(self, payload['records'])
+        by_uid = {rec['uid']: rec['shares'] for rec in payload['records']}
+        self.assertEqual(set(by_uid), {'UID-KEEP', 'UID-UPDATE'})
+        self.assertEqual(by_uid['UID-KEEP'], [{'name': 'keep@example.com', 'can_edit': False, 'can_share': False}])
+        self.assertEqual(by_uid['UID-UPDATE'], [{'name': 'new@example.com', 'can_edit': True, 'can_share': False}])
+
+    def test_merging_folders_preserves_existing_uid_only_shape_without_empty_title(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            file_name = os.path.join(tmpdir, 'membership.json')
+            initial = {
+                'records': [
+                    {'uid': 'UID-KEEP', 'shares': [{'name': 'keep@example.com', 'can_edit': False, 'can_share': False}]},
+                ]
+            }
+            with open(file_name, 'w', encoding='utf-8') as handle:
+                json.dump(initial, handle)
+
+            folder = SharedFolder()
+            folder.uid = 'SF-NEW'
+            folder.path = 'Engineering'
+
+            plugin = mock.Mock()
+            plugin.download_membership.return_value = iter([folder])
+            module = SimpleNamespace(MembershipDownload=lambda: plugin)
+            with mock.patch.object(commands.importlib, 'import_module', return_value=module):
+                commands.DownloadMembershipCommand().execute(
+                    mock.Mock(), source='keeper', name=file_name, include_record_shares=False)
+
+            with open(file_name, encoding='utf-8') as handle:
+                payload = json.load(handle)
+
+        _assert_records_array(self, payload['records'])
+        self.assertEqual(payload['records'], initial['records'])
+
+    def test_locate_secret_share_records_matches_uid_only_and_skips_untitled_root_fallback(self):
+        from keepercommander.importer import imp_exp
+        params = mock.Mock()
+        params.record_cache = {
+            'UID-EXISTING': {'data_unencrypted': json.dumps({'title': 'DB Prod'})},
+            'UID-UNTITLED': {'data_unencrypted': json.dumps({'title': ''})},
+        }
+        params.nested_share_records = {'UID-NSF': {'record_uid': 'UID-NSF'}}
+        params.subfolder_record_cache = {'': ['UID-EXISTING', 'UID-UNTITLED']}
+
+        rec_existing = Record()
+        rec_existing.uid = 'UID-EXISTING'
+        rec_existing.shares_only = True
+        rec_existing.shares = [RecordShare('a@example.com', True, False)]
+
+        rec_nsf = Record()
+        rec_nsf.uid = 'UID-NSF'
+        rec_nsf.shares_only = True
+        rec_nsf.shares = [RecordShare('b@example.com', False, True)]
+
+        rec_missing = Record()
+        rec_missing.uid = 'UID-MISSING'
+        rec_missing.shares_only = True
+        rec_missing.shares = [RecordShare('c@example.com', False, False)]
+
+        with mock.patch.object(imp_exp, 'get_folder_path', return_value=''), \
+                self.assertLogs(level='WARNING') as logs:
+            located = imp_exp.locate_secret_share_records(params, [rec_existing, rec_nsf, rec_missing])
+
+        self.assertEqual([rec.uid for rec in located], ['UID-EXISTING', 'UID-NSF'])
+        self.assertTrue(any('UID-MISSING' in line for line in logs.output))
+
+    def test_shares_for_existing_users_logs_uid_for_uid_only_record(self):
+        from keepercommander.importer import imp_exp
+        rec = Record()
+        rec.uid = 'UID-ONLY'
+        rec.shares_only = True
+        rec.shares = [RecordShare('ghost@example.com', False, False)]
+        with self.assertLogs(level='WARNING') as logs:
+            kept = imp_exp.shares_for_existing_users([rec], {'real@example.com'})
+        self.assertEqual(kept, [])
+        self.assertTrue(any('UID-ONLY' in line and 'ghost@example.com' in line for line in logs.output))
+
+
+def _build_record_access_response(entries):
+    response = record_details_pb2.RecordAccessResponse()
+    for uid, name, can_edit, can_share in entries:
+        raw = utils.base64_url_decode(uid)
+        access = response.recordAccesses.add()
+        access.data.recordUid = raw
+        access.data.accessType = folder_pb2.AT_USER
+        access.data.accessTypeUid = raw
+        access.data.owner = False
+        access.data.inherited = False
+        access.data.can_edit = can_edit
+        access.data.can_view = True
+        access.data.can_update_access = can_share
+        access.data.can_approve_access = can_share
+        access.accessorInfo.name = name
+    return response
+
+
+class TestDirectSharesEdgeCases(TestCase):
+    def test_validation_rejects_none_params_and_string_record_uids(self):
+        from keepercommander.importer.direct_shares import get_record_shares, iter_direct_record_shares
+        with self.assertRaises(ValueError):
+            get_record_shares(None, ['UID-1'])
+        with self.assertRaises(ValueError):
+            list(iter_direct_record_shares(None))
+        with self.assertRaises(TypeError):
+            get_record_shares(_params(), 'UID-1')
+
+    def test_nsf_only_record_is_queried_without_false_missing_warning(self):
+        from keepercommander.importer.direct_shares import iter_direct_record_shares
+        params = _params()
+        params.record_cache = {}
+        params.nested_share_records = {'UID-NSF': {'record_uid': 'UID-NSF'}}
+
+        def respond(target, request, endpoint, rs_type=None):
+            if endpoint == 'vault/records/v3/details/access':
+                return _build_record_access_response([('UID-NSF', 'nsf@example.com', True, False)])
+            empty = mock.Mock()
+            empty.recordDataWithAccessInfo = []
+            return empty
+
+        with mock.patch('keepercommander.importer.direct_shares.api.communicate_rest', side_effect=respond), \
+                self.assertLogs(level='INFO') as logs:
+            records = list(iter_direct_record_shares(params))
+
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].uid, 'UID-NSF')
+        self.assertEqual([s.to_dict() for s in records[0].shares], [
+            {'name': 'nsf@example.com', 'can_edit': True, 'can_share': False},
+        ])
+        self.assertFalse(any('returned no share data' in line for line in logs.output))
+
+    def test_duplicate_uids_and_classic_v3_overlap_are_deduplicated(self):
+        from keepercommander.importer.direct_shares import get_record_shares
+        params = _params()
+
+        def respond(target, request, endpoint, rs_type=None):
+            if endpoint == 'vault/records/v3/details/access':
+                return _build_record_access_response([
+                    ('UID-SHARED', 'VIEW@example.com', True, False),
+                    ('UID-SHARED', 'v3only@example.com', False, True),
+                ])
+            return _share_api_from_cache(target, request, endpoint, rs_type=rs_type)
+
+        with mock.patch('keepercommander.importer.direct_shares.api.communicate_rest', side_effect=respond) as share_api:
+            shares = get_record_shares(params, ['UID-SHARED', 'UID-SHARED'])
+
+        classic_calls = [c for c in share_api.call_args_list if c.args[2] == 'vault/get_records_details']
+        self.assertEqual(len(classic_calls), 1)
+        self.assertEqual(len(classic_calls[0].args[1].recordUid), 1)
+        self.assertEqual([s.name for s in shares['UID-SHARED']], [
+            'view@example.com', 'edit@example.com', 'v3only@example.com',
+        ])
+
+    def test_partial_api_failure_logs_endpoint_and_keeps_other_lookup(self):
+        from keepercommander.importer.direct_shares import get_record_shares
+        params = _params()
+
+        def respond(target, request, endpoint, rs_type=None):
+            if endpoint == 'vault/records/v3/details/access':
+                raise RuntimeError('v3 down')
+            return _share_api_from_cache(target, request, endpoint, rs_type=rs_type)
+
+        with mock.patch('keepercommander.importer.direct_shares.api.communicate_rest', side_effect=respond), \
+                self.assertLogs(level='WARNING') as logs:
+            shares = get_record_shares(params, ['UID-SHARED'])
+
+        self.assertEqual([s.name for s in shares['UID-SHARED']], ['view@example.com', 'edit@example.com'])
+        self.assertTrue(any('vault/records/v3/details/access' in line and 'v3 down' in line for line in logs.output))

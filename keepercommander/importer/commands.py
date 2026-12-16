@@ -510,7 +510,9 @@ def set_permission(perm, user, permit, restrict, perm_name):
 
 
 def _share_record_key(record):
-    """Identity of a share record in the membership file: all its folder paths plus title."""
+    """Identity of a share record in the membership file: UID for UID-only rows, otherwise folder paths plus title."""
+    if record.uid and (getattr(record, 'shares_only', False) or (not record.title and not record.folders)):
+        return ('uid', record.uid)
     paths = tuple(sorted({normalize_folder_path(folder.path) for folder in record.folders or []}))
     return (paths or ('',), (record.title or '').casefold())
 

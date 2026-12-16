@@ -145,10 +145,12 @@ class KeeperJsonMixin:
                     continue
                 record.shares.append(RecordShare(
                     name, bool(share.get('can_edit')), bool(share.get('can_share'))))
+        if record.uid and record.shares and set(j_record).issubset({'uid', 'shares'}):
+            record.shares_only = True
         return record
 
 
-def _shares_json(shares):
+def _serialize_shares(shares):
     """JSON shares from RecordShare. can_edit and can_share are already bool on the class."""
     if not shares:
         return []
@@ -378,7 +380,7 @@ class KeeperJsonExporter(BaseExporter):
         atta = {}
         for r in records:
             if getattr(r, 'shares_only', False):
-                shares = _shares_json(r.shares)
+                shares = _serialize_shares(r.shares)
                 if r.uid and shares:
                     rs.append({'uid': r.uid, 'shares': shares})
                 continue
@@ -443,7 +445,7 @@ class KeeperJsonExporter(BaseExporter):
                         ro['references'][ref_name] = refs
                     refs.extend(ref.uids)
 
-            shares = _shares_json(r.shares)
+            shares = _serialize_shares(r.shares)
             if shares:
                 ro['shares'] = shares
 
