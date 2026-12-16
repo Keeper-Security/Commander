@@ -39,7 +39,7 @@ from datetime import datetime
 from secrets import token_hex
 from typing import Any, Callable, Dict, List, Optional
 
-from ... import api
+from ... import api, utils
 from ...display import bcolors
 from ...generator import KeeperPasswordGenerator, DEFAULT_PASSWORD_LENGTH
 from .base import (
@@ -1205,29 +1205,36 @@ def build_compose(network_id: str, gateway_config_b64: str, creds: PlaygroundCre
 # 6. Output
 # =====================================================================
 
-def _unique_compose_path(directory: str) -> str:
-    """Pick a non-colliding compose path in ``directory``."""
-    candidate = os.path.join(directory, COMPOSE_FILENAME)
-    if not os.path.exists(candidate):
-        return candidate
+def _create_compose_file(directory: str, compose_yaml: str) -> str:
+    """Create a new compose file in ``directory`` under the first free name; never overwrite."""
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    candidate = os.path.join(directory, f"docker-compose-{stamp}.yaml")
-    if not os.path.exists(candidate):
+    for name in (COMPOSE_FILENAME, f"docker-compose-{stamp}.yaml",
+                 f"docker-compose-{stamp}-{token_hex(3)}.yaml"):
+        candidate = os.path.join(directory, name)
+        try:
+            # "x" refuses any existing name, a dangling symlink included
+            with open(candidate, "x", encoding="utf-8", newline="\n") as f:
+                f.write(compose_yaml)
+        except FileExistsError:
+            continue
+        utils.set_file_permissions(candidate)  # holds every generated password
         return candidate
-    return os.path.join(directory, f"docker-compose-{stamp}-{token_hex(3)}.yaml")
+    raise FileExistsError(f"No free compose file name in {directory}")
 
 
 def save_compose_and_seccomp(compose_yaml: str) -> str:
     """Write compose (collision-safe) + seccomp (skip if present); print 2 lines.
 
     Primary target is the current working directory; on write failure it falls
-    back to the OS temp dir.  Returns the absolute compose path.
+    back to a new private directory under the OS temp dir.  Returns the absolute
+    compose path.
     """
-    for directory in (os.getcwd(), tempfile.gettempdir()):
+    for directory in (os.getcwd(), None):
         try:
-            compose_path = _unique_compose_path(directory)
-            with open(compose_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(compose_yaml)
+            if directory is None:
+                # Private fallback: the shared temp dir lets other users plant files or symlinks
+                directory = tempfile.mkdtemp(prefix="keeper-playground-")
+            compose_path = _create_compose_file(directory, compose_yaml)
             # seccomp lives beside the compose; write only if absent (identical
             # for every run, referenced by security_opt: seccomp:docker-seccomp.json).
             seccomp_path = os.path.join(os.path.dirname(compose_path), SECCOMP_FILENAME)
@@ -1242,5 +1249,5 @@ def save_compose_and_seccomp(compose_yaml: str) -> str:
             logging.debug("Could not write compose to %s: %s", directory, e)
             continue
     logging.warning(f"{bcolors.FAIL}Failed to write docker-compose.yaml "
-                    f"(cwd and temp dir both unwritable){bcolors.ENDC}")
+                    f"(cwd and a private temp dir both unwritable){bcolors.ENDC}")
     return ""
