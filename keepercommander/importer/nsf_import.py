@@ -591,7 +591,10 @@ def apply_nsf_folder_permissions(
                     perm.manage_users if perm.manage_users is not None else False,
                     perm.manage_records if perm.manage_records is not None else False,
                 )
-                if role == 'viewer' and (manage_users or manage_records or can_edit or can_share):
+                # Only fill in the folder default when the recipient has no flags of their own;
+                # explicit manage_users/manage_records = false is a real viewer and must stay one
+                has_own_flags = perm.manage_users is not None or perm.manage_records is not None
+                if role == 'viewer' and not has_own_flags and (manage_users or manage_records or can_edit or can_share):
                     role = folder_role if folder_role != 'viewer' else default_role
 
             name = (perm.name or '').strip()
