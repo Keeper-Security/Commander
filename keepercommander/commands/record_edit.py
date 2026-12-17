@@ -1788,8 +1788,8 @@ class RecordDownloadAttachmentCommand(Command):
                 subfolder_path = os.path.join(output_dir, subfolder_path)
 
                 # Prevent path traversal: ensure resolved path stays within output_dir
-                resolved_path = os.path.abspath(subfolder_path)
-                resolved_output_dir = os.path.abspath(output_dir)
+                resolved_path = os.path.realpath(subfolder_path)
+                resolved_output_dir = os.path.realpath(output_dir)
 
                 # Check if resolved path is under output_dir
                 try:
