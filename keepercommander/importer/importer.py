@@ -135,12 +135,23 @@ class Permission:
 
 
 class RecordShare:
-    """Direct record share produced by an importer. name is an email."""
+    """Direct record share. name is the user. can_edit and can_share are bool."""
 
     def __init__(self, name, can_edit, can_share):
-        self.name = name
+        if not isinstance(name, str) or not name.strip():
+            raise CommandError('import', 'record share. property \'name\' cannot be empty')
+        if type(can_edit) is not bool or type(can_share) is not bool:
+            raise CommandError('import', 'record share. properties \'can_edit\' and \'can_share\' should be boolean')
+        self.name = name.strip()
         self.can_edit = can_edit
         self.can_share = can_share
+
+    def to_dict(self):
+        return {
+            'name': self.name,
+            'can_edit': self.can_edit,
+            'can_share': self.can_share,
+        }
 
 
 class SharedFolder:
@@ -276,6 +287,8 @@ class Record:
         self.fields = []         # type: List[RecordField]
         self.folders = None      # type: Optional[List[Folder]]
         self.shares = None       # type: Optional[List[RecordShare]]
+        # Membership download: write uid and shares only. No record fields.
+        self.shares_only = False
         self.attachments = None  # type: Optional[List[Attachment]]
         self.references = None   # type: Optional[List[RecordReferences]]
         self.schema = None       # type: Optional[List[RecordSchemaField]]

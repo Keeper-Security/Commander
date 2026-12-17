@@ -2752,10 +2752,7 @@ class ThycoticMembershipDownload(BaseDownloadMembership, ThycoticMixin):
                             sf_groups.add(group_id)
             yield shared_folder
 
-        if kwargs.get('folders_only') is True:
-            return
-
-        if len(sf_groups) > 0:
+        if kwargs.get('folders_only') is not True and len(sf_groups) > 0:
             shown = False
 
             def progress(position, total):
@@ -2784,7 +2781,11 @@ class ThycoticMembershipDownload(BaseDownloadMembership, ThycoticMixin):
 
                     yield team
 
-        yield from ThycoticMembershipDownload.iter_secret_shares(auth, folders, kwargs.get('workers'))
+        if kwargs.get('include_record_shares') is True:
+            logging.info('Including Delinea secret shares')
+            yield from ThycoticMembershipDownload.iter_secret_shares(auth, folders, kwargs.get('workers'))
+        else:
+            logging.debug('Delinea secret shares omitted; pass --include-record-shares to include them')
 
 
 class ThycoticRecordTypeDownload(BaseDownloadRecordType, ThycoticMixin):
