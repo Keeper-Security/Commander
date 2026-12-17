@@ -135,9 +135,9 @@ class BaseConnectCommand(Command, RecordMixin):
 
     def execute_shell(self, record=None, stage='connect'):
         # type: (Optional[KeeperRecord], str) -> None
-        logging.debug('Executing "%s"', self.command)
         try:
             argv = shlex.split(self.command)
+            logging.debug('Executing "%s" with %d argument(s)', argv[0] if argv else '', max(len(argv) - 1, 0))
             if not confirm_argv(stage, argv, record):
                 logging.info('Skipped %s (user declined).', stage)
                 return
