@@ -184,11 +184,13 @@ class TestPAMGatewayRemoveCommandEnforcement(unittest.TestCase):
         self.assertFalse(mock_remove_gateway.called)
         self.assertIn('gateway management', stdout.getvalue().lower())
 
+    @patch('keepercommander.commands.discoveryrotation.KSMCommand.get_app_record',
+           return_value={'record_uid': 'app_uid'})
     @patch('keepercommander.commands.discoveryrotation.gateway_helper.remove_gateway')
     @patch('keepercommander.commands.discoveryrotation.gateway_helper.get_all_gateways')
     @patch('keepercommander.commands.discoveryrotation.utils.base64_url_encode')
     def test_allowed_when_enforcement_true(
-            self, mock_base64_url_encode, mock_get_all_gateways, mock_remove_gateway):
+            self, mock_base64_url_encode, mock_get_all_gateways, mock_remove_gateway, mock_get_app_record):
         params = _params_with_enforcement('allowed')
         gateway = MagicMock(controllerUid=b'controller_uid', controllerName='pocbyuser')
         mock_get_all_gateways.return_value = [gateway]
@@ -262,11 +264,13 @@ class TestLegacyPAMGatewayRemoveCommandEnforcement(unittest.TestCase):
         self.assertFalse(mock_remove_gateway.called)
         self.assertIn('gateway management', stdout.getvalue().lower())
 
+    @patch('keepercommander.commands.discoveryrotation.KSMCommand.get_app_record',
+           return_value={'record_uid': 'app_uid'})
     @patch('keepercommander.commands.discoveryrotation_v1.gateway_helper.remove_gateway')
     @patch('keepercommander.commands.discoveryrotation_v1.gateway_helper.get_all_gateways')
     @patch('keepercommander.commands.discoveryrotation_v1.utils.base64_url_encode')
     def test_allowed_when_enforcement_true(
-            self, mock_base64_url_encode, mock_get_all_gateways, mock_remove_gateway):
+            self, mock_base64_url_encode, mock_get_all_gateways, mock_remove_gateway, mock_get_app_record):
         params = _params_with_enforcement('allowed')
         gateway = MagicMock(controllerUid=b'controller_uid', controllerName='pocbyuser')
         mock_get_all_gateways.return_value = [gateway]
