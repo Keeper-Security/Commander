@@ -1329,7 +1329,8 @@ def _open_terminal_webrtc_tunnel(params: KeeperParams,
         }
 
         # Debug: Log settings to verify control_channel_label is present
-        logging.debug(f"WebRTC settings before create_tube: {json.dumps(webrtc_settings, default=str)}")
+        logged_settings = dict(webrtc_settings, turn_password='***', callback_token='***')
+        logging.debug(f"WebRTC settings before create_tube: {json.dumps(logged_settings, default=str)}")
 
         # Register the encryption key in the global conversation store
         register_conversation_key(conversation_id, symmetric_key)
