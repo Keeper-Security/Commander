@@ -54,7 +54,7 @@ run_keeper_service() {
             log "Service is already running, no action needed."
         else
             log "Service not found, creating new service..."
-            log "Running: python3 keeper.py ${config_args[*]} $*"
+            log "Running: python3 keeper.py ${config_args[*]} service-create (arguments not logged)"
             python3 keeper.py "${config_args[@]}" "$@"
         fi
     else
