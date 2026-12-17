@@ -167,9 +167,7 @@ class PAMProjectExportCommand(Command):
         project_uid = (kwargs.get("project_uid") or "").strip()
         output_file = (kwargs.get("output") or "").strip()
         self._nsf_perm_noted = False
-        # resource uid -> {"admin": [user uid], "launch": [user uid]} from DAG ACL edges.
-        # Vault stores admin/launch on those edges, not in pamSettings.connection.
-        self._acl_credentials = {}
+      
         # PAM graph edges (vault_reader.GraphState): option flags, JIT and KeeperAI settings live there
         self._graph_state = None
         self._workflow_read_failed = False
@@ -774,18 +772,7 @@ class PAMProjectExportCommand(Command):
             )
         return names
 
-    @staticmethod
-    def _referenced_user_uids(pam_settings_dict) -> List[str]:
-        """UIDs of the users a connection names directly: RBI autofill login and SFTP user."""
-        conn = (pam_settings_dict or {}).get("connection")
-        if not isinstance(conn, dict):
-            return []
-        uids = [conn.get("httpCredentialsUid")]
-        sftp = conn.get("sftp")
-        if isinstance(sftp, dict):
-            uids.append(sftp.get("sftpUserUid"))
-        return [uid for uid in uids if isinstance(uid, str) and uid]
-
+    
     @staticmethod
     def _record_title(params, uid: str) -> str:
         """Title of a vault record, '' when it cannot be loaded."""
