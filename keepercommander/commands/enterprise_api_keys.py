@@ -17,7 +17,7 @@ import datetime
 
 from .base import GroupCommand, dump_report_data, report_output_parser, field_to_title, user_choice
 from .enterprise_common import EnterpriseCommand
-from .. import api
+from .. import api, utils
 from ..display import bcolors
 from ..error import CommandError
 from ..proto import publicapi_pb2
@@ -359,7 +359,9 @@ class ApiKeyGenerateCommand(EnterpriseCommand):
                 if output_file:
                     with open(output_file, 'w') as f:
                         json.dump(output, f, indent=2)
-                    print('File name: %s', os.path.abspath(output_file))
+                    # The file holds a live API token; owner-only like other secret files
+                    utils.set_file_permissions(output_file)
+                    print(f'File name: {os.path.abspath(output_file)}')
                 else:
                     return json.dumps(output, indent=2)
             else:

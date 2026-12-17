@@ -21,7 +21,6 @@ import requests
 import time
 from datetime import datetime
 from functools import reduce
-from urllib.parse import urlunparse, urlparse
 
 from typing import Optional, Tuple, Iterable, List, Dict, Any, Union
 
@@ -312,7 +311,7 @@ def get_share_objects(params, sync=False):  # type: (KeeperParams, Bool) -> Dict
             enterprise=rs.shareEnterpriseUsers,
             mc=rs.shareMCEnterpriseUsers,
         )
-        get_users = lambda rs_data, cat: {su.username: dict(name=su.fullname, is_sa=su.isShareAdmin, enterprise_id=su.enterpriseId, status=su.status, category=cat) for su in rs_data}
+        get_users = lambda rs_data, cat: {su.username: dict(name=su.fullname, is_sa=su.isShareAdmin, enterprise_id=su.enterpriseId, status=su.status, category=cat, user_id=su.userId) for su in rs_data}
         users = reduce(
             lambda a, b: {**a, **b},
             [get_users(users, cat) for cat, users in users_by_type.items()],
@@ -803,15 +802,7 @@ def execute_router_rest(params: KeeperParams, endpoint: str, payload: Optional[b
         'Authorization': 'KeeperUser ' + base64.b64encode(encrypted_session_token).decode('ascii'),
     }
 
-    if 'ROUTER_URL' in os.environ:
-        up = urlparse(os.environ['ROUTER_URL'])
-        url_comp = (up.scheme, up.netloc, f'api/user/{endpoint}', None, None, None)
-    else:
-        from .constants import get_router_host
-        up = urlparse(params.rest_context.server_base)
-        router_host = get_router_host(up.hostname)
-        url_comp = ('https', router_host, f'api/user/{endpoint}', None, None, None)
-    url = urlunparse(url_comp)
+    url = f'{constants.get_router_url(params.rest_context.server_base)}/api/user/{endpoint}'
 
     if payload is not None:
         payload = crypto.encrypt_aes_v2(payload, transmission_key)
@@ -842,7 +833,7 @@ def execute_router(params, endpoint, request, *, rs_type=None):
     logger = logging.getLogger('keeper.router')
     if logger.level <= logging.DEBUG:
         js = google.protobuf.json_format.MessageToJson(request) if request else ''
-        logger.debug('>>> [ROUTER RQ] \"%s\": %s', endpoint, js)
+        logger.debug('>>> [ROUTER RQ] \"%s\": %s', endpoint, sanitize_protobuf_json(js))
 
     payload = request.SerializeToString() if request else None
     rs_bytes = execute_router_rest(params, endpoint, payload)
@@ -852,7 +843,7 @@ def execute_router(params, endpoint, request, *, rs_type=None):
             response.ParseFromString(rs_bytes)
         if logger.level <= logging.DEBUG:
             js = google.protobuf.json_format.MessageToJson(response)
-            logger.debug('>>> [ROUTER RS] \"%s\": %s', endpoint, js)
+            logger.debug('>>> [ROUTER RS] \"%s\": %s', endpoint, sanitize_protobuf_json(js))
         return response
     return None
 

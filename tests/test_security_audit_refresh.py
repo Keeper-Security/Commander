@@ -18,20 +18,25 @@ _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def _security_audit_config_path():
-    name = os.environ.get('KEEPER_CONFIG', '../config.json')
+    name = os.environ.get('KEEPER_CONFIG')
+    if not name:
+        return None
     if os.path.isabs(name):
         return name
     return os.path.normpath(os.path.join(_TESTS_DIR, name))
 
 
 _SECURITY_AUDIT_CONFIG = _security_audit_config_path()
+# These tests run delete-all --force on the configured account, so running them takes an explicit
+# opt-in: KEEPER_CONFIG alone may point at a real account used by other tests.
+_DISPOSABLE_ACCOUNT = os.environ.get('KEEPER_TEST_DISPOSABLE_ACCOUNT') == '1'
 
 
 @pytest.mark.integration
 @skipUnless(
-    os.path.isfile(_SECURITY_AUDIT_CONFIG),
-    'Set KEEPER_CONFIG or add config.json to enable security-audit integration tests '
-    f'(looked for {_SECURITY_AUDIT_CONFIG})',
+    bool(_SECURITY_AUDIT_CONFIG) and os.path.isfile(_SECURITY_AUDIT_CONFIG) and _DISPOSABLE_ACCOUNT,
+    'These tests delete every record in the test account. To run them, set KEEPER_CONFIG to the '
+    'config of a disposable account and KEEPER_TEST_DISPOSABLE_ACCOUNT=1.',
 )
 class TestSecurityAuditRefresh(TestCase):
     params = None  # type: KeeperParams
@@ -39,7 +44,7 @@ class TestSecurityAuditRefresh(TestCase):
     @classmethod
     def setUpClass(cls):
         cls.params = KeeperParams()
-        read_config_file(cls.params, os.environ.get('KEEPER_CONFIG', '../config.json'))
+        read_config_file(cls.params, _SECURITY_AUDIT_CONFIG)
         api.login(cls.params)
         api.query_enterprise(cls.params)
         api.sync_down(cls.params, record_types=True)

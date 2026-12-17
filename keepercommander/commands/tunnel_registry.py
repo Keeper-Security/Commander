@@ -11,7 +11,7 @@
 """Cross-process file-based tunnel session registry.
 
 Each foreground/background/run tunnel writes JSON metadata to
-<tempdir>/keeper-tunnel-sessions/<pid>.json so ``pam tunnel list`` and
+<tempdir>/keeper-tunnel-sessions-<uid>/<pid>.json (no -<uid> on Windows) so ``pam tunnel list`` and
 ``pam tunnel stop`` can discover tunnels across Commander processes.
 
 The registry lives under the system temp directory rather than ~/.keeper/
@@ -26,6 +26,7 @@ import logging
 import os
 import platform
 import signal
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -58,14 +59,20 @@ def normalize_bind_host(host) -> str:
 def tunnel_registry_dir() -> Path:
     """Return (and create) the tunnel session registry directory."""
     global _registry_dir_initialized
-    base = Path(tempfile.gettempdir()) / 'keeper-tunnel-sessions'
-    existed = base.exists()
-    base.mkdir(parents=True, exist_ok=True)
+    name = 'keeper-tunnel-sessions'
     if os.name != 'nt':
-        try:
+        # The temp dir is shared on Linux; each user gets a directory that must be their own
+        name += f'-{os.getuid()}'
+    base = Path(tempfile.gettempdir()) / name
+    existed = base.exists()
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name != 'nt':
+        st = os.lstat(base)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise CommandError('pam tunnel', f'Tunnel registry "{base}" is not a directory owned by '
+                                             f'the current user. Remove it and try again.')
+        if stat.S_IMODE(st.st_mode) != 0o700:
             os.chmod(base, 0o700)
-        except OSError:
-            pass
     if not _registry_dir_initialized:
         _registry_dir_initialized = True
         if existed:

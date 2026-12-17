@@ -13,11 +13,21 @@
 import json
 from typing import Dict, Any, List
 
+from ... import utils
+
 # containerboot swaps ${TS_CERT_DOMAIN} for the node's cert domain and re-applies on
 # change. `$$` so Compose emits a literal `$` instead of interpolating it away.
 TAILSCALE_CERT_DOMAIN_PLACEHOLDER = '$${TS_CERT_DOMAIN}'
 TAILSCALE_SERVE_CONFIG_NAME = 'tailscale-serve-config'
 TAILSCALE_SERVE_CONFIG_PATH = '/etc/tailscale/serve.json'
+
+
+def write_compose_file(compose_file: str, yaml_content: str) -> None:
+    """Write a generated docker-compose.yml readable only by its owner: it holds the KSM config
+    and other credentials."""
+    with open(compose_file, 'w') as f:
+        f.write(yaml_content)
+    utils.set_file_permissions(compose_file)
 
 
 class DockerComposeBuilder:

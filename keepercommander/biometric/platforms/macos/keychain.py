@@ -50,28 +50,21 @@ class MacOSKeychainManager:
             return None
 
     def store_credential(self, credential_id: str, private_key_data: bytes, rp_id: str, timeout_seconds: Optional[float] = None) -> bool:
-        """Store private key in macOS keychain with Touch ID access control"""
+        """Store private key in the user's login keychain.
+
+        The keychain item is not bound to Touch ID. Commander checks Touch ID
+        in-process before it reads the key, but the item is read through
+        /usr/bin/security, so any process running as the same macOS user can
+        read it the same way. Binding the key to biometrics requires the data
+        protection keychain or Secure Enclave, which need a signed app with a
+        keychain entitlement.
+        """
         try:
             timeout = timeout_seconds or DEFAULT_BIOMETRIC_TIMEOUT
             encoded_key = base64.b64encode(private_key_data).decode('ascii')
             service_name = f"{self.service_prefix} - {rp_id}"
             account_name = f"webauthn-{credential_id}"
-            
-            success = self._store_with_touchid_access(service_name, account_name, encoded_key, rp_id, timeout)
-            
-            if success:
-                self._set_touchid_access_control(service_name, account_name, timeout)
-            
-            return success
-            
-        except Exception as e:
-            BiometricErrorHandler.create_storage_error("store", "macOS keychain", e)
-            return False
-    
-    def _store_with_touchid_access(self, service_name: str, account_name: str, 
-                                  encoded_key: str, rp_id: str, timeout_seconds: float) -> bool:
-        """Store credential with Touch ID access control"""
-        try:
+
             result = subprocess.run([
                 'security', 'add-internet-password',
                 '-s', service_name,
@@ -79,36 +72,17 @@ class MacOSKeychainManager:
                 '-w', encoded_key,
                 '-D', 'WebAuthn Credential',
                 '-j', f'Keeper biometric credential for {rp_id}',
-                '-A',  # Allow access from any application
-                '-T', '',  # No specific application restrictions
                 '-U'  # Update if exists
-            ], capture_output=True, text=True, timeout=timeout_seconds)
-            
-            if result.returncode == 0:
-                return True
-            
-            return False
-            
+            ], capture_output=True, text=True, timeout=timeout)
+
+            return result.returncode == 0
+
         except Exception as e:
             logging.warning(f"Failed to store credential: {str(e)}")
             return False
-    
-    def _set_touchid_access_control(self, service_name: str, account_name: str, timeout_seconds: float):
-        """Set Touch ID access control for stored credential"""
-        try:
-            subprocess.run([
-                'security', 'set-internet-password-partition-list',
-                '-s', service_name,
-                '-a', account_name,
-                '-S', 'SmartCard,TouchID',
-                '-k', ''
-            ], capture_output=True, text=True, timeout=timeout_seconds)
-            
-        except Exception as e:
-            logging.debug(f"Could not set Touch ID access control: {str(e)}")
 
     def load_credential(self, credential_id: str, rp_id: Optional[str] = None, timeout_seconds: Optional[float] = None) -> Optional[object]:
-        """Load private key from macOS keychain using Touch ID"""
+        """Load private key from macOS keychain. The caller must verify Touch ID first."""
         try:
             timeout = timeout_seconds or DEFAULT_BIOMETRIC_TIMEOUT
             account_name = f"webauthn-{credential_id}"

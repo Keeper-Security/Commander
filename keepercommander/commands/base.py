@@ -112,10 +112,6 @@ def register_commands(commands, aliases, command_info):
     plugins.register_commands(commands)
     plugins.register_command_info(aliases, command_info)
 
-    from .. import rsync
-    rsync.register_commands(commands)
-    rsync.register_command_info(aliases, command_info)
-
     from .keeper_fill import KeeperFillCommand
     commands['keeper-fill'] = KeeperFillCommand()
     command_info['keeper-fill'] = 'KeeperFill management'

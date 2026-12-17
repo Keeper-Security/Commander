@@ -286,6 +286,7 @@ def test_pam_connection_ai_resource_types_include_rbi():
     assert 'pamMachine' in _PAM_CONNECTION_AI_RESOURCE_TYPES
     assert 'pamDatabase' in _PAM_CONNECTION_AI_RESOURCE_TYPES
     assert 'pamDirectory' in _PAM_CONNECTION_AI_RESOURCE_TYPES
+    assert 'pamCloudResource' in _PAM_CONNECTION_AI_RESOURCE_TYPES
 
 
 def test_pam_connection_ai_parser_enabled_and_session_terminate_options():
@@ -325,3 +326,43 @@ def test_pam_connection_ai_apply_allowed_settings_calls_set_resource_allowed():
         ai_enabled='on',
         ai_session_terminate='off',
     )
+
+
+def test_pam_connection_ai_warns_when_recording_types_are_not_enabled(capsys):
+    from unittest.mock import MagicMock
+    from keepercommander.commands.tunnel_and_connections import PAMConnectionAiCommand
+
+    cmd = PAMConnectionAiCommand()
+    params = _Params()
+    mock_tdag = MagicMock()
+    mock_tdag.linking_dag.has_graph = True
+    mock_tdag.is_tunneling_config_set_up.return_value = True
+    mock_tdag.get_resource_setting.side_effect = lambda _uid, _name, setting: {
+        'sessionRecording': 'on',
+        'typescriptRecording': 'off',
+    }[setting]
+
+    with patch('keepercommander.commands.tunnel_and_connections.get_keeper_tokens', return_value=(b'a', b'b', b'c')), \
+         patch('keepercommander.commands.tunnel_and_connections.TunnelDAG', return_value=mock_tdag):
+        cmd._do_apply_allowed_settings(params, 'on', None, 'resource', 'config')
+
+    assert 'All session recording types are required to enable KeeperAI.' in capsys.readouterr().out
+    mock_tdag.set_resource_allowed.assert_called_once()
+
+
+def test_pam_connection_ai_does_not_warn_when_all_recording_types_are_enabled(capsys):
+    from unittest.mock import MagicMock
+    from keepercommander.commands.tunnel_and_connections import PAMConnectionAiCommand
+
+    cmd = PAMConnectionAiCommand()
+    params = _Params()
+    mock_tdag = MagicMock()
+    mock_tdag.linking_dag.has_graph = True
+    mock_tdag.is_tunneling_config_set_up.return_value = True
+    mock_tdag.get_resource_setting.return_value = 'on'
+
+    with patch('keepercommander.commands.tunnel_and_connections.get_keeper_tokens', return_value=(b'a', b'b', b'c')), \
+         patch('keepercommander.commands.tunnel_and_connections.TunnelDAG', return_value=mock_tdag):
+        cmd._do_apply_allowed_settings(params, 'on', None, 'resource', 'config')
+
+    assert 'All session recording types are required to enable KeeperAI.' not in capsys.readouterr().out

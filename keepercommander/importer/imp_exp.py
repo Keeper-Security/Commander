@@ -60,6 +60,7 @@ FILE_ATTACHMENT_CHUNK = 100
 SERVICE_MODE_EXPORT_MAX_RECORDS = 5000
 SERVICE_MODE_EXPORT_MAX_INPUT_BYTES = 5 * 1024 * 1024
 FILES_DOWNLOAD_BATCH_SIZE = 100
+CYBERARK_FORMATS = frozenset({"cyberark", "cyberark_portal"})
 
 
 STANDARD_RECORD_TYPES = {
@@ -733,7 +734,8 @@ def import_teams(params, teams, full_sync=False):   # type: (KeeperParams, List[
             'enterprise_user_id': user_id,
         } for team_uid, user_id in users_to_remove))
     if rqs:
-        rs = api.execute_batch(params, rqs)
+        from ..commands.helpers.enterprise import execute_batch_confirming_ksm_cascade
+        rs = execute_batch_confirming_ksm_cascade(params, rqs)
         api.query_enterprise(params)
         if rs:
             users_added = 0
@@ -1567,53 +1569,7 @@ def _import(params, file_format, filename, **kwargs):
         grant_imported_record_shares(params, records)
 
         # upload attachments
-        v2_atts = []
-        v3_atts = []
-        for r in records:
-            if r.attachments:
-                if r.uid in import_uids:
-                    ver = import_uids[r.uid]['ver']
-                    if ver == 'v3' or ver == 'nsf':
-                        v3_atts.append(r)
-                    else:
-                        for a in r.attachments:
-                            v2_atts.append((r.uid, a))
-                elif r.uid in external_lookup:
-                    existing_record = params.record_cache[external_lookup[r.uid]]
-                    existing_data = json.loads(existing_record['data_unencrypted'])
-                    filerefs = [f for f in existing_data.get('fields', []) if f['type'] == 'fileRef']
-                    if len(filerefs) > 0:
-                        existing_attachments = [
-                            params.record_cache[u] for u in filerefs[0].get('value') or [] if u in params.record_cache
-                        ]
-                        attachment_data = [json.loads(a['data_unencrypted']) for a in existing_attachments]
-                    else:
-                        attachment_data = []
-
-                    found_attachments = []
-                    missing_attachments = []
-                    for a in r.attachments:
-                        data = [
-                            d for d in attachment_data if d.get('title') == a.name and d.get('size') == a.size
-                        ]
-                        if len(data) > 0:
-                            found_attachments.append(a)
-                        else:
-                            missing_attachments.append(a)
-
-                    if found_attachments:
-                        found = len(found_attachments)
-                        total = len(r.attachments)
-                        print(f'Found {found} of {total} attachments in record {r.title}.')
-                        if missing_attachments:
-                            for a in found_attachments:
-                                r.attachments.remove(a)
-
-                    if missing_attachments:
-                        r.uid = external_lookup[r.uid]
-                        if r.type:
-                            v3_atts.append(r)
-
+        v2_atts, v3_atts = collect_attachments_to_upload(params, records, import_uids, external_lookup)
         if len(v2_atts) > 0:
             upload_attachment(params, v2_atts)
         if len(v3_atts) > 0:
@@ -1640,6 +1596,9 @@ def _import(params, file_format, filename, **kwargs):
         params.queue_audit_event('imported_records', file_format=file_format.upper())
         if not verbose_import_summary:
             logging.info("%d records imported successfully", imported_count)
+    if not verbose_import_summary and not dry_run and skipped_existing_count > 0:
+        logging.info('%d record(s) already exist in Keeper and were skipped.%s', skipped_existing_count,
+                     '' if show_skipped else ' Use --show-skipped to list them.')
 
     if verbose_import_summary and not dry_run:
         if successful_import_count == 0 and skipped_existing_count > 0:
@@ -1778,6 +1737,107 @@ def execute_records_update(params, records, status_type='record'):  # type: (Kee
     return rs_record
 
 
+def collect_attachments_to_upload(params, records, import_uids, external_lookup):
+    # type: (KeeperParams, List[ImportRecord], Dict[str, dict], Dict[str, str]) -> Tuple[List[Tuple[str, ImportAttachment]], List[ImportRecord]]
+    """Select import record attachments to upload.
+
+    Records added by this import upload all their attachments.
+    Records that already exist in Keeper (exact duplicates, --update matches) upload only the
+    attachments that are not yet attached to the Keeper record.
+    Returns (v2 attachments as (record uid, attachment), v3 records whose attachments should be uploaded)
+    """
+    v2_atts = []
+    v3_atts = []
+    queued_attachments = {}    # type: Dict[str, Dict[str, set]]
+    for r in records:
+        if not r.attachments:
+            continue
+        op = import_uids.get(r.uid)
+        if op and op['op'] == 'add':
+            if op['ver'] in ('v3', 'nsf'):
+                v3_atts.append(r)
+            else:
+                v2_atts.extend((r.uid, a) for a in r.attachments)
+            continue
+
+        # Record exists in Keeper:
+        #   updated (--update) or exact duplicate: r.uid is already the Keeper record UID
+        #   merged into another import record: r.uid is still the source UID
+        existing_uid = r.uid if r.uid in params.record_cache else external_lookup.get(r.uid)
+        existing_record = params.record_cache.get(existing_uid) if existing_uid else None
+        if not existing_record:
+            names = ', '.join(a.name or '' for a in r.attachments)
+            logging.warning(
+                'Skipping %d attachment(s) of record "%s" [%s]: record was neither imported nor matched '
+                'to an existing record. Attachments: %s',
+                len(r.attachments), r.title, r.uid, names)
+            continue
+
+        version = existing_record.get('version', 0)
+        if version not in (2, 3):
+            logging.warning(
+                'Skipping %d attachment(s) of record "%s": existing record [%s] version %s does not support '
+                'attachments.', len(r.attachments), r.title, existing_uid, version)
+            continue
+
+        existing_files = queued_attachments.get(existing_uid)
+        if existing_files is None:
+            existing_files = get_existing_attachment_keys(params, existing_record)
+            queued_attachments[existing_uid] = existing_files
+        missing_attachments = []
+        for a in r.attachments:
+            # attachment size may not be known until prepare(); then match by name only
+            sizes = existing_files.get(a.name)
+            if sizes is not None and (a.size is None or a.size in sizes):
+                continue
+            missing_attachments.append(a)
+            existing_files.setdefault(a.name, set()).add(a.size)
+
+        found = len(r.attachments) - len(missing_attachments)
+        if found > 0:
+            print(f'Found {found} of {len(r.attachments)} attachments in record {r.title}.')
+        if not missing_attachments:
+            continue
+
+        # assign a new list: importers may share the attachment list with their own objects
+        r.attachments = missing_attachments
+        r.uid = existing_uid
+        if version == 3:
+            v3_atts.append(r)
+        else:
+            v2_atts.extend((existing_uid, a) for a in missing_attachments)
+    return v2_atts, v3_atts
+
+
+def get_existing_attachment_keys(params, keeper_record):  # type: (KeeperParams, dict) -> Dict[str, set]
+    """Return file attachments of an existing Keeper record as {file name: {file sizes}}"""
+    result = {}     # type: Dict[str, set]
+
+    def add_file(name, size):
+        if name:
+            result.setdefault(name, set()).add(size)
+
+    try:
+        version = keeper_record.get('version', 0)
+        if version == 3:
+            data = json.loads(keeper_record.get('data_unencrypted') or '{}')
+            for field in itertools.chain(data.get('fields') or [], data.get('custom') or []):
+                if field.get('type') != 'fileRef':
+                    continue
+                for file_uid in field.get('value') or []:
+                    file_record = params.record_cache.get(file_uid) if isinstance(file_uid, str) else None
+                    if file_record and file_record.get('data_unencrypted'):
+                        file_data = json.loads(file_record['data_unencrypted'])
+                        add_file(file_data.get('title') or file_data.get('name'), file_data.get('size'))
+        elif version == 2:
+            extra = json.loads(keeper_record.get('extra_unencrypted') or '{}')
+            for file in extra.get('files') or []:
+                add_file(file.get('title') or file.get('name'), file.get('size'))
+    except Exception as e:
+        logging.debug('Error reading attachments of record %s: %s', keeper_record.get('record_uid'), e)
+    return result
+
+
 def upload_v3_attachments(params, records_with_attachments):  # type: (KeeperParams, list) -> None
     """Interact with the API to upload v3 attachments"""
     print('Uploading v3 attachments:')
@@ -1804,6 +1864,7 @@ def upload_v3_attachments(params, records_with_attachments):  # type: (KeeperPar
                 atta.prepare()
                 if isinstance(atta.size, int):
                     if atta.size == 0:
+                        logging.warning(f'Upload of {atta.name} skipped: File is empty.')
                         continue
                     if atta.size > 100 * 2 ** 20:  # hard limit at 100MB for upload
                         logging.warning(
@@ -1811,6 +1872,9 @@ def upload_v3_attachments(params, records_with_attachments):  # type: (KeeperPar
                         )
                         continue
                 else:
+                    logging.warning(
+                        f'Upload of {atta.name} skipped: File size is unknown (size={atta.size!r}).'
+                    )
                     continue
 
                 file_data = {
@@ -1837,7 +1901,7 @@ def upload_v3_attachments(params, records_with_attachments):  # type: (KeeperPar
             records_with_attachments = []
 
         if len(rq.files) == 0:
-            return
+            continue
 
         rq.client_time = api.current_milli_time()
         files_add_rs = api.communicate_rest(params, rq, 'vault/files_add', rs_type=record_pb2.FilesAddResponse)
@@ -2554,12 +2618,13 @@ def prepare_record_add_or_update(update_flag, no_shortcuts, params, records, fil
        if a unique field match (on title, login, url, and folder) is found, then request a change in password only.
 
     For CyberArk imports (file_format in ('cyberark', 'cyberark_portal')), matching also takes the
-    destination folder into account so re-importing the same CyberArk source doesn't create duplicates
-    per folder. For every other format, matching is folder-agnostic (the pre-#2342 behavior): any
-    existing record whose content matches is treated as a duplicate and a shortcut is created instead.
+    destination folder into account so re-importing the same CyberArk source into the same folder
+    skips the existing record. The same content in a different folder is a new record. For every
+    other format, matching is folder-agnostic (the pre-#2342 behavior): any existing record whose
+    content matches is treated as a duplicate and a shortcut is created instead.
+    ``--no-shortcuts`` still disables matching for every format.
     """
-    no_shortcuts = no_shortcuts or file_format in ('cyberark', 'cyberark_portal')
-    match_folder = False
+    match_folder = file_format in CYBERARK_FORMATS
     preexisting_entire_record_hash = {}
     preexisting_partial_record_hash = {}
 

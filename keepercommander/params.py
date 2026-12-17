@@ -94,9 +94,7 @@ class RestApiContext:
         return self.__store_server_key
     
     def _determine_qrc_key(self):
-        import sys
-        
-        if sys.version_info < (3, 11) or not self.__server_base:
+        if not self.__server_base:
             self.__qrc_key_id = None
             return
             
@@ -107,6 +105,14 @@ class RestApiContext:
                 'qa.keepersecurity.com': 107,
                 'staging.keepersecurity.com': 124,
                 'keepersecurity.com': 136,
+                'keepersecurity.eu': 136,
+                'keepersecurity.com.au': 136,
+                'keepersecurity.ca': 136,
+                'keepersecurity.jp': 136,
+            }
+            # EC key the server pairs with each ML-KEM key
+            qrc_ec_key_map = {
+                136: 10,
             }
             
             qrc_key_id = qrc_key_map.get(hostname)
@@ -120,6 +126,10 @@ class RestApiContext:
             from .rest_api import SERVER_PUBLIC_KEYS
             if qrc_key_id in SERVER_PUBLIC_KEYS:
                 self.__qrc_key_id = qrc_key_id
+                qrc_ec_key_id = qrc_ec_key_map.get(qrc_key_id)
+                # 7 is the default EC server key; keep any other key the server has already set
+                if qrc_ec_key_id and self.__server_key_id == 7:
+                    self.__server_key_id = qrc_ec_key_id
             else:
                 import logging
                 logging.debug(f"QRC key {qrc_key_id} not available, will use EC key 7")
@@ -212,6 +222,8 @@ class KeeperParams:
         self.team_cache = {}
         self.share_object_cache = {}
         self.record_link_cache = {}
+        self.ksm_app_users = {}         # type: Dict[str, Dict[str, dict]]  # app_record_uid -> username -> membership
+        self.ksm_app_teams = {}         # type: Dict[str, Dict[str, dict]]  # app_record_uid -> team_uid -> membership
         self.record_rotation_cache = {}
         self.record_owner_cache = {}   # type: Dict[str, RecordOwner]
         self.key_cache = {}            # type: Dict[str, PublicKeys]
@@ -311,6 +323,8 @@ class KeeperParams:
         self.team_cache.clear()
         self.share_object_cache.clear()
         self.record_link_cache.clear()
+        self.ksm_app_users.clear()
+        self.ksm_app_teams.clear()
         self.record_rotation_cache.clear()
         self.record_owner_cache.clear()
         self.available_team_cache = None

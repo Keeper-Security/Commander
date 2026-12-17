@@ -621,6 +621,8 @@ class PamRotationScheduleObject():
     @classmethod
     def load(cls, data: Union[str, dict]) -> PamRotationScheduleObject:
         obj = cls()
+        if data is None or (isinstance(data, str) and not data.strip()):
+            return obj      # a rotation without a schedule: nothing to load, nothing to report
         try:
             data = json.loads(data) if isinstance(data, str) else data
         except (json.JSONDecodeError, TypeError, ValueError) as exc:

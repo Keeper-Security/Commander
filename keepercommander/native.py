@@ -1,5 +1,6 @@
 import ctypes
 import os
+import shlex
 import shutil
 import sys
 import subprocess
@@ -129,7 +130,7 @@ def run_as(username, password, application):    # type: (str, str, str) -> None
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             proc.communicate(input=f'{password}\n'.encode())
         else:
-            cmd = ['su', '-', username, '-c', application_path]
+            cmd = ['su', '-', username, '-c', shlex.quote(application_path)]
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             proc.communicate(input=f'{password}\n'.encode())
 

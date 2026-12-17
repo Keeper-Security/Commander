@@ -570,18 +570,28 @@ class WorkflowFormatter:
 
     @staticmethod
     def format_duration(milliseconds: int) -> str:
-        seconds = milliseconds // 1000
-        minutes = seconds // 60
-        hours = minutes // 60
-        days = hours // 24
+        """Format a duration without discarding lower-order units.
 
-        if days > 0:
-            return f"{days} day{'s' if days != 1 else ''}"
-        if hours > 0:
-            return f"{hours} hour{'s' if hours != 1 else ''}"
-        if minutes > 0:
-            return f"{minutes} minute{'s' if minutes != 1 else ''}"
-        return f"{seconds} second{'s' if seconds != 1 else ''}"
+        Workflow durations are stored as milliseconds.  The previous
+        implementation selected only the largest unit, so values such as
+        ``90m`` and ``65m`` were displayed as ``1 hour``.  Keep every
+        non-zero component when formatting the value returned by the router.
+        """
+        total_seconds = max(0, int(milliseconds)) // 1000
+        days, remainder = divmod(total_seconds, 24 * 60 * 60)
+        hours, remainder = divmod(remainder, 60 * 60)
+        minutes, seconds = divmod(remainder, 60)
+
+        parts = []
+        if days:
+            parts.append(f"{days} day{'s' if days != 1 else ''}")
+        if hours:
+            parts.append(f"{hours} hour{'s' if hours != 1 else ''}")
+        if minutes:
+            parts.append(f"{minutes} minute{'s' if minutes != 1 else ''}")
+        if seconds or not parts:
+            parts.append(f"{seconds} second{'s' if seconds != 1 else ''}")
+        return ' '.join(parts)
 
     @staticmethod
     def build_temporal_filter(allowed_days_str, time_range_str):

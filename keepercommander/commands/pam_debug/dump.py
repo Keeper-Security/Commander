@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Iterable
 
 from ..base import Command, FolderMixin
 from ...subfolder import get_folder_uids
-from ... import vault
+from ... import utils, vault
 from ...keeper_dag import DAG
 from ...keeper_dag.types import GRAPH_ID_TO_ENDPOINT, PamGraphId
 from ...nested_share_folder.common import get_record_from_cache
@@ -114,6 +114,8 @@ class PAMDebugDumpCommand(Command):
             data = list(rows)
             with open(p, 'w', encoding='utf-8') as fh:
                 json.dump(data, fh, indent=2)
+            # Decrypted record fields and graph data; owner-only like other secret files
+            utils.set_file_permissions(str(p))
             logging.info('Saved %d record(s) to %s', len(data), p)
 
         # 1. Resolve folder UID(s) from UID or path (classic + NSF)

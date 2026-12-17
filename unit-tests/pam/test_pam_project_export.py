@@ -126,7 +126,7 @@ class TestPAMProjectExportCommand(unittest.TestCase):
         with patch("keepercommander.commands.pam_import.export.load_pam_record",
                    side_effect=_fake_load):
             with patch.object(self.cmd, "_load_dag_context",
-                              return_value=(dict(_DEFAULT_ALLOWED), [])):
+                              return_value=(dict(_DEFAULT_ALLOWED), [], {})):
                 kwargs = {"project_uid": project_uid}
                 if output:
                     kwargs["output"] = output
@@ -280,7 +280,7 @@ class TestPAMProjectExportCommand(unittest.TestCase):
         with patch("keepercommander.commands.pam_import.export.load_pam_record",
                    side_effect=_fake_load):
             with patch.object(self.cmd, "_load_dag_context",
-                              return_value=(dict(_DEFAULT_ALLOWED), [])):
+                              return_value=(dict(_DEFAULT_ALLOWED), [], {})):
                 with patch.object(
                     self.cmd, "_build_user_title_index", wraps=self.cmd._build_user_title_index
                 ) as mock_index:
@@ -406,7 +406,7 @@ class TestKCMImportRoundTrip(unittest.TestCase):
         with patch("keepercommander.commands.pam_import.export.load_pam_record",
                    side_effect=_load):
             with patch.object(self.cmd, "_load_dag_context",
-                              return_value=(dict(_DEFAULT_ALLOWED), [])):
+                              return_value=(dict(_DEFAULT_ALLOWED), [], {})):
                 return self.cmd.execute(self.params, project_uid=self.KCM_CFG)
 
     def test_title_based_user_link_resolved(self):
@@ -429,7 +429,7 @@ class TestKCMImportRoundTrip(unittest.TestCase):
         with patch("keepercommander.commands.pam_import.export.load_pam_record",
                    side_effect=lambda _p, uid: self.records.get(uid)):
             with patch.object(self.cmd, "_load_dag_context",
-                              return_value=(dict(_DEFAULT_ALLOWED), [])):
+                              return_value=(dict(_DEFAULT_ALLOWED), [], {})):
                 with patch.object(
                     self.cmd, "_build_user_title_index", wraps=self.cmd._build_user_title_index
                 ) as mock_index:
@@ -548,7 +548,7 @@ class TestPAMProjectExportNSF(unittest.TestCase):
 
     def _execute(self):
         with patch.object(self.cmd, "_load_dag_context",
-                          return_value=(dict(_DEFAULT_ALLOWED), [])):
+                          return_value=(dict(_DEFAULT_ALLOWED), [], {})):
             return self.cmd.execute(self.params, project_uid=self.NSF_CFG)
 
     def test_nsf_config_export_succeeds(self):
@@ -685,7 +685,7 @@ class TestPAMProjectExportFolderDiscovery(unittest.TestCase):
         with patch("keepercommander.commands.pam_import.export.load_pam_record",
                    side_effect=_load):
             with patch.object(self.cmd, "_load_dag_context",
-                              return_value=(dict(_DEFAULT_ALLOWED), [])):
+                              return_value=(dict(_DEFAULT_ALLOWED), [], {})):
                 return self.cmd.execute(self.params, project_uid=self.CFG)
 
     def test_empty_resource_ref_discovers_folder_resources(self):
@@ -846,7 +846,7 @@ class TestPAMProjectExportFolderDiscovery(unittest.TestCase):
             with patch("keepercommander.commands.pam_import.export.load_pam_record",
                        side_effect=lambda _p, uid: self.records.get(uid)):
                 with patch.object(self.cmd, "_load_dag_context",
-                                  return_value=(dict(_DEFAULT_ALLOWED), [])):
+                                  return_value=(dict(_DEFAULT_ALLOWED), [], {})):
                     with self.assertLogs(level="WARNING") as logs:
                         self.cmd.execute(self.params, project_uid=self.CFG, output=path)
             self.assertTrue(any("passwords" in m.lower() for m in logs.output))
@@ -897,7 +897,7 @@ class TestExportImportParseContract(unittest.TestCase):
         with patch("keepercommander.commands.pam_import.export.load_pam_record",
                    side_effect=lambda _p, uid: self.records.get(uid)):
             with patch.object(self.cmd, "_load_dag_context",
-                              return_value=(dict(_DEFAULT_ALLOWED), [])):
+                              return_value=(dict(_DEFAULT_ALLOWED), [], {})):
                 return json.loads(self.cmd.execute(self.params, project_uid=CONFIG_UID))
 
     def test_exported_json_loads_via_import_object_loaders(self):
@@ -981,13 +981,12 @@ class TestAclCredentialExport(unittest.TestCase):
         self.params = MagicMock()
         self.params.record_cache = {uid: {} for uid in self.records}
 
-    def _execute(self, acl=None, extra_folder_users=None):
+    def _execute(self, acl=None, extra_folder_users=None, resource_uids=None):
         def _load_dag(_params, _uid):
-            self.cmd._acl_credentials = acl or {}
-            return dict(_DEFAULT_ALLOWED), []
+            return dict(_DEFAULT_ALLOWED), [], acl or {}
 
         def _discover(params, facade, config_uid, dag_resource_uids):
-            return [self.DIR_UID], list(extra_folder_users or []), "", ""
+            return list(resource_uids or [self.DIR_UID]), list(extra_folder_users or []), "", ""
 
         with patch("keepercommander.commands.pam_import.export.load_pam_record",
                    side_effect=lambda _p, uid: self.records.get(uid)):
@@ -1083,14 +1082,70 @@ class TestAclCredentialExport(unittest.TestCase):
                 _Edge(EdgeType.ACL, self.DIR_UID, RuntimeError("encrypted")),
             ]),
         ]
-        found = self.cmd._acl_credentials_from_graph(graph)
+        found = self.cmd._extract_acl_credentials_from_graph(graph)
         self.assertEqual(found[self.DIR_UID]["admin"], [self.ADMIN_UID, self.LAUNCH_UID])
         self.assertEqual(found[self.DIR_UID]["launch"], [self.LAUNCH_UID])
         self.assertNotIn("other-res", found)
 
+    def test_title_collision_nests_single_resource_user_under_that_resource(self):
+        """Two machines each with a 'Domain Admin' must keep their own admin resolvable on import."""
+        from keepercommander.commands.pam_import.base import (
+            PamDirectoryObject,
+            PamMachineObject,
+            PamUserObject,
+            find_user,
+            get_admin_credential,
+        )
+        loaders = {"pamDirectory": PamDirectoryObject.load, "pamMachine": PamMachineObject.load}
+        second_res_uid = "res-machine-2"
+        second_admin_uid = "usr-second-admin"
+        machine = vault.TypedRecord(version=3)
+        machine.type_name = "pamMachine"
+        machine.title = "Linux Box"
+        machine.record_uid = second_res_uid
+        machine.fields.append(_make_typed_field("pamSettings", [{"connection": {"protocol": "ssh"}}]))
+        self.records[second_res_uid] = machine
+        self.records[second_admin_uid] = _make_user_record(second_admin_uid, "Domain Admin", "admin2@CORP.LAB")
+
+        parsed = self._execute(
+            acl={
+                self.DIR_UID: {"admin": [self.ADMIN_UID], "launch": []},
+                second_res_uid: {"admin": [second_admin_uid], "launch": []},
+            },
+            resource_uids=[self.DIR_UID, second_res_uid],
+        )
+
+        self.assertEqual(parsed["pam_data"]["users"], [])
+        by_uid = {r["uid"]: r for r in parsed["pam_data"]["resources"]}
+        self.assertEqual([u["uid"] for u in by_uid[self.DIR_UID]["users"]], [self.ADMIN_UID])
+        self.assertEqual([u["uid"] for u in by_uid[second_res_uid]["users"]], [second_admin_uid])
+
+        for res in by_uid.values():
+            payload = dict(res)
+            payload.pop("uid", None)
+            obj = loaders[res["type"]](payload)
+            nested_users = [
+                PamUserObject.load({k: v for k, v in user.items() if k != "uid"})
+                for user in res["users"]
+            ]
+            admin = get_admin_credential(obj)
+            self.assertEqual(admin, "Domain Admin")
+            self.assertEqual(len(find_user(obj, nested_users, admin)), 1)
+
+    def test_acl_launch_edge_wins_over_stale_pam_settings_launch_string(self):
+        self.records[self.DIR_UID].get_typed_field("pamSettings").value[0]["connection"]["launch_credentials"] = "Stale Launch"
+        parsed = self._execute(acl={self.DIR_UID: {"admin": [], "launch": [self.LAUNCH_UID]}})
+        conn = parsed["pam_data"]["resources"][0]["pam_settings"]["connection"]
+        self.assertEqual(conn["launch_credentials"], "RDP Launch")
+
+    def test_no_connection_block_is_added_when_acl_users_cannot_be_resolved(self):
+        self.records[self.DIR_UID].get_typed_field("pamSettings").value[0] = {}
+        parsed = self._execute(acl={self.DIR_UID: {"admin": ["usr-missing"], "launch": []}})
+        self.assertNotIn("connection", parsed["pam_data"]["resources"][0]["pam_settings"])
+
 
 class TestExtractedMethods(unittest.TestCase):
-    """Test newly extracted helper methods for user and resource processing."""
+    """Test helper methods for user and resource processing."""
 
     def setUp(self):
         from keepercommander.commands.pam_import.export import PAMProjectExportCommand
@@ -1098,42 +1153,55 @@ class TestExtractedMethods(unittest.TestCase):
         self.params = MagicMock()
         self.params.record_cache = {uid: {} for uid in _RECORDS}
 
-    def test_cached_user_caches_and_deduplicates(self):
-        """_cached_user should cache loaded user objects."""
-        user_cache = {}
+    def test_get_cached_user_caches_and_deduplicates(self):
+        """_get_cached_user should cache loaded user objects."""
+        from keepercommander.commands.pam_import.export import _ExportUserBook
+        user_book = _ExportUserBook()
         with patch("keepercommander.commands.pam_import.export.load_pam_record",
                    side_effect=_fake_load):
-            user1 = self.cmd._cached_user(self.params, USER1_UID, user_cache)
-            user1_again = self.cmd._cached_user(self.params, USER1_UID, user_cache)
+            user1 = self.cmd._get_cached_user(self.params, USER1_UID, user_book)
+            user1_again = self.cmd._get_cached_user(self.params, USER1_UID, user_book)
             self.assertIs(user1, user1_again)
 
-    def test_add_user_tracking(self):
-        """_add_user should track users and avoid duplicates."""
-        user_cache = {}
-        seen_users = set()
-        top_level_users = []
+    def test_add_top_level_user_tracks_and_skips_duplicates(self):
+        """_add_top_level_user should track users and avoid duplicates."""
+        from keepercommander.commands.pam_import.export import _ExportUserBook
+        user_book = _ExportUserBook()
         with patch("keepercommander.commands.pam_import.export.load_pam_record",
                    side_effect=_fake_load):
-            self.cmd._add_user(self.params, USER1_UID, seen_users, user_cache, top_level_users)
-            self.assertIn(USER1_UID, seen_users)
-            self.assertEqual(len(top_level_users), 1)
+            self.cmd._add_top_level_user(self.params, USER1_UID, user_book)
+            self.assertIn(USER1_UID, user_book.exported_uids)
+            self.assertEqual(len(user_book.top_level_users), 1)
             # Duplicate should be skipped
-            result = self.cmd._add_user(self.params, USER1_UID, seen_users, user_cache, top_level_users)
+            result = self.cmd._add_top_level_user(self.params, USER1_UID, user_book)
             self.assertIsNone(result)
-            self.assertEqual(len(top_level_users), 1)
+            self.assertEqual(len(user_book.top_level_users), 1)
 
     def test_process_linked_users_builds_mapping(self):
-        """_process_linked_users should build uid->user mapping."""
-        user_cache = {}
-        seen_users = set()
-        top_level_users = []
+        """_process_linked_users should build uid->user mapping and top-level users."""
+        from keepercommander.commands.pam_import.export import _ExportUserBook
+        user_book = _ExportUserBook()
         with patch("keepercommander.commands.pam_import.export.load_pam_record",
                    side_effect=_fake_load):
-            uid_to_user = self.cmd._process_linked_users(
-                self.params, [USER1_UID, USER2_UID], user_cache, seen_users, top_level_users
+            uid_to_user, nested = self.cmd._process_linked_users(
+                self.params, [USER1_UID, USER2_UID], user_book, set()
             )
             self.assertEqual(len(uid_to_user), 2)
-            self.assertEqual(len(top_level_users), 2)
+            self.assertEqual(nested, [])
+            self.assertEqual(len(user_book.top_level_users), 2)
+
+    def test_process_linked_users_nests_only_flagged_uids(self):
+        """Users in nested_uids go under the resource; others stay top-level."""
+        from keepercommander.commands.pam_import.export import _ExportUserBook
+        user_book = _ExportUserBook()
+        with patch("keepercommander.commands.pam_import.export.load_pam_record",
+                   side_effect=_fake_load):
+            uid_to_user, nested = self.cmd._process_linked_users(
+                self.params, [USER1_UID, USER2_UID], user_book, {USER1_UID}
+            )
+            self.assertEqual(len(uid_to_user), 2)
+            self.assertEqual([u["uid"] for u in nested], [USER1_UID])
+            self.assertEqual([u["uid"] for u in user_book.top_level_users], [USER2_UID])
 
     def test_resolve_credential_name(self):
         """_resolve_credential_name should resolve UIDs and warn on missing."""
@@ -1150,14 +1218,13 @@ class TestExtractedMethods(unittest.TestCase):
 
     def test_process_extra_users_deduplication(self):
         """_process_extra_users should add and deduplicate folder users."""
-        user_cache = {}
-        seen_users = {USER1_UID}
-        top_level_users = []
+        from keepercommander.commands.pam_import.export import _ExportUserBook
+        user_book = _ExportUserBook(exported_uids={USER1_UID})
         with patch("keepercommander.commands.pam_import.export.load_pam_record",
                    side_effect=_fake_load):
-            self.cmd._process_extra_users(self.params, [USER1_UID, USER2_UID], seen_users, user_cache, top_level_users)
-            self.assertEqual(len(top_level_users), 1)
-            self.assertEqual(top_level_users[0]["uid"], USER2_UID)
+            self.cmd._process_extra_users(self.params, [USER1_UID, USER2_UID], user_book)
+            self.assertEqual(len(user_book.top_level_users), 1)
+            self.assertEqual(user_book.top_level_users[0]["uid"], USER2_UID)
 
 
 if __name__ == "__main__":

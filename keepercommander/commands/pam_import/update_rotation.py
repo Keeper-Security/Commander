@@ -93,16 +93,17 @@ def rotation_changes(result: ItemResult) -> List[Change]:
 
 
 def schedule_json(rotation) -> Optional[str]:
-    """The ``schedule`` text of the request for the JSON's schedule: '' = on-demand, else the one-item CRON list."""
+    """The ``schedule`` text of the request for the JSON's schedule: '' = on-demand, else the list the import sends for
+    it (``edit.rotation_schedule_items``: the Keeper schedule of a UTC cron, a verbatim time-zone CRON, or a raw cron).
+    None = nothing can be written."""
     schedule = getattr(rotation, 'schedule', None)
     if schedule is None or not schedule.type:
         return None
-    if schedule.type == 'on-demand':
-        return ''
-    if not schedule.cron:
+    from .edit import rotation_schedule_items       # pylint: disable=import-outside-toplevel
+    items, _error = rotation_schedule_items(schedule)
+    if items is None:
         return None
-    tz = (schedule.tz or '').strip()
-    return json.dumps([{'type': 'CRON', 'cron': schedule.cron, 'tz': 'Etc/UTC' if uc._tz(tz) == 'UTC' else tz}])
+    return json.dumps(items) if items else ''
 
 
 def complexity_rules(text: str, stored: Optional[Dict[str, Any]]) -> Dict[str, Any]:

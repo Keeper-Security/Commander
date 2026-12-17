@@ -20,14 +20,31 @@ def machine(title, users, tag='new'):
 
 
 class TestRotationScheduleChecks(unittest.TestCase):
-    def test_a_named_day_and_a_five_field_cron_are_errors(self):
-        users = [user('bad names', '0 15 10 ? * MON-FRI'), user('five fields', '30 18 * * *')]
+    def test_an_unknown_day_name_and_a_five_field_cron_are_errors(self):
+        users = [user('bad names', '0 15 10 ? * FUNDAY'), user('five fields', '30 18 * * *')]
         errors, warnings = rotation_schedule_checks(users, [])
         self.assertEqual(len(errors), 2)
-        self.assertIn('User "bad names": rotation cron "0 15 10 ? * MON-FRI" is invalid (CRON: Invalid day of week field)', errors[0])
+        self.assertIn('User "bad names": rotation cron "0 15 10 ? * FUNDAY" is invalid', errors[0])
         self.assertIn('set without a schedule', errors[0])
-        self.assertIn('2-6', errors[0])
+        self.assertNotIn('2-6', errors[0])          # a UTC cron is converted: no advice to use numbers
         self.assertEqual(warnings, [])
+
+    def test_named_days_are_fine_because_the_import_converts_them(self):
+        """The real import applies these (F2 run u03, u04, u05, u09, u15 + a day range): no false error."""
+        crons = ('0 0 9 ? * MON', '0 0 9 ? * MON,WED,FRI', '0 0 9 ? * mon', '0 0 4 ? * FRIL', '0 0 4 ? * MON#2',
+                 '0 15 10 ? * MON-FRI', '0 0 0 L * ? 2030', '0 0 1 31 1/2 ?')
+        users = [user(f'u{n}', cron) for n, cron in enumerate(crons)]
+        self.assertEqual(rotation_schedule_checks(users, []), ([], []))
+
+    def test_a_time_zone_cron_is_checked_like_the_import_sends_it(self):
+        named = user('own tz', '0 0 9 ? * MON')
+        named.rotation_settings.schedule.tz = 'America/Chicago'
+        numbers = user('own tz numbers', '0 0 9 ? * 2')
+        numbers.rotation_settings.schedule.tz = 'America/Chicago'
+        errors, _ = rotation_schedule_checks([named, numbers], [])
+        self.assertEqual(len(errors), 1)
+        self.assertIn('User "own tz"', errors[0])
+        self.assertIn('2-6', errors[0])             # sent as it is: only numbers work there
 
     def test_valid_crons_and_on_demand_are_clean(self):
         users = [user('numeric days', '0 15 10 ? * 2-6'), user('daily', '0 30 18 * * ?'), user('od', on_demand=True)]
@@ -57,7 +74,7 @@ class TestSimulateReportsThem(unittest.TestCase):
         pam_data = {'resources': [{'type': 'pamMachine', 'title': 'M1', 'host': 'h', 'pam_settings': {
             'connection': {'protocol': 'ssh', 'port': '22', 'administrative_credentials': 'a'}},
             'users': [{'type': 'pamUser', 'title': 'a', 'login': 'a', 'password': 'p', 'rotation_settings': {
-                'rotation': 'general', 'enabled': 'on', 'schedule': {'type': 'CRON', 'cron': '0 15 10 ? * MON-FRI', 'tz': 'UTC'}}}]}]}
+                'rotation': 'general', 'enabled': 'on', 'schedule': {'type': 'CRON', 'cron': '0 15 10 ? * FUNDAY', 'tz': 'UTC'}}}]}]}
         logging.disable(logging.CRITICAL)
         try:
             items, _ = load_items(pam_data, 'CFG')
