@@ -2875,6 +2875,7 @@ class RecordHistoryCommand(Command, RecordMixin):
                             output += '.json'
                         with open(output, 'w') as f:
                             json.dump(ro, f, indent=2)
+                        utils.set_file_permissions(output)
                     else:
                         print(json.dumps(ro, indent=2))
                     return
