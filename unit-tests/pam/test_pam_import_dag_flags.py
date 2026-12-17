@@ -464,26 +464,104 @@ class TestDirectoryLinks:
         tdag.link_user_to_resource.assert_called_once()
         assert tdag.link_user_to_resource.call_args.kwargs == {'is_admin': False, 'belongs_to': True}
 
-    def _jit_setup(self, directory_admin):
+    def _jit_setup(self):
         from keepercommander.commands.pam_import import batch_step2
-        directory = MagicMock(type='pamDirectory', uid='DDDDDDDDDDDDDDDDDDDDDD', title='AD1')
-        mach = MagicMock(uid=RESOURCE_UID_STR, type='pamMachine', _extend_tag='new')
+        directory = MagicMock(type='pamDirectory', uid='DDDDDDDDDDDDDDDDDDDDDD', title='AD1', pam_settings=None)
+        mach = MagicMock(uid=RESOURCE_UID_STR, type='pamMachine', title='M1', _extend_tag='new')
         mach.pam_settings.jit_settings.pam_directory_uid = directory.uid
         tdag = MagicMock()
-        tdag.linking_dag.get_vertex.return_value = MagicMock(**{'has.return_value': False})
-        return batch_step2, directory, mach, tdag
+        machine_v = MagicMock(**{'has.return_value': False})
+        tdag.linking_dag.get_vertex.return_value = machine_v
+        return batch_step2, directory, mach, tdag, machine_v
 
-    def test_jit_domain_without_directory_admin_warns(self, caplog):
-        batch_step2, directory, mach, tdag = self._jit_setup(None)
-        with patch.object(batch_step2, 'get_admin_credential', return_value=''), caplog.at_level(logging.WARNING):
-            assert batch_step2.add_jit_domain_links(tdag, [directory, mach]) is True
-        assert any('AD1' in r.message and 'administrative_credentials' in r.message for r in caplog.records)
+    def test_jit_domain_without_directory_admin_is_refused(self, caplog):
+        batch_step2, directory, mach, tdag, machine_v = self._jit_setup()
+        errors = []
+        with patch.object(batch_step2, 'get_resource_admin_uid', return_value=None), caplog.at_level(logging.ERROR):
+            assert batch_step2.add_jit_domain_links(tdag, [directory, mach], errors_out=errors) is False
+        machine_v.belongs_to.assert_not_called()
+        assert len(errors) == 1 and 'M1' in errors[0] and 'AD1' in errors[0]
+        assert any('administrative' in r.message for r in caplog.records)
 
-    def test_jit_domain_with_directory_admin_does_not_warn(self, caplog):
-        batch_step2, directory, mach, tdag = self._jit_setup('admin')
-        with patch.object(batch_step2, 'get_admin_credential', return_value='ADMINUID'), caplog.at_level(logging.WARNING):
-            batch_step2.add_jit_domain_links(tdag, [directory, mach])
-        assert not any('administrative_credentials' in r.message for r in caplog.records)
+    def test_jit_domain_to_existing_directory_without_admin_is_refused(self):
+        # directory is not in this import (already in the vault): it is checked in the loaded graph all the same
+        batch_step2, _directory, mach, tdag, machine_v = self._jit_setup()
+        errors = []
+        with patch.object(batch_step2, 'get_resource_admin_uid', return_value=None):
+            assert batch_step2.add_jit_domain_links(tdag, [mach], errors_out=errors) is False
+        machine_v.belongs_to.assert_not_called()
+        assert len(errors) == 1 and 'DDDDDDDDDDDDDDDDDDDDDD' in errors[0]
+
+    def test_jit_domain_with_directory_admin_is_linked(self):
+        batch_step2, directory, mach, tdag, machine_v = self._jit_setup()
+        errors = []
+        with patch.object(batch_step2, 'get_resource_admin_uid', return_value='ADMINUID') as admin:
+            assert batch_step2.add_jit_domain_links(tdag, [directory, mach], errors_out=errors) is True
+        admin.assert_called_once_with(tdag.linking_dag, directory.uid)
+        machine_v.belongs_to.assert_called_once()
+        assert errors == []
+
+    def test_refused_link_does_not_block_other_machines(self):
+        batch_step2, directory, mach, tdag, machine_v = self._jit_setup()
+        other = MagicMock(uid='OOOOOOOOOOOOOOOOOOOOOO', type='pamMachine', title='M2', _extend_tag='new')
+        other.pam_settings.jit_settings.pam_directory_uid = 'EEEEEEEEEEEEEEEEEEEEEE'
+        with patch.object(batch_step2, 'get_resource_admin_uid',
+                          side_effect=lambda _dag, uid: 'ADMINUID' if uid == directory.uid else None):
+            assert batch_step2.add_jit_domain_links(tdag, [directory, other, mach], errors_out=[]) is True
+        machine_v.belongs_to.assert_called_once()
+
+
+class TestResourceAdminUid:
+    def _dag(self, acl_contents):
+        from keepercommander.commands.pam_import import keeper_ai_settings
+        resource_v = MagicMock()
+        users = []
+        for i, content in enumerate(acl_contents):
+            user_v = MagicMock(uid=f'U{i}')
+            user_v.get_edge.return_value = MagicMock(content_as_dict=content)
+            users.append(user_v)
+        resource_v.has_vertices.return_value = users
+        dag = MagicMock()
+        dag.get_vertex.return_value = resource_v
+        return keeper_ai_settings, dag
+
+    def test_returns_the_admin_user(self):
+        mod, dag = self._dag([{'belongs_to': True}, {'is_admin': True}])
+        assert mod.get_resource_admin_uid(dag, 'D') == 'U1'
+
+    def test_none_without_admin_acl(self):
+        mod, dag = self._dag([{'belongs_to': True}, {}])
+        assert mod.get_resource_admin_uid(dag, 'D') is None
+
+    def test_none_for_unknown_vertex(self):
+        mod, dag = self._dag([])
+        dag.get_vertex.return_value = None
+        assert mod.get_resource_admin_uid(dag, 'D') is None
+
+
+class TestLegacyDomainDirAdminCheck:
+    def _run(self, admin_uid):
+        from keepercommander.commands.pam_import import keeper_ai_settings as mod
+        resource_v, dir_v = MagicMock(edges=[]), MagicMock()
+        dag = MagicMock()
+        dag.get_vertex_by_uid.side_effect = lambda uid: {'R': resource_v, 'D': dir_v}.get(uid)
+        with patch.object(mod, 'get_keeper_tokens', return_value=(b'a', b'b', b'c')), \
+                patch.object(mod, 'Connection'), patch.object(mod, 'DAG', return_value=dag), \
+                patch.object(mod, 'get_resource_admin_uid', return_value=admin_uid):
+            ok = mod._set_resource_domain_dir_legacy(MagicMock(), 'R', 'D', 'C', b'k')
+        return ok, resource_v, dag
+
+    def test_refused_without_directory_admin(self):
+        ok, resource_v, dag = self._run(None)
+        assert ok is False
+        resource_v.belongs_to.assert_not_called()
+        dag.save.assert_not_called()
+
+    def test_linked_with_directory_admin(self):
+        ok, resource_v, dag = self._run('ADMINUID')
+        assert ok is True
+        resource_v.belongs_to.assert_called_once()
+        dag.save.assert_called_once()
 
 
 # ---------------------------------------------------------------------------

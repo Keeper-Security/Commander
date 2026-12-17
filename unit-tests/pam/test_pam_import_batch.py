@@ -530,7 +530,8 @@ class TestJitDomainLinkIdempotency(unittest.TestCase):
             EXISTING_MACH: machine_v,
             DIR_UID: dir_v,
         }.get(uid)
-        self.assertFalse(add_jit_domain_links(tdag, [mach]))
+        with patch('keepercommander.commands.pam_import.batch_step2.get_resource_admin_uid', return_value='ADMIN'):
+            self.assertFalse(add_jit_domain_links(tdag, [mach]))
         machine_v.belongs_to.assert_not_called()
 
 

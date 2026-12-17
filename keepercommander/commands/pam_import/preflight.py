@@ -15,6 +15,7 @@ from .base import (
     PamRemoteBrowserObject,
     PamUserObject,
     SaasConfigurationObject,
+    get_admin_credential,
     rbi_requests_keeperai,
 )
 from .batch_step2 import (
@@ -60,6 +61,28 @@ def keeperai_resources(resources) -> list:
     return [r for r in resources or []
             if isinstance(r, PamRemoteBrowserObject) and _is_new(r)
             and rbi_requests_keeperai(getattr(r, 'rbi_settings', None))]
+
+
+def _jit_domain_links(resources):
+    """(machine, directory uid, directory object defined as NEW in this import or None) for every new resource whose
+    JIT settings point at a pamDirectory - the links Step 2 writes in add_jit_domain_links()."""
+    new_dirs = {getattr(r, 'uid', None): r for r in resources or []
+                if str(getattr(r, 'type', '') or '').lower() == 'pamdirectory' and _is_new(r)}
+    links = []
+    for mach in resources or []:
+        if not _is_new(mach):
+            continue
+        ps = getattr(mach, 'pam_settings', None)
+        jit = getattr(ps, 'jit_settings', None) if ps else None
+        dir_uid = getattr(jit, 'pam_directory_uid', None) if jit else None
+        if dir_uid:
+            links.append((mach, dir_uid, new_dirs.get(dir_uid)))
+    return links
+
+
+def jit_domain_vault_directories(resources) -> list:
+    """JIT domain links to a pamDirectory that is NOT created by this import (its administrator is only in the graph)."""
+    return [(m, uid) for m, uid, new_dir in _jit_domain_links(resources) if new_dir is None]
 
 
 def collect_preflight_warnings(params, users, resources, pam_cfg_uid: str, extend_mode: bool,
@@ -154,6 +177,19 @@ def _collect(params, users, resources, pam_cfg_uid, extend_mode, tdag, msgs: Lis
             msgs.append(f'KeeperAI is requested for {names} but ai_threat_detection is {shown} on the PAM '
                         'configuration - KeeperAI will not run (enable it with '
                         '`pam config edit <config> --ai-threat-detection on`)')
+
+    # 5b) JIT domain links: KRouter refuses a domain link to a pamDirectory without an administrator, so Step 2 skips it
+    for mach, dir_uid, new_dir in _jit_domain_links(resources):
+        if new_dir is not None:
+            has_admin = bool(get_admin_credential(new_dir, True))
+        elif tdag is not None:
+            has_admin = bool(tdag.check_if_resource_has_admin(dir_uid))
+        else:
+            continue    # directory already in the vault and the graph could not be read (reported by the caller)
+        if not has_admin:
+            dir_title = _title(new_dir) if new_dir is not None else dir_uid
+            msgs.append(f'"{_title(mach)}": JIT domain directory "{dir_title}" has no administrative credential - '
+                        'the JIT domain link will be skipped (set administrative_credentials on the directory)')
 
     # 6) Extend only: existing machines that get new users (read-only look at the PAM graph)
     if extend_mode and tdag is not None:

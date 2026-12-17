@@ -43,7 +43,8 @@ from .batch_step2 import (
     run_step2_global_saas,
 )
 from .preflight import (
-    collect_preflight_warnings, keeperai_resources, load_graph_for_preflight, rotation_schedule_checks,
+    collect_preflight_warnings, jit_domain_vault_directories, keeperai_resources, load_graph_for_preflight,
+    rotation_schedule_checks,
 )
 from .record_loader import iter_accessible_record_uids
 from .throttle_retry import (
@@ -829,7 +830,9 @@ class BatchPamImportEngine:
             for r in self.resources)
         # KeeperAI on a new RBI / cloud resource: the PAM configuration must have ai_threat_detection on
         needs_ai_graph = bool(self.pam_cfg_uid) and bool(keeperai_resources(self.resources))
-        needs_graph = needs_machine_graph or needs_ai_graph
+        # JIT domain link to a pamDirectory already in the vault: its administrator is only in the graph
+        needs_jit_graph = bool(self.pam_cfg_uid) and bool(jit_domain_vault_directories(self.resources))
+        needs_graph = needs_machine_graph or needs_ai_graph or needs_jit_graph
         if needs_graph:
             tdag = load_graph_for_preflight(self.params, self.pam_cfg_uid)
         preflight = collect_preflight_warnings(
@@ -840,6 +843,8 @@ class BatchPamImportEngine:
                 skipped.append('the admin / link checks for existing machines')
             if needs_ai_graph:
                 skipped.append('the KeeperAI check of the PAM configuration')
+            if needs_jit_graph:
+                skipped.append('the administrator check of the JIT domain directories')
             preflight.append(f'could not read the PAM graph: {" and ".join(skipped)} {"was" if len(skipped) == 1 else "were"} skipped')
         schedule_errors, schedule_warnings = rotation_schedule_checks(
             self.users, self.resources, (self.project.get('pam_config') or {}).get('pam_config_object'))
@@ -1315,7 +1320,7 @@ class BatchPamImportEngine:
                 _dag_error('IAM / scripts-only rotation', err)
 
             try:
-                if add_jit_domain_links(tdag, self.resources):
+                if add_jit_domain_links(tdag, self.resources, errors_out=self.dag_errors):
                     logging.debug('JIT domain LINK edges queued on deferred tdag')
             except Exception as err:
                 _dag_error('JIT domain links', err)
