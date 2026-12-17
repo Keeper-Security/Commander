@@ -1739,6 +1739,13 @@ class KeepAliveCommand(Command):
         """Just send the keepalive."""
         api.send_keepalive(params)
 
+_PROXY_PASSWORD_RE = re.compile(r'(://[^:/@]*:)[^/]*@')
+
+
+def _proxy_for_display(proxy):   # type: (str) -> str
+    return _PROXY_PASSWORD_RE.sub(r'\1***@', proxy or '')
+
+
 class ProxyCommand(Command):
     def get_parser(self):  # type: () -> Optional[argparse.ArgumentParser]
         return proxy_parser
@@ -1757,7 +1764,7 @@ class ProxyCommand(Command):
                         is_valid = True
                         break
                 if not is_valid:
-                    logging.warning('Proxy server "%s" does not appear to be a valid proxy URL', proxy_server)
+                    logging.warning('Proxy server "%s" does not appear to be a valid proxy URL', _proxy_for_display(proxy_server))
                     proxy_server = ''
             else:
                 logging.warning('"add" action requires "proxy" parameter.')
@@ -1770,7 +1777,7 @@ class ProxyCommand(Command):
             params.proxy = None
 
         if params.proxy:
-            logging.info('Proxy server: %s', params.proxy)
+            logging.info('Proxy server: %s', _proxy_for_display(params.proxy))
         else:
             logging.info('Proxy is not configured.')
 
