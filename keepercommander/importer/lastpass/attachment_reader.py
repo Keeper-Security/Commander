@@ -72,8 +72,10 @@ class LastpassAttachmentReader(RawIOBase):
             return 0
 
     def close(self):
-        self.encrypted_stream.close()
-        self.attachment.size = self.size
+        if not self.closed:
+            self.encrypted_stream.close()
+            self.attachment.size = self.size
+        super().close()
 
     @classmethod
     def get_buffered_reader(cls, attachment):

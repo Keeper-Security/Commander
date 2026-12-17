@@ -817,6 +817,8 @@ class PedmDeploymentDownloadCommand(base.ArgparseCommand):
                 raise base.CommandError(f'"{filename}" is a directory. Please provide a full file path, e.g. "{os.path.join(filename, "deployment-token.txt")}"')
             with open(filename, 'wt') as f:
                 f.write(token)
+            # The token holds the deployment private key; owner-only like other secret files
+            utils.set_file_permissions(filename)
             utils.get_logger().info('Deployment token saved to: %s', os.path.abspath(filename))
             return None
 
@@ -1036,7 +1038,7 @@ class PedmAgentListCommand(base.ArgparseCommand):
 
         verbose = kwargs.get('verbose') is True
         table = []
-        headers = ['agent_uid', 'machine_name', 'deployment', 'disabled', 'created']
+        headers = ['agent_uid', 'machine_name', 'deployment', 'disabled', 'created', 'last_seen']
         active_agents: Set[str] = set()
         if verbose:
             headers.extend(('active', 'properties'))
@@ -1053,7 +1055,8 @@ class PedmAgentListCommand(base.ArgparseCommand):
             machine_name = ''
             if isinstance(agent.properties, dict):
                 machine_name = agent.properties.get('MachineName') or ''
-            row: List[Any] = [agent.agent_uid, machine_name, deployment_name, agent.disabled, time_created]
+            row: List[Any] = [agent.agent_uid, machine_name, deployment_name, agent.disabled, time_created,
+                              plugin.agent_last_seen(agent.agent_uid)]
             if verbose:
                 row.append(agent.agent_uid in active_agents)
                 props: Optional[List[str]] = None
@@ -1084,8 +1087,17 @@ class PedmPolicyCommand(base.GroupCommandNew):
         self.default_verb = 'list'
 
 
+POLICY_FILTER_FIELD_NAMES: Dict[str, str] = {
+    'USER': 'UserCheck',
+    'MACHINE': 'MachineCheck',
+    'APP': 'ApplicationCheck',
+    'TIME': 'TimeCheck',
+    'DATE': 'DateCheck',
+    'DAY': 'DayCheck',
+}
+
+
 class PedmPolicyMixin:
-    ALL_FILTERS: List[str] = ['USER', 'MACHINE', 'APP', 'TIME', 'DATE', 'DAY']
     ALL_CONTROLS: List[str] = ['ALLOW', 'DENY', 'NOTIFY', 'MFA', 'JUSTIFY', 'APPROVAL', 'AUDIT', 'RECORD']
 
     policy_filter = argparse.ArgumentParser(add_help=False)
@@ -1306,27 +1318,22 @@ class PedmPolicyMixin:
     @staticmethod
     def get_policy_filter(plugin: admin_plugin.PedmPlugin, **kwargs) -> Dict[str, Any]:
         policy_filter: Dict[str, Any] = {}
-        for f in PedmPolicyMixin.ALL_FILTERS:
+        for f, filter_name in POLICY_FILTER_FIELD_NAMES.items():
             arg_name = f'{f.lower()}_filter'
             p_filter: Any = kwargs.get(arg_name)
-            if not p_filter: continue
+            clear_arg_name = f'clear_{arg_name}'
+            clear_filter = kwargs.get(clear_arg_name) is True
+            if clear_filter and p_filter:
+                raise base.CommandError(f'--{arg_name.replace("_", "-")} cannot be used with '
+                                        f'--{clear_arg_name.replace("_", "-")}')
+            if clear_filter:
+                policy_filter[filter_name] = []
+                continue
+            if not p_filter:
+                continue
             if isinstance(p_filter, str):
                 p_filter = [p_filter]
 
-            if f == 'USER':
-                filter_name = 'UserCheck'
-            elif f == 'MACHINE':
-                filter_name = 'MachineCheck'
-            elif f == 'APP':
-                filter_name = 'ApplicationCheck'
-            elif f == 'DATE':
-                filter_name = 'DateCheck'
-            elif f == 'TIME':
-                filter_name = 'TimeCheck'
-            elif f == 'DAY':
-                filter_name = 'DayCheck'
-            else:
-                continue
             if '*' in p_filter:
                 policy_filter[filter_name] = ['*']
             else:
@@ -1486,6 +1493,9 @@ class PedmPolicyAddCommand(base.ArgparseCommand, PedmPolicyMixin):
         if policy_filter:
             policy_data.update(policy_filter)
 
+        # Keep collection defaults aligned with the Admin Console. These
+        # defaults are policy-type-specific; filters can be explicitly
+        # cleared later with the policy edit --clear-* options.
         collection_defaults = {
             'PrivilegeElevation': {'UserCheck': ['*'], 'MachineCheck': ['*'], 'ApplicationCheck': ['*']},
             'FileAccess':         {'UserCheck': ['*'], 'MachineCheck': ['*'], 'ApplicationCheck': ['*']},
@@ -1544,6 +1554,11 @@ class PedmPolicyEditCommand(base.ArgparseCommand, PedmPolicyMixin):
     def __init__(self):
         parser = argparse.ArgumentParser(prog='edit', description='Edit EPM policy', parents=[PedmPolicyMixin.policy_filter])
         parser.add_argument('policy', help='Policy UID or name')
+        for name, label in (
+                ('user', 'user'), ('machine', 'machine'), ('app', 'application'),
+                ('date', 'date'), ('time', 'time'), ('day', 'day')):
+            parser.add_argument(f'--clear-{name}-filter', dest=f'clear_{name}_filter',
+                                action='store_true', help=f'Clear all {label} filters')
         parser.add_argument('--policy-type', dest='policy_type', action='store',
                             choices=['elevation', 'file_access', 'command', 'least_privilege'],
                             help='Change policy type')

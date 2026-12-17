@@ -21,6 +21,8 @@ import re
 import json
 import tempfile
 
+import platformdirs
+
 from ... import utils
 from .process_util import spawn_detached_process
 
@@ -291,9 +293,9 @@ def _download_cloudflared():
     else:
         raise Exception(f"Unsupported platform: {system}")
     
-    # Create temp directory for cloudflared
-    service_core_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core")
-    bin_dir = os.path.join(service_core_dir, "bin")
+    # A re-downloadable helper binary, so it goes in the user cache and not next to the code,
+    # which may be read-only (root-owned site-packages, Program Files)
+    bin_dir = os.path.join(platformdirs.user_cache_dir("keepercommander", appauthor=False), "bin")
     os.makedirs(bin_dir, exist_ok=True)
     
     binary_name = "cloudflared.exe" if system == "windows" else "cloudflared"
@@ -699,10 +701,7 @@ def start_tailscale_daemon():
 
 def _get_tailscale_log_path():
     """Path to the Tailscale subprocess log file."""
-    service_core_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core")
-    log_dir = os.path.join(service_core_dir, "logs")
-    os.makedirs(log_dir, exist_ok=True)
-    return os.path.join(log_dir, "tailscale_subprocess.log")
+    return get_tunnel_log_file("tailscale_subprocess.log")
 
 
 def reset_tailscale_log():

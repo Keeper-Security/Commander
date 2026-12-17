@@ -25,6 +25,8 @@ from urllib.parse import urlparse, parse_qs, unquote
 from pathlib import Path
 import sys
 
+import platformdirs
+
 from . import crypto
 from .constants import EMAIL_PATTERN
 import zxcvbn as _zxcvbn
@@ -56,8 +58,6 @@ def get_default_path(override_path=None):
     Returns:
         Path: The path to use for Commander's data directory
     """
-    import platformdirs
-
     def ensure_keeper_suffix(path_str):
         expanded = Path(os.path.expanduser(path_str))
         return expanded if expanded.name == '.keeper' else expanded.joinpath('.keeper')
@@ -108,12 +108,9 @@ def set_file_permissions(file_path):     # type: (str) -> None
     Set secure file permissions (600) for configuration files containing sensitive data.
     This ensures only the owner can read and write the file.
     """
-    file_path = os.path.abspath(file_path)
-    real_path = os.path.realpath(file_path)
-    if file_path != real_path:
-        return
-    
     try:
+        file_path = os.path.abspath(file_path)
+
         if os.path.islink(file_path):
             logging.warning(f'Skipping permission setting on symbolic link: {file_path}')
             return
@@ -127,11 +124,25 @@ def set_file_permissions(file_path):     # type: (str) -> None
             os.chmod(file_path, stat.S_IRUSR | stat.S_IWUSR)
             logging.debug(f'Set secure permissions (600) for file: {file_path}')
         else:
+            real_path = os.path.realpath(file_path)
+            if os.path.normcase(file_path) != os.path.normcase(real_path):
+                # Microsoft Store Python redirects AppData writes: allow only redirects within AppData
+                app_dirs = [os.path.normcase(d) + os.sep for d in
+                            (platformdirs.user_data_dir(), platformdirs.user_data_dir(roaming=True))]
+                if not all(any(os.path.normcase(p).startswith(d) for d in app_dirs) for p in (file_path, real_path)):
+                    logging.warning(f'Skipping permission setting: {file_path} resolves to {real_path}')
+                    return
+
             principal = _windows_icacls_principal()
-            subprocess.run(["icacls", file_path, "/inheritance:r"], check=True, capture_output=True)
-            subprocess.run(["icacls", file_path, "/remove", "NT AUTHORITY\\SYSTEM", "BUILTIN\\Administrators"], check=False, capture_output=True)
-            subprocess.run(["icacls", file_path, "/grant", f"{principal}:RW"], check=True, capture_output=True)
-            logging.debug(f'Set secure permissions (owner RW only) for Windows file: {file_path}')
+            # One icacls launch: strip inherited ACEs, drop explicit SYSTEM (S-1-5-18) and
+            # Administrators (S-1-5-32-544) ACEs, grant the current user RW. Well-known SIDs
+            # are used instead of account names, which are localized on non-English Windows.
+            subprocess.run(["icacls", real_path,
+                            "/inheritance:r",
+                            "/remove", "*S-1-5-18", "*S-1-5-32-544",
+                            "/grant", f"{principal}:RW"],
+                           check=True, capture_output=True)
+            logging.debug(f'Set secure permissions (owner RW only) for Windows file: {real_path}')
     except Exception:
         logging.warning(f'Failed to set file permissions for {file_path}')
 
@@ -192,7 +203,9 @@ def datetime_to_millis(dt):   # type: (datetime.datetime) -> int
 
 
 def base64_url_decode(s):       # type: (str) -> bytes
-    return base64.urlsafe_b64decode(s + '==')
+    # Accept standard-alphabet input ('+', '/') by mapping it to the URL-safe alphabet; Python 3.15+
+    # emits a FutureWarning for those characters and will discard them in a future version.
+    return base64.urlsafe_b64decode(s.replace('+', '-').replace('/', '_') + '==')
 
 
 def base64_url_encode(b):       # type: (bytes) -> str

@@ -168,6 +168,8 @@ def _download_one(params, conn_uid_bytes, ext, output_dir, record_key):
         plaintext = _decrypt_recording_file(raw, record_key)
         with open(dest, 'wb') as f:
             f.write(plaintext)
+        # Decrypted session activity; owner-only like other secret files
+        utils.set_file_permissions(dest)
         return filename, len(plaintext), None
     except Exception as e:
         return filename, 0, e

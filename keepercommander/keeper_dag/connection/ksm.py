@@ -63,7 +63,7 @@ class Connection(ConnectionBase):
             self.use_read_protobuf = False
         if self.use_write_protobuf:
             self.logger.info("KSM cannot use protobuf for writing to the graph, using JSON.")
-            self.use_read_protobuf = False
+            self.use_write_protobuf = False
 
         if InMemoryKeyValueStorage.is_base64(config):
             config = utils.base64_to_string(config)
@@ -120,6 +120,22 @@ class Connection(ConnectionBase):
     def app_key(self) -> str:
         return self.get_config_value(ConfigKeys.KEY_APP_KEY)
 
+    @staticmethod
+    def get_router_host(server_hostname: str):
+        # Defensive: accept URL-formatted inputs (e.g. "https://keepersecurity.com")
+        # and extract the bare hostname before the GovCloud subdomain check.
+        if server_hostname and '://' in server_hostname:
+            server_hostname = server_hostname.split('://', 1)[1].split('/', 1)[0]
+
+        # Only PROD GovCloud strips the subdomain (workaround for prod infrastructure).
+        # DEV/QA GOV (govcloud.dev.keepersecurity.us, govcloud.qa.keepersecurity.us) keep govcloud.
+        if server_hostname == 'govcloud.keepersecurity.us':
+            configured_host = 'connect.keepersecurity.us'
+        else:
+            configured_host = f'connect.{server_hostname}'
+
+        return os.environ.get("ROUTER_HOST", configured_host)
+
     def router_url_from_ksm_config(self) -> str:
         return self.get_router_host(self.hostname)
 
@@ -147,7 +163,11 @@ class Connection(ConnectionBase):
         else:
             router_http_host = self.ws_router_url_from_ksm_config()
 
-        return router_http_host.replace('ws', 'http')
+        # Swap the scheme only: a hostname can contain "ws" too (e.g. "aws").
+        if router_http_host.startswith(('ws://', 'wss://')):
+            router_http_host = 'http' + router_http_host[len('ws'):]
+
+        return router_http_host
 
     def authenticate(self,
                      agent: str,

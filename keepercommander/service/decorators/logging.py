@@ -65,7 +65,6 @@ class GlobalLogger:
         
         # config_path = os.getenv("LOGGING_CONFIG_PATH", "logging_config.yaml")
         if os.path.exists(config_path):
-            utils.ensure_config_permissions(str(config_path))
             with open(config_path, "r") as f:
                 return yaml.safe_load(f).get("logging", {})
         return {"enabled": True, "level": "INFO"}

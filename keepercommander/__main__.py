@@ -53,6 +53,7 @@ def get_params_from_config(config_filename=None, launched_with_shortcut=False, d
     params = KeeperParams()
     params.config_filename = config_filename
     if os.path.exists(config_filename):
+        utils.ensure_config_permissions(config_filename)
         try:
             try:
                 with open(params.config_filename) as config_file:

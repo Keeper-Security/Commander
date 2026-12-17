@@ -255,6 +255,28 @@ class TestDownloadCloudflared(unittest.TestCase):
 
             mock_run.assert_not_called()
 
+    def test_downloads_into_the_user_cache_not_the_package(self):
+        """The package folder may be read-only (root-owned site-packages, Program Files),
+        so the downloaded binary goes to the user cache."""
+        cache_dir = tempfile.mkdtemp()
+
+        def fake_download(url, path):
+            with open(path, 'wb') as f:
+                f.write(b'binary')
+
+        with mock.patch('keepercommander.service.util.tunneling.sys.platform', 'linux'), \
+             mock.patch('keepercommander.service.util.tunneling.subprocess.run', return_value=mock.Mock(returncode=1)), \
+             mock.patch('platform.system', return_value='Linux'), \
+             mock.patch('platform.machine', return_value='x86_64'), \
+             mock.patch('keepercommander.service.util.tunneling.platformdirs.user_cache_dir', return_value=cache_dir), \
+             mock.patch('urllib.request.urlretrieve', side_effect=fake_download):
+            binary_path = tunneling._download_cloudflared()
+
+        self.assertEqual(binary_path, os.path.join(cache_dir, 'bin', 'cloudflared'))
+        self.assertTrue(os.path.isfile(binary_path))
+        package_dir = os.path.dirname(os.path.dirname(os.path.abspath(tunneling.__file__)))
+        self.assertFalse(binary_path.startswith(package_dir))
+
 
 class TestTunnelLogFiles(unittest.TestCase):
     def test_ngrok_and_cloudflare_logs_share_the_same_directory(self):
@@ -271,6 +293,13 @@ class TestTunnelLogFiles(unittest.TestCase):
         with mock.patch('keepercommander.utils.get_default_path', return_value=overridden_dir):
             log_file = tunneling.get_tunnel_log_file('ngrok_subprocess.log')
             self.assertTrue(log_file.startswith(os.path.join(overridden_dir, 'service_logs')))
+
+    def test_tailscale_log_is_in_the_data_dir_with_the_other_tunnel_logs(self):
+        overridden_dir = tempfile.mkdtemp()
+        with mock.patch('keepercommander.utils.get_default_path', return_value=overridden_dir):
+            log_file = tunneling._get_tailscale_log_path()
+
+        self.assertEqual(log_file, os.path.join(overridden_dir, 'service_logs', 'tailscale_subprocess.log'))
 
 
 class TestStartTailscaleFunnel(unittest.TestCase):

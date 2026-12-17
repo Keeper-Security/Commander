@@ -25,6 +25,12 @@ def create_app():
     """Create and configure the Keeper Commander Service."""
     logger.debug("Initializing Keeper Commander Service")
 
+    # Config files are no longer permission-checked on every read; check once at startup.
+    from .. import utils
+    data_dir = utils.get_default_path()
+    for name in ('config.json', 'service_config.json', 'service_config.yaml', 'logging_config.yaml'):
+        utils.ensure_config_permissions(str(data_dir / name))
+
     log = logging.getLogger('werkzeug')
     log.setLevel(logging.ERROR)
     log.addFilter(SSLHandshakeFilter())

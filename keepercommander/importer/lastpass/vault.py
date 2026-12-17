@@ -167,22 +167,30 @@ class Vault(object):
 
         for i, attachment in enumerate(self.attachments):
             tmp_filename = attachment.file_id
+            # The ID comes from the downloaded vault; never let it act as a path
+            if not tmp_filename or os.path.basename(tmp_filename) != tmp_filename or tmp_filename in ('.', '..'):
+                logging.warning('Attachment %s has an invalid ID and is skipped', attachment.name)
+                skip_bad_attachments.append(i)
+                continue
             attachment.tmpfile = os.path.join(self.tmpdir, tmp_filename)
             if os.path.isfile(attachment.tmpfile) and os.path.getsize(attachment.tmpfile) == attachment.lastpass_size:
                 print(f'{i + 1}. Found {attachment.name}')
             else:
                 attachment_stream = fetcher.stream_attachment(session, attachment, **kwargs)
-                if attachment_stream:
-                    try:
-                        with attachment_stream as r:
-                            with open(attachment.tmpfile, 'wb') as f:
-                                print(f'{i + 1}. Downloading {attachment.name} ... ', file=sys.stderr, end='', flush=True)
-                                shutil.copyfileobj(r.raw, f)
-                                print('Done')
-                    except Exception as e:
-                        logging.warning(f'Attachment {attachment.name} failed to download: {e}')
-                        skip_bad_attachments.append(i)
-                        continue
+                if not attachment_stream:
+                    # fetcher has already logged the HTTP error
+                    skip_bad_attachments.append(i)
+                    continue
+                try:
+                    with attachment_stream as r:
+                        with open(attachment.tmpfile, 'wb') as f:
+                            print(f'{i + 1}. Downloading {attachment.name} ... ', file=sys.stderr, end='', flush=True)
+                            shutil.copyfileobj(r.raw, f)
+                            print('Done')
+                except Exception as e:
+                    logging.warning(f'Attachment {attachment.name} failed to download: {e}')
+                    skip_bad_attachments.append(i)
+                    continue
 
             if attachment.file_id in decrypted_file_sizes:
                 attachment.size = decrypted_file_sizes[attachment.file_id]

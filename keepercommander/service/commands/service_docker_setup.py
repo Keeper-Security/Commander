@@ -22,7 +22,7 @@ from ...display import bcolors
 from ..config.config_validation import ConfigValidator, ValidationError
 from ..docker import (
     DockerSetupBase, DockerSetupConstants, DockerSetupPrinter,
-    SetupResult, ServiceConfig, DockerComposeBuilder
+    SetupResult, ServiceConfig, DockerComposeBuilder, write_compose_file
 )
 
 
@@ -162,9 +162,8 @@ class ServiceDockerSetupCommand(Command, DockerSetupBase):
         yaml_content = self.generate_docker_compose_yaml(setup_result, config)
         compose_file = os.path.join(os.getcwd(), 'docker-compose.yml')
         
-        with open(compose_file, 'w') as f:
-            f.write(yaml_content)
-        
+        write_compose_file(compose_file, yaml_content)
+
         DockerSetupPrinter.print_success(f"docker-compose.yml created at {compose_file}", indent=True)
         
         return compose_file

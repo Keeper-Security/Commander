@@ -495,7 +495,7 @@ class ScimPushCommand(EnterpriseCommand):
             destructive = -1
 
         self.sync_groups(scim_url, token, keeper_groups, other_groups, dry_run, destructive=destructive)
-        self.sync_users(scim_url, token, keeper_users, other_users, dry_run)
+        self.sync_users(scim_url, token, keeper_users, other_users, dry_run, destructive=destructive)
         self.sync_membership(scim_url, token, keeper_groups, keeper_users, other_users, dry_run, destructive=destructive)
         api.query_enterprise(params)
         auto_approve = kwargs.get('auto_approve') or ''
@@ -588,7 +588,7 @@ class ScimPushCommand(EnterpriseCommand):
             for keeper_group_id in keeper_group_copy:
                 keeper_group = keeper_group_copy[keeper_group_id]
                 try:
-                    if destructive > 0 or keeper_group.external_id:
+                    if destructive > 0 or (destructive == 0 and keeper_group.external_id):
                         ScimPushCommand.delete_scim_resource(f'{scim_url}/Groups', keeper_group_id, token, dry_run)
                         del keeper_groups[keeper_group_id]
                         logging.info('SCIM deleted group "%s"', keeper_group.name)
@@ -605,7 +605,8 @@ class ScimPushCommand(EnterpriseCommand):
     def sync_users(scim_url, token,
                    keeper_users,
                    external_users,
-                   dry_run=False):  # type: (str, str, Dict[str, ScimUser], Dict[str, ScimUser], bool) -> None
+                   dry_run=False,
+                   destructive=0):  # type: (str, str, Dict[str, ScimUser], Dict[str, ScimUser], bool, int) -> None
         keeper_user_copy = keeper_users.copy()
         external_user_copy = external_users.copy()
         for match_round in range(1):  # 0 - email
@@ -698,6 +699,9 @@ class ScimPushCommand(EnterpriseCommand):
                 keeper_user = keeper_user_copy[keeper_user_id]
                 if not keeper_user.active:
                     continue
+                if destructive < 0:
+                    logging.info('DELETE user "%s" skipped: "Safe Mode" is enforced', keeper_user.email)
+                    continue
                 try:
                     ScimPushCommand.delete_scim_resource(f'{scim_url}/Users', keeper_user_id, token, dry_run)
                     del keeper_users[keeper_user_id]
@@ -735,7 +739,9 @@ class ScimPushCommand(EnterpriseCommand):
                         keeper_user_groups.remove(keeper_group_id)
                     else:
                         add_groups.append(keeper_group_id)
-            if len(keeper_user_groups) > 0:
+            if len(keeper_user_groups) > 0 and destructive < 0:
+                logging.info('Remove user "%s" team memberships skipped: "Safe Mode" is enforced', user.email)
+            elif len(keeper_user_groups) > 0:
                 if destructive > 0:
                     remove_groups.extend(keeper_user_groups)
                 else:

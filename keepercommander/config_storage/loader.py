@@ -245,8 +245,9 @@ def store_config_properties(params):
         try:
             with open(params.config_filename, 'w') as fd:
                 json.dump(config_json, fd, ensure_ascii=False, indent=2)
-            # Set secure file permissions (600) for configuration files containing sensitive data
-            utils.set_file_permissions(params.config_filename)
+            # Secrets are written to the file only with file-based storage
+            if config_json.get(CONFIG_STORAGE_URL, 'file') == 'file':
+                utils.set_file_permissions(params.config_filename)
             if explicitly_use_file and previous_keychain_url:
                 _clear_os_keychain_if_present(previous_keychain_url)
         except Exception as error:
@@ -261,10 +262,6 @@ def load_config_properties(params):
 
     if not isinstance(params.config, dict):
         return
-
-    # Check and fix permissions for existing config files
-    if hasattr(params, 'config_filename') and params.config_filename:
-        utils.ensure_config_permissions(params.config_filename)
 
     if CONFIG_STORAGE_URL in params.config:
         url = params.config[CONFIG_STORAGE_URL]

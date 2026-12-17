@@ -33,7 +33,7 @@ from .proto import APIRequest_pb2 as proto
 from . import crypto, utils
 from cryptography.hazmat.primitives.asymmetric import rsa, ec
 
-CLIENT_VERSION = 'c18.1.0'
+CLIENT_VERSION = 'c18.2.0'
 
 SERVER_PUBLIC_KEYS = {
     1: crypto.load_rsa_public_key(utils.base64_url_decode(
@@ -632,8 +632,11 @@ def v2_execute(context, rq):
             rs = json.loads(rs_data.decode('utf-8'))
             logger = logging.getLogger()
             if logger.level <= logging.DEBUG:
-                logger.debug('>>> Request JSON: [%s]', json.dumps(rq, sort_keys=True, indent=4))
-                logger.debug('<<< Response JSON: [%s]', json.dumps(rs, sort_keys=True, indent=4))
+                # The session token is the one secret in this traffic; the vault data is already encrypted
+                logged_rq = {k: v for k, v in rq.items() if k != 'session_token'}
+                logged_rs = {k: v for k, v in rs.items() if k != 'session_token'} if isinstance(rs, dict) else rs
+                logger.debug('>>> Request JSON: [%s]', json.dumps(logged_rq, sort_keys=True, indent=4))
+                logger.debug('<<< Response JSON: [%s]', json.dumps(logged_rs, sort_keys=True, indent=4))
             return rs
 
         if type(rs_data) is dict:

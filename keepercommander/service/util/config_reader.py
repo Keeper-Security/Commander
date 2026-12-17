@@ -11,6 +11,10 @@
 
 from typing import Any
 
+# Settings whose values must never reach the logs: the response-encryption key and the TLS certificate password
+_SECRET_PARAMS = frozenset(('encryption_private_key', 'certpassword'))
+
+
 class ConfigReader:
     _service_config = None
 
@@ -50,7 +54,8 @@ class ConfigReader:
 
             if handler := param_handlers.get(service_config_param):
                 value = handler()
-                logger.debug(f"Retrieved value for {service_config_param}: {value}")
+                shown = '[REDACTED]' if service_config_param in _SECRET_PARAMS else value
+                logger.debug(f"Retrieved value for {service_config_param}: {shown}")
                 return value
 
             if api_key:

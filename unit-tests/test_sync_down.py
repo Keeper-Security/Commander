@@ -1,8 +1,9 @@
+import json
 from unittest import TestCase, mock
 
 from data_vault import VaultEnvironment, get_synced_params
 from keepercommander.api import sync_down, crypto, utils
-from keepercommander.proto import SyncDown_pb2
+from keepercommander.proto import SyncDown_pb2, record_pb2
 
 vault_env = VaultEnvironment()
 
@@ -166,3 +167,282 @@ class TestSyncDown(TestCase):
             self.assertTrue('shared_folder_key_unencrypted' in sf)
         for t in params.team_cache.values():
             self.assertTrue('team_key_unencrypted' in t)
+
+
+class TestSyncDownKsmAppMembership(TestCase):
+    """KSM App Sharing v2: ksm_app_users / ksm_app_teams caches built from the sync-down response."""
+
+    def setUp(self):
+        self.app_uid_bytes = crypto.get_random_bytes(16)
+        self.app_uid = utils.base64_url_encode(self.app_uid_bytes)
+        self.team_uid_bytes = crypto.get_random_bytes(16)
+        self.team_uid = utils.base64_url_encode(self.team_uid_bytes)
+
+    def _sync(self, params, fill):
+        rs = SyncDown_pb2.SyncDownResponse()
+        rs.continuationToken = crypto.get_random_bytes(64)
+        fill(rs)
+
+        def respond(p, request, endpoint, **kwargs):
+            # a full sync also asks for the record types
+            if endpoint == 'vault/get_record_types':
+                return record_pb2.RecordTypesResponse()
+            return rs
+
+        with mock.patch('keepercommander.api.communicate_rest', side_effect=respond):
+            sync_down(params)
+
+    def _add_user(self, rs, username='member@example.com', manage_users=True, manage_shares=False,
+                  manage_devices=False, removed=False, record_key=None, key_type=None):
+        change = rs.ksmAppUsers.add()
+        change.appRecordUid = self.app_uid_bytes
+        change.username = username
+        change.canManageUsers = manage_users
+        change.canManageShares = manage_shares
+        change.canManageDevices = manage_devices
+        change.removed = removed
+        if record_key is not None:
+            change.recordKey = record_key
+            change.recordKeyType = key_type
+
+    def _add_team(self, rs, manage_users=True, manage_shares=False, manage_devices=False, removed=False):
+        change = rs.ksmAppTeams.add()
+        change.appRecordUid = self.app_uid_bytes
+        change.teamUid = self.team_uid_bytes
+        change.canManageUsers = manage_users
+        change.canManageShares = manage_shares
+        change.canManageDevices = manage_devices
+        change.removed = removed
+
+    def test_app_user_is_cached_with_permission_bits(self):
+        params = get_synced_params()
+        self._sync(params, lambda rs: self._add_user(rs, manage_users=True, manage_shares=False, manage_devices=True))
+
+        entry = params.ksm_app_users[self.app_uid]['member@example.com']
+        self.assertTrue(entry['can_manage_users'])
+        self.assertFalse(entry['can_manage_shares'])
+        self.assertTrue(entry['can_manage_devices'])
+        self.assertNotIn('record_key', entry, 'no key was sent, so none is cached')
+
+    def test_app_user_update_replaces_the_bits(self):
+        params = get_synced_params()
+        self._sync(params, lambda rs: self._add_user(rs, manage_users=True, manage_shares=False))
+        self._sync(params, lambda rs: self._add_user(rs, manage_users=False, manage_shares=True))
+
+        entry = params.ksm_app_users[self.app_uid]['member@example.com']
+        self.assertFalse(entry['can_manage_users'])
+        self.assertTrue(entry['can_manage_shares'])
+
+    def test_removed_app_user_is_dropped_and_others_stay(self):
+        params = get_synced_params()
+
+        def add_two(rs):
+            self._add_user(rs, username='a@example.com')
+            self._add_user(rs, username='b@example.com')
+
+        self._sync(params, add_two)
+        self._sync(params, lambda rs: self._add_user(rs, username='a@example.com', removed=True))
+
+        self.assertNotIn('a@example.com', params.ksm_app_users[self.app_uid])
+        self.assertIn('b@example.com', params.ksm_app_users[self.app_uid])
+
+    def test_app_user_record_key_is_decrypted(self):
+        params = get_synced_params()
+        record_key = crypto.get_random_bytes(32)
+        encrypted = crypto.encrypt_aes_v1(record_key, params.data_key)
+        self._sync(params, lambda rs: self._add_user(
+            rs, record_key=encrypted, key_type=record_pb2.ENCRYPTED_BY_DATA_KEY))
+
+        entry = params.ksm_app_users[self.app_uid]['member@example.com']
+        self.assertEqual(record_key, entry['record_key_unencrypted'])
+
+    def test_app_user_with_undecryptable_key_is_cached_without_the_key(self):
+        params = get_synced_params()
+        self._sync(params, lambda rs: self._add_user(
+            rs, record_key=crypto.get_random_bytes(48), key_type=record_pb2.ENCRYPTED_BY_DATA_KEY))
+
+        entry = params.ksm_app_users[self.app_uid]['member@example.com']
+        self.assertIn('record_key', entry)
+        self.assertNotIn('record_key_unencrypted', entry, 'a bad key must not break the sync')
+
+    def test_app_team_is_cached_then_removed(self):
+        params = get_synced_params()
+        self._sync(params, lambda rs: self._add_team(rs, manage_users=False, manage_devices=True))
+
+        entry = params.ksm_app_teams[self.app_uid][self.team_uid]
+        self.assertFalse(entry['can_manage_users'])
+        self.assertTrue(entry['can_manage_devices'])
+
+        self._sync(params, lambda rs: self._add_team(rs, removed=True))
+        self.assertNotIn(self.team_uid, params.ksm_app_teams[self.app_uid])
+
+    def test_removed_app_record_drops_its_membership_caches(self):
+        params = get_synced_params()
+
+        def add_both(rs):
+            self._add_user(rs)
+            self._add_team(rs)
+
+        self._sync(params, add_both)
+        self._sync(params, lambda rs: rs.removedRecords.append(self.app_uid_bytes))
+
+        self.assertNotIn(self.app_uid, params.ksm_app_users)
+        self.assertNotIn(self.app_uid, params.ksm_app_teams)
+
+    def test_removed_team_is_pruned_from_every_app(self):
+        params = get_synced_params()
+        self._sync(params, lambda rs: self._add_team(rs))
+        self._sync(params, lambda rs: rs.removedTeams.append(self.team_uid_bytes))
+
+        self.assertNotIn(self.team_uid, params.ksm_app_teams[self.app_uid])
+
+    def test_full_resync_clears_the_membership_caches(self):
+        params = get_synced_params()
+
+        def add_both(rs):
+            self._add_user(rs)
+            self._add_team(rs)
+
+        self._sync(params, add_both)
+        self.assertTrue(params.ksm_app_users)
+
+        def full_sync(rs):
+            rs.cacheStatus = SyncDown_pb2.CLEAR
+
+        self._sync(params, full_sync)
+
+        self.assertEqual({}, params.ksm_app_users)
+        self.assertEqual({}, params.ksm_app_teams)
+
+    def test_member_gets_the_app_record_key_from_their_membership(self):
+        """A member who does not own the app has no record key of their own; it comes from the membership row."""
+        params = get_synced_params()
+        record_key = crypto.get_random_bytes(32)
+
+        def fill(rs):
+            record = rs.records.add()
+            record.recordUid = self.app_uid_bytes
+            record.revision = 1
+            record.version = 3
+            record.shared = True
+            record.clientModifiedTime = utils.current_milli_time()
+            record.data = crypto.encrypt_aes_v2(json.dumps({'title': 'Shared App'}).encode('utf-8'), record_key)
+            self._add_user(rs, username=params.user, record_key=crypto.encrypt_aes_v1(record_key, params.data_key),
+                           key_type=record_pb2.ENCRYPTED_BY_DATA_KEY)
+
+        self._sync(params, fill)
+
+        self.assertIn(self.app_uid, params.record_cache, 'the app record must survive the sync')
+        self.assertEqual(record_key, params.record_cache[self.app_uid]['record_key_unencrypted'])
+
+    # A revoked membership must not leave the app record readable for the rest of the session.
+
+    def _add_app_record(self, rs, record_key):
+        record = rs.records.add()
+        record.recordUid = self.app_uid_bytes
+        record.revision = 1
+        record.version = 3
+        record.shared = True
+        record.clientModifiedTime = utils.current_milli_time()
+        record.data = crypto.encrypt_aes_v2(json.dumps({'title': 'Shared App'}).encode('utf-8'), record_key)
+
+    def _add_member_key(self, rs, params, record_key, username=None):
+        self._add_user(rs, username=username or params.user,
+                       record_key=crypto.encrypt_aes_v1(record_key, params.data_key),
+                       key_type=record_pb2.ENCRYPTED_BY_DATA_KEY)
+
+    def _add_team_key(self, rs, team_uid, team_key, record_key, removed=False):
+        change = rs.ksmAppTeams.add()
+        change.appRecordUid = self.app_uid_bytes
+        change.teamUid = utils.base64_url_decode(team_uid)
+        change.removed = removed
+        if not removed:
+            change.recordKey = crypto.encrypt_aes_v1(record_key, team_key)
+            change.recordKeyType = record_pb2.ENCRYPTED_BY_DATA_KEY
+
+    def _vault_team(self, params):
+        team_uid, team = next(iter(params.team_cache.items()))
+        return team_uid, team['team_key_unencrypted']
+
+    def test_removed_own_membership_drops_the_app_record(self):
+        params = get_synced_params()
+        record_key = crypto.get_random_bytes(32)
+
+        def grant(rs):
+            self._add_app_record(rs, record_key)
+            self._add_member_key(rs, params, record_key)
+
+        self._sync(params, grant)
+        self.assertIn('data_unencrypted', params.record_cache[self.app_uid])
+
+        self._sync(params, lambda rs: self._add_user(rs, username=params.user, removed=True))
+
+        self.assertNotIn(self.app_uid, params.record_cache, 'no access remains, so the record must go')
+
+    def test_removed_membership_keeps_the_app_record_when_another_member_row_grants_it(self):
+        """The removal is acted on whatever identity it names; access that remains resolves the key again."""
+        params = get_synced_params()
+        record_key = crypto.get_random_bytes(32)
+
+        def grant(rs):
+            self._add_app_record(rs, record_key)
+            self._add_member_key(rs, params, record_key)
+            self._add_user(rs, username='other@example.com')
+
+        self._sync(params, grant)
+        self._sync(params, lambda rs: self._add_user(rs, username='other@example.com', removed=True))
+
+        record = params.record_cache.get(self.app_uid)
+        self.assertIsNotNone(record, 'this user is still a member')
+        self.assertEqual(record_key, record['record_key_unencrypted'])
+        self.assertEqual('Shared App', json.loads(record['data_unencrypted'])['title'])
+
+    def test_removed_own_membership_keeps_the_app_record_granted_through_a_team(self):
+        params = get_synced_params()
+        record_key = crypto.get_random_bytes(32)
+        team_uid, team_key = self._vault_team(params)
+
+        def grant(rs):
+            self._add_app_record(rs, record_key)
+            self._add_member_key(rs, params, record_key)
+            self._add_team_key(rs, team_uid, team_key, record_key)
+
+        self._sync(params, grant)
+        self._sync(params, lambda rs: self._add_user(rs, username=params.user, removed=True))
+
+        record = params.record_cache.get(self.app_uid)
+        self.assertIsNotNone(record, 'the team still grants the app record')
+        self.assertEqual(record_key, record['record_key_unencrypted'])
+        self.assertEqual('Shared App', json.loads(record['data_unencrypted'])['title'])
+
+    def test_removed_app_team_drops_the_app_record_it_granted(self):
+        params = get_synced_params()
+        record_key = crypto.get_random_bytes(32)
+        team_uid, team_key = self._vault_team(params)
+
+        def grant(rs):
+            self._add_app_record(rs, record_key)
+            self._add_team_key(rs, team_uid, team_key, record_key)
+
+        self._sync(params, grant)
+        self.assertIn(self.app_uid, params.record_cache)
+
+        self._sync(params, lambda rs: self._add_team_key(rs, team_uid, team_key, record_key, removed=True))
+
+        self.assertNotIn(self.app_uid, params.record_cache)
+
+    def test_removed_team_drops_the_app_record_it_granted(self):
+        params = get_synced_params()
+        record_key = crypto.get_random_bytes(32)
+        team_uid, team_key = self._vault_team(params)
+
+        def grant(rs):
+            self._add_app_record(rs, record_key)
+            self._add_team_key(rs, team_uid, team_key, record_key)
+
+        self._sync(params, grant)
+        self.assertIn(self.app_uid, params.record_cache)
+
+        self._sync(params, lambda rs: rs.removedTeams.append(utils.base64_url_decode(team_uid)))
+
+        self.assertNotIn(self.app_uid, params.record_cache)

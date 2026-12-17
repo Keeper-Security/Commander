@@ -1,7 +1,6 @@
 import asyncio
 import json
 import logging
-import os
 import ssl
 import threading
 from datetime import datetime
@@ -9,18 +8,18 @@ from datetime import datetime
 import requests
 from keeper_secrets_manager_core.utils import bytes_to_base64, url_safe_str_to_bytes
 from requests import ConnectionError
-from urllib.parse import urlparse
 
 import google
 
 from . import gateway_helper
 from .pam_dto import GatewayAction
 from .. import base
-from ... import crypto, utils, rest_api
+from ... import constants, crypto, utils, rest_api
 from ...display import bcolors
 from ...error import CommandError, KeeperApiError
 from ...params import KeeperParams
 from ...proto import pam_pb2, router_pb2
+from ...sanitization import sanitize_protobuf_json
 
 
 # `RouterResponseError` lives in `_layer_b` to avoid the pre-existing circular
@@ -30,19 +29,7 @@ from ._layer_b import RouterResponseError
 
 
 def get_router_url(params: KeeperParams):
-    krouter_env_var_name = "KROUTER_URL"
-    if os.getenv(krouter_env_var_name):
-        krouter_server_url = os.getenv(krouter_env_var_name)
-        logging.debug(f"Getting Krouter url from ENV Variable '{krouter_env_var_name}'='{krouter_server_url}'")
-    else:
-        from ...constants import get_router_host
-        base_server_url = params.rest_context.server_base
-        base_server = urlparse(base_server_url).netloc
-        if isinstance(base_server, bytes):
-            base_server = base_server.decode('utf-8')
-        krouter_server_url = 'https://' + get_router_host(base_server)
-
-    return krouter_server_url
+    return constants.get_router_url(params.rest_context.server_base)
 
 
 def get_router_ws_url(params: KeeperParams):
@@ -62,7 +49,7 @@ def router_get_connected_gateways(params):  # type: (KeeperParams) -> pam_pb2.PA
         pam_online_controllers = pam_pb2.PAMOnlineControllers()
         pam_online_controllers.ParseFromString(rs)
         if logging.getLogger().level <= logging.DEBUG:
-            js = google.protobuf.json_format.MessageToJson(pam_online_controllers)
+            js = sanitize_protobuf_json(google.protobuf.json_format.MessageToJson(pam_online_controllers))
             logging.debug('>>> [GW RS] %s: %s', 'get_controllers', js)
 
         return pam_online_controllers
@@ -173,7 +160,7 @@ def _post_request_to_router(params, path, rq_proto=None, rs_type=None, method='p
 
     if rq_proto:
         if logging.getLogger().level <= logging.DEBUG:
-            js = google.protobuf.json_format.MessageToJson(rq_proto)
+            js = sanitize_protobuf_json(google.protobuf.json_format.MessageToJson(rq_proto))
             logging.debug('>>> [GW RQ] %s: %s', path, js)
         encrypted_payload = crypto.encrypt_aes_v2(rq_proto.SerializeToString(), transmission_key)
 
@@ -225,7 +212,7 @@ def _post_request_to_router(params, path, rq_proto=None, rs_type=None, method='p
                     rs_proto = rs_type()
                     rs_proto.ParseFromString(payload_decrypted)
                     if logging.getLogger().level <= logging.DEBUG:
-                        js = google.protobuf.json_format.MessageToJson(rs_proto)
+                        js = sanitize_protobuf_json(google.protobuf.json_format.MessageToJson(rs_proto))
                         logging.debug('>>> [GW RS] %s: %s', 'get_rotation_schedules', js)
                     return rs_proto
                 else:
@@ -417,6 +404,9 @@ def get_dag_leafs(params, encrypted_session_token, encrypted_transmission_key, r
       graphId: number
     }
     """
+    if not record_id:
+        return None
+
     krouter_host = get_router_url(params)
     path = '/api/user/get_leafs'
 
