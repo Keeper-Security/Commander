@@ -381,7 +381,7 @@ class TestThycoticSecretRecordPermissions(TestCase):
         auth = mock.Mock()
         auth.thycotic_search.side_effect = search.__get__(auth, type(auth))
         with mock.patch.object(thycotic.ThycoticMixin, 'connect_to_server', return_value=auth):
-            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(None))
+            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(None, include_record_shares=True))
         records = [item for item in downloaded if getattr(item, 'shares', None)]
         self.assertEqual(self._shares(records[0]), {
             'owner@example.com': (False, False),
