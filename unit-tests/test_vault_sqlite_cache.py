@@ -20,7 +20,7 @@ def online():
 
 
 def _connect(tmp_path):
-    conn = sqlite3.connect(str(tmp_path / 'keeper_db.sqlite'))
+    conn = sqlite3.connect(str(tmp_path / 'keeper_commander_db.sqlite'))
     return lambda: conn
 
 
@@ -66,7 +66,7 @@ def test_round_trip(online, tmp_path):
 def test_nothing_decrypted_is_stored(online, tmp_path):
     conn = _connect(tmp_path)
     vault_cache.save_vault(online, conn)
-    db_bytes = open(str(tmp_path / 'keeper_db.sqlite'), 'rb').read()
+    db_bytes = open(str(tmp_path / 'keeper_commander_db.sqlite'), 'rb').read()
     for rec in online.record_cache.values():
         assert rec['record_key_unencrypted'] not in db_bytes
         assert rec['data_unencrypted'] not in db_bytes
@@ -167,7 +167,7 @@ def test_nsf_round_trip(online, tmp_path):
     assert c.execute('select count(*) from NSFRecord').fetchone()[0] == 2
     assert c.execute('select count(*) from NSFFolder').fetchone()[0] == 1
     assert c.execute('select count(*) from NSFRecordLink').fetchone()[0] == 1
-    db = open(str(tmp_path / 'keeper_db.sqlite'), 'rb').read()
+    db = open(str(tmp_path / 'keeper_commander_db.sqlite'), 'rb').read()
     assert b'NSF record' not in db and b'NSF Folder' not in db
 
     p = _restore(online, conn)

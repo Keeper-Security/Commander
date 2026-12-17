@@ -453,7 +453,7 @@ class KeeperParams:
             if self.config_filename:
                 file_path = os.path.abspath(self.config_filename)
                 file_path = os.path.dirname(file_path)
-                file_path = os.path.join(file_path, 'keeper_db.sqlite')
+                file_path = os.path.join(file_path, 'keeper_commander_db.sqlite')
             else:
                 file_path = ':memory:'
             self.thread_local.sqlite_connection = sqlite3.Connection(file_path)

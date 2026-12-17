@@ -81,7 +81,7 @@ def test_sync_creates_snapshot_without_any_setup(env):
 def test_snapshot_is_encrypted_private_and_names_the_passkey(env):
     online, _, _ = env
     _create(online)
-    path = os.path.join(os.path.dirname(online.config_filename), 'keeper_db.sqlite')
+    path = os.path.join(os.path.dirname(online.config_filename), 'keeper_commander_db.sqlite')
     assert os.name == 'nt' or os.stat(path).st_mode & 0o077 == 0
     raw = open(path, 'rb').read()
     for uid in online.record_cache:
@@ -94,7 +94,7 @@ def test_snapshot_is_encrypted_private_and_names_the_passkey(env):
 def test_no_file_other_than_the_sqlite_database_is_created(env):
     online, _, _ = env
     offline.enable(online)
-    assert sorted(os.listdir(os.path.dirname(online.config_filename))) == ['keeper_db.sqlite']
+    assert sorted(os.listdir(os.path.dirname(online.config_filename))) == ['keeper_commander_db.sqlite']
 
 
 def test_no_snapshot_without_biometric(env):
@@ -411,7 +411,7 @@ def test_biometric_registered_without_local_copy_falls_back_to_password(password
 # --- SQLite vault tables ---------------------------------------------------------------------------------------
 
 def _db_path(params):
-    return os.path.join(os.path.dirname(params.config_filename), 'keeper_db.sqlite')
+    return os.path.join(os.path.dirname(params.config_filename), 'keeper_commander_db.sqlite')
 
 
 def _db_rows(params, table):
@@ -430,7 +430,7 @@ def test_sync_stores_vault_in_sqlite_tables(env):
     _create(online)
     assert _db_rows(online, 'StorageRecord') == len(online.record_cache)
     assert _db_rows(online, 'StorageSharedFolder') == len(online.shared_folder_cache)
-    db = open(os.path.join(os.path.dirname(online.config_filename), 'keeper_db.sqlite'), 'rb').read()
+    db = open(os.path.join(os.path.dirname(online.config_filename), 'keeper_commander_db.sqlite'), 'rb').read()
     for rec in online.record_cache.values():
         assert rec['record_key_unencrypted'] not in db and rec['data_unencrypted'] not in db
 
@@ -472,7 +472,7 @@ def test_sync_alone_does_not_create_offline_vault(env):
     offline.refresh_snapshot(online)
     assert not offline.is_enabled(online)
     assert not offline._bio_slot(online).exists()
-    assert not os.path.exists(os.path.join(os.path.dirname(online.config_filename), 'keeper_db.sqlite'))
+    assert not os.path.exists(os.path.join(os.path.dirname(online.config_filename), 'keeper_commander_db.sqlite'))
 
 
 def test_enable_creates_and_sync_then_refreshes(env):
@@ -569,7 +569,7 @@ def test_enable_without_unlock_method_explains(env):
         with pytest.raises(offline.OfflineError, match='no way to unlock'):
             offline.enable(online)
     assert not offline.is_enabled(online)
-    assert not os.path.exists(os.path.join(os.path.dirname(online.config_filename), 'keeper_db.sqlite'))
+    assert not os.path.exists(os.path.join(os.path.dirname(online.config_filename), 'keeper_commander_db.sqlite'))
 
 
 def test_enable_requires_online_session_and_policy(env):

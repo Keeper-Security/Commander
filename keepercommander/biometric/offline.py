@@ -13,7 +13,7 @@
 
 Opt-in per device: ``this-device offline enable`` stores the vault in the SQLite tables next to the Commander
 config and records how to unlock it; every online sync then refreshes it until
-``this-device offline disable``. Everything lives in the local SQLite database (``keeper_db.sqlite``): the vault
+``this-device offline disable``. Everything lives in the local SQLite database (``keeper_commander_db.sqlite``): the vault
 tables and the OfflineVaultKey table that says how to unlock them. No other file is created. With biometric
 login and its passkey in this Mac's Keychain the key payload is protected like this: its encryption key is
 derived (HKDF-SHA256) from that passkey's private key. ``login --offline`` then:
@@ -156,10 +156,10 @@ def _hashable(value):
 # --------------------------------------------------------------------------- #
 
 def _vault_connection(params):    # type: (Any) -> Any
-    """Connection getter for the SQLite vault: ``keeper_db.sqlite`` next to the config file."""
+    """Connection getter for the SQLite vault: ``keeper_commander_db.sqlite`` next to the config file."""
     if params.config_filename:
         return params.get_connection
-    path = os.path.join(os.path.expanduser('~'), '.keeper', 'keeper_db.sqlite')
+    path = os.path.join(os.path.expanduser('~'), '.keeper', 'keeper_commander_db.sqlite')
     cache = {}
 
     def get_connection():
@@ -189,8 +189,8 @@ def _delete_vault(params, account_uid=None):    # type: (Any, Optional[bytes]) -
 
 def _vault_db_path(params):    # type: (Any) -> str
     if params.config_filename:
-        return os.path.join(os.path.dirname(os.path.abspath(params.config_filename)), 'keeper_db.sqlite')
-    return os.path.join(os.path.expanduser('~'), '.keeper', 'keeper_db.sqlite')
+        return os.path.join(os.path.dirname(os.path.abspath(params.config_filename)), 'keeper_commander_db.sqlite')
+    return os.path.join(os.path.expanduser('~'), '.keeper', 'keeper_commander_db.sqlite')
 
 
 class _Slot:
@@ -627,7 +627,7 @@ def refresh_snapshot(params, create=False):   # type: (Any, bool) -> None
 
 
 def _remove_database_if_unused(params):    # type: (Any) -> bool
-    """Drop the offline vault tables that hold no row (of any account) and delete ``keeper_db.sqlite`` when nothing
+    """Drop the offline vault tables that hold no row (of any account) and delete ``keeper_commander_db.sqlite`` when nothing
     else is left in it. The file is shared with other local caches (PEDM, ...): it is kept while they use it."""
     path = _vault_db_path(params)
     if not os.path.isfile(path):
