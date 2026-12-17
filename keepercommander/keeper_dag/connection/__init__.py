@@ -23,11 +23,16 @@ if TYPE_CHECKING:  # pragma: no cover
 # Try to import the Commander first, then fallback to router_abbr_pb2.
 try:
     # noinspection PyUnresolvedReferences
-    from ...proto import GraphSync_pb2 as gs_pb2   # type: ignore[import]
     from ...proto import router_pb2 as router_pb2  # type: ignore[import]
 except (Exception,):
-    from ..proto import GraphSync_pb2 as gs_pb2
     from ..proto import router_abbr_pb2 as router_pb2
+
+# Attempt to use Commander's before falling back to a local GraphSync_pb2.
+try:
+    # noinspection PyUnresolvedReferences
+    from ...proto import GraphSync_pb2 as gs_pb2
+except (Exception,):
+    from ..proto import GraphSync_pb2 as gs_pb2
 
 
 class ConnectionBase:
@@ -101,6 +106,22 @@ class ConnectionBase:
             return router_response.encryptedPayload
         except Exception as err:
             raise Exception(f"Could not parse router response: {err}")
+
+    @staticmethod
+    def get_router_host(server_hostname: str):
+        # Defensive: accept URL-formatted inputs (e.g. "https://keepersecurity.com")
+        # and extract the bare hostname before the GovCloud subdomain check.
+        if server_hostname and '://' in server_hostname:
+            server_hostname = server_hostname.split('://', 1)[1].split('/', 1)[0]
+
+        # Only PROD GovCloud strips the subdomain (workaround for prod infrastructure).
+        # DEV/QA GOV (govcloud.dev.keepersecurity.us, govcloud.qa.keepersecurity.us) keep govcloud.
+        if server_hostname == 'govcloud.keepersecurity.us':
+            configured_host = 'connect.keepersecurity.us'
+        else:
+            configured_host = f'connect.{server_hostname}'
+
+        return os.environ.get("ROUTER_HOST", configured_host)
 
     def rest_call_to_router(self,
                             http_method: str,

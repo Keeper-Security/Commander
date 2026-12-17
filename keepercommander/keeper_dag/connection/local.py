@@ -1,4 +1,4 @@
-from . import ConnectionBase, gs_pb2
+from . import ConnectionBase
 from ..struct.protobuf import DataStruct as PbDataStruct
 from ..types import DataPayload, EdgeType, SyncQuery, Ref, RefType, DAGData, SyncDataItem, SyncData
 from ..crypto import bytes_to_urlsafe_str, str_to_bytes, urlsafe_str_to_bytes, bytes_to_str
@@ -15,6 +15,13 @@ try:  # pragma: no cover
     from contextlib import closing
 except ImportError:
     raise Exception("Please install the sqlite3 module to use the Local connection.")
+
+# Attempt to use Commander's before falling back to a local GraphSync_pb2.
+try:
+    # noinspection PyUnresolvedReferences
+    from ...proto import GraphSync_pb2 as gs_pb2
+except (Exception,):
+    from ..proto import GraphSync_pb2 as gs_pb2
 
 from typing import Optional, Union, Any, TYPE_CHECKING  # pragma: no cover
 if TYPE_CHECKING:
