@@ -627,7 +627,7 @@ def runcommands(params, commands=None, command_delay=0, quiet=False):
                 time.sleep(command_delay)
 
             if not quiet:
-                logging.info('Executing [%s]...', command)
+                logging.info('Executing [%s]...', redact_command_for_log(command))
             try:
                 result = do_command(params, command)
                 if result is not None:
@@ -1093,7 +1093,7 @@ def loop(params, skip_init=False, suppress_goodbye=False, new_login=False):  # t
                 suppress_errno = True
                 command = command[1:]
             if params.batch_mode:
-                logging.info('> %s', command)
+                logging.info('> %s', redact_command_for_log(command))
             error_no = 1
             result = do_command(params, command)
             error_no = 0
