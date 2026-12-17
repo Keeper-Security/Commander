@@ -511,7 +511,7 @@ class PAMGatewayActionDiscoverResultProcessCommand(PAMGatewayActionDiscoverComma
         while show_current_object:
             print(f"{pad}{bcolors.HEADER}Record Title:{bcolors.ENDC} {content.title}")
 
-            logging.debug(f"Fields: {content.fields}")
+            logging.debug(f"Discovery object has {len(content.fields)} field(s)")
 
             # Display the fields and return a list of fields are editable.
             editable = self._prompt_display_fields(content=content, pad=pad)
