@@ -19,13 +19,12 @@ prompt with ANSI sequences.
 from __future__ import annotations
 
 import os
-import re
 import sys
+import unicodedata
 from typing import Any, List, Optional
 
 
 _BANNER_WIDTH = 72
-_LONG_ARG_THRESHOLD = 80
 
 _SHELL_INTERPRETERS = frozenset({
     'sh', 'bash', 'zsh', 'ksh', 'dash', 'ash', 'fish', 'tcsh', 'csh',
@@ -66,9 +65,6 @@ _INTERPRETER_DASH_C_FLAGS = (
     '-e', '-E', '/c', '/C',
 )
 
-_CONTROL_CHAR_RE = re.compile(r'[\x00-\x1f\x7f-\x9f]')
-
-
 def _use_color() -> bool:
     isatty = getattr(sys.stderr, 'isatty', None)
     return bool(isatty and isatty()) and os.environ.get('NO_COLOR') is None
@@ -89,31 +85,38 @@ def _bold_cyan(s: str) -> str:   return _c('1;36', s)
 
 
 def _sanitize(text: Optional[str]) -> str:
-    """Escape C0/C1 control characters (incl. ESC) from attacker-supplied text.
+    """Escape terminal control/format characters from attacker-supplied text.
 
-    Renders each control character as a visible escape sequence so that
-    (1) the prompt accurately represents what will execute and (2) a newline
-    cannot be hidden inside a comment, making two statements render identically.
+    Uses a C-style representation: backslashes and control characters are
+    escaped so a literal ``\\n`` cannot look like an actual newline (or vice
+    versa) in the prompt.
+    Unicode format controls (including bidirectional overrides) are escaped too,
+    so record text cannot reorder or invisibly alter the displayed command.
     """
     if not isinstance(text, str):
         return ''
 
-    def escape_ctrl(m):
-        c = m.group(0)
+    escaped = []
+    for c in text:
         code = ord(c)
-        if c == '\n':
-            return '\\n'
+        if c == '\\':
+            escaped.append('\\\\')
+        elif c == '\n':
+            escaped.append('\\n')
         elif c == '\t':
-            return '\\t'
+            escaped.append('\\t')
         elif c == '\r':
-            return '\\r'
-        elif code < 0x20:
-            return f'\\x{code:02x}'
-        elif 0x7f <= code < 0xa0:
-            return f'\\x{code:02x}'
-        return c
-
-    return _CONTROL_CHAR_RE.sub(escape_ctrl, text)
+            escaped.append('\\r')
+        elif unicodedata.category(c) in ('Cc', 'Cf', 'Cs', 'Zl', 'Zp'):
+            if code <= 0xff:
+                escaped.append(f'\\x{code:02x}')
+            elif code <= 0xffff:
+                escaped.append(f'\\u{code:04x}')
+            else:
+                escaped.append(f'\\U{code:08x}')
+        else:
+            escaped.append(c)
+    return ''.join(escaped)
 
 
 def _is_interpreter(prog: Optional[str]) -> bool:
@@ -153,25 +156,18 @@ def _dangerous_ssh_option(argv: List[str]) -> Optional[str]:
     return None
 
 
-def _looks_multi_statement(arg: str) -> bool:
-    return (
-        len(arg) > _LONG_ARG_THRESHOLD
-        or ';' in arg
-        or '\n' in arg
-        or '&&' in arg
-        or '||' in arg
-    )
-
-
 def split_shell_statements(script: Optional[str]) -> List[str]:
-    """Split a shell-script into top-level statements.
+    """Best-effort split of a shell-script into top-level statements.
 
     Handles:
     - Single/double quoted strings (quote escaping)
     - Escaped characters (backslash)
     - Shell statement separators (; \n && ||)
     - Comments (#) — # only starts a comment when it begins a word
-      (at line start or preceded by whitespace)
+      (at line start or preceded by an unescaped word separator)
+
+    This is not a shell parser and must not be used to decide what command
+    text is shown to an operator or authorized for execution.
     """
     if not script:
         return []
@@ -189,11 +185,26 @@ def split_shell_statements(script: Optional[str]) -> List[str]:
         buf.clear()
 
     def is_word_boundary(pos: int) -> bool:
-        """True if position is at the start of a shell word (start of line or after whitespace)."""
+        """True if position is at the start of a shell word.
+
+        Separators escaped with a backslash are literal word characters, not
+        boundaries. This also handles an escaped newline (a shell line
+        continuation), which must not make a following ``#`` a comment.
+        """
         if pos == 0:
             return True
         prev_char = script[pos - 1]
-        return prev_char in (' ', '\t', '\n', ';', '&', '|', '(')
+        if prev_char not in (' ', '\t', '\n', ';', '&', '|', '('):
+            return False
+
+        # Count the backslashes immediately before the candidate boundary.
+        # An odd count escapes it; an even count leaves it syntactic.
+        backslash_count = 0
+        i = pos - 2
+        while i >= 0 and script[i] == '\\':
+            backslash_count += 1
+            i -= 1
+        return backslash_count % 2 == 0
 
     while i < n:
         c = script[i]
@@ -289,15 +300,16 @@ def _argv_block(argv: List[str]) -> List[str]:
     lines: List[str] = []
     for i, raw in enumerate(argv):
         label = _dim(f'argv[{i}]')
-        if is_dash_c and i == 2 and _looks_multi_statement(raw):
-            stmts = split_shell_statements(raw)
-            real = [s for s in stmts if s not in ('&&', '||')]
-            if len(real) > 1:
-                lines.append(f'    {label}  {len(real)} statements ({len(raw)} chars):')
-                bar = _yellow('┃')
-                for s in stmts:
-                    lines.append(f'             {bar} {_sanitize(s)}')
-                continue
+        if is_dash_c and i == 2:
+            # Never use the best-effort statement parser as the only source
+            # shown to the operator. Shell syntax is too rich to safely
+            # reconstruct from a lightweight splitter; render the complete
+            # original interpreter argument, with control chars made visible.
+            lines.append(
+                f'    {label}  script ({len(raw)} chars; C-escaped):'
+            )
+            lines.append(f'             {_sanitize(raw)}')
+            continue
         lines.append(f'    {label}  {_sanitize(raw)}')
     return lines
 
@@ -321,7 +333,7 @@ def confirm_argv(stage: str, argv: List[str], record: Any = None) -> bool:
             ' on this machine with your privileges.'
         )
     _emit_warning(warning_lines)
-    _emit_section('Command to execute:', _argv_block(argv))
+    _emit_section('Command to execute (backslashes/control chars escaped):', _argv_block(argv))
     sys.stderr.write('\n')
     return read_yes_no(
         f'{_bold("Run this external command? [y/n]")}{_dim(" (default: n): ")}'

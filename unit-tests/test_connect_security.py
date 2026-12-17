@@ -131,6 +131,28 @@ class TestSplitterDoesNotHidePayloads(unittest.TestCase):
         self.assertEqual(stmts[0], 'echo safe# > /tmp/output')
         self.assertEqual(stmts[1], 'echo next')
 
+    def test_hash_after_escaped_separators_is_not_a_comment(self):
+        # An escaped separator is a literal part of the preceding shell word,
+        # so a # immediately after it cannot hide the rest of the command.
+        scripts = (
+            r'echo safe\;#; echo payload',
+            r'echo safe\&#; echo payload',
+            r'echo safe\|#; echo payload',
+            r'echo safe\(#; echo payload',
+            'echo safe\\\n#; echo payload',
+        )
+        for script in scripts:
+            with self.subTest(script=script):
+                statements = cp.split_shell_statements(script)
+                self.assertIn('#', statements[0])
+                self.assertIn('echo payload', statements)
+
+    def test_even_backslashes_leave_separator_unescaped(self):
+        # Two backslashes quote one another, leaving the semicolon as a real
+        # command separator and # at the start of a comment.
+        statements = cp.split_shell_statements('echo safe\\\\;# comment\necho next')
+        self.assertEqual(statements, ['echo safe\\\\', 'echo next'])
+
     def test_hash_after_whitespace_starts_comment(self):
         # # after whitespace is a comment
         stmts = cp.split_shell_statements('echo safe # this is a comment\necho next')
@@ -144,6 +166,26 @@ class TestSplitterDoesNotHidePayloads(unittest.TestCase):
         self.assertEqual(len(stmts), 2)
         self.assertEqual(stmts[0], 'echo a')
         self.assertEqual(stmts[1], 'echo b')
+
+
+class TestInterpreterScriptsShownVerbatim(unittest.TestCase):
+    def test_argv_block_keeps_complete_script_even_if_parser_misunderstands_it(self):
+        scripts = (
+            r'echo safe\;#; echo payload',
+            r'echo safe\&#; echo payload',
+            r'echo safe\|#; echo payload',
+            r'echo safe\(#; echo payload',
+            'echo safe\\\n#; echo payload',
+            'echo $(true)#; echo payload',
+            'echo safe # comment\n; echo payload',
+        )
+        for script in scripts:
+            with self.subTest(script=script):
+                rendered = '\n'.join(cp._argv_block(['sh', '-c', script]))
+                # The splitter is best-effort only: the confirmation prompt
+                # must always include the complete, sanitized argv[2].
+                self.assertIn(cp._sanitize(script), rendered)
+                self.assertIn('echo payload', rendered)
 
 
 class TestRecordTextIsSanitized(unittest.TestCase):
@@ -169,6 +211,10 @@ class TestRecordTextIsSanitized(unittest.TestCase):
         result = cp._sanitize('echo backup\ncurl http://evil')
         self.assertEqual(result, 'echo backup\\ncurl http://evil')
 
+    def test_literal_backslash_n_is_distinguishable_from_newline(self):
+        self.assertEqual(cp._sanitize('a\\nb'), 'a\\\\nb')
+        self.assertEqual(cp._sanitize('a\nb'), 'a\\nb')
+
     def test_tab_is_escaped(self):
         result = cp._sanitize('a\tb')
         self.assertEqual(result, 'a\\tb')
@@ -176,6 +222,10 @@ class TestRecordTextIsSanitized(unittest.TestCase):
     def test_carriage_return_is_escaped(self):
         result = cp._sanitize('a\rb')
         self.assertEqual(result, 'a\\rb')
+
+    def test_unicode_directional_controls_are_escaped(self):
+        result = cp._sanitize('safe\u202ehidden')
+        self.assertEqual(result, 'safe\\u202ehidden')
 
 
 if __name__ == '__main__':
