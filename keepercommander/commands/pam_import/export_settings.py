@@ -31,7 +31,7 @@ Where each part of ``pam_settings`` lives in the vault:
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import update_schema as us
 from .base import CLIPBOARD_BUFFER_SIZES
@@ -49,7 +49,14 @@ _BYTES_TO_CLIPBOARD_NAME = {size: name for name, size in CLIPBOARD_BUFFER_SIZES.
 _MIN_ELEVATION_MS = 5 * 60 * 1000
 _MAX_ELEVATION_MS = 365 * 24 * 60 * 60 * 1000
 
-_inverse_cache: Dict[str, Dict[str, str]] = {}
+_inverse_cache: Dict[str, Tuple[Dict[str, str], Dict[str, str]]] = {}
+
+_PORT_FORWARD_INVERSE: Dict[str, str] = {
+    us.port_forward_output_key(raw): raw for raw in us.PORT_FORWARD_KEYS
+}
+_SFTP_INVERSE: Dict[str, str] = {
+    us.sftp_output_key(raw): raw for raw in us.SFTP_KEYS
+}
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -72,31 +79,25 @@ def format_duration_ms(ms: Any) -> str:
     return f'{minutes}m'
 
 
-def _inverse_connection_keys(protocol: str) -> Dict[str, str]:
-    """{vault ``connection`` key: import key} for a protocol (dotted keys stand for a nested path)."""
+def _inverse_connection_keys(protocol: str) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """({canonical vault key: import key}, {Web Vault alias key: import key}) for a protocol."""
     protocol = (protocol or '').lower()
     cached = _inverse_cache.get(protocol)
     if cached is not None:
         return cached
-    inverse: Dict[str, str] = {}
+    canonical: Dict[str, str] = {}
     for raw in sorted(us.CONNECTION_KEYS):
         if raw in _LEGACY_RAW_KEYS:
             continue
-        inverse.setdefault(us.connection_output_key(raw, protocol), raw)
-    # keys the Web Vault writes under another name than the import: accepted on the way out, never preferred
+        canonical.setdefault(us.connection_output_key(raw, protocol), raw)
+    # keys the Web Vault writes under another name than the import: accepted as fallback, never preferred
+    aliases: Dict[str, str] = {}
     for import_key, vault_key in us.VAULT_ALIASES.items():
-        if import_key in inverse:
-            inverse.setdefault(vault_key, inverse[import_key])
-    _inverse_cache[protocol] = inverse
-    return inverse
-
-
-def _port_forward_inverse() -> Dict[str, str]:
-    return {us.port_forward_output_key(raw): raw for raw in us.PORT_FORWARD_KEYS}
-
-
-def _sftp_inverse() -> Dict[str, str]:
-    return {us.sftp_output_key(raw): raw for raw in us.SFTP_KEYS}
+        if import_key in canonical and vault_key not in canonical:
+            aliases.setdefault(vault_key, canonical[import_key])
+    pair = (canonical, aliases)
+    _inverse_cache[protocol] = pair
+    return pair
 
 
 def _import_value(raw_key: str, value: Any) -> Any:
@@ -109,6 +110,12 @@ def _import_value(raw_key: str, value: Any) -> Any:
     return value
 
 
+def _put_import_value(out: Dict[str, Any], raw_key: str, value: Any) -> None:
+    converted = _import_value(raw_key, value)
+    if converted is not None and raw_key not in out:
+        out[raw_key] = converted
+
+
 # --------------------------------------------------------------------------------------------------------------
 # pamSettings / pamRemoteBrowserSettings
 # --------------------------------------------------------------------------------------------------------------
@@ -116,7 +123,6 @@ def _import_value(raw_key: str, value: Any) -> Any:
 def sftp_to_import(sftp: Any, title_of: TitleOf) -> Dict[str, Any]:
     if not isinstance(sftp, dict):
         return {}
-    inverse = _sftp_inverse()
     out: Dict[str, Any] = {}
     for key, value in sftp.items():
         if value is None or value == '':
@@ -129,8 +135,8 @@ def sftp_to_import(sftp: Any, title_of: TitleOf) -> Dict[str, Any]:
             title = title_of(value) if isinstance(value, str) else ''
             if title:
                 out['sftp_user_credentials'] = title
-        elif key in inverse:
-            out[inverse[key]] = value
+        elif key in _SFTP_INVERSE:
+            out[_SFTP_INVERSE[key]] = value
         elif key in us.SFTP_KEYS or key in us.SFTP_REFS:
             out[key] = value
         else:
@@ -143,13 +149,9 @@ def connection_to_import(conn: Any, title_of: TitleOf) -> Dict[str, Any]:
     if not isinstance(conn, dict):
         return {}
     protocol = str(conn.get('protocol') or '').lower()
-    inverse = _inverse_connection_keys(protocol)
+    canonical, aliases = _inverse_connection_keys(protocol)
     out: Dict[str, Any] = {}
-
-    def put(raw_key: str, value: Any) -> None:
-        value = _import_value(raw_key, value)
-        if value is not None and raw_key not in out:
-            out[raw_key] = value
+    alias_fallbacks: List[Tuple[str, Any]] = []
 
     for key, value in conn.items():
         if value is None:
@@ -168,28 +170,32 @@ def connection_to_import(conn: Any, title_of: TitleOf) -> Dict[str, Any]:
                 out['sftp'] = sftp
         elif key == 'rbiSettings' and isinstance(value, dict):
             for sub_key, sub_value in value.items():
-                raw = inverse.get(f'rbiSettings.{sub_key}')
+                raw = canonical.get(f'rbiSettings.{sub_key}')
                 if raw:
-                    put(raw, sub_value)
-        elif key in inverse:
-            put(inverse[key], value)
+                    _put_import_value(out, raw, sub_value)
+        elif key in canonical:
+            _put_import_value(out, canonical[key], value)
         elif key in us.CONNECTION_KEYS or key in us.CONNECTION_REFS:
-            put(key, value)    # already an import key (administrative_credentials, launch_credentials ...)
+            _put_import_value(out, key, value)    # already an import key (administrative_credentials, launch_credentials ...)
+        elif key in aliases:
+            alias_fallbacks.append((aliases[key], value))
         else:
             logging.debug('Export: connection key "%s" is not an import key (skipped)', key)
+
+    for raw_key, value in alias_fallbacks:
+        _put_import_value(out, raw_key, value)
     return out
 
 
 def port_forward_to_import(port_forward: Any) -> Dict[str, Any]:
     if not isinstance(port_forward, dict):
         return {}
-    inverse = _port_forward_inverse()
     out: Dict[str, Any] = {}
     for key, value in port_forward.items():
         if value is None or value == '':
             continue
-        if key in inverse:
-            out[inverse[key]] = value
+        if key in _PORT_FORWARD_INVERSE:
+            out[_PORT_FORWARD_INVERSE[key]] = value
         elif key in us.PORT_FORWARD_KEYS:
             out[key] = value
         else:
@@ -315,7 +321,11 @@ def options_from_graph(graph: Any, uid: str, is_rbi: bool, title_of: TitleOf) ->
 # workflow (Router API)
 # --------------------------------------------------------------------------------------------------------------
 
-def workflow_to_import(config: Any, warn: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+def workflow_to_import(
+    config: Any,
+    warn: Optional[Callable[[str], None]] = None,
+    user_email_of: Optional[Callable[[Any], Optional[str]]] = None,
+) -> Dict[str, Any]:
     """``workflow`` of the import from ``read_workflow_config``; {} when there is none or it is trivial.
 
     "Trivial" is the import's own rule: with none of approvals_needed > 0, checkout_needed, require_mfa,
@@ -368,9 +378,14 @@ def workflow_to_import(config: Any, warn: Optional[Callable[[str], None]] = None
         elif item.get('teamUid'):
             principal = {'type': 'team', 'team_uid_base64url': _team_key(item['teamUid'])}
         else:
-            warn(f'a workflow approver with the user id {item.get("userId")} cannot be resolved to an email '
-                 '(left out)')
-            continue
+            user_id = item.get('userId')
+            email = user_email_of(user_id) if (user_id is not None and user_email_of) else None
+            if email:
+                principal = {'type': 'user', 'email': str(email)}
+            else:
+                warn(f'a workflow approver with the user id {user_id} cannot be resolved to an email '
+                     '(left out)')
+                continue
         approver: Dict[str, Any] = {'principal': principal, 'escalation': bool(item.get('escalation'))}
         after = format_duration_ms(item.get('escalationAfterMs'))
         if approver['escalation'] and after:
