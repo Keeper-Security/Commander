@@ -34,7 +34,7 @@ from .rotation_schedule import cron_schedule_error
 
 PAM_RECORD_TYPES = ("pamDatabase", "pamDirectory", "pamMachine", "pamUser", "pamRemoteBrowser")
 PAM_RESOURCES_RECORD_TYPES = ("pamDatabase", "pamDirectory", "pamMachine", "pamRemoteBrowser")
-# resource types accepted by pam project import/extend (export still handles PAM_RESOURCES_RECORD_TYPES only)
+# resource types accepted by pam project import/extend and written by pam project export
 PAM_IMPORT_RESOURCE_TYPES = PAM_RESOURCES_RECORD_TYPES + ("pamCloudResource",)
 PAM_ROTATION_TYPES = ("pamDatabase", "pamDirectory", "pamMachine", "pamUser")
 PAM_CONFIG_TYPES = ("pamNetworkConfiguration", "pamAwsConfiguration", "pamAzureConfiguration", "pamDomainConfiguration", "pamGcpConfiguration", "pamOciConfiguration")

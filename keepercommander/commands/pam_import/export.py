@@ -21,7 +21,7 @@ from enum import Enum
 from functools import partial
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from .base import PAM_CONFIG_TYPES, PAM_RESOURCES_RECORD_TYPES
+from .base import PAM_CONFIG_TYPES, PAM_IMPORT_RESOURCE_TYPES
 from ..base import Command
 from ..pam.config_facades import PamConfigurationRecordFacade
 from .nsf_helpers import get_folder_record_uids
@@ -71,6 +71,7 @@ _RESOURCE_FIELD_MAP = {
     "usermatch": "user_match",
     "sslverification": "ssl_verification",
     "usessl": "use_ssl",
+    "pamcloudresourceaccountidentifier": "account_identifier",
 }
 
 _RBI_RECORD_TYPES = frozenset({"pamRemoteBrowser"})
@@ -300,7 +301,7 @@ class PAMProjectExportCommand(Command):
             for rec_uid, rtype in rows:
                 if not rec_uid or rec_uid == config_uid:
                     continue
-                if rtype in PAM_RESOURCES_RECORD_TYPES:
+                if rtype in PAM_IMPORT_RESOURCE_TYPES:
                     add_resource(rec_uid)
                 elif rtype in _USER_RECORD_TYPES and rec_uid not in seen_users:
                     seen_users.add(rec_uid)
@@ -682,7 +683,7 @@ class PAMProjectExportCommand(Command):
             if not res_record or not isinstance(res_record, vault.TypedRecord):
                 logging.debug("Export: skipping resource UID %s (not found or not TypedRecord)", res_uid)
                 continue
-            if res_record.record_type not in PAM_RESOURCES_RECORD_TYPES:
+            if res_record.record_type not in PAM_IMPORT_RESOURCE_TYPES:
                 logging.debug(
                     "Export: skipping record %s with type '%s' (not a PAM resource type)",
                     res_uid, res_record.record_type,

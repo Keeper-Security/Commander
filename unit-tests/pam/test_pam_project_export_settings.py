@@ -571,6 +571,49 @@ class TestExportIntegration(unittest.TestCase):
         settings = cmd._finalize_pam_settings(MagicMock(), cloud, {})
         self.assertTrue(settings['options']['jit_settings']['elevate'])
 
+    def test_execute_exports_pam_cloud_resource(self):
+        cloud_uid, cloud_user_uid = 'res-cloud-1', 'usr-cloud'
+        cfg = _record(CONFIG_UID, 'Demo PAM', 'pamNetworkConfiguration', version=6)
+        cfg.fields = [_field('pamResources', [{'resourceRef': [cloud_uid], 'folderUid': ''}])]
+        cloud = _record(cloud_uid, 'Okta Admin', 'pamCloudResource')
+        cloud.fields = [
+            _field('rbiUrl', 'https://example.okta.com/'),
+            _field('accountNumber', '0oa1b2c3', label='pamCloudResourceAccountIdentifier'),
+            _field('pamRemoteBrowserSettings', [{
+                'connection': {'protocol': 'http', 'httpCredentialsUid': cloud_user_uid},
+            }]),
+        ]
+        cloud_user = _record(cloud_user_uid, 'Okta Login', 'pamUser')
+        cloud_user.fields = [_field('login', 'okta@example.com')]
+        records = {CONFIG_UID: cfg, cloud_uid: cloud, cloud_user_uid: cloud_user}
+
+        graph = GraphState(0, [
+            _data_edge(cloud_uid, 'jit_settings', {'elevate': True, 'elevationMethod': 'role',
+                                                   'elevationString': 'okta-admins'}),
+        ])
+        params = MagicMock()
+        params.record_cache = {uid: {} for uid in records}
+        cmd = PAMProjectExportCommand()
+
+        def fake_dag_context(_params, _config_uid):
+            cmd._graph_state = graph
+            return dict(_ALLOWED), [], {}
+
+        with patch('keepercommander.commands.pam_import.export.load_pam_record', side_effect=lambda _p, u: records.get(u)), \
+                patch.object(cmd, '_load_dag_context', side_effect=fake_dag_context), \
+                patch('keepercommander.commands.pam_import.workflow_apply.read_workflow_config', return_value=None):
+            exported = json.loads(cmd.execute(params, project_uid=CONFIG_UID))
+
+        resources = {r['uid']: r for r in exported['pam_data']['resources']}
+        self.assertIn(cloud_uid, resources)
+        res = resources[cloud_uid]
+        self.assertEqual(res['type'], 'pamCloudResource')
+        self.assertEqual(res['url'], 'https://example.okta.com/')
+        self.assertEqual(res['account_identifier'], '0oa1b2c3')
+        self.assertEqual(res['pam_settings']['connection']['autofill_credentials'], 'Okta Login')
+        self.assertEqual(res['pam_settings']['options']['jit_settings']['elevation_string'], 'okta-admins')
+        self.assertIn(cloud_user_uid, {u['uid'] for u in exported['pam_data']['users']})
+
     def test_secret_detection_covers_user_keys_and_connection_secrets(self):
         self.assertFalse(PAMProjectExportCommand._export_contains_password(
             [{'pam_settings': {'connection': {'protocol': 'ssh'}}, 'users': []}],
