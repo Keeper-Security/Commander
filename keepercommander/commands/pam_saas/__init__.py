@@ -1,4 +1,5 @@
 from __future__ import annotations
+import getpass
 import json
 from ..pam.router_helper import router_send_action_to_gateway
 from ..pam.pam_dto import GatewayAction
@@ -376,13 +377,14 @@ def get_field_input(params: KeeperParams,
             extra_text.append(f"Allowed values: {bcolors.BOLD}" +
                               f"{bcolors.ENDC}, {bcolors.BOLD}".join(valid_values) + bcolors.ENDC)
         if current_value is not None:
-            extra_text.append(f"Enter for current value '{bcolors.OKGREEN}{current_value}{bcolors.ENDC}'")
+            shown_value = "********" if field.is_secret else current_value
+            extra_text.append(f"Enter for current value '{bcolors.OKGREEN}{shown_value}{bcolors.ENDC}'")
         if field.default_value is not None:
             extra_text.append(f"Enter for default value '{bcolors.OKBLUE}{field.default_value}{bcolors.ENDC}'")
         if len(extra_text) > 0:
             prompt += f" (" + "; ".join(extra_text) + ")"
         prompt += " > "
-        value = input(prompt).strip()
+        value = (getpass.getpass(prompt) if field.is_secret else input(prompt)).strip()
         if value == "":
             if current_value is not None:
                 value = current_value
