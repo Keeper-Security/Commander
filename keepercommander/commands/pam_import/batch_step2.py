@@ -24,7 +24,11 @@ from .base import (
     parse_command_options,
 )
 from ..pam.jit_utils import is_jit_elevation_active
-from .keeper_ai_settings import set_resource_jit_settings, set_resource_keeper_ai_settings
+from .keeper_ai_settings import (
+    get_resource_admin_uid,
+    set_resource_jit_settings,
+    set_resource_keeper_ai_settings,
+)
 from .rotation_throttle import RotationThrottle
 from .throttle_retry import IMPORT_ON_EXHAUSTED, call_with_throttle_retry, rest_fail_on_throttle
 from .workflow_apply import apply_workflow
@@ -683,17 +687,17 @@ def run_step2_global_profile_rotations(params, prc, users, pam_cfg_uid, *,
 
 
 
-def add_jit_domain_links(tdag, resources) -> bool:
+def add_jit_domain_links(tdag, resources, errors_out=None) -> bool:
     """Accumulate machine→pamDirectory JIT domain LINK edges on shared tdag.
 
     KRouter's own configure_resource refuses a domain link when the pamDirectory has no is_admin ACL edge
-    (RRC_BAD_STATE); this legacy direct write skips that check, so warn when the directory defined in this import
-    has no administrative credential (directories that already exist in the vault are not checked here).
+    (RRC_BAD_STATE); this direct write enforces the same prerequisite on the shared graph, which holds both the
+    directories defined in this import and the ones already in the vault. A link to a directory without an
+    administrator is skipped and recorded in *errors_out*; the rest of the import is not affected.
     """
     added = False
-    directories = {getattr(r, 'uid', None): r for r in resources
-                   if str(getattr(r, 'type', '') or '').lower() == 'pamdirectory'}
-    warned = set()
+    titles = {getattr(r, 'uid', None): getattr(r, 'title', '') for r in resources
+              if str(getattr(r, 'type', '') or '').lower() == 'pamdirectory'}
     for mach in resources:
         if getattr(mach, '_extend_tag', 'new') == 'existing':
             continue
@@ -704,13 +708,15 @@ def add_jit_domain_links(tdag, resources) -> bool:
         dir_uid = getattr(jit, 'pam_directory_uid', None)
         if not dir_uid:
             continue
-        dir_obj = directories.get(dir_uid)
-        if dir_obj is not None and dir_uid not in warned and not get_admin_credential(dir_obj, True):
-            warned.add(dir_uid)
-            logging.warning(
-                f'JIT domain directory "{getattr(dir_obj, "title", "") or dir_uid}" has no administrative_credentials - '
-                'the Web Vault / KRouter require an admin credential on the domain directory for JIT domain accounts '
-                '(KRouter returns RRC_BAD_STATE for a domain link without an is_admin ACL).')
+        if not get_resource_admin_uid(tdag.linking_dag, dir_uid):
+            mach_title = getattr(mach, 'title', '') or mach.uid
+            dir_title = titles.get(dir_uid) or dir_uid
+            message = (f'JIT domain link of "{mach_title}": directory "{dir_title}" has no administrative '
+                       'credential (KRouter requires an is_admin ACL on the domain directory)')
+            if errors_out is not None:
+                errors_out.append(message)
+            logging.error(f'DAG setup: {message} - link skipped')
+            continue
         dag = tdag.linking_dag
         machine_vertex = dag.get_vertex(mach.uid)
         dir_vertex = dag.get_vertex(dir_uid)
