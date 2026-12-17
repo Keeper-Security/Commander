@@ -77,7 +77,8 @@ def user_type_of(user: Any) -> str:
     rt = str(user.get('type', '')) if isinstance(user, dict) else ''
     rt = next((x for x in _USER_TYPES if x.lower() == rt.lower()), rt)
     if rt not in _USER_TYPES and isinstance(user, dict):
-        pam_keys = ('private_pem_key', 'distinguished_name', 'connect_database', 'managed', 'scripts', 'rotation_settings')
+        pam_keys = ('private_pem_key', 'public_pem_key', 'private_key_passphrase',
+                    'distinguished_name', 'connect_database', 'managed', 'scripts', 'rotation_settings')
         if user.get('url'):
             rt = 'login'
         elif any(k in user for k in pam_keys):

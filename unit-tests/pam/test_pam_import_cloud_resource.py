@@ -110,7 +110,7 @@ class TestLoad:
 class TestRecordAndTypes:
     def test_import_accepts_the_type_but_export_list_is_unchanged(self):
         assert 'pamCloudResource' in PAM_IMPORT_RESOURCE_TYPES
-        assert 'pamCloudResource' not in PAM_RESOURCES_RECORD_TYPES      # exporter does not handle it yet
+        assert 'pamCloudResource' not in PAM_RESOURCES_RECORD_TYPES
 
     def test_record_add_kwargs(self):
         obj = _cloud(account_identifier='0oa1b2c3')

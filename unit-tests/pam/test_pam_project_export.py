@@ -1087,7 +1087,6 @@ class TestAclCredentialExport(unittest.TestCase):
         self.assertEqual(found[self.DIR_UID]["launch"], [self.LAUNCH_UID])
         self.assertNotIn("other-res", found)
 
-
     def test_title_collision_nests_single_resource_user_under_that_resource(self):
         """Two machines each with a 'Domain Admin' must keep their own admin resolvable on import."""
         from keepercommander.commands.pam_import.base import (
