@@ -4627,6 +4627,7 @@ class PAMGatewayRemoveCommand(Command):
                         if utils.base64_url_encode(x.controllerUid) == gateway_name
                         or x.controllerName.lower() == gateway_name.lower()), None)
         if gateway:
+            ensure_gateway_application_access(params, gateway, 'pam gateway remove')
             gateway_helper.remove_gateway(params, gateway.controllerUid)
             logging.info('Gateway %s has been removed.', gateway.controllerName)
         else:
