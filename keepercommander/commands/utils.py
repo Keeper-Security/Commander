@@ -2100,7 +2100,7 @@ class LogoutCommand(Command):
 
             sp_url_builder = sp_url_builder._replace(path=sp_url_builder.path.replace('/login', '/logout'), query=urllib.parse.urlencode(sp_url_query, doseq=True))
             sp_url = urllib.parse.urlunparse(sp_url_builder)
-            logging.info('SSO Logout URL\n%s', sp_url)
+            print(f'SSO Logout URL\n{sp_url}')
 
         # Preserve commands queue (clear_session() clears it, but we need 'q' to exit)
         saved_commands = list(params.commands)
