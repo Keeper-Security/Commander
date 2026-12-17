@@ -2098,6 +2098,13 @@ class TrashMixin:
     deleted_shared_folder_cache = {}
 
     @staticmethod
+    def clear_cache():   # type: () -> None
+        TrashMixin.last_revision = 0
+        TrashMixin.deleted_record_cache.clear()
+        TrashMixin.orphaned_record_cache.clear()
+        TrashMixin.deleted_shared_folder_cache.clear()
+
+    @staticmethod
     def _ensure_deleted_records_loaded(params, reload=False):   # type: (KeeperParams, bool) -> None
         if params.revision != TrashMixin.last_revision or reload:
             # 1

@@ -375,6 +375,8 @@ class KeeperParams:
         self.nested_share_raw_dag_data = []
         self.nested_share_folder_share_cache = {}
         self.nested_share_record_share_cache = {}
+        from .commands.record import TrashMixin
+        TrashMixin.clear_cache()
         self.ws = None
         if self.ssh_agent:
             self.ssh_agent.close()
