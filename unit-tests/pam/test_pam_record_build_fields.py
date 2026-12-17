@@ -122,7 +122,8 @@ class TestEveryFieldFitsTheServerTemplate(unittest.TestCase):
         'pamDirectory': dict(host='h', port='389', use_ssl=True, domain_name='d.example', alternative_ips='1.1.1.1',
                              directory_id='x', directory_type='active_directory', user_match='ou',
                              provider_group='g', provider_region='r', otp='otpauth://totp/x?secret=ABC'),
-        'pamUser': dict(login='u', password='p', private_pem_key='k', distinguished_name='cn=u', connect_database='db',
+        'pamUser': dict(login='u', password='p', private_pem_key='k', public_pem_key='PUB',
+                        private_key_passphrase='phrase', distinguished_name='cn=u', connect_database='db',
                         managed=True, otp='otpauth://totp/x?secret=ABC',
                         custom=[{'type': 'text', 'label': 'Team', 'value': 'ops'}]),
         'pamRemoteBrowser': dict(url='https://x.example', otp='otpauth://totp/x?secret=ABC'),
@@ -167,6 +168,8 @@ class TestEveryFieldFitsTheServerTemplate(unittest.TestCase):
         user = self.build('pamUser')
         self.assertEqual([(f.label, f.value) for f in user.custom], [('Team', ['ops'])])
         self.assertEqual(next(f.value for f in user.fields if f.label == 'privatePEMKey'), ['k'])
+        self.assertEqual(next(f.value for f in user.fields if f.label == 'publicKey'), ['PUB'])
+        self.assertEqual(next(f.value for f in user.fields if f.label == 'privateKeyPassphrase'), ['phrase'])
 
 
 class TestFieldLabels(unittest.TestCase):

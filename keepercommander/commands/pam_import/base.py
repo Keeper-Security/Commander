@@ -34,7 +34,7 @@ from .rotation_schedule import cron_schedule_error
 
 PAM_RECORD_TYPES = ("pamDatabase", "pamDirectory", "pamMachine", "pamUser", "pamRemoteBrowser")
 PAM_RESOURCES_RECORD_TYPES = ("pamDatabase", "pamDirectory", "pamMachine", "pamRemoteBrowser")
-# resource types accepted by pam project import/extend (export still handles PAM_RESOURCES_RECORD_TYPES only)
+# resource types accepted by pam project import/extend and written by pam project export
 PAM_IMPORT_RESOURCE_TYPES = PAM_RESOURCES_RECORD_TYPES + ("pamCloudResource",)
 PAM_ROTATION_TYPES = ("pamDatabase", "pamDirectory", "pamMachine", "pamUser")
 PAM_CONFIG_TYPES = ("pamNetworkConfiguration", "pamAwsConfiguration", "pamAzureConfiguration", "pamDomainConfiguration", "pamGcpConfiguration", "pamOciConfiguration")
@@ -1317,6 +1317,8 @@ class PamUserObject():
         self.login = None
         self.password = None
         self.privatePEMKey = None
+        self.publicPEMKey = None  # ft: secret, label publicKey (JSON: public_pem_key)
+        self.privateKeyPassphrase = None  # ft: secret, label privateKeyPassphrase (JSON: private_key_passphrase)
         self.distinguishedName = None
         self.connectDatabase = None
         self.managed = None
@@ -1345,6 +1347,8 @@ class PamUserObject():
         obj.login = _opt_str(data, "login")
         obj.password = _opt_str(data, "password")
         obj.privatePEMKey = _opt_str(data, "private_pem_key")
+        obj.publicPEMKey = _opt_str(data, "public_pem_key")
+        obj.privateKeyPassphrase = _opt_str(data, "private_key_passphrase")
         obj.distinguishedName = _opt_str(data, "distinguished_name")
         obj.connectDatabase = _opt_str(data, "connect_database")
         obj.managed = utils.value_to_boolean(data["managed"]) if "managed" in data else None
@@ -1382,6 +1386,8 @@ class PamUserObject():
         if self.login: fields.append(f"f.login={self.login}")
         if self.password: fields.append(f"f.password={self.password}")
         if self.privatePEMKey: fields.append(f"f.secret.privatePEMKey={self.privatePEMKey}")
+        if self.publicPEMKey: fields.append(f"f.secret.publicKey={self.publicPEMKey}")
+        if self.privateKeyPassphrase: fields.append(f"f.secret.privateKeyPassphrase={self.privateKeyPassphrase}")
         if self.distinguishedName: fields.append(f"f.text.distinguishedName={self.distinguishedName}")
         if self.connectDatabase: fields.append(f"f.text.connectDatabase={self.connectDatabase}")
 

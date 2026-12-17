@@ -1369,6 +1369,8 @@ Workflow controls how privileged access to a resource is gated: how many approva
 				"login": "pamuser1",
 				"password": "*****",
 				"private_pem_key": "-----BEGIN RSA PRIVATE KEY-----\n-----END RSA PRIVATE KEY-----",
+				"public_pem_key": "ssh-rsa AAAAB3NzaC1yc2E... user1@host",
+				"private_key_passphrase": "*****",
 				"distinguished_name": "User1 Distinguished Name",
 				"connect_database": "user1_connect_db1",
 				"managed" : true,
