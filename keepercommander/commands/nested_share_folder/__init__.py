@@ -95,7 +95,7 @@ def register_command_info(aliases, command_info):
     """Register command help descriptions."""
     command_info['nsf-mkdir']                     = 'Create a Nested Share Folder'
     command_info['nsf-record-add']                = 'Create a Nested Share Record'
-    command_info['nsf-record-update']             = 'Update a Nested Share Record'
+    command_info['nsf-record-update']             = 'Update a Nested Share Record and replace its attachments'
     command_info['nsf-rndir']                     = 'Rename a Nested Share Folder'
     command_info['nsf-list']                      = 'List Nested Share folders and records'
     command_info['nsf-share-folder']              = 'Grant/update/revoke folder access'

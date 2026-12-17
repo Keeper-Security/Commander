@@ -1,6 +1,7 @@
 import json
 import os
 import io
+import tempfile
 from typing import Union
 
 from unittest import TestCase, mock
@@ -11,6 +12,7 @@ from helper import KeeperApiHelper
 from keepercommander import api, utils, crypto, attachment, vault, vault_extensions, subfolder
 from keepercommander.commands import record, record_edit
 from keepercommander.error import CommandError
+from keepercommander.proto import record_pb2
 
 
 class TestRecord(TestCase):
@@ -408,6 +410,61 @@ class TestRecord(TestCase):
             cmd.execute(params, uid=record_uid)
             cmd.execute(params, format='json', uid=record_uid)
 
+    def test_get_typed_record_json_includes_attachment_names_and_uids(self):
+        params = get_synced_params()
+        record_uid = utils.generate_uid()
+        file_uid = utils.generate_uid()
+        record_key = utils.generate_aes_key()
+        file_key = utils.generate_aes_key()
+        parent_data = {
+            'record_uid': record_uid,
+            'version': 3,
+            'revision': 11,
+            'record_key_unencrypted': record_key,
+            'data_unencrypted': json.dumps({
+                'title': 'Record with attachment',
+                'type': 'login',
+                'fields': [{'type': 'fileRef', 'value': [file_uid]}],
+            }).encode('utf-8'),
+        }
+        file_data = {
+            'record_uid': file_uid,
+            'version': 4,
+            'record_key_unencrypted': file_key,
+            'data_unencrypted': json.dumps({
+                'title': 'image (20).png',
+                'name': 'image (20).png',
+                'size': 1234,
+                'type': 'image/png',
+            }).encode('utf-8'),
+        }
+        params.record_cache[record_uid] = parent_data
+        params.record_cache[file_uid] = file_data
+        captured = []
+
+        with mock.patch('builtins.print', side_effect=captured.append), \
+                mock.patch('keepercommander.api.get_record_shares'), \
+                mock.patch('keepercommander.api.get_share_admins_for_record', return_value=[]):
+            record.RecordGetUidCommand().execute(
+                params, uid=record_uid, format='json')
+
+        payload = json.loads(captured[-1])
+        self.assertEqual(
+            next(x for x in payload['fields'] if x['type'] == 'fileRef')['value'],
+            [file_uid])
+        self.assertEqual(payload['attachments'], [{
+            'uid': file_uid,
+            'name': 'image (20).png',
+        }])
+
+        captured.clear()
+        with mock.patch('builtins.print', side_effect=captured.append), \
+                mock.patch('keepercommander.api.get_record_shares'), \
+                mock.patch('keepercommander.api.get_share_admins_for_record', return_value=[]):
+            record.RecordGetUidCommand().execute(params, uid=record_uid)
+        self.assertIn('image (20).png', '\n'.join(str(line) for line in captured))
+        self.assertIn(file_uid, '\n'.join(str(line) for line in captured))
+
     def test_record_list_command_with_fields(self):
         params = get_synced_params()
         cmd = record.RecordListCommand()
@@ -618,6 +675,218 @@ class TestRecord(TestCase):
                 mock.patch('os.path.abspath', return_value='/file_name'):
             cmd.execute(params, record=record_uid)
 
+    def test_download_nsf_attachment_uses_record_link_key(self):
+        params = get_synced_params()
+        record_uid = utils.generate_uid()
+        file_uid = utils.generate_uid()
+        record_key = utils.generate_aes_key()
+        file_key = utils.generate_aes_key()
+        params.nested_share_records[record_uid] = {
+            'record_uid': record_uid,
+            'version': 3,
+            'record_key_unencrypted': record_key,
+        }
+        params.nested_share_record_data[record_uid] = {
+            'data_json': {
+                'title': 'Shared record',
+                'type': 'login',
+                'fields': [{'type': 'fileRef', 'value': [file_uid]}],
+            },
+        }
+        # The file record metadata is available in NSF sync, but its key is
+        # supplied by the encrypted record link from the parent record.
+        params.nested_share_records[file_uid] = {
+            'record_uid': file_uid,
+            'version': 4,
+        }
+        params.nested_share_record_data[file_uid] = {
+            'data_json': {
+                'title': 'Attachment',
+                'name': 'attachment.txt',
+                'type': 'text/plain',
+                'size': 7,
+            },
+        }
+        params.nested_share_record_links[file_uid] = [{
+            'parent_uid': record_uid,
+            'record_key': crypto.encrypt_aes_v2(file_key, record_key),
+        }]
+
+        response = record_pb2.FilesGetResponse()
+        file_status = response.files.add()
+        file_status.record_uid = utils.base64_url_decode(file_uid)
+        file_status.status = record_pb2.FG_SUCCESS
+        file_status.url = 'https://keepersecurity.com/files/attachment'
+        file_status.success_status_code = 200
+        file_status.fileKeyType = record_pb2.ENCRYPTED_BY_DATA_KEY_GCM
+
+        with mock.patch('keepercommander.api.communicate_rest', return_value=response) as communicate:
+            downloads = list(attachment.prepare_attachment_download(params, record_uid))
+
+        self.assertEqual(len(downloads), 1)
+        self.assertEqual(downloads[0].file_id, file_uid)
+        self.assertEqual(downloads[0].title, 'attachment.txt')
+        self.assertEqual(downloads[0].encryption_key, file_key)
+        self.assertTrue(downloads[0].is_gcm_encrypted)
+        request = communicate.call_args.args[1]
+        self.assertEqual(request.record_uids, [utils.base64_url_decode(file_uid)])
+
+    def test_download_nsf_attachment_loads_uncached_linked_file(self):
+        from keepercommander.proto import record_details_pb2
+
+        params = get_synced_params()
+        record_uid = utils.generate_uid()
+        file_uid = utils.generate_uid()
+        record_key = utils.generate_aes_key()
+        file_key = utils.generate_aes_key()
+        params.nested_share_records[record_uid] = {
+            'record_uid': record_uid,
+            'version': 3,
+            'record_key_unencrypted': record_key,
+        }
+        params.nested_share_record_data[record_uid] = {
+            'data_json': {
+                'title': 'Shared record',
+                'type': 'login',
+                'fields': [{'type': 'fileRef', 'value': [file_uid]}],
+            },
+        }
+        params.nested_share_record_links[file_uid] = [{
+            'parent_uid': record_uid,
+            'record_key': crypto.encrypt_aes_v2(file_key, record_key),
+        }]
+
+        linked_data = record_details_pb2.RecordDataResponse()
+        parent_status = linked_data.data.add()
+        parent_status.recordUid = utils.base64_url_decode(record_uid)
+        parent_status.version = 3
+        file_status_data = parent_status.linkedRecordData.add()
+        file_status_data.recordUid = utils.base64_url_decode(file_uid)
+        file_status_data.version = 4
+        file_data = {'title': 'Attachment', 'name': 'attachment.txt', 'size': 7}
+        encrypted_file_data = crypto.encrypt_aes_v2(
+            json.dumps(file_data).encode('utf-8'), file_key)
+        file_status_data.encryptedRecordData = utils.base64_url_encode(encrypted_file_data)
+
+        file_response = record_pb2.FilesGetResponse()
+        status = file_response.files.add()
+        status.record_uid = utils.base64_url_decode(file_uid)
+        status.status = record_pb2.FG_SUCCESS
+        status.url = 'https://keepersecurity.com/files/attachment'
+        status.success_status_code = 200
+        status.fileKeyType = record_pb2.ENCRYPTED_BY_DATA_KEY_GCM
+
+        def communicate_rest(_params, request, endpoint, **_kwargs):
+            if endpoint == 'vault/records/v3/details/data':
+                return linked_data
+            if endpoint == 'vault/files_download':
+                return file_response
+            raise AssertionError(f'Unexpected endpoint: {endpoint}')
+
+        with mock.patch('keepercommander.api.communicate_rest', side_effect=communicate_rest):
+            downloads = list(attachment.prepare_attachment_download(params, record_uid))
+
+        self.assertEqual(len(downloads), 1)
+        self.assertEqual(downloads[0].file_id, file_uid)
+        self.assertEqual(downloads[0].title, 'attachment.txt')
+        self.assertEqual(downloads[0].encryption_key, file_key)
+
+    def test_linked_attachment_metadata_is_fetched_in_one_batch(self):
+        from keepercommander.proto import record_details_pb2
+
+        params = get_synced_params()
+        record_uid = utils.generate_uid()
+        record_key = utils.generate_aes_key()
+        file_uids = [utils.generate_uid(), utils.generate_uid()]
+        file_keys = {uid: utils.generate_aes_key() for uid in file_uids}
+        params.nested_share_records[record_uid] = {
+            'record_uid': record_uid,
+            'version': 3,
+            'record_key_unencrypted': record_key,
+        }
+        params.nested_share_record_data[record_uid] = {
+            'data_json': {
+                'title': 'Shared record',
+                'type': 'login',
+                'fields': [{'type': 'fileRef', 'value': file_uids}],
+            },
+        }
+        params.nested_share_record_links.update({
+            file_uid: [{
+                'parent_uid': record_uid,
+                'record_key': crypto.encrypt_aes_v2(file_keys[file_uid], record_key),
+            }]
+            for file_uid in file_uids
+        })
+
+        linked_data = record_details_pb2.RecordDataResponse()
+        parent_status = linked_data.data.add()
+        parent_status.recordUid = utils.base64_url_decode(record_uid)
+        parent_status.version = 3
+        for index, file_uid in enumerate(file_uids):
+            file_status = parent_status.linkedRecordData.add()
+            file_status.recordUid = utils.base64_url_decode(file_uid)
+            file_status.version = 4
+            encrypted_data = crypto.encrypt_aes_v2(
+                json.dumps({
+                    'title': f'Attachment {index}',
+                    'name': f'attachment-{index}.txt',
+                    'size': 7,
+                }).encode('utf-8'),
+                file_keys[file_uid])
+            file_status.encryptedRecordData = utils.base64_url_encode(encrypted_data)
+
+        with mock.patch('keepercommander.api.communicate_rest', return_value=linked_data) as communicate:
+            records = attachment.load_linked_attachment_records(
+                params, record_uid, file_uids)
+
+        self.assertEqual(set(records), set(file_uids))
+        self.assertEqual(
+            [records[uid].name for uid in file_uids],
+            ['attachment-0.txt', 'attachment-1.txt'])
+        communicate.assert_called_once()
+        request = communicate.call_args.args[1]
+        self.assertEqual(
+            request.recordUids,
+            [utils.base64_url_decode(record_uid)] +
+            [utils.base64_url_decode(uid) for uid in file_uids])
+
+    def test_classic_get_attachment_metadata_does_not_fetch_linked_records(self):
+        params = get_synced_params()
+        params.nested_share_records = {}
+        parent_uid = utils.generate_uid()
+        file_uid = utils.generate_uid()
+
+        with mock.patch(
+                'keepercommander.attachment._load_attachment_record',
+                return_value=None), \
+                mock.patch(
+                    'keepercommander.attachment.load_linked_attachment_records') as linked_records, \
+                mock.patch('keepercommander.api.communicate_rest') as communicate:
+            attachments = record.RecordGetUidCommand._attachment_details(
+                params, parent_uid, [file_uid])
+
+        self.assertEqual(attachments, [{'uid': file_uid}])
+        linked_records.assert_not_called()
+        communicate.assert_not_called()
+
+    def test_download_attachment_command_accepts_nsf_record_uid(self):
+        params = get_synced_params()
+        record_uid = utils.generate_uid()
+        params.nested_share_records[record_uid] = {
+            'record_uid': record_uid,
+            'version': 3,
+        }
+        params.nested_share_record_data[record_uid] = {
+            'data_json': {'title': 'Shared record', 'type': 'login', 'fields': []},
+        }
+        cmd = record_edit.RecordDownloadAttachmentCommand()
+
+        with mock.patch('keepercommander.attachment.prepare_attachment_download', return_value=[]) as prepare:
+            cmd.execute(params, records=[record_uid])
+
+        prepare.assert_called_once_with(params, record_uid)
+
     def test_delete_attachment_command(self):
         params = get_synced_params()
         record_uid = next((x['record_uid'] for x in params.record_cache.values()
@@ -632,6 +901,237 @@ class TestRecord(TestCase):
         cmd = record_edit.RecordDeleteAttachmentCommand()
         cmd.execute(params, name=[rec.attachments[0].id], record=rec.title)
         self.assertTrue(KeeperApiHelper.is_expect_empty())
+
+    def test_record_update_removes_first_typed_attachment_by_uid(self):
+        params = get_synced_params()
+        first_uid = utils.generate_uid()
+        second_uid = utils.generate_uid()
+        rec = vault.TypedRecord()
+        rec.fields.append(vault.TypedField.new_field('fileRef', [first_uid, second_uid]))
+
+        cmd = record_edit.RecordUpdateCommand()
+        cmd.delete_attachments(params, rec, [first_uid])
+
+        self.assertEqual(rec.get_typed_field('fileRef').value, [second_uid])
+        self.assertEqual(cmd.warnings, [])
+
+    def test_record_update_removes_typed_attachment_by_name(self):
+        params = get_synced_params()
+        file_uid = utils.generate_uid()
+        file_record_data = {
+            'record_uid': file_uid,
+            'version': 4,
+            'record_key_unencrypted': utils.generate_aes_key(),
+            'data_unencrypted': json.dumps({
+                'title': 'image (20).png',
+                'name': 'image (20).png',
+            }).encode('utf-8'),
+        }
+        params.record_cache[file_uid] = file_record_data
+        rec = vault.TypedRecord()
+        rec.fields.append(vault.TypedField.new_field('fileRef', [file_uid]))
+
+        cmd = record_edit.RecordUpdateCommand()
+        cmd.delete_attachments(params, rec, ['image (20).png'])
+
+        self.assertEqual(rec.get_typed_field('fileRef').value, [])
+        self.assertEqual(cmd.warnings, [])
+
+    def test_record_update_routes_nsf_uid_to_nsf_update_path(self):
+        params = get_synced_params()
+        record_uid = utils.generate_uid()
+        params.nested_share_records[record_uid] = {'record_uid': record_uid}
+        fields = ['file.old-file-uid=', 'file=@/tmp/replacement.png']
+
+        with mock.patch(
+                'keepercommander.commands.nested_share_folder.record_commands.'
+                'NestedShareRecordUpdateCommand.execute') as nsf_update:
+            record_edit.RecordUpdateCommand().execute(
+                params, record=record_uid, fields=fields, force=True)
+
+        nsf_update.assert_called_once()
+        self.assertEqual(nsf_update.call_args.args, (params,))
+        self.assertEqual(nsf_update.call_args.kwargs['record_uids'], [record_uid])
+        self.assertEqual(nsf_update.call_args.kwargs['fields'], fields)
+        self.assertTrue(nsf_update.call_args.kwargs['force'])
+
+    def test_record_update_resolves_nsf_title_and_preserves_extra_kwargs(self):
+        params = get_synced_params()
+        record_uid = utils.generate_uid()
+        params.nested_share_records[record_uid] = {'record_uid': record_uid}
+        params.nested_share_record_data[record_uid] = {
+            'data_json': {'title': 'Shared NSF Record'},
+        }
+
+        with mock.patch(
+                'keepercommander.commands.nested_share_folder.record_commands.'
+                'NestedShareRecordUpdateCommand.execute') as nsf_update:
+            record_edit.RecordUpdateCommand().execute(
+                params, record='Shared NSF Record', fields=['login=alice'],
+                custom_option='preserve-me')
+
+        nsf_update.assert_called_once()
+        self.assertEqual(nsf_update.call_args.kwargs['record_uids'], [record_uid])
+        self.assertEqual(nsf_update.call_args.kwargs['custom_option'], 'preserve-me')
+
+    def test_record_update_resolves_nsf_folder_path(self):
+        from keepercommander.subfolder import BaseFolderNode
+
+        params = get_synced_params()
+        record_uid = utils.generate_uid()
+        folder_uid = utils.generate_uid()
+        params.nested_share_records[record_uid] = {'record_uid': record_uid}
+        params.nested_share_record_data[record_uid] = {
+            'data_json': {'title': 'Shared NSF Record'},
+        }
+        folder = mock.Mock()
+        folder.uid = folder_uid
+        folder.type = BaseFolderNode.NestedShareFolderType
+
+        with mock.patch(
+                'keepercommander.enforcement.MasterPasswordReentryEnforcer.check_and_enforce',
+                return_value=True), \
+                mock.patch(
+                    'keepercommander.commands.nested_share_folder.helpers.resolve_record_uid',
+                    return_value=None), \
+                mock.patch(
+                    'keepercommander.commands.record_edit.try_resolve_path',
+                    return_value=([folder], 'Shared NSF Record')), \
+                mock.patch(
+                    'keepercommander.commands.nested_share_folder.helpers.'
+                    'collect_records_in_folder',
+                    return_value=[record_uid]), \
+                mock.patch(
+                    'keepercommander.commands.nested_share_folder.record_commands.'
+                    'NestedShareRecordUpdateCommand.execute') as nsf_update:
+            record_edit.RecordUpdateCommand().execute(
+                params, record='Shared Folder/Shared NSF Record', fields=[])
+
+        nsf_update.assert_called_once()
+        self.assertEqual(nsf_update.call_args.kwargs['record_uids'], [record_uid])
+
+    def test_attachment_parent_path_keeps_nsf_title_lookup_in_folder(self):
+        from keepercommander.subfolder import BaseFolderNode
+
+        params = get_synced_params()
+        scoped_uid, unrelated_uid = utils.generate_uid(), utils.generate_uid()
+        folder = mock.Mock()
+        folder.uid = utils.generate_uid()
+        folder.type = BaseFolderNode.NestedShareFolderType
+        titles = {
+            scoped_uid: mock.Mock(title='Shared record'),
+            unrelated_uid: mock.Mock(title='Shared record'),
+        }
+        with mock.patch(
+                'keepercommander.commands.record_edit.try_resolve_path',
+                return_value=(folder, 'Shared record')), \
+                mock.patch(
+                    'keepercommander.commands.nested_share_folder.helpers.collect_records_in_folder',
+                    return_value=[scoped_uid]), \
+                mock.patch(
+                    'keepercommander.attachment._load_attachment_record',
+                    side_effect=lambda _params, uid: titles.get(uid)):
+            result = record_edit._resolve_attachment_parent_uid(
+                params, 'FolderA/Shared record')
+
+        self.assertEqual(result, scoped_uid)
+
+    def test_get_attachment_display_does_not_print_none_name(self):
+        captured = []
+        with mock.patch('builtins.print', side_effect=captured.append):
+            record.RecordGetUidCommand._print_attachment_details([
+                {'uid': 'file-without-name'},
+                {'uid': 'file-with-name', 'name': 'image.png'},
+            ])
+        output = '\n'.join(str(line) for line in captured)
+        self.assertIn('file-without-name', output)
+        self.assertIn('image.png (file-with-name)', output)
+        self.assertNotIn('None', output)
+
+    def _add_nsf_typed_record(self, params, data=None):
+        record_uid = utils.generate_uid()
+        params.nested_share_records[record_uid] = {
+            'record_uid': record_uid,
+            'revision': 17,
+            'version': 3,
+            'record_key_unencrypted': utils.generate_aes_key(),
+        }
+        params.nested_share_record_data[record_uid] = {
+            'data_json': data or {
+                'type': 'login', 'title': 'NSF attachment test',
+                'notes': '', 'fields': [],
+            },
+        }
+        return record_uid
+
+    def test_upload_attachment_to_nsf_record(self):
+        params = get_synced_params()
+        record_uid = self._add_nsf_typed_record(params)
+        file_uid = utils.generate_uid()
+        file_key = utils.generate_aes_key()
+
+        def upload(_params, record, _tasks):
+            field = record.get_typed_field('fileRef')
+            if not field:
+                field = vault.TypedField.new_field('fileRef', [])
+                record.fields.append(field)
+            field.value.append(file_uid)
+            record.linked_keys = {file_uid: file_key}
+
+        with tempfile.NamedTemporaryFile() as test_file, \
+                mock.patch('keepercommander.attachment.upload_attachments',
+                           side_effect=upload), \
+                mock.patch('keepercommander.nested_share_folder.record_api.update_record_v3',
+                           return_value={'success': True, 'status': 'RS_SUCCESS'}) as update, \
+                mock.patch('keepercommander.record_management.update_record') as classic_update:
+            record_edit.RecordUploadAttachmentCommand().execute(
+                params, record=record_uid, file=[test_file.name])
+
+        classic_update.assert_not_called()
+        update.assert_called_once()
+        self.assertEqual(update.call_args.kwargs['record_links_add'], {file_uid: file_key})
+        data = update.call_args.kwargs['data']
+        file_ref = next(x for x in data['fields'] if x['type'] == 'fileRef')
+        self.assertEqual(file_ref['value'], [file_uid])
+        self.assertTrue(params.sync_data)
+
+    def test_upload_attachment_checks_nsf_edit_permission_before_upload(self):
+        params = get_synced_params()
+        record_uid = self._add_nsf_typed_record(params)
+        with tempfile.NamedTemporaryFile() as test_file, \
+                mock.patch(
+                    'keepercommander.commands.nested_share_folder.helpers.'
+                    'check_record_edit_permission',
+                    side_effect=CommandError('upload-attachment', 'No edit permission')), \
+                mock.patch('keepercommander.attachment.upload_attachments') as upload:
+            with self.assertRaises(CommandError):
+                record_edit.RecordUploadAttachmentCommand().execute(
+                    params, record=record_uid, file=[test_file.name])
+
+        upload.assert_not_called()
+
+    def test_delete_attachment_from_nsf_record(self):
+        params = get_synced_params()
+        file_uid = utils.generate_uid()
+        record_uid = self._add_nsf_typed_record(params, {
+            'type': 'login', 'title': 'NSF attachment test',
+            'notes': '',
+            'fields': [{'type': 'fileRef', 'value': [file_uid]}],
+        })
+
+        with mock.patch('keepercommander.nested_share_folder.record_api.update_record_v3',
+                        return_value={'success': True, 'status': 'RS_SUCCESS'}) as update, \
+                mock.patch('keepercommander.record_management.update_record') as classic_update:
+            record_edit.RecordDeleteAttachmentCommand().execute(
+                params, record=record_uid, name=[file_uid])
+
+        classic_update.assert_not_called()
+        update.assert_called_once()
+        self.assertEqual(update.call_args.kwargs['record_links_remove'], [file_uid])
+        data = update.call_args.kwargs['data']
+        file_ref = next(x for x in data['fields'] if x['type'] == 'fileRef')
+        self.assertEqual(file_ref['value'], [])
+        self.assertTrue(params.sync_data)
 
 
     @staticmethod

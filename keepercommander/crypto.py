@@ -124,6 +124,20 @@ def decrypt_aes_v2(data, key):
     return decrypted_data
 
 
+def decrypt_aes_key(data, key):
+    """Decrypt a wrapped 32-byte Keeper key using its ciphertext length.
+
+    AES-CBC key wraps are 64 bytes (16-byte IV plus a padded 32-byte key);
+    AES-GCM wraps are 60 bytes (12-byte nonce, key, and 16-byte tag). Do not
+    fall back between ciphers: CBC does not authenticate a wrong key.
+    """
+    if len(data) == 64:
+        return decrypt_aes_v1(data, key)
+    if len(data) == 60:
+        return decrypt_aes_v2(data, key)
+    raise ValueError('Unsupported wrapped key ciphertext length')
+
+
 def encrypt_rsa(data, rsa_key):
     return rsa_key.encrypt(data, PKCS1v15())
 
