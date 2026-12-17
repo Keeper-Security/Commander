@@ -33,6 +33,7 @@ from typing import Iterator, List, Optional, Union, Dict, Tuple, Set, Iterable
 
 from urllib.parse import urlparse, parse_qs
 
+from .direct_shares import get_record_shares
 from .encryption_reader import EncryptionReader
 from .importer import (importer_for_format, exporter_for_format, path_components, PathDelimiter, normalize_folder_path, BaseExporter,
                        BaseImporter, Record as ImportRecord, RecordField as ImportRecordField, Folder as ImportFolder, EmptyFolder as ImportEmptyFolder,
@@ -562,6 +563,17 @@ def export(params, file_format, filename, **kwargs):
         #         to_export.append(file)
 
     rec_count = len(to_export) - sf_count
+
+    if kwargs.get('include_record_shares') is True:
+        if file_format != 'json':
+            logging.warning('--include-record-shares applies to JSON export only; %s export will not include record shares', file_format)
+        else:
+            exported_records = [item for item in to_export if isinstance(item, ImportRecord) and item.uid]
+            by_uid = get_record_shares(params, [item.uid for item in exported_records])
+            for item in exported_records:
+                shares = by_uid.get(item.uid)
+                if shares:
+                    item.shares = shares
 
     if kwargs.get('include_empty_folders'):
         if exporter.has_empty_folders():
@@ -3164,7 +3176,12 @@ def locate_secret_share_records(params, records):
     Record JSON is parsed once while the index is built. Each secret then
     looks up (normalized folder path, title) instead of parsing again.
     """
-    record_cache = getattr(params, 'record_cache', None) or {}
+    record_cache = getattr(params, 'record_cache', None)
+    if not isinstance(record_cache, dict):
+        record_cache = {}
+    nested_share_records = getattr(params, 'nested_share_records', None)
+    if not isinstance(nested_share_records, dict):
+        nested_share_records = {}
     folder_records = getattr(params, 'subfolder_record_cache', None) or {}
     record_index = {}
     unreadable = 0
@@ -3195,6 +3212,13 @@ def locate_secret_share_records(params, records):
     located = []
     for rec in records:
         if not getattr(rec, 'shares', None):
+            continue
+        if rec.uid and (rec.uid in record_cache or rec.uid in nested_share_records):
+            located.append(rec)
+            continue
+        is_uid_only = getattr(rec, 'shares_only', False) or (not (rec.title or '').strip() and not rec.folders)
+        if rec.uid and is_uid_only:
+            logging.warning('No Keeper record for UID "%s"', rec.uid)
             continue
         title = (rec.title or '').strip().casefold()
         folder_paths = list(dict.fromkeys(normalize_folder_path(folder.path) for folder in rec.folders or [])) or ['']
@@ -3252,7 +3276,7 @@ def shares_for_existing_users(records, existing_emails):
             if email and email.casefold() in existing_emails:
                 shares.append(share)
             elif email:
-                logging.warning('Secret "%s": %s is not a Keeper user; share skipped', rec.title, email)
+                logging.warning('Secret "%s": %s is not a Keeper user; share skipped', rec.title or rec.uid or '', email)
         if not shares:
             continue
         scoped = copy.copy(rec)
