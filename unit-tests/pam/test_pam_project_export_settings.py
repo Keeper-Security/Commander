@@ -549,6 +549,28 @@ class TestExportIntegration(unittest.TestCase):
         self.assertEqual(res_uids, [MACHINE_UID])
         self.assertEqual(acl, {})
 
+    def test_url_exported_for_rbi_and_pam_cloud_but_not_machines(self):
+        cmd = PAMProjectExportCommand()
+        for record_type in ('pamRemoteBrowser', 'pamCloudResource'):
+            res = _record(RBI_UID, 'Console', record_type)
+            res.fields = [_field('rbiUrl', ' https://console.example.com ')]
+            obj = cmd._load_resource_obj(res, {}, [])
+            self.assertEqual(obj['url'], 'https://console.example.com', record_type)
+
+        machine = _record(MACHINE_UID, 'App Server', 'pamMachine')
+        machine.fields = [_field('rbiUrl', 'https://ignored.example.com')]
+        self.assertNotIn('url', cmd._load_resource_obj(machine, {}, []))
+
+    def test_pam_cloud_is_not_treated_as_rbi_for_options(self):
+        cmd = PAMProjectExportCommand()
+        cmd._graph_state = GraphState(0, [
+            _data_edge(RBI_UID, 'jit_settings', {'elevate': True, 'elevationMethod': 'group'}),
+        ])
+        cmd._workflow_read_failed = True
+        cloud = _record(RBI_UID, 'Console', 'pamCloudResource')
+        settings = cmd._finalize_pam_settings(MagicMock(), cloud, {})
+        self.assertTrue(settings['options']['jit_settings']['elevate'])
+
     def test_secret_detection_covers_user_keys_and_connection_secrets(self):
         self.assertFalse(PAMProjectExportCommand._export_contains_password(
             [{'pam_settings': {'connection': {'protocol': 'ssh'}}, 'users': []}],

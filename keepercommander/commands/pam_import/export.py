@@ -74,6 +74,8 @@ _RESOURCE_FIELD_MAP = {
 }
 
 _RBI_RECORD_TYPES = frozenset({"pamRemoteBrowser"})
+# Record types whose `rbiUrl` field is exported as `url` (required by import for both).
+_URL_RECORD_TYPES = frozenset({"pamRemoteBrowser", "pamCloudResource"})
 
 _USER_RECORD_TYPES = ("pamUser", "login")
 
@@ -953,7 +955,7 @@ class PAMProjectExportCommand(Command):
         if res_record.notes:
             obj["notes"] = res_record.notes
 
-        if res_record.record_type in _RBI_RECORD_TYPES:
+        if res_record.record_type in _URL_RECORD_TYPES:
             url_field = res_record.get_typed_field("rbiUrl")
             url = url_field.get_default_value() if url_field else None
             if url is not None and str(url).strip():
