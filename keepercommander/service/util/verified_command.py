@@ -16,7 +16,10 @@ class Verifycommand:
     }
     _PAM_TUNNEL_ALLOWED = frozenset({'edit'})
     # Aliases from record.py — CommandExecutor checks tokens before cli expands them.
-    _RECORD_EDIT_COMMANDS = frozenset({'record-add', 'ra', 'record-update', 'ru'})
+    _RECORD_EDIT_COMMANDS = frozenset({
+        'record-add', 'ra', 'record-update', 'ru',
+        'nsf-record-add', 'nsf-record-update',
+    })
 
     _PROTECTED_RECORD_MSG = (
         'Service Mode configuration records are not accessible through Service Mode'
@@ -313,7 +316,7 @@ class Verifycommand:
 
     @staticmethod
     def validate_service_mode_record_file_attachment_command(command_tokens, request_temp_dir=None):
-        """Block record-add/update (and ra/ru) file fields in Service Mode; error or None."""
+        """Block record edit file fields in Service Mode; error or None."""
         if not command_tokens:
             return None
         # Tokens are checked before cli alias expansion, so list ra/ru explicitly.

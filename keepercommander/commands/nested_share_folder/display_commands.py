@@ -152,13 +152,14 @@ class NestedShareGetCommand(Command):
     @staticmethod
     def _resolve_as_record(params, uid):
         resolved = resolve_record_uid(params, uid, 'nsf-get')
-        if resolved in (getattr(params, 'nested_share_records', {}) or {}):
+        nsf_records = getattr(params, 'nested_share_records', {}) or {}
+        if resolved in nsf_records:
             return resolved
-        if not resolved and uid in (getattr(params, 'nested_share_record_data', {}) or {}):
-            resolved = uid
-        if not resolved and NestedShareGetCommand._is_shared_nsf_attachment(params, uid):
-            resolved = uid
-        return resolved if NestedShareGetCommand._is_shared_nsf_attachment(params, resolved) else None
+        candidate = resolved or uid
+        if not resolved and candidate not in (getattr(params, 'nested_share_record_data', {}) or {}) \
+                and not NestedShareGetCommand._is_shared_nsf_attachment(params, candidate):
+            return None
+        return candidate if NestedShareGetCommand._is_shared_nsf_attachment(params, candidate) else None
 
     @staticmethod
     def _is_shared_nsf_attachment(params, record_uid):
@@ -232,11 +233,8 @@ class NestedShareGetCommand(Command):
                     return None
             return None
 
-        # Some sync responses include the fileRef in the parent data but omit
-        # the corresponding record-link metadata. NSF, classic and metadata
-        # caches can each contain the freshest decrypted copy, so inspect all
-        # of them instead of only falling back to record_cache when the NSF
-        # copy is entirely empty.
+        # Some sync responses include fileRef values without record-link
+        # metadata, so also inspect the decrypted record caches.
         for parent_uid in accessible_records:
             nsf_data = (getattr(params, 'nested_share_record_data', {}) or {}).get(parent_uid) or {}
             add_references(parent_uid, as_record_data(nsf_data.get('data_json')))
@@ -245,9 +243,6 @@ class NestedShareGetCommand(Command):
                 cached = (getattr(params, cache_name, {}) or {}).get(parent_uid) or {}
                 add_references(parent_uid, as_record_data(cached.get('data_unencrypted')))
 
-            # KeeperRecord.load understands the cache's record version and
-            # plaintext shapes, including caches where the JSON was already
-            # normalized into a typed record rather than data_unencrypted.
             try:
                 record = attachment._load_attachment_record(params, parent_uid)
                 if isinstance(record, vault.TypedRecord):
@@ -268,24 +263,21 @@ class NestedShareGetCommand(Command):
         record = attachment._load_attachment_record(params, record_uid)
         if not isinstance(record, vault.FileRecord):
             parent_uids = NestedShareGetCommand._find_nsf_attachment_parents(params, record_uid)
-            for parent_uid in parent_uids:
-                parent_record = attachment._load_attachment_record(params, parent_uid)
-                record = attachment.load_linked_attachment_record(
-                    params, parent_uid, record_uid, parent_record=parent_record)
-                if isinstance(record, vault.FileRecord):
-                    break
             if parent_uids and not isinstance(record, vault.FileRecord):
-                # Do not fall through to load_record_metadata(), which would
-                # query a forbidden child UID and render a misleading empty
-                # "record" (UID as title, version 0). The parent fileRef gives
-                # us authorization context, but without the linked file key
-                # the encrypted metadata cannot be displayed.
-                raise CommandError(
-                    'nsf-get',
-                    'This attachment is referenced by an accessible NSF record, '
-                    'but its file-record key was not available in sync data. '
-                    'The attachment must be shared with this user, or sync must '
-                    'provide its parent-to-file record-link key.')
+                # Keep display lookup batched and scoped to an accessible
+                # parent; never query the forbidden child UID on its own.
+                for parent_uid in parent_uids:
+                    parent_record = attachment._load_attachment_record(params, parent_uid)
+                    linked = attachment.load_linked_attachment_records(
+                        params, parent_uid, [record_uid], parent_record=parent_record)
+                    record = linked.get(record_uid)
+                    if isinstance(record, vault.FileRecord):
+                        break
+                if not isinstance(record, vault.FileRecord):
+                    raise CommandError(
+                        'nsf-get',
+                        'This attachment is referenced by an accessible NSF record, '
+                        'but its file metadata was not available. Run sync-down and try again.')
         if not isinstance(record, vault.FileRecord):
             return None
         record_meta = (getattr(params, 'nested_share_records', {}) or {}).get(record_uid) or \
@@ -328,25 +320,28 @@ class NestedShareGetCommand(Command):
         if not file_uids:
             return []
 
-        try:
-            parent_record = attachment._load_attachment_record(params, record_uid)
-        except Exception as e:
-            logger.debug('Could not load NSF parent %s for attachment display: %s', record_uid, e)
-            parent_record = None
+        known_records = {}
+        missing = []
+        for file_uid in file_uids:
+            file_record = attachment._load_attachment_record(params, file_uid)
+            if isinstance(file_record, vault.FileRecord):
+                known_records[file_uid] = file_record
+            else:
+                missing.append(file_uid)
+
+        if missing and record_uid in (getattr(params, 'nested_share_records', {}) or {}):
+            try:
+                known_records.update(attachment.load_linked_attachment_records(
+                    params, record_uid, missing))
+            except Exception as e:
+                logger.debug('Could not resolve linked attachments for %s: %s', record_uid, e)
 
         attachments = []
         for file_uid in file_uids:
             name = None
-            try:
-                file_record = attachment._load_attachment_record(params, file_uid)
-                if not isinstance(file_record, vault.FileRecord):
-                    file_record = attachment.load_linked_attachment_record(
-                        params, record_uid, file_uid, parent_record=parent_record)
-                if isinstance(file_record, vault.FileRecord):
-                    name = file_record.name or file_record.title or None
-            except Exception as e:
-                logger.debug('Could not resolve attachment %s name for parent %s: %s',
-                             file_uid, record_uid, e)
+            file_record = known_records.get(file_uid)
+            if isinstance(file_record, vault.FileRecord):
+                name = file_record.name or file_record.title or None
             item = {'uid': file_uid}
             if name:
                 item['name'] = name

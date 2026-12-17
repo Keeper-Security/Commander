@@ -756,15 +756,21 @@ class TestSync(TestCase):
         parent_uid = utils.generate_uid()
         child_uid = utils.generate_uid()
         orphan_uid = utils.generate_uid()
+        orphan_parent_uid = utils.generate_uid()
+        orphan_child_uid = utils.generate_uid()
         params = _make_params(
             nested_share_records={
                 parent_uid: {'record_uid': parent_uid},
                 child_uid: {'record_uid': child_uid, 'version': 4},
                 orphan_uid: {'record_uid': orphan_uid, 'version': 4},
+                orphan_parent_uid: {'record_uid': orphan_parent_uid},
+                orphan_child_uid: {'record_uid': orphan_child_uid, 'version': 4},
             },
             nested_share_record_data={
                 child_uid: {'record_uid': child_uid, 'data': b'encrypted'},
                 orphan_uid: {'record_uid': orphan_uid, 'data': b'encrypted'},
+                orphan_parent_uid: {'record_uid': orphan_parent_uid, 'data': b'encrypted'},
+                orphan_child_uid: {'record_uid': orphan_child_uid, 'data': b'encrypted'},
             },
             nested_share_record_keys={
                 child_uid: [{
@@ -775,6 +781,10 @@ class TestSync(TestCase):
                     'record_uid': orphan_uid, 'parent_uid': utils.generate_uid(),
                     'record_key': b'wrapped', 'source': 'record_link',
                 }],
+                orphan_child_uid: [{
+                    'record_uid': orphan_child_uid, 'parent_uid': orphan_parent_uid,
+                    'record_key': b'wrapped', 'source': 'record_link',
+                }],
             },
             nested_share_record_links={
                 child_uid: [{
@@ -783,6 +793,10 @@ class TestSync(TestCase):
                 }],
                 orphan_uid: [{
                     'record_uid': orphan_uid, 'parent_uid': utils.generate_uid(),
+                    'record_key': b'wrapped',
+                }],
+                orphan_child_uid: [{
+                    'record_uid': orphan_child_uid, 'parent_uid': orphan_parent_uid,
                     'record_key': b'wrapped',
                 }],
             },
@@ -798,6 +812,107 @@ class TestSync(TestCase):
         self.assertNotIn(orphan_uid, params.nested_share_records)
         self.assertNotIn(orphan_uid, params.nested_share_record_data)
         self.assertNotIn(orphan_uid, params.nested_share_record_keys)
+        self.assertNotIn(orphan_parent_uid, params.nested_share_records)
+        self.assertNotIn(orphan_child_uid, params.nested_share_records)
+
+    def test_record_link_key_must_match_the_expected_parent(self):
+        from keepercommander.attachment import _get_linked_record_key
+
+        parent_uid, other_parent_uid, file_uid = (
+            utils.generate_uid(), utils.generate_uid(), utils.generate_uid())
+        parent_key, other_parent_key, file_key = (
+            utils.generate_aes_key(), utils.generate_aes_key(), utils.generate_aes_key())
+        params = _make_params(
+            data_key=utils.generate_aes_key(),
+            nested_share_records={
+                parent_uid: {'record_key_unencrypted': parent_key},
+                other_parent_uid: {'record_key_unencrypted': other_parent_key},
+            },
+            nested_share_record_links={
+                file_uid: [{
+                    'parent_uid': other_parent_uid,
+                    'record_key': crypto.encrypt_aes_v2(file_key, other_parent_key),
+                }],
+            },
+        )
+
+        self.assertIsNone(
+            _get_linked_record_key(params, parent_uid, file_uid, parent_key))
+        params.nested_share_record_links[file_uid].append({
+            'parent_uid': parent_uid,
+            'record_key': crypto.encrypt_aes_v2(file_key, parent_key),
+        })
+        self.assertEqual(
+            _get_linked_record_key(params, parent_uid, file_uid, parent_key), file_key)
+
+        params.nested_share_record_links[file_uid] = [{
+            'parent_uid': parent_uid, 'record_key': file_key,
+        }]
+        self.assertIsNone(
+            _get_linked_record_key(params, parent_uid, file_uid, parent_key))
+
+    def test_record_link_key_does_not_fall_back_to_data_key(self):
+        from keepercommander.nested_share_folder.sync import _try_decrypt_record_key
+
+        record_uid, parent_uid = utils.generate_uid(), utils.generate_uid()
+        data_key, parent_key, record_key = (
+            utils.generate_aes_key(), utils.generate_aes_key(), utils.generate_aes_key())
+        params = _make_params(
+            data_key=data_key,
+            nested_share_records={
+                parent_uid: {'record_key_unencrypted': parent_key},
+            },
+        )
+        entry = {
+            'record_uid': record_uid,
+            'parent_uid': utils.generate_uid(),
+            'record_key': crypto.encrypt_aes_v2(record_key, data_key),
+            'encrypted_key_type': folder_pb2.encrypted_by_data_key_gcm,
+            'source': 'record_link',
+        }
+
+        self.assertIsNone(_try_decrypt_record_key(entry, params))
+
+    def test_gcm_record_link_never_falls_back_to_cbc(self):
+        from keepercommander.nested_share_folder.sync import _try_decrypt_record_key
+
+        record_uid, parent_uid = utils.generate_uid(), utils.generate_uid()
+        parent_key = utils.generate_aes_key()
+        params = _make_params(nested_share_records={
+            parent_uid: {'record_key_unencrypted': parent_key},
+        })
+        legacy_child_key = utils.generate_aes_key()
+        legacy_entry = {
+            'record_uid': record_uid,
+            'parent_uid': parent_uid,
+            'record_key': crypto.encrypt_aes_v1(legacy_child_key, parent_key),
+            'source': 'record_link',
+        }
+        self.assertEqual(_try_decrypt_record_key(legacy_entry, params), legacy_child_key)
+
+        entry = {
+            'record_uid': record_uid,
+            'parent_uid': parent_uid,
+            'record_key': crypto.encrypt_aes_v2(utils.generate_aes_key(), parent_key),
+            'source': 'record_link',
+        }
+        with mock.patch('keepercommander.crypto.decrypt_aes_v2', side_effect=ValueError), \
+                mock.patch('keepercommander.crypto.decrypt_aes_v1',
+                           return_value=utils.generate_aes_key()) as cbc_decrypt:
+            self.assertIsNone(_try_decrypt_record_key(entry, params))
+        cbc_decrypt.assert_not_called()
+
+    def test_unwrapped_32_byte_server_record_key_is_rejected(self):
+        from keepercommander.attachment import _decrypt_linked_file_key
+        from keepercommander.proto import record_pb2
+
+        params = _make_params(data_key=utils.generate_aes_key())
+        file_data = record_pb2.RecordData()
+        file_data.version = 4
+        file_data.recordKey = utils.generate_aes_key()
+        file_data.recordKeyType = record_pb2.ENCRYPTED_BY_DATA_KEY_GCM
+
+        self.assertIsNone(_decrypt_linked_file_key(params, file_data))
 
     def test_sync_reconstructs_linked_attachment_key_and_data(self):
         from keepercommander.nested_share_folder.sync import create_accumulator, process
@@ -854,6 +969,9 @@ class TestSync(TestCase):
             params.nested_share_records[child_uid]['record_key_unencrypted'], child_key)
         self.assertEqual(
             params.nested_share_record_data[child_uid]['data_json']['name'], 'shared.txt')
+        link_key = params.nested_share_record_keys[child_uid][0]
+        self.assertEqual(link_key['parent_uid'], parent_uid)
+        self.assertNotIn('encrypted_key_type', link_key)
 
     def test_removed_record_link_clears_only_matching_key_candidate(self):
         from keepercommander.nested_share_folder.sync import (
@@ -1291,6 +1409,38 @@ class TestNestedShareFolderRecordCommands(TestCase):
         with self.assertRaises(CommandError) as ctx:
             cmd.execute(params, record_uids=[ruid], record_type='login', fields=[])
         self.assertIn('restricted', str(ctx.exception).lower())
+        mock_update.assert_not_called()
+
+    @patch('keepercommander.enforcement.MasterPasswordReentryEnforcer.check_and_enforce',
+           return_value=False)
+    def test_nsf_record_update_enforces_master_password_reentry(self, mock_reauth):
+        from keepercommander.commands.nested_share_folder import NestedShareRecordUpdateCommand
+        ruid, params = self._nsf_update_params({
+            'type': 'login', 'title': 'Protected', 'fields': [], 'custom': [],
+        })
+
+        with self.assertRaises(CommandError) as ctx:
+            NestedShareRecordUpdateCommand().execute(
+                params, record_uids=[ruid], fields=['login=alice'])
+
+        self.assertIn('re-authentication failed', str(ctx.exception).lower())
+        mock_reauth.assert_called_once_with(params, 'record_level')
+
+    @patch('keepercommander.commands.nested_share_folder.record_commands._nsf.update_record_v3')
+    @patch('keepercommander.enforcement.MasterPasswordReentryEnforcer.check_and_enforce',
+           return_value=False)
+    def test_routed_record_update_enforces_master_password_reentry(
+            self, mock_reauth, mock_update):
+        from keepercommander.commands.record_edit import RecordUpdateCommand
+
+        ruid, params = self._nsf_update_params({
+            'type': 'login', 'title': 'Protected', 'fields': [], 'custom': [],
+        })
+        with self.assertRaises(CommandError) as ctx:
+            RecordUpdateCommand().execute(params, record=ruid, fields=['login=alice'])
+
+        self.assertIn('re-authentication failed', str(ctx.exception).lower())
+        mock_reauth.assert_called_once_with(params, 'record_level')
         mock_update.assert_not_called()
 
     @patch('keepercommander.commands.nested_share_folder.record_commands._nsf.update_record_v3')
@@ -1836,6 +1986,42 @@ class TestNestedShareFolderRecordCommands(TestCase):
         self.assertEqual(call['record_links_remove'], [old_uid])
         file_ref = next(f for f in call['data']['fields'] if f.get('type') == 'fileRef')
         self.assertEqual(file_ref['value'], [new_uid])
+
+    @patch('keepercommander.commands.nested_share_folder.record_commands._nsf.remove_record_v3')
+    @patch('keepercommander.commands.nested_share_folder.record_commands.attachment.upload_attachments')
+    @patch('keepercommander.commands.nested_share_folder.record_commands._nsf.update_record_v3')
+    @patch('keepercommander.commands.nested_share_folder.helpers.check_record_edit_permission')
+    def test_failed_nsf_update_trashes_newly_uploaded_file(
+            self, _mock_perm, mock_update, mock_upload, mock_remove):
+        from keepercommander.commands.nested_share_folder import NestedShareRecordUpdateCommand
+
+        new_uid = utils.generate_uid()
+        ruid, params = self._nsf_update_params({
+            'type': 'login', 'title': 'Upload failure cleanup',
+            'fields': [{'type': 'fileRef', 'value': []}],
+            'custom': [],
+        })
+        params.enterprise_ec_key = None
+
+        def upload(_params, record, _tasks):
+            record.get_typed_field('fileRef').value.append(new_uid)
+            record.linked_keys = {new_uid: utils.generate_aes_key()}
+
+        mock_upload.side_effect = upload
+        mock_update.return_value = {
+            'success': False, 'status': 'RS_ACCESS_DENIED', 'message': 'denied',
+        }
+        mock_remove.return_value = {'confirmed': True}
+        with tempfile.NamedTemporaryFile() as attachment_file:
+            with self.assertRaises(CommandError):
+                NestedShareRecordUpdateCommand().execute(
+                    params, record_uids=[ruid],
+                    fields=[f'file=@{attachment_file.name}'], force=True)
+
+        mock_remove.assert_called_once_with(params, [{
+            'record_uid': new_uid, 'operation_type': 'owner-trash',
+        }])
+        self.assertTrue(params.sync_data)
 
     @patch('keepercommander.commands.nested_share_folder.record_commands.attachment.upload_attachments')
     @patch('keepercommander.commands.nested_share_folder.record_commands._nsf.update_record_v3')
@@ -3079,8 +3265,9 @@ class TestNestedShareFolderRecordApi(TestCase):
         self.assertEqual(len(request.record_links_add), 1)
         self.assertEqual(
             utils.base64_url_encode(request.record_links_add[0].record_uid), child_uid)
+        sent_link_key = request.record_links_add[0].record_key
         self.assertEqual(
-            crypto.decrypt_aes_v2(request.record_links_add[0].record_key,
+            crypto.decrypt_aes_v2(sent_link_key,
                                   robj['record_key_unencrypted']),
             child_key)
         self.assertEqual(
@@ -3088,10 +3275,31 @@ class TestNestedShareFolderRecordApi(TestCase):
             [removed_uid])
         self.assertEqual(params.nested_share_record_links[child_uid][0]['parent_uid'], ruid)
         self.assertEqual(params.nested_share_record_keys[child_uid][0]['parent_uid'], ruid)
+        self.assertIsInstance(
+            params.nested_share_record_links[child_uid][0]['record_key'], bytes)
+        self.assertNotIn(
+            'encrypted_key_type', params.nested_share_record_keys[child_uid][0])
         self.assertIn(child_uid, params.record_link_cache)
+        classic_link = params.record_link_cache[child_uid][ruid]
+        self.assertEqual(
+            utils.base64_url_decode(classic_link['record_key']),
+            sent_link_key)
+        self.assertEqual(
+            params.nested_share_record_links[child_uid][0]['record_key'], sent_link_key)
+        self.assertEqual(classic_link['record_key_unencrypted'], child_key)
         self.assertNotIn(removed_uid, params.nested_share_record_links)
         self.assertNotIn(removed_uid, params.nested_share_record_keys)
         self.assertNotIn(removed_uid, params.record_link_cache)
+
+        from keepercommander.nested_share_folder.sync import _process_removed_record_links
+        from keepercommander.proto import SyncDown_pb2
+        removed_link = SyncDown_pb2.RecordLink()
+        removed_link.parentRecordUid = utils.base64_url_decode(ruid)
+        removed_link.childRecordUid = utils.base64_url_decode(child_uid)
+        removed_link.recordKey = sent_link_key
+        _process_removed_record_links(params, [removed_link])
+        self.assertNotIn(child_uid, params.nested_share_record_links)
+        self.assertNotIn(child_uid, params.nested_share_record_keys)
 
     @patch('keepercommander.nested_share_folder.record_api.record_update_v3')
     def test_update_record_v3_uses_max_revision_across_caches(self, mock_update):
@@ -3787,11 +3995,11 @@ class TestNestedShareFolderDisplayCommands(TestCase):
         with mock.patch.object(cmd, '_resolve_as_folder', return_value=None), \
                 mock.patch(
                     'keepercommander.commands.nested_share_folder.display_commands.attachment.'
-                    'load_linked_attachment_record', return_value=None):
+                    'load_linked_attachment_records', return_value={}):
             with self.assertRaises(CommandError) as ctx:
                 cmd.execute(params, uid=file_uid, format='json')
 
-        self.assertIn('file-record key was not available in sync data', str(ctx.exception))
+        self.assertIn('file metadata was not available', str(ctx.exception))
 
     @patch('keepercommander.nested_share_folder.get_folder_access_v3')
     def test_folder_json_uses_team_name_in_team_permissions(self, mock_access):
@@ -3881,8 +4089,8 @@ class TestNestedShareFolderDisplayCommands(TestCase):
                 side_effect=lambda _params, uid: Mock() if uid == ruid else None), \
                 mock.patch(
                     'keepercommander.commands.nested_share_folder.display_commands.attachment.'
-                    'load_linked_attachment_record',
-                    return_value=file_record), \
+                    'load_linked_attachment_records',
+                    return_value={file_uid: file_record}), \
                 mock.patch('builtins.print', side_effect=lambda *a, **k: captured.append(a[0] if a else '')):
             captured = []
             NestedShareGetCommand()._record_json(params, ruid, verbose=False)
@@ -3921,8 +4129,8 @@ class TestNestedShareFolderDisplayCommands(TestCase):
                 side_effect=lambda _params, uid: Mock() if uid == ruid else None), \
                 mock.patch(
                     'keepercommander.commands.nested_share_folder.display_commands.attachment.'
-                    'load_linked_attachment_record',
-                    return_value=file_record), \
+                    'load_linked_attachment_records',
+                    return_value={file_uid: file_record}), \
                 mock.patch('builtins.print', side_effect=lambda *a, **k: captured.append(a[0] if a else '')):
             NestedShareGetCommand()._record_detail(params, ruid, verbose=False, unmask=False)
 

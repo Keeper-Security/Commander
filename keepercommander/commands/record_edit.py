@@ -34,7 +34,7 @@ from ..commands import recordv3
 from ..enforcement import PasswordComplexityEnforcer, RecordTypeEnforcer
 from ..error import CommandError
 from ..params import KeeperParams, LAST_RECORD_UID
-from ..subfolder import try_resolve_path, find_folders, get_folder_path
+from ..subfolder import try_resolve_path, find_folders, get_folder_path, BaseFolderNode
 from ..proto import APIRequest_pb2
 from ..recordv3 import RecordV3
 
@@ -1422,18 +1422,47 @@ class RecordUpdateCommand(Command, RecordEditMixin, RecordMixin):
         # require the v3 DAG update path (not record_management.update_record),
         # but the caller can use the same field syntax as for classic records.
         nsf_record_uid = (record_name or '').strip()
-        if nsf_record_uid in (getattr(params, 'nested_share_records', {}) or {}):
+        nsf_records = getattr(params, 'nested_share_records', {}) or {}
+        if nsf_record_uid not in nsf_records:
+            if '/' not in nsf_record_uid:
+                from .nested_share_folder.helpers import resolve_record_uid
+                nsf_candidate = resolve_record_uid(
+                    params, nsf_record_uid, 'record-update')
+                if nsf_candidate in nsf_records:
+                    nsf_record_uid = nsf_candidate
+            else:
+                path_result = try_resolve_path(
+                    params, nsf_record_uid, find_all_matches=True,
+                    raise_on_ambiguous=True)
+                if path_result:
+                    folders, target_title = path_result
+                    if target_title and isinstance(folders, list):
+                        from .nested_share_folder.helpers import collect_records_in_folder
+                        matches = []
+                        for folder in folders:
+                            if folder.type != BaseFolderNode.NestedShareFolderType:
+                                continue
+                            for candidate_uid in collect_records_in_folder(
+                                    params, folder.uid, recursive=False):
+                                data = (getattr(params, 'nested_share_record_data', {}).get(candidate_uid)
+                                        or {}).get('data_json') or {}
+                                title = data.get('title') if isinstance(data, dict) else None
+                                if isinstance(title, str) and title.casefold() == target_title.casefold():
+                                    matches.append(candidate_uid)
+                        matches = list(dict.fromkeys(matches))
+                        if len(matches) == 1:
+                            nsf_record_uid = matches[0]
+                        elif len(matches) > 1:
+                            raise CommandError(
+                                'record-update',
+                                f'Record path "{record_name}" is ambiguous in Nested Share Folders.')
+        if nsf_record_uid in nsf_records:
             from .nested_share_folder.record_commands import NestedShareRecordUpdateCommand
-            return NestedShareRecordUpdateCommand().execute(
-                params,
-                record_uids=[nsf_record_uid],
-                title=kwargs.get('title'),
-                record_type=kwargs.get('record_type'),
-                notes=kwargs.get('notes'),
-                fields=kwargs.get('fields', []),
-                force=kwargs.get('force'),
-            )
-        
+            nsf_kwargs = dict(kwargs)
+            nsf_kwargs.pop('record', None)
+            nsf_kwargs['record_uids'] = [nsf_record_uid]
+            return NestedShareRecordUpdateCommand().execute(params, **nsf_kwargs)
+
         from ..enforcement import MasterPasswordReentryEnforcer
         if not MasterPasswordReentryEnforcer.check_and_enforce(params, "record_level"):
             raise CommandError('record-update', 'Operation cancelled: Re-authentication failed')
@@ -1881,33 +1910,39 @@ class RecordUploadAttachmentCommand(Command):
             raise CommandError('upload-attachment', 'No files to upload')
 
         is_nsf_record = record_uid in (getattr(params, 'nested_share_records', {}) or {})
+        if is_nsf_record:
+            from .nested_share_folder.helpers import check_record_edit_permission
+            check_record_edit_permission(params, record_uid, 'upload-attachment')
         record = attachment._load_attachment_record(params, record_uid)
         if isinstance(record, (vault.PasswordRecord, vault.TypedRecord)):
-            existing_refs = set()
+            added_file_keys = {}
             if isinstance(record, vault.TypedRecord):
-                existing_refs = vault_extensions.extract_typed_record_refs(record)
-            attachment.upload_attachments(params, record, upload_tasks)
+                previous_refs = vault_extensions.extract_typed_record_refs(record)
+                try:
+                    added_file_keys = attachment.upload_typed_attachments(
+                        params, record, upload_tasks)
+                except Exception:
+                    if is_nsf_record:
+                        current_refs = vault_extensions.extract_typed_record_refs(record)
+                        from .nested_share_folder.record_commands import NestedShareRecordUpdateCommand
+                        NestedShareRecordUpdateCommand._cleanup_uploaded_files(
+                            params, current_refs.difference(previous_refs))
+                    raise
+            else:
+                attachment.upload_attachments(params, record, upload_tasks)
+
             if is_nsf_record and isinstance(record, vault.TypedRecord):
-                updated_refs = vault_extensions.extract_typed_record_refs(record)
-                added_refs = updated_refs.difference(existing_refs)
-                if not added_refs:
-                    raise CommandError(
-                        'upload-attachment',
-                        'No attachment references were added to the NSF record.')
-                link_keys = {
-                    uid: key for uid, key in (record.linked_keys or {}).items()
-                    if uid in added_refs
-                }
-                missing_keys = added_refs.difference(link_keys)
-                if missing_keys:
-                    raise CommandError(
-                        'upload-attachment',
-                        'The uploaded NSF attachment key is unavailable; the record was not updated.')
-                result = _update_nsf_attachment_record(
-                    params, record_uid, record, record_links_add=link_keys)
-                if not result.get('success'):
-                    raise _attachment_update_error('upload-attachment', record_uid, result)
-                for file_uid in added_refs:
+                try:
+                    result = _update_nsf_attachment_record(
+                        params, record_uid, record, record_links_add=added_file_keys)
+                    if not result.get('success'):
+                        raise _attachment_update_error('upload-attachment', record_uid, result)
+                except Exception:
+                    from .nested_share_folder.record_commands import NestedShareRecordUpdateCommand
+                    NestedShareRecordUpdateCommand._cleanup_uploaded_files(
+                        params, added_file_keys.keys())
+                    raise
+                for file_uid in added_file_keys:
                     params.queue_audit_event(
                         'file_attachment_uploaded', record_uid=record_uid, attachment_id=file_uid)
             else:
@@ -1929,20 +1964,20 @@ def _resolve_attachment_parent_uid(params, identifier):
         return None
 
     folder_uid = folder.uid or ''
+    if folder.type == BaseFolderNode.NestedShareFolderType:
+        from .nested_share_folder.helpers import collect_records_in_folder
+        matches = []
+        for uid in collect_records_in_folder(params, folder_uid, recursive=False):
+            record = attachment._load_attachment_record(params, uid)
+            if record and record.title and record.title.casefold() == name.casefold():
+                matches.append(uid)
+        return matches[0] if len(matches) == 1 else None
+
     for uid in (getattr(params, 'subfolder_record_cache', {}) or {}).get(folder_uid, []):
         record = attachment._load_attachment_record(params, uid)
-        if record and (record.title or '').lower() == name.lower():
+        if record and record.title and record.title.casefold() == name.casefold():
             return uid
 
-    # NSF records may be present in their own cache without appearing in the
-    # classic subfolder_record_cache used by try_resolve_path.
-    matches = []
-    for uid in (getattr(params, 'nested_share_records', {}) or {}):
-        record = attachment._load_attachment_record(params, uid)
-        if record and (record.title or '').lower() == name.lower():
-            matches.append(uid)
-    if len(matches) == 1:
-        return matches[0]
     return None
 
 

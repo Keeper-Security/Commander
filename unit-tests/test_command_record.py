@@ -791,6 +791,85 @@ class TestRecord(TestCase):
         self.assertEqual(downloads[0].title, 'attachment.txt')
         self.assertEqual(downloads[0].encryption_key, file_key)
 
+    def test_linked_attachment_metadata_is_fetched_in_one_batch(self):
+        from keepercommander.proto import record_details_pb2
+
+        params = get_synced_params()
+        record_uid = utils.generate_uid()
+        record_key = utils.generate_aes_key()
+        file_uids = [utils.generate_uid(), utils.generate_uid()]
+        file_keys = {uid: utils.generate_aes_key() for uid in file_uids}
+        params.nested_share_records[record_uid] = {
+            'record_uid': record_uid,
+            'version': 3,
+            'record_key_unencrypted': record_key,
+        }
+        params.nested_share_record_data[record_uid] = {
+            'data_json': {
+                'title': 'Shared record',
+                'type': 'login',
+                'fields': [{'type': 'fileRef', 'value': file_uids}],
+            },
+        }
+        params.nested_share_record_links.update({
+            file_uid: [{
+                'parent_uid': record_uid,
+                'record_key': crypto.encrypt_aes_v2(file_keys[file_uid], record_key),
+            }]
+            for file_uid in file_uids
+        })
+
+        linked_data = record_details_pb2.RecordDataResponse()
+        parent_status = linked_data.data.add()
+        parent_status.recordUid = utils.base64_url_decode(record_uid)
+        parent_status.version = 3
+        for index, file_uid in enumerate(file_uids):
+            file_status = parent_status.linkedRecordData.add()
+            file_status.recordUid = utils.base64_url_decode(file_uid)
+            file_status.version = 4
+            encrypted_data = crypto.encrypt_aes_v2(
+                json.dumps({
+                    'title': f'Attachment {index}',
+                    'name': f'attachment-{index}.txt',
+                    'size': 7,
+                }).encode('utf-8'),
+                file_keys[file_uid])
+            file_status.encryptedRecordData = utils.base64_url_encode(encrypted_data)
+
+        with mock.patch('keepercommander.api.communicate_rest', return_value=linked_data) as communicate:
+            records = attachment.load_linked_attachment_records(
+                params, record_uid, file_uids)
+
+        self.assertEqual(set(records), set(file_uids))
+        self.assertEqual(
+            [records[uid].name for uid in file_uids],
+            ['attachment-0.txt', 'attachment-1.txt'])
+        communicate.assert_called_once()
+        request = communicate.call_args.args[1]
+        self.assertEqual(
+            request.recordUids,
+            [utils.base64_url_decode(record_uid)] +
+            [utils.base64_url_decode(uid) for uid in file_uids])
+
+    def test_classic_get_attachment_metadata_does_not_fetch_linked_records(self):
+        params = get_synced_params()
+        params.nested_share_records = {}
+        parent_uid = utils.generate_uid()
+        file_uid = utils.generate_uid()
+
+        with mock.patch(
+                'keepercommander.attachment._load_attachment_record',
+                return_value=None), \
+                mock.patch(
+                    'keepercommander.attachment.load_linked_attachment_records') as linked_records, \
+                mock.patch('keepercommander.api.communicate_rest') as communicate:
+            attachments = record.RecordGetUidCommand._attachment_details(
+                params, parent_uid, [file_uid])
+
+        self.assertEqual(attachments, [{'uid': file_uid}])
+        linked_records.assert_not_called()
+        communicate.assert_not_called()
+
     def test_download_attachment_command_accepts_nsf_record_uid(self):
         params = get_synced_params()
         record_uid = utils.generate_uid()
@@ -870,9 +949,104 @@ class TestRecord(TestCase):
             record_edit.RecordUpdateCommand().execute(
                 params, record=record_uid, fields=fields, force=True)
 
-        nsf_update.assert_called_once_with(
-            params, record_uids=[record_uid], title=None, record_type=None,
-            notes=None, fields=fields, force=True)
+        nsf_update.assert_called_once()
+        self.assertEqual(nsf_update.call_args.args, (params,))
+        self.assertEqual(nsf_update.call_args.kwargs['record_uids'], [record_uid])
+        self.assertEqual(nsf_update.call_args.kwargs['fields'], fields)
+        self.assertTrue(nsf_update.call_args.kwargs['force'])
+
+    def test_record_update_resolves_nsf_title_and_preserves_extra_kwargs(self):
+        params = get_synced_params()
+        record_uid = utils.generate_uid()
+        params.nested_share_records[record_uid] = {'record_uid': record_uid}
+        params.nested_share_record_data[record_uid] = {
+            'data_json': {'title': 'Shared NSF Record'},
+        }
+
+        with mock.patch(
+                'keepercommander.commands.nested_share_folder.record_commands.'
+                'NestedShareRecordUpdateCommand.execute') as nsf_update:
+            record_edit.RecordUpdateCommand().execute(
+                params, record='Shared NSF Record', fields=['login=alice'],
+                custom_option='preserve-me')
+
+        nsf_update.assert_called_once()
+        self.assertEqual(nsf_update.call_args.kwargs['record_uids'], [record_uid])
+        self.assertEqual(nsf_update.call_args.kwargs['custom_option'], 'preserve-me')
+
+    def test_record_update_resolves_nsf_folder_path(self):
+        from keepercommander.subfolder import BaseFolderNode
+
+        params = get_synced_params()
+        record_uid = utils.generate_uid()
+        folder_uid = utils.generate_uid()
+        params.nested_share_records[record_uid] = {'record_uid': record_uid}
+        params.nested_share_record_data[record_uid] = {
+            'data_json': {'title': 'Shared NSF Record'},
+        }
+        folder = mock.Mock()
+        folder.uid = folder_uid
+        folder.type = BaseFolderNode.NestedShareFolderType
+
+        with mock.patch(
+                'keepercommander.enforcement.MasterPasswordReentryEnforcer.check_and_enforce',
+                return_value=True), \
+                mock.patch(
+                    'keepercommander.commands.nested_share_folder.helpers.resolve_record_uid',
+                    return_value=None), \
+                mock.patch(
+                    'keepercommander.commands.record_edit.try_resolve_path',
+                    return_value=([folder], 'Shared NSF Record')), \
+                mock.patch(
+                    'keepercommander.commands.nested_share_folder.helpers.'
+                    'collect_records_in_folder',
+                    return_value=[record_uid]), \
+                mock.patch(
+                    'keepercommander.commands.nested_share_folder.record_commands.'
+                    'NestedShareRecordUpdateCommand.execute') as nsf_update:
+            record_edit.RecordUpdateCommand().execute(
+                params, record='Shared Folder/Shared NSF Record', fields=[])
+
+        nsf_update.assert_called_once()
+        self.assertEqual(nsf_update.call_args.kwargs['record_uids'], [record_uid])
+
+    def test_attachment_parent_path_keeps_nsf_title_lookup_in_folder(self):
+        from keepercommander.subfolder import BaseFolderNode
+
+        params = get_synced_params()
+        scoped_uid, unrelated_uid = utils.generate_uid(), utils.generate_uid()
+        folder = mock.Mock()
+        folder.uid = utils.generate_uid()
+        folder.type = BaseFolderNode.NestedShareFolderType
+        titles = {
+            scoped_uid: mock.Mock(title='Shared record'),
+            unrelated_uid: mock.Mock(title='Shared record'),
+        }
+        with mock.patch(
+                'keepercommander.commands.record_edit.try_resolve_path',
+                return_value=(folder, 'Shared record')), \
+                mock.patch(
+                    'keepercommander.commands.nested_share_folder.helpers.collect_records_in_folder',
+                    return_value=[scoped_uid]), \
+                mock.patch(
+                    'keepercommander.attachment._load_attachment_record',
+                    side_effect=lambda _params, uid: titles.get(uid)):
+            result = record_edit._resolve_attachment_parent_uid(
+                params, 'FolderA/Shared record')
+
+        self.assertEqual(result, scoped_uid)
+
+    def test_get_attachment_display_does_not_print_none_name(self):
+        captured = []
+        with mock.patch('builtins.print', side_effect=captured.append):
+            record.RecordGetUidCommand._print_attachment_details([
+                {'uid': 'file-without-name'},
+                {'uid': 'file-with-name', 'name': 'image.png'},
+            ])
+        output = '\n'.join(str(line) for line in captured)
+        self.assertIn('file-without-name', output)
+        self.assertIn('image.png (file-with-name)', output)
+        self.assertNotIn('None', output)
 
     def _add_nsf_typed_record(self, params, data=None):
         record_uid = utils.generate_uid()
@@ -920,6 +1094,21 @@ class TestRecord(TestCase):
         file_ref = next(x for x in data['fields'] if x['type'] == 'fileRef')
         self.assertEqual(file_ref['value'], [file_uid])
         self.assertTrue(params.sync_data)
+
+    def test_upload_attachment_checks_nsf_edit_permission_before_upload(self):
+        params = get_synced_params()
+        record_uid = self._add_nsf_typed_record(params)
+        with tempfile.NamedTemporaryFile() as test_file, \
+                mock.patch(
+                    'keepercommander.commands.nested_share_folder.helpers.'
+                    'check_record_edit_permission',
+                    side_effect=CommandError('upload-attachment', 'No edit permission')), \
+                mock.patch('keepercommander.attachment.upload_attachments') as upload:
+            with self.assertRaises(CommandError):
+                record_edit.RecordUploadAttachmentCommand().execute(
+                    params, record=record_uid, file=[test_file.name])
+
+        upload.assert_not_called()
 
     def test_delete_attachment_from_nsf_record(self):
         params = get_synced_params()

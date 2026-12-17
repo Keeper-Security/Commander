@@ -241,7 +241,10 @@ def update_record_v3(params, record_uid, data=None, title=None,
         data = existing.copy() if existing else {'fields': []}
         _apply_record_update_overrides(data, title, record_type, fields, notes)
 
+    encrypted_link_keys = {}
+
     def _build_update(payload, rev):
+        encrypted_link_keys.clear()
         ru = record_pb2.RecordUpdate()
         ru.record_uid = utils.base64_url_decode(record_uid)
         ru.client_modified_time = utils.current_milli_time()
@@ -261,6 +264,7 @@ def update_record_v3(params, record_uid, data=None, title=None,
             link = record_pb2.RecordLink()
             link.record_uid = utils.base64_url_decode(linked_uid)
             link.record_key = crypto.encrypt_aes_v2(linked_key, rk)
+            encrypted_link_keys[linked_uid] = link.record_key
             ru.record_links_add.append(link)
         for linked_uid in (record_links_remove or []):
             if linked_uid:
@@ -309,7 +313,8 @@ def update_record_v3(params, record_uid, data=None, title=None,
                 # Update classic cache with decrypted record data (JSON string form)
                 cached_record['data_unencrypted'] = json.dumps(data)
             _patch_record_link_caches(
-                params, record_uid, rk, record_links_add or {}, record_links_remove or [])
+                params, record_uid, rk, record_links_add or {}, record_links_remove or [],
+                encrypted_link_keys=encrypted_link_keys)
         return {
             'record_uid': record_uid,
             'status': record_pb2.RecordModifyResult.Name(r.status),
@@ -320,7 +325,8 @@ def update_record_v3(params, record_uid, data=None, title=None,
     raise KeeperApiError('no_results', 'No results from record update')
 
 
-def _patch_record_link_caches(params, parent_uid, parent_key, links_add, links_remove):
+def _patch_record_link_caches(params, parent_uid, parent_key, links_add, links_remove,
+                              encrypted_link_keys=None):
     """Keep local link caches aligned with a successful v3 record update."""
     record_links = getattr(params, 'nested_share_record_links', None)
     record_keys = getattr(params, 'nested_share_record_keys', None)
@@ -350,7 +356,12 @@ def _patch_record_link_caches(params, parent_uid, parent_key, links_add, links_r
     for child_uid, child_key in links_add.items():
         if not child_uid or not child_key:
             continue
-        encrypted_key = crypto.encrypt_aes_v2(child_key, parent_key)
+        # Sync cache conventions differ by consumer: NSF relationship caches
+        # keep protobuf key bytes; the legacy record_link_cache stores its
+        # encrypted wrapper as URL-safe base64 plus the decrypted child key.
+        encrypted_key = (encrypted_link_keys or {}).get(child_uid)
+        if encrypted_key is None:
+            encrypted_key = crypto.encrypt_aes_v2(child_key, parent_key)
         if record_links is not None:
             links = record_links.setdefault(child_uid, [])
             current = next((link for link in links
@@ -373,7 +384,6 @@ def _patch_record_link_caches(params, parent_uid, parent_key, links_add, links_r
                     'record_uid': child_uid,
                     'parent_uid': parent_uid,
                     'record_key': encrypted_key,
-                    'encrypted_key_type': folder_pb2.encrypted_by_data_key_gcm,
                     'source': 'record_link',
                 })
             else:

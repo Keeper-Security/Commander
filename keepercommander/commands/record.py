@@ -309,28 +309,40 @@ class RecordGetUidCommand(Command):
         """
         attachments = []
         seen = set()
-        parent_record = None
+        unresolved = []
+        known_records = {}
         for file_uid in file_uids or []:
             if not isinstance(file_uid, str) or not file_uid or file_uid in seen:
                 continue
             seen.add(file_uid)
-            item = {'uid': file_uid}
+            unresolved.append(file_uid)
             try:
                 file_record = attachment._load_attachment_record(params, file_uid)
-                if not isinstance(file_record, vault.FileRecord):
-                    if parent_record is None:
-                        parent_record = attachment._load_attachment_record(params, parent_uid)
-                    file_record = attachment.load_linked_attachment_record(
-                        params, parent_uid, file_uid, parent_record=parent_record)
-                if isinstance(file_record, vault.FileRecord):
-                    name = file_record.name or file_record.title
-                    if name:
-                        item['name'] = name
             except Exception as e:
                 logging.debug(
-                    'Could not resolve attachment %s name for record %s: %s',
+                    'Could not load attachment %s metadata for record %s: %s',
                     file_uid, parent_uid, e)
-            attachments.append(item)
+                file_record = None
+            if isinstance(file_record, vault.FileRecord):
+                known_records[file_uid] = file_record
+
+        # A classic get is a cache-only display. For NSF records, fetch all
+        # missing file metadata in one details request rather than one request
+        # per attachment.
+        missing = [uid for uid in unresolved if uid not in known_records]
+        if missing and parent_uid in (getattr(params, 'nested_share_records', {}) or {}):
+            try:
+                linked_records = attachment.load_linked_attachment_records(params, parent_uid, missing)
+            except Exception as e:
+                logging.debug('Could not resolve linked attachments for %s: %s', parent_uid, e)
+                linked_records = {}
+            known_records.update(linked_records)
+
+        for file_uid in unresolved:
+            file_record = known_records.get(file_uid)
+            name = (file_record.name or file_record.title) \
+                if isinstance(file_record, vault.FileRecord) else None
+            attachments.append({'uid': file_uid, **({'name': name} if name else {})})
         return attachments
 
     @staticmethod
@@ -363,7 +375,8 @@ class RecordGetUidCommand(Command):
         for item in attachments:
             name = item.get('name')
             uid = item['uid']
-            print('  {0}{1}'.format(name, f' ({uid})' if name else uid))
+            display_name = f'{name} ({uid})' if name else uid
+            print(f'  {display_name}')
 
     @staticmethod
     def _resolve_path_target(params, identifier):

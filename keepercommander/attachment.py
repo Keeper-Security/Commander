@@ -173,98 +173,130 @@ def _load_attachment_record(params, record_uid):
 
 
 def load_linked_attachment_record(params, parent_uid, file_uid, parent_record=None):
-    """Load an attachment from its accessible NSF parent when it is not cached.
+    """Load one attachment from its accessible NSF parent when not cached."""
+    return load_linked_attachment_records(
+        params, parent_uid, [file_uid], parent_record=parent_record).get(file_uid)
+
+
+def load_linked_attachment_records(params, parent_uid, file_uids, parent_record=None):
+    """Load uncached attachment metadata with one batched details request.
 
     NSF sync may return the parent record and its ``fileRef`` values without
     caching the linked file record or its encrypted record-link key. The
     record-details response includes linked record data, which can be decrypted
-    with the accessible parent record key.
+    with the accessible parent record key. At most 99 file UIDs are requested
+    alongside the parent per request (the API limit is 100 record UIDs).
     """
+    file_uids = list(dict.fromkeys(
+        uid for uid in (file_uids or []) if isinstance(uid, str) and uid))
+    if not file_uids:
+        return {}
+
     parent_record = parent_record or _load_attachment_record(params, parent_uid)
     if not isinstance(parent_record, TypedRecord) or not parent_record.record_key:
-        return None
+        return {}
+    parent_file_ref = parent_record.get_typed_field('fileRef')
+    parent_refs = parent_file_ref.value if parent_file_ref and isinstance(parent_file_ref.value, list) else []
+    file_uids = [uid for uid in file_uids if uid in parent_refs]
+    if not file_uids:
+        return {}
 
-    rq = record_details_pb2.RecordDataRequest()
-    rq.clientTime = utils.current_milli_time()
-    rq.recordUids.extend((
-        utils.base64_url_decode(parent_uid),
-        utils.base64_url_decode(file_uid),
-    ))
-    try:
-        rs = api.communicate_rest(
-            params, rq, 'vault/records/v3/details/data',
-            rs_type=record_details_pb2.RecordDataResponse)
-    except Exception as e:
-        logging.debug('Could not retrieve linked attachment data for %s: %s', file_uid, e)
-        return None
-
-    pending = list(getattr(rs, 'data', []) or [])
-    visited = set()
-    while pending:
-        file_data = pending.pop()
-        data_uid = utils.base64_url_encode(getattr(file_data, 'recordUid', b''))
-        if data_uid in visited:
-            continue
-        visited.add(data_uid)
-        pending.extend(getattr(file_data, 'linkedRecordData', []) or [])
-        if data_uid != file_uid or getattr(file_data, 'version', 0) != 4:
+    result = {}
+    for offset in range(0, len(file_uids), 99):
+        batch = file_uids[offset:offset + 99]
+        rq = record_details_pb2.RecordDataRequest()
+        rq.clientTime = utils.current_milli_time()
+        rq.recordUids.append(utils.base64_url_decode(parent_uid))
+        rq.recordUids.extend(utils.base64_url_decode(uid) for uid in batch)
+        try:
+            rs = api.communicate_rest(
+                params, rq, 'vault/records/v3/details/data',
+                rs_type=record_details_pb2.RecordDataResponse)
+        except Exception as e:
+            logging.warning(
+                'Could not retrieve linked attachment metadata for record %s: %s',
+                parent_uid, e)
             continue
 
-        file_key = _decrypt_linked_file_key(params, file_data, parent_record.record_key) or \
-                   _get_linked_record_key(params, parent_uid, file_uid, parent_record.record_key)
-        if not file_key:
-            continue
-        file_content = _decrypt_linked_file_data(file_data, file_key)
-        if not isinstance(file_content, dict):
-            continue
+        pending = list(getattr(rs, 'data', []) or [])
+        visited = set()
+        while pending:
+            file_data = pending.pop()
+            data_uid = utils.base64_url_encode(getattr(file_data, 'recordUid', b''))
+            if not data_uid or data_uid in visited:
+                continue
+            visited.add(data_uid)
+            pending.extend(getattr(file_data, 'linkedRecordData', []) or [])
+            if data_uid not in batch or getattr(file_data, 'version', 0) != 4:
+                continue
 
-        file_record = FileRecord()
-        file_record.record_uid = file_uid
-        file_record.record_key = file_key
-        file_record.revision = getattr(file_data, 'revision', 0)
-        file_record.shared = getattr(file_data, 'shared', False)
-        file_record.storage_size = getattr(file_data, 'fileSize', None)
-        file_record.load_record_data(file_content)
-        return file_record
-    return None
+            file_key = _decrypt_linked_file_key(params, file_data) or \
+                       _get_linked_record_key(
+                           params, parent_uid, data_uid, parent_record.record_key)
+            if not file_key:
+                continue
+            file_content = _decrypt_linked_file_data(file_data, file_key)
+            if not isinstance(file_content, dict):
+                continue
+
+            file_record = FileRecord()
+            file_record.record_uid = data_uid
+            file_record.record_key = file_key
+            file_record.revision = getattr(file_data, 'revision', 0)
+            file_record.shared = getattr(file_data, 'shared', False)
+            file_record.storage_size = getattr(file_data, 'fileSize', None)
+            file_record.load_record_data(file_content)
+            result[data_uid] = file_record
+    return result
 
 
-def _decrypt_linked_file_key(params, file_data, parent_key):
+def _decrypt_linked_file_key(params, file_data):
+    """Decrypt an explicitly typed file-record key.
+
+    Parent-to-file link keys are resolved separately by
+    ``_get_linked_record_key``. Do not guess their wrapping key here: the
+    ``recordKeyType`` on RecordData describes its account/public-key wrapper,
+    not a relationship to an arbitrary parent.
+    """
     encrypted_key = getattr(file_data, 'recordKey', b'')
     if not encrypted_key:
         return None
-
-    for decrypt in (crypto.decrypt_aes_v2, crypto.decrypt_aes_v1):
+    if isinstance(encrypted_key, str):
         try:
-            return decrypt(encrypted_key, parent_key)
-        except Exception:
-            pass
-
-    if len(encrypted_key) == 32:
-        return encrypted_key
+            encrypted_key = utils.base64_url_decode(encrypted_key)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(encrypted_key, bytes):
+        return None
 
     key_type = getattr(file_data, 'recordKeyType', None)
     if key_type == record_pb2.ENCRYPTED_BY_DATA_KEY:
         try:
-            return crypto.decrypt_aes_v1(encrypted_key, params.data_key)
-        except Exception:
-            pass
+            file_key = crypto.decrypt_aes_v1(encrypted_key, params.data_key)
+        except Exception as e:
+            logging.debug('Could not decrypt file key with data-key CBC: %s', e)
+            return None
     elif key_type == record_pb2.ENCRYPTED_BY_DATA_KEY_GCM:
         try:
-            return crypto.decrypt_aes_v2(encrypted_key, params.data_key)
-        except Exception:
-            pass
+            file_key = crypto.decrypt_aes_v2(encrypted_key, params.data_key)
+        except Exception as e:
+            logging.debug('Could not decrypt file key with data-key GCM: %s', e)
+            return None
     elif key_type == record_pb2.ENCRYPTED_BY_PUBLIC_KEY and params.rsa_key2:
         try:
-            return crypto.decrypt_rsa(encrypted_key, params.rsa_key2)
-        except Exception:
-            pass
+            file_key = crypto.decrypt_rsa(encrypted_key, params.rsa_key2)
+        except Exception as e:
+            logging.debug('Could not decrypt file key with RSA key: %s', e)
+            return None
     elif key_type == record_pb2.ENCRYPTED_BY_PUBLIC_KEY_ECC and params.ecc_key:
         try:
-            return crypto.decrypt_ec(encrypted_key, params.ecc_key)
-        except Exception:
-            pass
-    return None
+            file_key = crypto.decrypt_ec(encrypted_key, params.ecc_key)
+        except Exception as e:
+            logging.debug('Could not decrypt file key with ECC key: %s', e)
+            return None
+    else:
+        return None
+    return file_key if isinstance(file_key, bytes) and len(file_key) == 32 else None
 
 
 def _decrypt_linked_file_data(file_data, file_key):
@@ -277,90 +309,84 @@ def _decrypt_linked_file_data(file_data, file_key):
         except Exception:
             return None
 
-    decryptors = (crypto.decrypt_aes_v1, crypto.decrypt_aes_v2) \
-        if getattr(file_data, 'version', 0) <= 2 \
-        else (crypto.decrypt_aes_v2, crypto.decrypt_aes_v1)
+    # Version 3+ record data uses authenticated AES-GCM. Do not fall back to
+    # CBC here: a wrong candidate key must not be accepted as valid file data.
+    decryptors = (crypto.decrypt_aes_v1,) if getattr(file_data, 'version', 0) <= 2 \
+        else (crypto.decrypt_aes_v2,)
     for decrypt in decryptors:
         try:
             content = json.loads(decrypt(encrypted_data, file_key).decode('utf-8').rstrip(' \x00'))
             if isinstance(content, dict):
                 return content
-        except Exception:
-            pass
+        except Exception as e:
+            logging.debug('Could not decrypt linked file record data: %s', e)
     return None
 
 
 def _get_linked_record_key(params, parent_uid, file_uid, parent_key):
-    """Resolve a fileRef's key from the record-link key shared with its parent."""
+    """Resolve a fileRef key only through the specified parent relationship."""
     if not parent_key:
         return None
 
-    encrypted_keys = []
-    # A completed sync may already have resolved and cached the linked key.
+    def as_key(value):
+        if isinstance(value, str):
+            try:
+                value = utils.base64_url_decode(value)
+            except (TypeError, ValueError):
+                return None
+        return value if isinstance(value, bytes) and len(value) == 32 else None
+
+    # A completed sync may already have resolved the child record's own key.
     for cache_name in ('nested_share_records', 'record_cache', 'meta_data_cache'):
         cached = (getattr(params, cache_name, None) or {}).get(file_uid) or {}
-        key = cached.get('record_key_unencrypted')
+        key = as_key(cached.get('record_key_unencrypted'))
         if key:
             logging.debug('Attachment key for %s loaded from %s', file_uid, cache_name)
             return key
 
+    encrypted_keys = []
     nested_links = (getattr(params, 'nested_share_record_links', None) or {}).get(file_uid, [])
     for link in nested_links:
-        if link.get('record_key') and link.get('parent_uid') in (None, parent_uid):
+        if link.get('record_key') and link.get('parent_uid') == parent_uid:
             encrypted_keys.append(link['record_key'])
-    # Some server responses include a parent UID alias or omit it for a link.
-    # The caller has already verified that this file UID is in this parent's
-    # fileRef field, so attempting the other link wrappers with this key is safe.
-    encrypted_keys.extend(link['record_key'] for link in nested_links
-                          if link.get('record_key') and link.get('parent_uid') != parent_uid)
 
-    # Classic sync stores record links in the opposite index: child -> parent.
+    # Classic sync stores record links in the opposite index (child -> parent).
     parent_links = (getattr(params, 'record_link_cache', None) or {}).get(file_uid) or {}
     if isinstance(parent_links, dict):
         exact_link = parent_links.get(parent_uid) or {}
+        direct_key = as_key(exact_link.get('record_key_unencrypted'))
+        if direct_key:
+            return direct_key
         if exact_link.get('record_key'):
             encrypted_keys.append(exact_link['record_key'])
-        encrypted_keys.extend(link.get('record_key') for uid, link in parent_links.items()
-                              if uid != parent_uid and link.get('record_key'))
 
     for link in (getattr(params, 'nested_share_record_keys', None) or {}).get(file_uid, []):
-        if link.get('record_key'):
+        if (link.get('source') == 'record_link'
+                and link.get('parent_uid') == parent_uid
+                and link.get('record_key')):
             encrypted_keys.append(link['record_key'])
 
-    # Retain order while avoiding duplicate decrypt attempts.
     encrypted_keys = list(dict.fromkeys(encrypted_keys))
-    decrypt_keys = [parent_key]
-    data_key = getattr(params, 'data_key', None)
-    if data_key and data_key != parent_key:
-        decrypt_keys.append(data_key)
-
-    logging.debug(
-        'Attachment key lookup for %s on %s: cached=%d, NSF links=%d, classic links=%d, candidates=%d',
-        file_uid, parent_uid,
-        sum(1 for cache_name in ('nested_share_records', 'record_cache', 'meta_data_cache')
-            if ((getattr(params, cache_name, None) or {}).get(file_uid) or {}).get('record_key_unencrypted')),
-        len(nested_links), len(parent_links) if isinstance(parent_links, dict) else 0,
-        len(encrypted_keys))
-
     for encrypted_key in encrypted_keys:
         if isinstance(encrypted_key, str):
             try:
                 encrypted_key = utils.base64_url_decode(encrypted_key)
-            except Exception:
+            except (TypeError, ValueError):
                 continue
         if not isinstance(encrypted_key, bytes):
             continue
+        # Link entries contain wrapped keys, not file keys. Reject 32-byte
+        # values here; accepting them would treat arbitrary ciphertext as a
+        # plaintext key.
         if len(encrypted_key) == 32:
-            logging.debug('Attachment key for %s loaded as an unwrapped linked key', file_uid)
-            return encrypted_key
-        for encryption_key in decrypt_keys:
-            for decrypt in (crypto.decrypt_aes_v2, crypto.decrypt_aes_v1):
-                try:
-                    key = decrypt(encrypted_key, encryption_key)
-                    logging.debug('Attachment key for %s decrypted from a record-link wrapper', file_uid)
-                    return key
-                except Exception:
-                    pass
+            continue
+        try:
+            key = crypto.decrypt_aes_key(encrypted_key, parent_key)
+        except Exception as e:
+            logging.debug('Could not unwrap attachment key using its parent record: %s', e)
+            continue
+        if isinstance(key, bytes) and len(key) == 32:
+            return key
     logging.debug('No cached record-link key could be decrypted for attachment %s', file_uid)
     return None
 
@@ -576,3 +602,37 @@ def upload_attachments(params, record, attachments):
                     logging.warning('Error uploading thumbnail: %s', e)
     else:
         raise Exception(f'Unsupported record type: {type(record)}')
+
+
+def upload_typed_attachments(params, record, tasks):
+    """Upload files to a typed record and return their file UID/key pairs.
+
+    Keeper Drive and NSF callers need the newly-created file keys to write
+    parent-to-file record links. Keep reference-diffing and key validation in
+    one place so callers cannot accidentally send a fileRef without its key.
+    """
+    if not isinstance(record, TypedRecord):
+        raise TypeError('Typed attachment upload requires a typed record')
+    tasks = list(tasks or [])
+    if not tasks:
+        return {}
+
+    file_ref = record.get_typed_field('fileRef')
+    previous = list(file_ref.value) if file_ref and isinstance(file_ref.value, list) else []
+    upload_attachments(params, record, tasks)
+    file_ref = record.get_typed_field('fileRef')
+    current = file_ref.value if file_ref and isinstance(file_ref.value, list) else []
+    previous_set = set(previous)
+    added_uids = [uid for uid in current if uid not in previous_set]
+    if len(added_uids) != len(tasks):
+        raise ValueError(
+            f'Expected {len(tasks)} new file references after upload; found {len(added_uids)}')
+
+    linked_keys = record.linked_keys or {}
+    result = {}
+    for file_uid in added_uids:
+        file_key = linked_keys.get(file_uid)
+        if not isinstance(file_key, bytes) or len(file_key) != 32:
+            raise ValueError(f'The file key for uploaded attachment {file_uid} is unavailable')
+        result[file_uid] = file_key
+    return result

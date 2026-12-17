@@ -129,6 +129,12 @@ class TestServiceModeCommandPolicy(TestCase):
         self.assertIsNotNone(
             check(_tokens('ru --force --record UID f.file=/etc/shadow'))
         )
+        self.assertIsNotNone(
+            check(_tokens('nsf-record-add --title t -rt login file=@/etc/hostname'))
+        )
+        self.assertIsNotNone(
+            check(_tokens('nsf-record-update --record UID file=@/etc/hostname'))
+        )
         # Labeled f./c. file fields (parse_field type == file)
         self.assertIsNotNone(
             check(_tokens('record-add --title t -rt login f.file.doc=@/etc/passwd'))
