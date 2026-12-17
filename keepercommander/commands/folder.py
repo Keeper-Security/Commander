@@ -1523,7 +1523,8 @@ class FolderTransformCommand(Command, RecordMixin):
             logging.debug('Error renaming source folders: %s', e)
 
     @staticmethod
-    def move_records(params, folder_map, is_link):   # type: (KeeperParams, Tuple[str, str], bool) -> None
+    def move_records(params, folder_map, is_link):   # type: (KeeperParams, Tuple[str, str], bool) -> int
+        """Returns the number of move requests that failed."""
         move_rqs = []    # type: List[Dict]
         record_permissions = {}    # type: Dict[str, Dict[str, Tuple[bool, bool]]]
         def get_record_permissions(sf_uid, r_uid):    # type: (str, str) -> Optional[Tuple[bool, bool]]
@@ -1619,6 +1620,7 @@ class FolderTransformCommand(Command, RecordMixin):
                 move_rqs.append(rq)
 
 
+        failed = 0
         while len(move_rqs) > 0:
             record_count = 0
             requests = []
@@ -1634,6 +1636,12 @@ class FolderTransformCommand(Command, RecordMixin):
                 else:
                     requests.append(rq)
             rs = api.execute_batch(params, requests)
+            failed += len(requests) - len(rs)
+            for move_rs in rs:
+                if move_rs.get('result') != 'success':
+                    failed += 1
+                    logging.warning('Move records error: %s', move_rs.get('message') or move_rs.get('result_code'))
+        return failed
 
     @staticmethod
     def delete_source_tree(params, folders_to_remove):   # type: (KeeperParams, List[str]) -> None
@@ -1895,12 +1903,16 @@ class FolderTransformCommand(Command, RecordMixin):
             api.sync_down(params)
 
         # Move records
-        self.move_records(params, src_to_dst_map.items(), is_link)
+        failed = self.move_records(params, src_to_dst_map.items(), is_link)
         api.sync_down(params)
 
         # Delete source tree
         if not is_link:
-            self.delete_source_tree(params, folders_to_remove)
+            if failed > 0:
+                logging.warning('%d record move request(s) failed. Source folders were renamed '
+                                'to "<name>@delete" but not deleted.', failed)
+            else:
+                self.delete_source_tree(params, folders_to_remove)
 
         api.sync_down(params)
 
