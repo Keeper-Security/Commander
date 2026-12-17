@@ -54,6 +54,9 @@ scim_edit_parser.add_argument(
     help='Role Prefix. SCIM groups staring with prefix will be imported to Keeper as Roles.')
 scim_edit_parser.add_argument(
     '--unique-groups', dest='unique_groups', action='store', choices=['on', 'off'], help='Unique Groups.')
+scim_edit_parser.add_argument(
+    '--regenerate-token', dest='regenerate_token', action='store_true',
+    help='Regenerate SCIM provisioning token.')
 
 scim_delete_parser = argparse.ArgumentParser(prog='scim delete', description='Delete SCIM endpoint.')
 scim_delete_parser.add_argument('target', help='SCIM ID')
@@ -245,16 +248,24 @@ class ScimEditCommand(EnterpriseCommand):
 
     def execute(self, params, target=None, **kwargs):
         scim = find_scim(params, target)
-        token = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip('=')
+        prefix = kwargs.get('prefix')
+        unique_groups = kwargs.get('unique_groups')
+        regenerate_token = bool(kwargs.get('regenerate_token'))
+
+        if not prefix and not unique_groups and not regenerate_token:
+            logging.warning('Nothing to update. Specify --prefix, --unique-groups, or --regenerate-token.')
+            return
+
         rq = {
             'command': 'scim_update',
             'scim_id': scim['scim_id'],
-            'token': token,
         }
-        prefix = kwargs.get('prefix')
+        token = None
+        if regenerate_token:
+            token = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip('=')
+            rq['token'] = token
         if prefix:
             rq['prefix'] = prefix
-        unique_groups = kwargs.get('unique_groups')
         if unique_groups:
             rq['unique_groups'] = unique_groups == 'on'
 
@@ -266,17 +277,20 @@ class ScimEditCommand(EnterpriseCommand):
         logging.info('')
         logging.info('SCIM ID: %d', scim['scim_id'])
         logging.info('SCIM URL: %s', scim_url)
-        logging.info('Provisioning Token: %s', token)
+        if token:
+            logging.info('Provisioning Token: %s', token)
         logging.info('')
-        return {
+        result = {
             'scim_id': scim['scim_id'],
             'scim_url': scim_url,
-            'provisioning_token': token,
             'node_name': self.get_node_path(params, node_id),
             'node_id': node_id,
             'prefix': updated.get('role_prefix') or '',
             'unique_groups': updated.get('unique_groups', False),
         }
+        if token:
+            result['provisioning_token'] = token
+        return result
 
 
 class ScimDeleteCommand(EnterpriseCommand):
