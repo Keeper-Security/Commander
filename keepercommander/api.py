@@ -833,7 +833,7 @@ def execute_router(params, endpoint, request, *, rs_type=None):
     logger = logging.getLogger('keeper.router')
     if logger.level <= logging.DEBUG:
         js = google.protobuf.json_format.MessageToJson(request) if request else ''
-        logger.debug('>>> [ROUTER RQ] \"%s\": %s', endpoint, js)
+        logger.debug('>>> [ROUTER RQ] \"%s\": %s', endpoint, sanitize_protobuf_json(js))
 
     payload = request.SerializeToString() if request else None
     rs_bytes = execute_router_rest(params, endpoint, payload)
@@ -843,7 +843,7 @@ def execute_router(params, endpoint, request, *, rs_type=None):
             response.ParseFromString(rs_bytes)
         if logger.level <= logging.DEBUG:
             js = google.protobuf.json_format.MessageToJson(response)
-            logger.debug('>>> [ROUTER RS] \"%s\": %s', endpoint, js)
+            logger.debug('>>> [ROUTER RS] \"%s\": %s', endpoint, sanitize_protobuf_json(js))
         return response
     return None
 

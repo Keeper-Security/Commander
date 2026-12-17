@@ -1412,9 +1412,10 @@ class KSMCommand(Command):
         """The caller's own wrapped-then-decrypted app record key from KA-6845 app_user/app_team
         sync-down (params.ksm_app_users/ksm_app_teams), for members who aren't the app's owner and
         so have no synced Record in record_cache to pull a key from."""
-        logging.debug('get_membership_record_key: app_record_uid=%s params.user=%s ksm_app_users keys=%s entries=%s',
+        # Entries hold the decrypted app record key; log only who has an entry
+        logging.debug('get_membership_record_key: app_record_uid=%s params.user=%s ksm_app_users keys=%s members=%s',
                       app_record_uid, params.user, list(params.ksm_app_users.keys()),
-                      params.ksm_app_users.get(app_record_uid))
+                      list(params.ksm_app_users.get(app_record_uid, {}).keys()))
         user_entry = params.ksm_app_users.get(app_record_uid, {}).get(params.user)
         if user_entry and user_entry.get('record_key_unencrypted'):
             return user_entry['record_key_unencrypted']

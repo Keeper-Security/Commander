@@ -27,7 +27,7 @@ from .models import (
 )
 from .printer import DockerSetupPrinter
 from .setup_base import DockerSetupBase
-from .compose_builder import DockerComposeBuilder
+from .compose_builder import DockerComposeBuilder, write_compose_file
 
 __all__ = [
     'DockerSetupConstants',
@@ -46,4 +46,5 @@ __all__ = [
     'DockerSetupPrinter',
     'DockerSetupBase',
     'DockerComposeBuilder',
+    'write_compose_file',
 ]

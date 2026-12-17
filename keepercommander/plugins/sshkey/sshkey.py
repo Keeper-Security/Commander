@@ -146,7 +146,10 @@ def rotate(record, new_password):   # type: (vault.KeeperRecord, str) -> bool
                         logging.warning('SSH key plugin: invalid port %r for host %s', dst_port, host)
                         return False
 
-                    ssh_command = ['ssh', '-i', key_file_name, '-o', 'StrictHostKeyChecking=no']
+                    # accept-new trusts a host on first contact and refuses it if its key later changes;
+                    # BatchMode stops ssh from prompting, which would hang until the timeout.
+                    ssh_command = ['ssh', '-i', key_file_name,
+                                   '-o', 'StrictHostKeyChecking=accept-new', '-o', 'BatchMode=yes']
                     if dst_port:
                         ssh_command.extend(('-p', dst_port))
                     # "--" blocks SSH option injection.
@@ -156,15 +159,22 @@ def rotate(record, new_password):   # type: (vault.KeeperRecord, str) -> bool
                     get_ssh_keys.append('cat .ssh/authorized_keys')
                     child = subprocess.Popen(get_ssh_keys, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     (out_child, error_child) = child.communicate(timeout=10)
-                    if child.poll() == 0:
-                        keys = out_child.decode().splitlines()
-                        keys = [x.replace('\'', '') for x in keys if len(x) > 0 and x != old_public_ssh_key]
-                        keys.append(new_public_ssh_key)
+                    # A host that was not updated must fail the rotation; otherwise the record is saved
+                    # with the new key while the host still accepts only the old one.
+                    if child.poll() != 0:
+                        logging.warning('Host: %s: could not read authorized_keys: %s', host, error_child.decode().strip())
+                        return False
+                    keys = out_child.decode().splitlines()
+                    keys = [x.replace('\'', '') for x in keys if len(x) > 0 and x != old_public_ssh_key]
+                    keys.append(new_public_ssh_key)
 
-                        set_ssh_keys = list(ssh_command)
-                        set_ssh_keys.append('echo \'{0}\' > .ssh/authorized_keys'.format('\n'.join(keys)))
-                        child = subprocess.Popen(set_ssh_keys, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                        (out_child, error_child) = child.communicate(timeout=10)
+                    set_ssh_keys = list(ssh_command)
+                    set_ssh_keys.append('echo \'{0}\' > .ssh/authorized_keys'.format('\n'.join(keys)))
+                    child = subprocess.Popen(set_ssh_keys, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    (out_child, error_child) = child.communicate(timeout=10)
+                    if child.poll() != 0:
+                        logging.warning('Host: %s: could not update authorized_keys: %s', host, error_child.decode().strip())
+                        return False
 
                     if error_child:
                         logging.warning('Host: %s: Warning: %s', host, error_child.decode())

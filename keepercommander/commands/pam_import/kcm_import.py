@@ -4206,7 +4206,8 @@ Examples:
         usr_name = f'{project_name} - Users'
         for sf_uid, sf in params.shared_folder_cache.items():
             name = sf.get('name_unencrypted', '')
-            if name in (res_name, usr_name) or name.startswith(f'{project_name} '):
+            # Only this project's two folders; a name prefix would also match "Prod Staging" for "Prod"
+            if name in (res_name, usr_name):
                 sf_names.append(name)
                 sf_uids.add(sf_uid)
 

@@ -71,7 +71,9 @@ def rotate_ssh(host, port, user, old_password, new_password, timeout=5, revert=F
     ssh_logger = logging.getLogger('paramiko')
     ssh_logger.setLevel(logging.WARNING)
     with paramiko.SSHClient() as ssh:
-        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        # Only hosts already in ~/.ssh/known_hosts are trusted: the password is sent to the server
+        ssh.load_system_host_keys()
+        ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
         try:
             ssh.connect(
                 hostname=host, port=port, username=user, password=old_password,
@@ -169,10 +171,11 @@ def rotate_ssh(host, port, user, old_password, new_password, timeout=5, revert=F
 
     # Verify which password connects to host
     with paramiko.SSHClient() as verify_ssh:
+        verify_ssh.load_system_host_keys()
         passwords = {'old': old_password, 'new': new_password}
         pass_names = ('new', 'old') if rotate_success else ('old', 'new')
         for attempt, pass_name in enumerate(pass_names, start=1):
-            verify_ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            verify_ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
             try:
                 verify_ssh.connect(
                     hostname=host, port=port, username=user, password=passwords[pass_name],

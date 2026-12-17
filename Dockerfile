@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.14-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONHASHSEED=random \
@@ -30,15 +30,19 @@ COPY requirements.txt /commander/
 # Install Python dependencies
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application code and entrypoint
-COPY . /commander
+# Install Commander with email dependencies into site-packages, as root. The build context
+# is mounted only for this step, so none of its files (local configs, exports) are stored
+# in an image layer.
+RUN --mount=type=bind,source=.,target=/commander,rw \
+    pip install --no-cache-dir "/commander[email]"
+
+# Files the entrypoint runs from the working directory
+COPY keeper.py docker_ksm_utility.py /commander/
 COPY docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh && \
     mkdir -p /home/commander/.keeper && \
-    chown -R commander:commander /commander /home/commander/.keeper && \
-    chmod -R 755 /home/commander/.keeper && \
-    # Install application with email dependencies
-    pip install --no-cache-dir -e .[email]
+    chown -R commander:commander /home/commander/.keeper && \
+    chmod -R 755 /home/commander/.keeper
 
 # Switch to non-root user
 USER commander

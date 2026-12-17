@@ -94,9 +94,7 @@ class RestApiContext:
         return self.__store_server_key
     
     def _determine_qrc_key(self):
-        import sys
-        
-        if sys.version_info < (3, 11) or not self.__server_base:
+        if not self.__server_base:
             self.__qrc_key_id = None
             return
             

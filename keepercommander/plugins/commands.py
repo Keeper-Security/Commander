@@ -12,6 +12,7 @@
 import argparse
 import logging
 import re
+import sys
 from typing import Dict, List
 
 from tabulate import tabulate
@@ -19,6 +20,7 @@ from tabulate import tabulate
 from . import plugin_manager
 from .. import api, record_management
 from .. import generator
+from ..display import bcolors
 from ..commands.base import raise_parse_exception, suppress_exit, Command
 from ..params import KeeperParams
 from ..subfolder import find_folders, get_folder_path
@@ -325,9 +327,12 @@ def rotate_password(params, record_uid, rotate_name=None, plugin_name=None, host
             plugin.revert_failed_msg()
         else:
             logging.error(
-                f"Rotated to new password {new_password} but couldn't update the record "
-                f'"{record.title}" (uid=[{record.record_uid}]). The new password will be needed for access.'
+                f'Rotated the password but could not update the record "{record.title}" '
+                f'(uid=[{record.record_uid}]), and the rotation could not be reverted.'
             )
+            # Printed, not logged, so the password reaches the user's terminal but not a log file
+            print(f'{bcolors.FAIL}Save this new password now; it is needed to access the account '
+                  f'and is not stored anywhere else:{bcolors.ENDC} {new_password}', file=sys.stderr)
 
     return False
 

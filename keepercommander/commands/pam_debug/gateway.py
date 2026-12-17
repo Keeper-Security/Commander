@@ -1,5 +1,6 @@
 from __future__ import annotations
 import argparse
+import hashlib
 from ..discover import PAMGatewayActionDiscoverCommandBase, GatewayContext, MultiConfigurationException, multi_conf_msg
 from .graph import PAMDebugGraphCommand
 from ...display import bcolors
@@ -68,7 +69,9 @@ class PAMDebugGatewayCommand(PAMGatewayActionDiscoverCommandBase):
         if gateway_context.configuration is not None:
             print(f"  {self._b('Configuration UID')}: {gateway_context.configuration_uid}")
             print(f"  {self._b('Configuration Title')}: {gateway_context.configuration.title}")
-            print(f"  {self._b('Configuration Key Bytes Hex')}: {gateway_context.configuration.record_key.hex()}")
+            # A fingerprint is enough to compare keys; the key itself decrypts the configuration and its graphs
+            print(f"  {self._b('Configuration Key Fingerprint')}: "
+                  f"{hashlib.sha256(gateway_context.configuration.record_key).hexdigest()[:16]}")
         else:
             print(f"  {self._f('The gateway appears to not have a configuration.')}")
         print("")

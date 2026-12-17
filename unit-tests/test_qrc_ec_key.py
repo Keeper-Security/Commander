@@ -12,7 +12,7 @@ from keepercommander import rest_api
 from keepercommander.params import RestApiContext
 from keepercommander.proto import APIRequest_pb2 as proto
 
-QRC_SUPPORTED = sys.version_info >= (3, 11) and 136 in rest_api.SERVER_PUBLIC_KEYS
+QRC_SUPPORTED = 136 in rest_api.SERVER_PUBLIC_KEYS
 COMMERCIAL_PRODUCTION_HOSTS = (
     'keepersecurity.com',
     'keepersecurity.eu',
@@ -30,7 +30,7 @@ def ok_response():
     return resp
 
 
-@unittest.skipUnless(QRC_SUPPORTED, 'QRC needs Python 3.11+ and the ML-KEM key 136')
+@unittest.skipUnless(QRC_SUPPORTED, 'QRC needs the ML-KEM key 136')
 class TestQrcEcKey(unittest.TestCase):
 
     def test_production_starts_with_the_ec_key_paired_with_ml_kem_136(self):

@@ -5,10 +5,9 @@ import traceback
 from ..discover import PAMGatewayActionDiscoverCommandBase, GatewayContext, MultiConfigurationException, multi_conf_msg
 from ...display import bcolors
 from ... import api, vault, vault_extensions, attachment, record_management
-from . import (get_plugins_map, make_script_signature, SaasCatalog, get_field_input, get_record_field_value,
-               set_record_field_value)
+from . import (get_plugins_map, make_script_signature, safe_temp_file, sanitize_file_name, SaasCatalog,
+               get_field_input, get_record_field_value, set_record_field_value)
 from tempfile import TemporaryDirectory
-import os
 import requests
 from typing import List, Optional, TYPE_CHECKING
 
@@ -64,7 +63,7 @@ class PAMActionSaasUpdateCommand(PAMGatewayActionDiscoverCommandBase):
             raise ValueError("Plugin does not have a file URL.")
 
         if not plugin.file_name:
-            raise ValueError("Plugin does not have a file name.")
+            raise ValueError("Plugin does not have a usable file name; refusing to download the script.")
 
         print("  * downloading updated plugin script")
         res = requests.get(plugin.file, verify=params.ssl_verify)
@@ -80,7 +79,9 @@ class PAMActionSaasUpdateCommand(PAMGatewayActionDiscoverCommandBase):
                 raise ValueError("The plugin signature in catalog does not match what was downloaded.")
 
         with TemporaryDirectory() as temp_dir:
-            temp_file = os.path.join(temp_dir, plugin.file_name)
+            # Confine the download to the temporary directory; plugin.file_name and the
+            # URL itself may come from an untrusted Gateway.
+            temp_file = safe_temp_file(temp_dir, plugin.file_name)
             with open(temp_file, "wb") as fh:
                 fh.write(plugin_code_bytes)
                 fh.close()
@@ -199,9 +200,12 @@ class PAMActionSaasUpdateCommand(PAMGatewayActionDiscoverCommandBase):
                 with TemporaryDirectory() as temp_dir:
                     if not plugin.file_name:
                         logging.debug("plugin does not have a file name, using default")
-                        temp_file = str(os.path.join(temp_dir, f"{plugin.name}_script.py"))
+                        # The plugin name may also come from an untrusted Gateway, so
+                        # sanitize it before using it to build a file name.
+                        fallback_name = f"{sanitize_file_name(plugin.name) or 'plugin'}_script.py"
+                        temp_file = str(safe_temp_file(temp_dir, fallback_name))
                     else:
-                        temp_file = str(os.path.join(temp_dir, plugin.file_name))
+                        temp_file = str(safe_temp_file(temp_dir, plugin.file_name))
                     logging.debug(f"download to {temp_file}")
 
                     # download_to_file prints to the screen, we don't want that.

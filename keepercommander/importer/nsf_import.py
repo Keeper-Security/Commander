@@ -591,7 +591,10 @@ def apply_nsf_folder_permissions(
                     perm.manage_users if perm.manage_users is not None else False,
                     perm.manage_records if perm.manage_records is not None else False,
                 )
-                if role == 'viewer' and (manage_users or manage_records or can_edit or can_share):
+                # Only fill in the folder default when the recipient has no flags of their own;
+                # explicit manage_users/manage_records = false is a real viewer and must stay one
+                has_own_flags = perm.manage_users is not None or perm.manage_records is not None
+                if role == 'viewer' and not has_own_flags and (manage_users or manage_records or can_edit or can_share):
                     role = folder_role if folder_role != 'viewer' else default_role
 
             name = (perm.name or '').strip()
@@ -668,6 +671,7 @@ def apply_nsf_record_permissions(
     all_record_shares: List[Dict[str, Any]] = []
     records_with_shares = 0
     already_granted = 0
+    failed = 0
     owner = (params.user or '').strip().lower()
     for record in records:
         if not record.nsf_record_shares:
@@ -724,11 +728,10 @@ def apply_nsf_record_permissions(
         logging.debug(
             'apply_nsf_record_permissions: %d record(s) had shares in import, 0 actionable grants (%d already present)',
             records_with_shares, already_granted)
-        return GrantResult(skipped=already_granted)
+        return GrantResult(skipped=already_granted, failed=failed)
 
     granted = 0
     skipped = already_granted
-    failed = 0
     if dry_run:
         granted = len(all_record_shares)
         for share in all_record_shares:

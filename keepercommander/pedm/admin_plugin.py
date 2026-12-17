@@ -4,6 +4,7 @@ import abc
 import datetime
 import json
 import logging
+import time
 from typing import List, Optional, Set, Iterable, Tuple, Dict, Any, cast, Union
 
 from ..params import KeeperParams
@@ -12,6 +13,8 @@ from .. import crypto, utils, api
 from ..proto import pedm_pb2, folder_pb2
 from ..storage import types as storage_types, in_memory
 from ..pedm import pedm_shared
+
+LAST_SEEN_TTL_SECONDS = 600
 
 
 class RebuildTask:
@@ -119,6 +122,8 @@ class PedmPlugin(IPedmAdmin):
         self._policies = in_memory.InMemoryEntityStorage[admin_types.PedmPolicy, str]()
         self._collections = in_memory.InMemoryEntityStorage[admin_types.PedmCollection, str]()
         self._approvals = in_memory.InMemoryEntityStorage[admin_types.PedmApproval, str]()
+        self._last_seen: Optional[Dict[str, int]] = None
+        self._last_seen_loaded_at = 0.0
 
         # self._push_notifications = PedmAdminNotifications(on_message=self.on_push_message)
         # self.connect_pushes()
@@ -837,6 +842,28 @@ class PedmPlugin(IPedmAdmin):
         self._need_sync = True
         assert status_rs is not None
         return admin_types.ModifyStatus.from_proto(status_rs)
+
+    def load_last_seen(self) -> None:
+        last_seen: Dict[str, int] = {}
+        rq = pedm_pb2.GetAgentLastSeenRequest()
+        rq.activeOnly = True
+        last_seen_rs = api.execute_router(
+            self.params, 'pedm/get_agent_last_seen', rq, rs_type=pedm_pb2.GetAgentLastSeenResponse)
+        assert last_seen_rs is not None
+        for ls in last_seen_rs.lastSeen:
+            last_seen[utils.base64_url_encode(ls.agentUid)] = ls.lastSeen
+        self._last_seen = last_seen
+        self._last_seen_loaded_at = time.monotonic()
+
+    def agent_last_seen(self, agent_uid: str) -> Optional[datetime.datetime]:
+        if self._last_seen is None or time.monotonic() - self._last_seen_loaded_at > LAST_SEEN_TTL_SECONDS:
+            self.load_last_seen()
+        assert self._last_seen is not None
+
+        millis = self._last_seen.get(agent_uid)
+        if millis:
+            return datetime.datetime.fromtimestamp(millis / 1000)
+        return None
 
 
 def get_pedm_plugin(context: KeeperParams, *, skip_sync:bool=False) -> PedmPlugin:
