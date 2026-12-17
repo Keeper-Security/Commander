@@ -943,6 +943,7 @@ class ConnectCommand(BaseConnectCommand):
             key_name = cf_name[len(key_prefix):]
             if not key_name:
                 continue
+            template = cf_value
             while True:
                 m = endpoint_parameter_pattern.search(cf_value)
                 if not m:
@@ -955,7 +956,7 @@ class ConnectCommand(BaseConnectCommand):
             if not cf_value:
                 continue
             stage = f'connect:{endpoint}:env:{key_name}'
-            if not confirm_env(stage, key_name, cf_value, record):
+            if not confirm_env(stage, key_name, template, record):
                 logging.info('Skipped %s (user declined).', stage)
                 continue
             os.putenv(key_name, cf_value)
