@@ -295,6 +295,7 @@ class KeeperParams:
         self.iterations = 0
         self.biometric = None
         self.service_mode = False  # Flag to indicate if running in service mode
+        self.service_request_temp_dir = None  # Service Mode: this request's FILEDATA directory (the only input path allowed)
         self.thread_local = threading.local()
         self._pedm_plugin = None    # type:
 
