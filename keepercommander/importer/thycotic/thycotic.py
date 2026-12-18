@@ -50,9 +50,11 @@ from .constants import (
 )
 from ... import record_types, vault, api
 from .nsf_acl import (
+    ISOLATED_ACCESS_ACTION,
     REVOKED_ACCESS_ACTION,
     merge_nsf_roles,
     folder_roles_by_email,
+    narrowed_folder_emails,
     nsf_acl_log,
     nsf_record_shares_for_secret_acl,
     parse_secret_inherit_permissions,
@@ -60,6 +62,7 @@ from .nsf_acl import (
     revoked_folder_emails,
     secret_acl_differs_from_folder_rows,
     thycotic_folder_role_to_nsf_role,
+    thycotic_secret_role_to_nsf_role,
 )
 
 # Secret Server leaves restricted secrets out of /v1/secrets/lookup unless
@@ -923,18 +926,29 @@ class ThycoticMixin:
     def _secret_permission_rows(auth, secret_id, secret_permissions=None):
         # type: (ThycoticAuth, Any, Optional[Dict[Any, list]]) -> list
         """Secret-permission rows for one secret, from the bulk result when available."""
+        rows, _failed = ThycoticMixin._secret_permission_rows_status(
+            auth, secret_id, secret_permissions
+        )
+        return rows
+
+    @staticmethod
+    def _secret_permission_rows_status(auth, secret_id, secret_permissions=None):
+        # type: (ThycoticAuth, Any, Optional[Dict[Any, list]]) -> Tuple[list, bool]
+        """Return ``(rows, read_failed)`` for one secret's permission rows."""
         if not secret_id:
-            return []
+            return [], False
         if secret_permissions is not None:
-            return list(secret_permissions.get(secret_id) or [])
+            return list(secret_permissions.get(secret_id) or []), False
         try:
             rows = auth.thycotic_search(
                 select_api_endpoint(auth, 'secret_permissions', secret_id=secret_id)
             )
         except Exception as exc:
             logging.warning('secret-permissions %s: %s', secret_id, exc)
-            return []
-        return rows if isinstance(rows, list) else []
+            return [], True
+        if isinstance(rows, list):
+            return rows, False
+        return [], False
 
     @staticmethod
     def _load_secret_permissions(auth, folders, folder_cache, secret_permissions, secret):
@@ -1882,9 +1896,13 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
     def do_import(self, filename, **kwargs):
         # type: (ThycoticImporter, str, ...) -> Iterable[Union[Record, SharedFolder]]
         self._nsf_revoked_access = []
+        self._nsf_isolated_access = []
+        self._nsf_isolated_folders = {}
+        self._nsf_yielded_restricted = set()
         try:
             yield from self._do_import_body(filename, **kwargs)
         finally:
+            self.print_nsf_isolated_access()
             self.print_nsf_revoked_access()
 
     def _do_import_body(self, filename, **kwargs):
@@ -2403,10 +2421,11 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                 record.fields.append(RecordField(type='oneTimeCode', label=field_label, value=field_value))
 
             if use_nsf and secret_id:
-                self._apply_nsf_secret_acl(
+                for shared_folder in self._apply_nsf_secret_acl(
                     record, secret, secret_id, folder_id, folders,
                     users_by_id, groups_by_id, secret_permissions,
-                    folder_baselines, auth, **kwargs)
+                    folder_baselines, auth, **kwargs):
+                    yield shared_folder
 
             yield record
         print(' Done', flush=True)
@@ -2423,8 +2442,22 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             print(f'\nSkipped {len(skipped_fields)} Fields:')
             print(tabulate(skipped_fields, headers='keys', maxcolwidths=[None, 40, None, None, 80]), end='\n\n')
 
+    def print_nsf_isolated_access(self):
+        """List secrets moved to Restricted shared folders for ACL narrowing."""
+        rows = getattr(self, '_nsf_isolated_access', None) or []
+        if not rows:
+            return
+        table = [
+            {'Secret ID': secret_id, 'Title': title, 'Restricted folder': path}
+            for secret_id, title, path in rows
+        ]
+        print(f'\nNSF ACL: {len(table)} secret(s) moved to Restricted folders '
+              f'(folder access would have been wider than the secret ACL):')
+        print(tabulate(table, headers='keys', maxcolwidths=[None, 40, 60]), end='\n\n')
+        print(f'  {ISOLATED_ACCESS_ACTION}\n')
+
     def print_nsf_revoked_access(self):
-        """Surface folder principals omitted from non-inheriting secret ACLs (no NSF deny)."""
+        """Surface any remaining revoked-access warnings (legacy / unexpected)."""
         rows = getattr(self, '_nsf_revoked_access', None) or []
         if not rows:
             return
@@ -2592,17 +2625,17 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
     def _apply_nsf_secret_acl(self, record, secret, secret_id, folder_id, folders,
                               users_by_id, groups_by_id, secret_permissions,
                               folder_baselines, auth, **kwargs):
-        # type: (Record, Dict, int, Optional[int], Dict[int, Dict], Dict[int, Dict], Dict[int, Dict], Optional[Dict], Dict, ThycoticAuth, ...) -> None
-        """Queue NSF record shares where the Delinea secret role differs from the Keeper folder role.
+        # type: (...) -> List[SharedFolder]
+        """Apply NSF ACL for one secret; yield Restricted SharedFolders when isolating.
 
         Folder role comes from folderAccessRoleName of the effective folder ACL.
         Record role comes from secretAccessRoleName: the folder ACL when the
         secret inherits, otherwise the secret-permissions rows. A secret with
         no folder has no folder role, so every principal gets a record share.
 
-        users_by_id, groups_by_id, and secret_permissions are loaded once by
-        do_import. folder_baselines caches {email: nsf_role} per folder_id.
-        A None secret_permissions map falls back to one request per secret.
+        When a non-inheriting secret removes or lowers folder access, or its
+        permissions cannot be read, the record is moved to a top-level
+        Restricted shared folder with the secret ACL only.
         """
         old_domain = kwargs.get('old_domain')
         new_domain = kwargs.get('new_domain')
@@ -2618,10 +2651,13 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         )
         secret_inherits = parse_secret_inherit_permissions(secret)
 
-        secret_rows = ThycoticMixin._secret_permission_rows(auth, secret_id, secret_permissions)
+        secret_rows, read_failed = ThycoticMixin._secret_permission_rows_status(
+            auth, secret_id, secret_permissions
+        )
         nsf_acl_log(
-            'secret id=%s title=%r enableInheritPermissions/raw=%r parsed_inherit=%s secret_rows=%d',
-            secret_id, title, inherit_raw, secret_inherits, len(secret_rows))
+            'secret id=%s title=%r enableInheritPermissions/raw=%r parsed_inherit=%s '
+            'secret_rows=%d read_failed=%s',
+            secret_id, title, inherit_raw, secret_inherits, len(secret_rows), read_failed)
 
         in_folder = bool(folder_id) and folder_id in folders
         baseline_rows = self._effective_folder_rows(folders, folder_id) if in_folder else []
@@ -2642,14 +2678,11 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         check_revocations = False
         if secret_inherits and folder_rows:
             record_rows = folder_rows
-            # Same team filter as folder grants: unresolved Keeper teams must not
-            # expand into per-user record shares when the secret only inherits.
             record_group_filter = _team_allowed
             source = 'folder secret roles (inherit ON)'
         else:
             record_rows = secret_rows
             record_group_filter = None
-            # Only when the secret uses its own ACL — omitted folder members are revocations.
             check_revocations = bool(in_folder)
             source = 'secret-permissions (inherit OFF)' if in_folder else 'secret-permissions (no folder)'
         nsf_acl_log('secret id=%s: record roles from %s', secret_id, source)
@@ -2661,6 +2694,42 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                 group_filter=_team_allowed,
                 old_domain=old_domain, new_domain=new_domain)
 
+        if check_revocations or read_failed:
+            record_roles = record_roles_by_email(
+                record_rows,
+                users_lookup,
+                groups_lookup,
+                group_filter=None,
+                old_domain=old_domain,
+                new_domain=new_domain,
+            ) if record_rows else {}
+            import_user = (getattr(params, 'user', None) or '').strip().lower()
+            if import_user:
+                record_roles = {
+                    email: role for email, role in record_roles.items()
+                    if email.strip().lower() != import_user
+                }
+            narrowed = narrowed_folder_emails(folder_baseline, record_roles)
+            needs_isolation = (
+                read_failed
+                or bool(narrowed)
+                or (not record_rows and bool(folder_baseline))
+                or (bool(record_rows) and not record_roles and bool(folder_baseline))
+            )
+            if needs_isolation:
+                return self._isolate_nsf_secret_record(
+                    record,
+                    secret_id,
+                    folder_id,
+                    folders,
+                    secret_rows if not read_failed else [],
+                    users_lookup,
+                    groups_lookup,
+                    old_domain=old_domain,
+                    new_domain=new_domain,
+                    params=params,
+                )
+
         self._attach_secret_nsf_permissions(
             record,
             secret_id,
@@ -2669,11 +2738,164 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             users_lookup,
             groups_by_id=groups_lookup,
             group_filter=record_group_filter,
-            check_revocations=check_revocations,
+            check_revocations=False,
             old_domain=old_domain,
             new_domain=new_domain,
             params=params,
         )
+        return []
+
+    @staticmethod
+    def _restricted_folder_base_path(folder_path):
+        # type: (str) -> str
+        """Top-level Restricted folder base from a Delinea folder path."""
+        clean = (folder_path or '').strip('\\')
+        if not clean:
+            clean = 'Folder'
+        return f'{clean.replace(chr(92), " - ")} - Restricted'
+
+    def _allocate_restricted_folder_path(self, folder_path, acl_key):
+        # type: (str, frozenset) -> str
+        """Return a unique Restricted path for this ACL, reusing one when possible."""
+        cache = self.__dict__.setdefault('_nsf_isolated_folders', {})
+        cache_key = ((folder_path or '').casefold(), acl_key)
+        existing = cache.get(cache_key)
+        if existing:
+            return existing
+        base = self._restricted_folder_base_path(folder_path)
+        used = set(cache.values())
+        candidate = base
+        n = 2
+        while candidate.casefold() in {path.casefold() for path in used}:
+            candidate = f'{base} #{n}'
+            n += 1
+        cache[cache_key] = candidate
+        return candidate
+
+    def _build_nsf_secret_folder_permission(
+        self,
+        perm_row,
+        users_by_id,
+        groups_by_id,
+        *,
+        folder_path,
+        params,
+        old_domain,
+        new_domain,
+    ):
+        # type: (...) -> Optional[Tuple[Tuple[str, str], Permission]]
+        """Map one secret-permission row to a Restricted-folder NSF permission."""
+        nsf_role = thycotic_secret_role_to_nsf_role(perm_row.get('secretAccessRoleName'))
+        if not nsf_role:
+            return None
+
+        user_id = perm_row.get('userId') or 0
+        if user_id > 0:
+            email = (users_by_id.get(user_id) or {}).get('emailAddress')
+            if not email:
+                return None
+            mapped_email = replace_email_domain(email, old_domain, new_domain)
+            perm = Permission()
+            perm.name = mapped_email
+            perm.role = nsf_role
+            return ('user', mapped_email.strip().casefold()), perm
+
+        group_id = perm_row.get('groupId') or 0
+        if group_id <= 0:
+            return None
+        group = groups_by_id.get(group_id)
+        if not group:
+            logging.warning('Group %d not found for Restricted folder %s', group_id, folder_path)
+            return None
+        team_name = (group.get('name') or '').strip()
+        if not team_name:
+            return None
+        perm = Permission()
+        perm.name = team_name
+        perm.role = nsf_role
+        if params is not None:
+            team_uid = self._resolve_nsf_team_uid(team_name, params)
+            if not team_uid:
+                logging.warning(
+                    'NSF Restricted folder "%s": Keeper team not found for Delinea group "%s" — skipped',
+                    folder_path, team_name)
+                return None
+            perm.uid = team_uid
+        return ('team', team_name.casefold()), perm
+
+    def _isolate_nsf_secret_record(
+        self,
+        record,
+        secret_id,
+        folder_id,
+        folders,
+        secret_rows,
+        users_by_id,
+        groups_by_id,
+        *,
+        old_domain,
+        new_domain,
+        params,
+    ):
+        # type: (...) -> List[SharedFolder]
+        """Move *record* into a Restricted top-level folder with the secret ACL only."""
+        source_path = ''
+        if folder_id and folder_id in folders:
+            source_path = folders[folder_id].get('folderPath') or folders[folder_id].get('folderName') or ''
+
+        chosen = {}  # type: Dict[Tuple[str, str], Permission]
+        for row in secret_rows or []:
+            if not isinstance(row, dict):
+                continue
+            built = self._build_nsf_secret_folder_permission(
+                row,
+                users_by_id,
+                groups_by_id,
+                folder_path=source_path or 'Restricted',
+                params=params,
+                old_domain=old_domain,
+                new_domain=new_domain,
+            )
+            if built is None:
+                continue
+            key, perm = built
+            current = chosen.get(key)
+            if current is None:
+                chosen[key] = perm
+                continue
+            current.role = merge_nsf_roles(current.role, perm.role) or current.role
+
+        acl_key = frozenset(
+            (kind, name, perm.role)
+            for (kind, name), perm in chosen.items()
+        )
+        restricted_path = self._allocate_restricted_folder_path(source_path, acl_key)
+
+        record_folder = Folder()
+        record_folder.path = restricted_path
+        record.folders = [record_folder]
+        if hasattr(record, 'nsf_record_shares'):
+            record.nsf_record_shares = []
+
+        title = record.title or ''
+        tracked = self.__dict__.setdefault('_nsf_isolated_access', [])
+        tracked.append((secret_id, title, restricted_path))
+        logging.warning(
+            'NSF ACL: secret id=%s title=%r moved to %r — %s',
+            secret_id, title, restricted_path, ISOLATED_ACCESS_ACTION,
+        )
+
+        yielded = self.__dict__.setdefault('_nsf_yielded_restricted', set())
+        if restricted_path.casefold() in yielded:
+            return []
+        yielded.add(restricted_path.casefold())
+
+        shared_folder = SharedFolder()
+        shared_folder.uid = None
+        shared_folder.path = restricted_path
+        shared_folder.break_inheritance = True
+        shared_folder.permissions = list(chosen.values())
+        return [shared_folder]
 
     def _warn_nsf_revoked_access(self, record, secret_id, folder_baseline, record_roles, import_user=''):
         # type: (Record, int, Dict[str, str], Dict[str, str], str) -> None

@@ -199,6 +199,7 @@ class DelineaImportPlan:
     folder_grants: Dict[str, List[AccessGrant]] = field(default_factory=dict)
     secret_grants: List[SecretGrantTarget] = field(default_factory=list)
     rotations: List[RotationPolicy] = field(default_factory=list)
+    isolated_count: int = 0
 
     def all_users(self) -> List[Dict[str, Any]]:
         """Return top-level users plus users nested under every resource."""
