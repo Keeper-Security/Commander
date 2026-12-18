@@ -69,6 +69,7 @@ Keeper Commander supports two types of records:
 - `securityQuestion` - Security Q&A pairs
 - `host` - Hostname/port combinations
 - `keyPair` - SSH key pairs
+- `keyValuePairs` - Property File variable groups (`propertyFile` records only). See [docs/property-file.md](docs/property-file.md) and the `property-file` command
 
 ## Quick Start Examples
 
@@ -279,7 +280,21 @@ record-add -t "Recovery Codes" -rt encryptedNotes \
   c.multiline.Codes="123456\n789012\n345678"
 ```
 
-### 11. File Attachments
+### 11. Property Files
+```bash
+# Empty property file (one empty variable group)
+record-add -t "App config" -rt propertyFile
+
+# With variable groups set from JSON
+record-add -t "App config" -rt propertyFile \
+  keyValuePairs='$JSON:[{"name": "prod", "pairs": [{"key": "PORT", "value": "443", "notes": "TLS"}]}]'
+
+# Import a .env file and edit single variables with the property-file command
+property-file create "App config" --group-name prod --file ./prod.env
+property-file set "App config" -g prod LOG_LEVEL=info
+```
+
+### 12. File Attachments
 
 ```bash
 # Record with file attachment

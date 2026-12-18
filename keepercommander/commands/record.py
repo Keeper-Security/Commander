@@ -90,6 +90,8 @@ def register_commands(commands):
     commands['clipboard-copy'] = ClipboardCommand()
     commands['totp'] = record_totp.TotpCommand()
     commands['file-report'] = record_file_report.RecordFileReportCommand()
+    from .property_file import PropertyFileCommand
+    commands['property-file'] = PropertyFileCommand()
 
 
 def register_command_info(aliases, command_info):
@@ -109,6 +111,7 @@ def register_command_info(aliases, command_info):
     aliases['an'] = 'append-notes'
     aliases['da'] = 'download-attachment'
     aliases['ua'] = 'upload-attachment'
+    aliases['pf'] = 'property-file'
 
     from . import aws_import, azure_import, gcp_import
     aliases['amsi'] = 'aws-secrets-import'
@@ -126,6 +129,7 @@ def register_command_info(aliases, command_info):
         command_info[p.prog] = p.description
     command_info['trash'] = 'Manage records in the deleted items'
     command_info['find-password'] = 'Find and display password for a record'
+    command_info['property-file'] = 'Manage Property File variable groups and variables'
 
 
 get_info_parser = argparse.ArgumentParser(prog='get', description='Get the details of a record/folder/team by UID or title')
@@ -752,7 +756,11 @@ class RecordGetUidCommand(Command):
                         is_sq = (cf.get('type') == 'securityQuestion' or
                                  cf_name == 'securityQuestion' or
                                  cf_name.startswith('securityQuestion:'))
-                        if is_sq:
+                        if cf_name.split(':', 1)[0] == 'keyValuePairs':
+                            from .. import property_file
+                            values = cf_value if isinstance(cf_value, list) else [cf_value]
+                            display_val = property_file.masked_blocks(property_file.parse_blocks(values), unmask)
+                        elif is_sq:
                             val = cf_value
                             entry = val[0] if (isinstance(val, list) and val) else val
                             if isinstance(entry, dict):
