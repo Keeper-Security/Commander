@@ -1,10 +1,16 @@
 from __future__ import annotations
 from . import DataStructBase
+from ..types import RefType, EdgeType, Ref, SyncData, SyncDataItem
 from ..crypto import generate_random_bytes, urlsafe_str_to_bytes, bytes_to_urlsafe_str
 from typing import Optional, List
 
-from . import gs_pb2
-from ..types import RefType, EdgeType, Ref, SyncData, SyncDataItem
+# Attempt to use Commander's before falling back to a local GraphSync_pb2.
+try:
+    # noinspection PyUnresolvedReferences
+    from ...proto import GraphSync_pb2 as gs_pb2
+except (Exception,):
+    from ..proto import GraphSync_pb2 as gs_pb2
+
 
 class DataStruct(DataStructBase):
 

@@ -451,6 +451,10 @@ def extract_terminal_settings(
                 # Clipboard settings
                 settings['clipboard']['disableCopy'] = connection.get('disableCopy', False)
                 settings['clipboard']['disablePaste'] = connection.get('disablePaste', False)
+                # clipboardBufferSize is in bytes (256KB/1MB/10MB/50MB); bufferSize carries it unchanged
+                _clip_size = connection.get('clipboardBufferSize')
+                if isinstance(_clip_size, int) and not isinstance(_clip_size, bool) and _clip_size > 0:
+                    settings['clipboard']['bufferSize'] = _clip_size
 
                 # Terminal display settings
                 color_scheme = connection.get('colorScheme')

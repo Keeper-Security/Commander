@@ -474,7 +474,7 @@ class EnterpriseTransferUserCommand(EnterpriseCommand):
                             if aes_key:
                                 encrypted_user_folder_key = crypto.encrypt_aes_v1(user_folder_key, aes_key)
                                 user_folder_key_type = 'encrypted_by_data_key'
-                            elif ec_public_key:
+                            elif rsa_public_key:
                                 encrypted_user_folder_key = crypto.encrypt_rsa(user_folder_key, rsa_public_key)
                                 user_folder_key_type = 'encrypted_by_public_key'
                             else:

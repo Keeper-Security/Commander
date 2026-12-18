@@ -295,6 +295,7 @@ class KeeperParams:
         self.iterations = 0
         self.biometric = None
         self.service_mode = False  # Flag to indicate if running in service mode
+        self.service_request_temp_dir = None  # Service Mode: this request's FILEDATA directory (the only input path allowed)
         self.thread_local = threading.local()
         self._pedm_plugin = None    # type:
 
@@ -377,6 +378,9 @@ class KeeperParams:
         self.nested_share_record_share_cache = {}
         from .commands.record import TrashMixin
         TrashMixin.clear_cache()
+        from .commands.record_totp import TotpCommand
+        TotpCommand.LastRevision = 0
+        TotpCommand.Endpoints.clear()
         self.ws = None
         if self.ssh_agent:
             self.ssh_agent.close()

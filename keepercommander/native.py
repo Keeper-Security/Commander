@@ -125,14 +125,14 @@ def run_as(username, password, application):    # type: (str, str, str) -> None
             raise OSError(f'User "{username}" does not exist')
 
         # Use sudo if we're not root, otherwise use su
+        # sudo reads its password from the terminal and root's su needs none, so the
+        # record password is not used here; do not pass it to the application's stdin.
         if os.geteuid() != 0:
             cmd = ['sudo', '-u', username, application_path]
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            proc.communicate(input=f'{password}\n'.encode())
         else:
             cmd = ['su', '-', username, '-c', shlex.quote(application_path)]
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            proc.communicate(input=f'{password}\n'.encode())
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc.communicate()
 
         if proc.returncode != 0:
             raise OSError(f'Failed to launch "{application}" as {username}. Error code: {proc.returncode}')

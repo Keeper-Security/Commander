@@ -477,6 +477,9 @@ class SshAgentContext(logging.Handler):
                 return payload
         else:
             if command in {SSH_AGENTC_ADD_IDENTITY, SSH_AGENTC_ADD_ID_CONSTRAINED}:
+                if command == SSH_AGENTC_ADD_ID_CONSTRAINED:
+                    self._logger.info('Adding identities with constraints is not supported')
+                    return SSH_AGENT_FAILURE.to_bytes(1, byteorder='big')
                 key = SshAgentKey()
                 key_type, pos = ssh_agent_get_next_value(request, pos)
                 key.key_type = key_type.decode()
@@ -532,8 +535,6 @@ class SshAgentContext(logging.Handler):
                     raise ValueError(f'Unsupported private key type: {key.key_type}')
                 comment, pos = ssh_agent_get_next_value(request, pos)
                 key.comment = comment.decode()
-                if command == SSH_AGENTC_ADD_ID_CONSTRAINED:
-                    pass
                 self.keys.append(key)
                 self._logger.info('Identity \"%s\" has been added', key.comment)
 

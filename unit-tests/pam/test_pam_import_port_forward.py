@@ -172,7 +172,7 @@ class TestPreflightRunsBeforeVaultWrites(unittest.TestCase):
                     mock.patch.object(cmd, "process_folders") as folders, \
                     mock.patch.object(cmd, "process_ksm_app") as app, \
                     mock.patch("builtins.print"):
-                cmd.execute(mock.MagicMock(), file_name=path, project_name="", dry_run=False)
+                cmd.execute(mock.MagicMock(service_mode=False), file_name=path, project_name="", dry_run=False)
         sync.assert_not_called()
         folders.assert_not_called()
         app.assert_not_called()
@@ -185,7 +185,7 @@ class TestPreflightRunsBeforeVaultWrites(unittest.TestCase):
                 json.dump(self.BAD, f)
             cmd = edit.PAMProjectImportCommand()
             with mock.patch.object(edit.api, "sync_down") as sync, mock.patch("builtins.print"):
-                cmd.execute(mock.MagicMock(), file_name=path, project_name="", dry_run=True)
+                cmd.execute(mock.MagicMock(service_mode=False), file_name=path, project_name="", dry_run=True)
         sync.assert_not_called()
 
     def test_extend_aborts_before_gateway_and_folders(self):
@@ -202,7 +202,7 @@ class TestPreflightRunsBeforeVaultWrites(unittest.TestCase):
                     mock.patch.object(extend, "configuration_controller_get") as ctrl, \
                     mock.patch.object(cmd, "process_folders") as folders, \
                     mock.patch("builtins.print"):
-                cmd.execute(mock.MagicMock(), file_name=path, config="cfg", dry_run=False)
+                cmd.execute(mock.MagicMock(service_mode=False), file_name=path, config="cfg", dry_run=False)
         ctrl.assert_not_called()
         folders.assert_not_called()
 
@@ -236,7 +236,7 @@ class TestTunnelEditDbGateLocation(unittest.TestCase):
             kwargs = dict(record="recuid", config="cfguid", silent=True)
             kwargs.update(opts)
             try:
-                cmd.execute(mock.MagicMock(), **kwargs)
+                cmd.execute(mock.MagicMock(service_mode=False), **kwargs)
             except Exception:  # pylint: disable=broad-except
                 raise
         return record.get_typed_field("pamSettings").value[0], upd

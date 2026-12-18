@@ -47,13 +47,15 @@ def start_ngrok(port, auth_token=None, subdomain=None):
 
     if subdomain:
         ngrok_cmd += ["--subdomain", subdomain]
+    env = os.environ.copy()
     if auth_token:
-        ngrok_cmd += ["--authtoken", auth_token]
+        # NGROK_AUTHTOKEN, not --authtoken: command lines are visible to every local user.
+        env["NGROK_AUTHTOKEN"] = auth_token
 
 
     service_core_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core")
     log_file = get_tunnel_log_file("ngrok_subprocess.log")
-    process = spawn_detached_process(ngrok_cmd, log_file, cwd=service_core_dir, env=os.environ.copy())
+    process = spawn_detached_process(ngrok_cmd, log_file, cwd=service_core_dir, env=env)
     utils.set_file_permissions(log_file)
 
     time.sleep(NGROK_STARTUP_CHECK_DELAY_SECONDS)
@@ -340,7 +342,8 @@ def _start_cloudflare_with_binary(port, tunnel_token, custom_domain=None):
     
     if tunnel_token and tunnel_token.strip():
         # Named tunnel with token - need to specify local service URL
-        cloudflared_cmd = [cloudflared_path, "tunnel", "run", "--token", tunnel_token, "--url", f"http://localhost:{port}"]
+        # The token goes in TUNNEL_TOKEN, not --token: command lines are visible to every local user.
+        cloudflared_cmd = [cloudflared_path, "tunnel", "run", "--url", f"http://localhost:{port}"]
         if custom_domain:
             # For named tunnels, domain is configured in Cloudflare dashboard
             logging.info(f"Using custom domain: {custom_domain} (configured in Cloudflare dashboard)")
@@ -353,7 +356,9 @@ def _start_cloudflare_with_binary(port, tunnel_token, custom_domain=None):
     
     service_core_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core")
     log_file = get_tunnel_log_file("cloudflare_tunnel_subprocess.log")
-    process = spawn_detached_process(cloudflared_cmd, log_file, cwd=service_core_dir, env=os.environ.copy())
+    env = os.environ.copy()
+    env["TUNNEL_TOKEN"] = tunnel_token
+    process = spawn_detached_process(cloudflared_cmd, log_file, cwd=service_core_dir, env=env)
     utils.set_file_permissions(log_file)
 
     tunnel_url = get_cloudflare_url_from_log(log_file, custom_domain)

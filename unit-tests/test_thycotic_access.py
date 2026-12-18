@@ -167,7 +167,7 @@ class TestThycoticFolderAcl(TestCase):
 
 
 class TestThycoticSecretRecordPermissions(TestCase):
-    def _download(self, secret, permission_rows):
+    def _download(self, secret, permission_rows, include_record_shares=True):
         calls = []
 
         def search(self, endpoint):
@@ -189,7 +189,8 @@ class TestThycoticSecretRecordPermissions(TestCase):
         auth = mock.Mock()
         auth.thycotic_search.side_effect = search.__get__(auth, type(auth))
         with mock.patch.object(thycotic.ThycoticMixin, 'connect_to_server', return_value=auth):
-            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(None))
+            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(
+                None, include_record_shares=include_record_shares))
         records = [item for item in downloaded if getattr(item, 'shares', None)]
         return records, calls
 
@@ -203,6 +204,15 @@ class TestThycoticSecretRecordPermissions(TestCase):
 
     def _shares(self, record):
         return {share.name: (share.can_edit, share.can_share) for share in record.shares or []}
+
+    def test_record_shares_stay_out_until_the_flag_is_set(self):
+        records, calls = self._download(self._secret(False), [
+            {'userId': 5, 'secretId': 100, 'secretAccessRoleName': 'View'},
+        ], include_record_shares=False)
+        self.assertEqual(records, [])
+        self.assertFalse(any(
+            call.startswith('/v2/secrets') or call.startswith('/v1/secret-permissions')
+            for call in calls))
 
     def test_broken_inheritance_maps_provisioned_email(self):
         records, calls = self._download(self._secret(False), [
@@ -265,7 +275,8 @@ class TestThycoticSecretRecordPermissions(TestCase):
         auth = mock.Mock()
         auth.thycotic_search.side_effect = search.__get__(auth, type(auth))
         with mock.patch.object(thycotic.ThycoticMixin, 'connect_to_server', return_value=auth):
-            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(None))
+            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(
+                None, include_record_shares=True))
         records = [item for item in downloaded if getattr(item, 'shares', None)]
         self.assertEqual(self._shares(records[0]), {
             'owner@example.com': (True, False),
@@ -313,7 +324,8 @@ class TestThycoticSecretRecordPermissions(TestCase):
         auth = mock.Mock()
         auth.thycotic_search.side_effect = search.__get__(auth, type(auth))
         with mock.patch.object(thycotic.ThycoticMixin, 'connect_to_server', return_value=auth):
-            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(None))
+            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(
+                None, include_record_shares=True))
         records = [item for item in downloaded if getattr(item, 'shares', None)]
         self.assertEqual(self._shares(records[0]), {
             'owner@example.com': (True, False),
@@ -369,7 +381,7 @@ class TestThycoticSecretRecordPermissions(TestCase):
         auth = mock.Mock()
         auth.thycotic_search.side_effect = search.__get__(auth, type(auth))
         with mock.patch.object(thycotic.ThycoticMixin, 'connect_to_server', return_value=auth):
-            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(None))
+            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(None, include_record_shares=True))
         records = [item for item in downloaded if getattr(item, 'shares', None)]
         self.assertEqual(self._shares(records[0]), {
             'owner@example.com': (False, False),

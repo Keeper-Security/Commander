@@ -248,3 +248,38 @@ class TestListCleanStaleFalse(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestLeaseExpiryTimersPerTube(unittest.TestCase):
+    """KC-1594: a second tunnel for the same record must not cancel the first's expiry."""
+
+    def setUp(self):
+        from keepercommander.commands import tunnel_and_connections as tc
+        self.tc = tc
+        tc._LEASE_EXPIRY_TIMERS_BY_TUBE.clear()
+        self.addCleanup(self._cancel_all)
+
+    def _cancel_all(self):
+        for t in list(self.tc._LEASE_EXPIRY_TIMERS_BY_TUBE.values()):
+            t.cancel()
+        self.tc._LEASE_EXPIRY_TIMERS_BY_TUBE.clear()
+
+    def test_second_tunnel_same_record_keeps_first_timer(self):
+        registry = mock.MagicMock()
+        t1 = self.tc._schedule_lease_expiry(registry, 'tube-1', 'rec', 60)
+        t2 = self.tc._schedule_lease_expiry(registry, 'tube-2', 'rec', 60)
+        self.assertIsNot(t1, t2)
+        self.assertTrue(t1.is_alive())
+        self.assertTrue(t2.is_alive())
+        self.assertEqual(set(self.tc._LEASE_EXPIRY_TIMERS_BY_TUBE), {'tube-1', 'tube-2'})
+
+    def test_each_tube_is_closed_on_expiry(self):
+        registry = mock.MagicMock()
+        with mock.patch.object(self.tc, 'print_above_keeper_prompt'):
+            t1 = self.tc._schedule_lease_expiry(registry, 'tube-1', 'rec', 0.05)
+            t2 = self.tc._schedule_lease_expiry(registry, 'tube-2', 'rec', 0.05)
+            t1.join(2)
+            t2.join(2)
+        closed = {c.args[0] for c in registry.close_tube.call_args_list}
+        self.assertEqual(closed, {'tube-1', 'tube-2'})
+        self.assertEqual(self.tc._LEASE_EXPIRY_TIMERS_BY_TUBE, {})

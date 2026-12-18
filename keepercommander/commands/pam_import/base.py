@@ -492,7 +492,7 @@ class PamScriptsObject():
     def load(cls, data: Optional[Union[str, list]]) -> PamScriptsObject:
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Pam Scripts failed to load from: {str(data)[:80]}...")
+        except: logging.error(f"Pam Scripts failed to load from invalid JSON")
         if not(data and isinstance(data, list)): return obj
 
         for s in data:
@@ -524,7 +524,7 @@ class PamScriptObject():
     def load(cls, data: Union[str, dict]) -> PamScriptObject:
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"PAM script failed to load from: {str(data)[:80]}")
+        except: logging.error(f"PAM script failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         # TUI:  "script": { "script_command": "pwsh.exe", "file": "path/file.ext", "additional_credentials": ["admin1", "user2"] },
@@ -556,7 +556,7 @@ class PamAttachmentsObject():
     def load(cls, data: Optional[Union[str, list]]) -> PamAttachmentsObject:
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"PAM Attachments failed to load from: {str(data)[:80]}...")
+        except: logging.error(f"PAM Attachments failed to load from invalid JSON")
         if not(data and isinstance(data, list)): return obj
 
         for a in data:
@@ -831,7 +831,7 @@ class DagSettingsObject():
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"DAG settings failed to load from: {str(data)[:80]}")
+        except: logging.error(f"DAG settings failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         val = data.get("resource", None)
@@ -965,6 +965,9 @@ class PamWorkflowOptions:
             and not obj.time_ranges
         )
         if is_trivial:
+            if obj.require_reason or obj.require_ticket:
+                logging.warning('workflow: require_reason/require_ticket only apply when approvals_needed > 0; '
+                                'workflow ignored')
             return None  # nothing to persist; caller treats as delete/no-op
 
         # V4 warning: approvals_needed > 0 with no approvers
@@ -1024,7 +1027,7 @@ class DagJitSettingsObject():
         try:
             data = json.loads(data) if isinstance(data, str) else data
         except:
-            logging.error(f"JIT settings failed to load from: {str(data)[:80]}")
+            logging.error(f"JIT settings failed to load from invalid JSON")
             return None
 
         if not isinstance(data, dict):
@@ -1160,7 +1163,7 @@ class DagAiSettingsObject():
         try:
             data = json.loads(data) if isinstance(data, str) else data
         except:
-            logging.error(f"AI settings failed to load from: {str(data)[:80]}")
+            logging.error(f"AI settings failed to load from invalid JSON")
             return None
 
         if not isinstance(data, dict):
@@ -1333,7 +1336,7 @@ class PamUserObject():
     def load(cls, data: Union[str, dict], rotation_params: Optional[PamRotationParams] = None):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"PAM User failed to load from: {str(data)[:80]}")
+        except: logging.error(f"PAM User failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         dtype = str(data["type"]) if "type" in data else "pamUser"
@@ -1461,7 +1464,7 @@ class LoginUserObject():
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Record type `login` failed to load from: {str(data)[:80]}")
+        except: logging.error(f"Record type `login` failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         dtype = str(data["type"]) if "type" in data else "login"
@@ -1554,7 +1557,7 @@ class SaasConfigurationObject(LoginUserObject):
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Record type `saasConfiguration` failed to load from: {str(data)[:80]}")
+        except: logging.error(f"Record type `saasConfiguration` failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         obj.uid = ""
@@ -1650,7 +1653,7 @@ class PamBaseMachineParser():
 
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"""Record type "{record_type}" failed to load from: {str(data)[:80]}""")
+        except: logging.error(f"""Record type "{record_type}" failed to load from invalid JSON""")
         if not isinstance(data, dict): return obj
 
         dtype = str(data.get("type", None))
@@ -1682,7 +1685,7 @@ class PamBaseMachineParser():
         if psd:
             obj.pam_settings = PamSettingsFieldData.load(psd)
             if not obj.pam_settings:
-                logging.error(f"""{obj.type}: failed to load PAM Settings from "{str(data)[:80]}" """)
+                logging.error(f"{obj.type}: failed to load PAM Settings")
 
         # pamMachine
         obj.operatingSystem = _opt_str(data, "operating_system")
@@ -1776,7 +1779,7 @@ class PamMachineObject():
     def load(cls, data: Union[str, dict], rotation_params: Optional[PamRotationParams] = None):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"""Record type "pamMachine" failed to load from: {str(data)[:80]}""")
+        except: logging.error(f"""Record type "pamMachine" failed to load from invalid JSON""")
         if not isinstance(data, dict): return obj
 
         bmp = PamBaseMachineParser.load("pamMachine", data)
@@ -1998,7 +2001,7 @@ class PamDatabaseObject():
     def load(cls, data: Union[str, dict], rotation_params: Optional[PamRotationParams] = None):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"""Record type "pamDatabase" failed to load from: {str(data)[:80]}""")
+        except: logging.error(f"""Record type "pamDatabase" failed to load from invalid JSON""")
         if not isinstance(data, dict): return obj
 
         bmp = PamBaseMachineParser.load("pamDatabase", data)
@@ -2163,7 +2166,7 @@ class PamDirectoryObject():
     def load(cls, data: Union[str, dict], rotation_params: Optional[PamRotationParams] = None):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"""Record type "pamDirectory" failed to load from: {str(data)[:80]}""")
+        except: logging.error(f"""Record type "pamDirectory" failed to load from invalid JSON""")
         if not isinstance(data, dict): return obj
 
         bmp = PamBaseMachineParser.load("pamDirectory", data)
@@ -2310,7 +2313,7 @@ class PamRemoteBrowserObject():
     def load(cls, data: Union[str, dict], rotation_params: Optional[PamRotationParams] = None):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"""Record type "pamRemoteBrowser" failed to load from: {str(data)[:80]}""")
+        except: logging.error(f"""Record type "pamRemoteBrowser" failed to load from invalid JSON""")
         if not isinstance(data, dict): return obj
 
         dtype = data.get("type", None)
@@ -2630,7 +2633,7 @@ class ClipboardConnectionSettings:
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Clipboard Connection Settings failed to load from: {str(data)[:80]}")
+        except: logging.error(f"Clipboard Connection Settings failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         obj.disableCopy = utils.value_to_boolean(data.get("disable_copy", None))
@@ -2672,7 +2675,7 @@ class SFTPRootDirectorySettings:
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"SFTP Root Directory Settings failed to load from: {str(data)[:80]}")
+        except: logging.error(f"SFTP Root Directory Settings failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         obj.enableSftp = utils.value_to_boolean(data.get("enable_sftp", None))
@@ -2727,7 +2730,7 @@ class SFTPConnectionSettings(SFTPRootDirectorySettings):
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"SFTP Connection Settings failed to load from: {str(data)[:80]}")
+        except: logging.error(f"SFTP Connection Settings failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         rds = SFTPRootDirectorySettings.load(data)
@@ -2839,7 +2842,7 @@ class TerminalDisplayConnectionSettings:
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Terminal Display Connection Settings failed to load from: {str(data)[:80]}")
+        except: logging.error(f"Terminal Display Connection Settings failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         val = data.get("color_scheme", None)
@@ -2893,7 +2896,7 @@ class TerminalBehaviorConnectionSettings:
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Terminal Behavior Connection Settings failed to load from: {str(data)[:80]}")
+        except: logging.error(f"Terminal Behavior Connection Settings failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         val = data.get("backspace", None)
@@ -2927,7 +2930,7 @@ class BaseConnectionSettings:
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Base Connection Settings failed to load from: {str(data)[:80]}")
+        except: logging.error(f"Base Connection Settings failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         val = data.get("port", None)  # Override port from host
@@ -3119,7 +3122,7 @@ class ConnectionSettingsRDP(BaseConnectionSettings, ClipboardConnectionSettings)
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Connection Settings RDP failed to load from: {str(data)[:80]}")
+        except: logging.error(f"Connection Settings RDP failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         bcs = BaseConnectionSettings.load(data)
@@ -3423,7 +3426,7 @@ class ConnectionSettingsHTTP(BaseConnectionSettings, ClipboardConnectionSettings
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Connection Settings HTTP failed to load from: {str(data)[:80]}")
+        except: logging.error(f"Connection Settings HTTP failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         bcs = BaseConnectionSettings.load(data)
@@ -3647,7 +3650,7 @@ class WolConnectionSettings:
         import ipaddress
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"WoL Connection Settings failed to load from: {str(data)[:80]}")
+        except: logging.error(f"WoL Connection Settings failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         obj.wolSendPacket = utils.value_to_boolean(data.get("wol_send_packet", None))
@@ -3717,7 +3720,7 @@ class RecordingFilterConnectionSettings:
         clipboard=False skips recording_include_clipboard (the database plugins do not declare it)."""
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Recording Filter Connection Settings failed to load from: {str(data)[:80]}")
+        except: logging.error(f"Recording Filter Connection Settings failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         obj.recordingExcludeOutput = utils.value_to_boolean(data.get("recording_exclude_output", None))
@@ -3795,7 +3798,7 @@ class ConnectionSettingsVNC(BaseConnectionSettings, ClipboardConnectionSettings)
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Connection Settings VNC failed to load from: {str(data)[:80]}")
+        except: logging.error(f"Connection Settings VNC failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         bcs = BaseConnectionSettings.load(data)
@@ -4014,7 +4017,7 @@ class ConnectionSettingsTelnet(BaseConnectionSettings, ClipboardConnectionSettin
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Connection Settings Telnet failed to load from: {str(data)[:80]}")
+        except: logging.error(f"Connection Settings Telnet failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         bcs = BaseConnectionSettings.load(data)
@@ -4202,7 +4205,7 @@ class ConnectionSettingsSSH(BaseConnectionSettings, ClipboardConnectionSettings,
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Connection Settings SSH failed to load from: {str(data)[:80]}")
+        except: logging.error(f"Connection Settings SSH failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         bcs = BaseConnectionSettings.load(data)
@@ -4391,7 +4394,7 @@ class ConnectionSettingsKubernetes(BaseConnectionSettings, ClipboardConnectionSe
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Connection Settings K8S failed to load from: {str(data)[:80]}")
+        except: logging.error(f"Connection Settings K8S failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         bcs = BaseConnectionSettings.load(data)
@@ -4562,7 +4565,7 @@ class BaseDatabaseConnectionSettings(BaseConnectionSettings, ClipboardConnection
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Database Connection Settings failed to load from: {str(data)[:80]}")
+        except: logging.error(f"Database Connection Settings failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         bcs = BaseConnectionSettings.load(data)
@@ -4698,7 +4701,7 @@ class CliCapableDatabaseConnectionSettings(BaseDatabaseConnectionSettings, Termi
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"CLI-capable Database Connection Settings failed to load from: {str(data)[:80]}")
+        except: logging.error(f"CLI-capable Database Connection Settings failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         bdcs = BaseDatabaseConnectionSettings.load(data)
@@ -4914,7 +4917,7 @@ class PamPortForwardSettings:
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"Port Forward Settings failed to load from: {str(data)[:80]}")
+        except: logging.error(f"Port Forward Settings failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         obj.port = data.get("port", None)
@@ -4978,7 +4981,7 @@ class PamRemoteBrowserSettings:
     def load(cls, data: Optional[Union[str, dict]]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"PAM RBI Settings field failed to load from: {str(data)[:80]}...")
+        except: logging.error(f"PAM RBI Settings field failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         options_dict = data.get("options", {}) or {}
@@ -5116,7 +5119,7 @@ class PamSettingsFieldData:
     def load(cls, data: Union[str, dict]):
         obj = cls()
         try: data = json.loads(data) if isinstance(data, str) else data
-        except: logging.error(f"PAM Settings Field failed to load from: {str(data)[:80]}...")
+        except: logging.error(f"PAM Settings Field failed to load from invalid JSON")
         if not isinstance(data, dict): return obj
 
         obj.allowSupplyHost = utils.value_to_boolean(data.get("allow_supply_host", None))

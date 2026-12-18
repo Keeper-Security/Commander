@@ -120,22 +120,6 @@ class Connection(ConnectionBase):
     def app_key(self) -> str:
         return self.get_config_value(ConfigKeys.KEY_APP_KEY)
 
-    @staticmethod
-    def get_router_host(server_hostname: str):
-        # Defensive: accept URL-formatted inputs (e.g. "https://keepersecurity.com")
-        # and extract the bare hostname before the GovCloud subdomain check.
-        if server_hostname and '://' in server_hostname:
-            server_hostname = server_hostname.split('://', 1)[1].split('/', 1)[0]
-
-        # Only PROD GovCloud strips the subdomain (workaround for prod infrastructure).
-        # DEV/QA GOV (govcloud.dev.keepersecurity.us, govcloud.qa.keepersecurity.us) keep govcloud.
-        if server_hostname == 'govcloud.keepersecurity.us':
-            configured_host = 'connect.keepersecurity.us'
-        else:
-            configured_host = f'connect.{server_hostname}'
-
-        return os.environ.get("ROUTER_HOST", configured_host)
-
     def router_url_from_ksm_config(self) -> str:
         return self.get_router_host(self.hostname)
 
@@ -335,8 +319,7 @@ class Connection(ConnectionBase):
             # Handle errors outside of requests
             except requests.exceptions.HTTPError as http_err:
 
-                err_msg = f"{http_err.response.status_code}, {http_err.response.reason}, {http_err.response.content}"
-                content = http_err.response.reason
+                err_msg = f"{http_err.response.status_code}, {http_err.response.reason}"
 
                 if http_err.response.status_code == 429:
                     retry_wait *= throttle_inc_factor
@@ -346,13 +329,11 @@ class Connection(ConnectionBase):
 
             except Exception as err:
                 err_msg = str(err)
-                content = None
 
-            self.logger.info(f"call to graph web service had a problem: {err_msg}, {content}")
             if attempt >= retry:
-                self.logger.info(f"payload: {payload}")
-                raise DAGConnectionException(f"Call to graph web service {url}, after {retry} "
-                                             f"attempts, failed!: {err_msg}: {content} : {payload}")
+                self.logger.error('DAG request failed after %s attempts', retry)
+                raise DAGConnectionException(
+                    f'Call to graph web service {url} failed after {retry} attempts: {err_msg}')
 
             self.logger.info(f"will retry call after {retry_wait} seconds.")
             time.sleep(retry_wait)

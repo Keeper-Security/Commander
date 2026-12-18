@@ -345,11 +345,10 @@ def get_plugins_map(params: KeeperParams, gateway_context: GatewayContext) -> Op
 
 def make_script_signature(plugin_code_bytes: bytes) -> str:
 
-    # To use HMAC, we need to have a key; the key is not a secret, we just want to make a unique digest.
-    # NOTE: this is an integrity check against corruption/mismatch, NOT an authentication
-    # boundary. The key is public and any party supplying both the bytes and the digest can
-    # produce a matching value. Do not use it to decide whether content is trusted; path and
-    # URL handling must be safe without relying on this signature.
+    # HMAC needs a key; this one is public and only makes the digest unique.
+    # The digest detects corruption or a mismatch between the plugin bytes and the
+    # catalog entry. Anyone who has the bytes can compute it, so it does not show
+    # that the content is trusted.
     this_is_not_a_secret = b"NOT_IMPORTANT"
     return hmac.new(this_is_not_a_secret, plugin_code_bytes, hashlib.sha256).hexdigest()
 

@@ -169,7 +169,7 @@ import_parser.exit = suppress_exit
 
 
 export_parser = argparse.ArgumentParser(
-    prog='export', description='Export vault data from Keeper to a file or standard output')
+    prog='export', description='Export vault data from Keeper to a file or standard output', allow_abbrev=False)
 export_parser.add_argument('--format', dest='format', choices=['json', 'csv', 'keepass'], required=True,
                            help='file format')
 export_parser.add_argument('--max-size', dest='max_size',
@@ -184,6 +184,8 @@ export_parser.add_argument('--owned-only', dest='owned_only', action='store_true
                            help='Only export owned records')
 export_parser.add_argument('--include-empty-folders', dest='include_empty_folders', action='store_true',
                            help='Also export folders that contain no records (classic and Nested Share Folders). json, csv, keepass')
+export_parser.add_argument('--include-record-shares', dest='include_record_shares', action='store_true',
+                           help='JSON only. Add a shares object to records that have a direct user share. Off unless set.')
 export_parser.add_argument('--save-in-vault', dest='save_in_vault', action='store_true',
                            help='Stores exports file as a record attachment. KeePass only')
 export_parser.add_argument('--force', dest='force', action='store_true', help='Suppress user interaction. Assume "yes"')
@@ -193,12 +195,14 @@ export_parser.error = raise_parse_exception
 export_parser.exit = suppress_exit
 
 
-download_membership_parser = argparse.ArgumentParser(prog='download-membership', description='Unload shared folder membership to a JSON file')
+download_membership_parser = argparse.ArgumentParser(prog='download-membership', description='Unload shared folder membership to a JSON file', allow_abbrev=False)
 download_membership_parser.add_argument('--source', dest='source', choices=['keeper', 'lastpass', 'thycotic', 'cyberark'], required=True, help='Shared folder membership source')
 download_membership_parser.add_argument('--folder', dest='folder', action='store', help='import into a separate folder.')
 download_membership_parser.add_argument('-p', '--permissions', dest='permissions', action='store', help='force shared folder permissions: manage (U)sers, manage (R)ecords')
 download_membership_parser.add_argument('-r', '--restrictions', dest='restrictions', action='store', help='force shared folder restrictions: manage (U)sers, manage (R)ecords')
 download_membership_parser.add_argument('--folders-only', dest='folders_only', action='store_true', help='Unload shared folders only. Skip teams')
+download_membership_parser.add_argument('--include-record-shares', dest='include_record_shares', action='store_true',
+                                        help='Include direct record shares. Off unless set. Keeper and Thycotic.')
 download_membership_parser.add_argument('--old-domain', '-od', dest='old_domain', action='store',  help='old domain for changing user emails in permissions')
 download_membership_parser.add_argument('--new-domain', '-nd', dest='new_domain', action='store',  help='new domain for changing user emails in permissions')
 download_membership_parser.add_argument('--sub-folder', '-sf', dest='sub_folder', action='store', choices=['ignore', 'flatten'],
@@ -521,7 +525,9 @@ def set_permission(perm, user, permit, restrict, perm_name):
 
 
 def _share_record_key(record):
-    """Identity of a share record in the membership file: all its folder paths plus title."""
+    """Identity of a share record in the membership file: UID for UID-only rows, otherwise folder paths plus title."""
+    if record.uid and (getattr(record, 'shares_only', False) or (not record.title and not record.folders)):
+        return ('uid', record.uid)
     paths = tuple(sorted({normalize_folder_path(folder.path) for folder in record.folders or []}))
     return (paths or ('',), (record.title or '').casefold())
 
@@ -575,7 +581,13 @@ class DownloadMembershipCommand(Command):
             logging.warning('Error loading membership plugin: %s', source)
             return
 
-        download_membership = plugin.download_membership(params, folders_only=folders_only,timeout=kwargs.get('timeout'), api_page_size_limit=kwargs.get('api_page_size_limit'), workers=kwargs.get('workers'))
+        if kwargs.get('include_record_shares') is True and source not in ('keeper', 'thycotic'):
+            logging.warning('--include-record-shares is not supported for %s; record shares were not downloaded', source)
+        download_membership = plugin.download_membership(
+            params, folders_only=folders_only,
+            include_record_shares=kwargs.get('include_record_shares') is True,
+            timeout=kwargs.get('timeout'), api_page_size_limit=kwargs.get('api_page_size_limit'),
+            workers=kwargs.get('workers'))
 
         for obj in download_membership:
             if isinstance(obj, SharedFolder):

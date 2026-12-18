@@ -244,6 +244,7 @@ def _gen_data(csv_data: List[Dict[str, str]],
 def _write(fpath: Path, content: str):
     with fpath.open("w", encoding="utf-8") as fp:
         fp.write(content)
+    os.chmod(fpath, 0o600)  # holds passwords
     print(f"Wrote {fpath}")
 
 

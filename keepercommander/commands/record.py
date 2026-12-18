@@ -738,8 +738,8 @@ class RecordGetUidCommand(Command):
                     # 'note' = Secured Note — sensitive, masked by design.
                     # 'passkey' omitted: early-exit handler renders only non-sensitive sub-fields.
                     _MASKED_FIELD_TYPES = frozenset({
-                        'secret', 'pinCode', 'note', 'json', 'oneTimeCode',
-                        'paymentCard', 'bankAccount', 'keyPair', 'securityQuestion',
+                        'secret', 'pinCode', 'note', 'json', 'oneTimeCode', 'password',
+                        'paymentCard', 'bankAccount', 'keyPair', 'securityQuestion', 'cnappSettings',
                     })
                     unmask = kwargs.get('unmask') is True
                     for cf in (r.custom_fields or []):
@@ -2875,6 +2875,7 @@ class RecordHistoryCommand(Command, RecordMixin):
                             output += '.json'
                         with open(output, 'w') as f:
                             json.dump(ro, f, indent=2)
+                        utils.set_file_permissions(output)
                     else:
                         print(json.dumps(ro, indent=2))
                     return

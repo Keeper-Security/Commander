@@ -526,22 +526,19 @@ class ScimPushCommand(EnterpriseCommand):
                     **kwargs):  # type: (str, str, Dict[str, ScimGroup], Dict[str, ScimGroup], bool, Any) -> None
         keeper_group_copy = keeper_groups.copy()
         external_group_copy = external_groups.copy()
-        for match_round in range(3):  # 0 - external ID, 1 - name, 2 - reuse groups
+        for match_round in range(2):  # 0 - external ID, 1 - name
             if len(keeper_group_copy) == 0 or len(external_group_copy) == 0:
                 break
             if match_round == 0:
                 group_lookup = {x.external_id: x for x in keeper_group_copy.values() if x.external_id}
             elif match_round == 1:
                 group_lookup = {x.name.casefold(): x for x in keeper_group_copy.values()}
-            elif match_round == 2:
-                group_lookup = {key: value for key, value in
-                                zip(external_group_copy.keys(), keeper_group_copy.values()) if value.external_id}
             else:
                 continue
 
             for group_id in list(external_group_copy.keys()):
                 group = external_group_copy[group_id]
-                if match_round in (0, 2):
+                if match_round == 0:
                     key = group.id
                 elif match_round == 1:
                     key = group.name.casefold()

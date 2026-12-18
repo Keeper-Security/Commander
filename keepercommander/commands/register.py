@@ -1476,6 +1476,9 @@ class ShareRecordCommand(Command):
                     emails = [*good_emails, *replacements]
 
         if action == 'cancel':
+            if kwargs.get('dry_run'):
+                logging.info('--dry-run is not supported with -a cancel; nothing was changed.')
+                return
             if not force:
                 answer = base.user_choice(
                     bcolors.FAIL + bcolors.BOLD + '\nALERT!\n' + bcolors.ENDC + 'This action cannot be undone.\n\n' +
@@ -1504,7 +1507,7 @@ class ShareRecordCommand(Command):
             raise CommandError('share-record', '--revoke-previous-owner is only valid with -a owner')
 
         rq = ShareRecordCommand.prep_request(params, kwargs)
-        if rq:
+        if rq and not kwargs.get('dry_run'):
             transfer_uids = {}
             for sr in itertools.chain(rq.addSharedRecord, rq.updateSharedRecord):
                 if getattr(sr, 'transfer', False):

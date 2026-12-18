@@ -223,7 +223,6 @@ class DAG:
             self.debug("GraphSync is running in a development environment, vertex names will be included.")
         self.debug(f"edge de-dup is {self.dedup_edge}", level=1)
         self.debug(f"edge de-dup debug warning {self.dedup_edge_warning}", level=1)
-        self.debug(f"{self.log_prefix} key {self.key}", level=1)
         self.debug(f"{self.log_prefix} UID {self.uid}", level=1)
         self.debug(f"{self.log_prefix} UID HEX {urlsafe_str_to_bytes(self.uid).hex()}", level=1)
 

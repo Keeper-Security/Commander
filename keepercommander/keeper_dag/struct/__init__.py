@@ -1,21 +1,19 @@
 from __future__ import annotations
 import logging
+from ..types import SyncQuery, Ref, RefType, DAGData, DataPayload, EdgeType
 from pydantic import BaseModel
 from typing import Optional, Union, List, TYPE_CHECKING
+
+# Attempt to use Commander's before falling back to a local GraphSync_pb2.
+try:
+    # noinspection PyUnresolvedReferences
+    from ...proto import GraphSync_pb2 as gs_pb2
+except (Exception,):
+    from ..proto import GraphSync_pb2 as gs_pb2
 
 if TYPE_CHECKING:  # pragma: no cover
     Logger = Union[logging.RootLogger, logging.Logger]
 
-# What is this?
-# If used with Commander, router_abbr_pb2 will interfere with router_pb2.
-#   `TypeError: Couldn't build proto file into descriptor pool: duplicate symbol 'Router.RouterResponseCode'`
-# Try to import the Commander first, then fallback to router_abbr_pb2.
-try:
-    # noinspection PyUnresolvedReferences
-    from ...proto import GraphSync_pb2 as gs_pb2   # type: ignore[import]
-except (Exception,):
-    from ..proto import GraphSync_pb2 as gs_pb2
-from ..types import SyncQuery, Ref, RefType, DAGData, DataPayload, EdgeType
 
 class SyncResult(BaseModel):
     sync_point: int = 0
