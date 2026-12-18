@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ..nsf_acl import (
+    ISOLATED_ACCESS_ACTION,
     REVOKED_ACCESS_ACTION,
     collect_group_user_ids,
     merge_nsf_roles,
@@ -114,6 +115,63 @@ class PermissionMapper:
             revoked.append(principal)
         return revoked
 
+    def find_downgraded_principals(
+        self,
+        folder_rows: List[Dict[str, Any]],
+        secret_rows: List[Dict[str, Any]],
+    ) -> List[Principal]:
+        """Return principals whose secret role is lower than their folder role.
+
+        Compares folder grants to non-expanded secret grants so team
+        principals stay teams on both sides.
+        """
+        folder_roles = {
+            (grant.principal.kind, grant.principal.source_id): grant
+            for grant in self.map_folder_grants(folder_rows)
+        }
+        secret_roles = {
+            (grant.principal.kind, grant.principal.source_id): grant
+            for grant in self.map_isolated_folder_grants(secret_rows)
+        }
+        downgraded: List[Principal] = []
+        for key, folder_grant in folder_roles.items():
+            secret_grant = secret_roles.get(key)
+            if secret_grant is None:
+                continue
+            if RoleResolver.role_weight(secret_grant.role) < RoleResolver.role_weight(
+                folder_grant.role
+            ):
+                downgraded.append(folder_grant.principal)
+        return downgraded
+
+    def secret_acl_narrows_folder(
+        self,
+        folder_rows: List[Dict[str, Any]],
+        secret_rows: List[Dict[str, Any]],
+    ) -> bool:
+        """True when the secret ACL removes or lowers any folder principal."""
+        return bool(
+            self.find_revoked_principals(folder_rows, secret_rows)
+            or self.find_downgraded_principals(folder_rows, secret_rows)
+        )
+
+    def map_isolated_folder_grants(
+        self,
+        rows: Iterable[Dict[str, Any]],
+    ) -> List[AccessGrant]:
+        """Map a secret ACL to folder grants for a Restricted shared folder.
+
+        Teams stay as teams (not expanded) so the Restricted folder membership
+        matches the secret ACL as closely as Keeper NSF allows.
+        """
+        return self._collect_grants(
+            rows,
+            lambda row: RoleResolver.map_secret_to_nsf(
+                row.get('secretAccessRoleName')
+            ),
+            expand_teams=False,
+        )
+
     def record_revoked_overrides(
         self,
         folder_rows: List[Dict[str, Any]],
@@ -128,6 +186,25 @@ class PermissionMapper:
                 label,
                 REVOKED_ACCESS_ACTION,
             )
+
+    def record_isolated_secret(
+        self,
+        secret_label: str,
+        restricted_folder: str,
+        *,
+        reason: str = '',
+    ) -> None:
+        """Record that a secret was moved to a Restricted shared folder."""
+        detail = ISOLATED_ACCESS_ACTION
+        if restricted_folder:
+            detail = f'{detail} ({restricted_folder})'
+        if reason:
+            detail = f'{detail}: {reason}'
+        self._findings.add(
+            FindingCategory.SECRET_PERMISSION.value,
+            secret_label,
+            detail,
+        )
 
     @staticmethod
     def build_folder_permission_entry(

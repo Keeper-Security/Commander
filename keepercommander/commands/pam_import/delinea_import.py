@@ -225,6 +225,9 @@ class _MappingState:
     folder_name_mapper: DelineaFolderNameMapper = field(default_factory=DelineaFolderNameMapper)
     folder_names: Dict[int, str] = field(default_factory=dict)
     folder_rows: Dict[int, List[dict]] = field(default_factory=dict)
+    # (source folder name, ACL key) -> Restricted folder name
+    isolated_folders: Dict[Tuple[str, frozenset], str] = field(default_factory=dict)
+    isolated_count: int = 0
     references: Set[int] = field(default_factory=set)
     mapped_ids: Set[int] = field(default_factory=set)
 
@@ -331,6 +334,7 @@ class DelineaMapper:
         self._map_reference_secrets(state, secret_mapper)
         self._record_post_map_findings(state.plan.rotations)
         state.plan.resources = secret_mapper.merge_resources(state.plan.resources)
+        state.plan.isolated_count = state.isolated_count
         return state.plan
 
     def _ensure_folder_context(
@@ -350,6 +354,29 @@ class DelineaMapper:
         state.plan.folder_grants[folder_name] = self.permissions.map_folder_grants(rows)
         return folder_name
 
+    def _allocate_restricted_folder(
+        self,
+        folder_name: str,
+        secret_rows: List[dict],
+        state: _MappingState,
+    ) -> str:
+        """Return a top-level Restricted folder for this secret ACL, creating it once."""
+        grants = self.permissions.map_isolated_folder_grants(secret_rows)
+        acl_key = frozenset(
+            (grant.principal.kind.value, grant.principal.source_id, grant.role)
+            for grant in grants
+        )
+        cache_key = (folder_name.casefold(), acl_key)
+        existing = state.isolated_folders.get(cache_key)
+        if existing:
+            return existing
+        restricted = state.folder_name_mapper.allocate_folder_name(
+            f'{folder_name} - Restricted'
+        )
+        state.isolated_folders[cache_key] = restricted
+        state.plan.folder_grants[restricted] = grants
+        return restricted
+
     def _map_single_secret(
         self,
         secret: dict,
@@ -359,8 +386,41 @@ class DelineaMapper:
         state: _MappingState,
     ) -> None:
         secret_id = parse_positive_int(secret.get('id')) or 0
+        target_folder = folder_name
+        secret_rows: Optional[List[dict]] = None
+        isolated = False
+        isolate_reason = ''
+
+        if not self.options.skip_permissions:
+            try:
+                secret_rows = self.client.list_secret_permissions(secret_id)
+            except Exception as exc:
+                self.findings.add(
+                    FindingCategory.SECRET_PERMISSION.value,
+                    str(secret_id),
+                    f'Could not be read: {exc}',
+                )
+                secret_rows = []
+                isolated = True
+                isolate_reason = 'secret permissions could not be read'
+            else:
+                baseline = state.folder_rows.get(folder_id, [])
+                if PermissionMapper.is_permission_override(
+                    secret, secret_rows, baseline
+                ) and self.permissions.secret_acl_narrows_folder(
+                    baseline, secret_rows
+                ):
+                    isolated = True
+            if isolated:
+                target_folder = self._allocate_restricted_folder(
+                    folder_name,
+                    secret_rows or [],
+                    state,
+                )
+                state.isolated_count += 1
+
         try:
-            mapped = secret_mapper.map_secret(secret, folder_name)
+            mapped = secret_mapper.map_secret(secret, target_folder)
         except Exception as exc:
             logging.debug('map_secret failed for %s', secret_id, exc_info=True)
             self.findings.add(
@@ -378,19 +438,18 @@ class DelineaMapper:
             state.plan.users.append(mapped.login_record)
         if self.options.skip_permissions:
             return
-        try:
-            secret_rows = self.client.list_secret_permissions(secret_id)
-        except Exception as exc:
-            self.findings.add(
-                FindingCategory.SECRET_PERMISSION.value,
-                str(secret_id),
-                f'Could not be read: {exc}',
+        if isolated:
+            self.permissions.record_isolated_secret(
+                mapped.title or str(secret_id),
+                target_folder,
+                reason=isolate_reason,
             )
             return
         baseline = state.folder_rows.get(folder_id, [])
-        if not PermissionMapper.is_permission_override(secret, secret_rows, baseline):
+        if secret_rows is None or not PermissionMapper.is_permission_override(
+            secret, secret_rows, baseline
+        ):
             return
-        self.permissions.record_revoked_overrides(baseline, secret_rows, mapped.title)
         grants = self.permissions.map_secret_grants(secret_rows)
         if not grants:
             return
@@ -681,6 +740,11 @@ class DelineaOutputWriter:
         print(
             f'\nDelinea import ({mode}): {len(mapped.resources)} resources, {len(users)} users, '
             f'{len(mapped.folder_grants)} folders, {len(mapped.secret_grants)} secrets with own permissions'
+            + (
+                f', {mapped.isolated_count} secrets isolated'
+                if mapped.isolated_count
+                else ''
+            )
         )
         if mapped.rotations:
             rotation = RotationMapper.summarize_policies(mapped.rotations)
