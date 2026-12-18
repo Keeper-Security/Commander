@@ -51,7 +51,8 @@ scim_edit_parser = argparse.ArgumentParser(prog='scim edit', description='Edit S
 scim_edit_parser.add_argument('target', help='SCIM ID')
 scim_edit_parser.add_argument(
     '--prefix', dest='prefix', action='store',
-    help='Role Prefix. SCIM groups staring with prefix will be imported to Keeper as Roles.')
+    help='Role Prefix. SCIM groups staring with prefix will be imported to Keeper as Roles. '
+         'Pass an empty value (--prefix="") to clear it.')
 scim_edit_parser.add_argument(
     '--unique-groups', dest='unique_groups', action='store', choices=['on', 'off'], help='Unique Groups.')
 scim_edit_parser.add_argument(
@@ -252,7 +253,7 @@ class ScimEditCommand(EnterpriseCommand):
         unique_groups = kwargs.get('unique_groups')
         regenerate_token = bool(kwargs.get('regenerate_token'))
 
-        if not prefix and not unique_groups and not regenerate_token:
+        if prefix is None and not unique_groups and not regenerate_token:
             logging.warning('Nothing to update. Specify --prefix, --unique-groups, or --regenerate-token.')
             return
 
@@ -264,10 +265,17 @@ class ScimEditCommand(EnterpriseCommand):
         if regenerate_token:
             token = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip('=')
             rq['token'] = token
+        # scim_update overwrites role_prefix and unique_groups on every call,
+        # so send the stored values for any option that was not specified.
+        # --prefix="" clears the prefix: the server stores NULL when the key is omitted.
+        if prefix is None:
+            prefix = scim.get('role_prefix')
         if prefix:
             rq['prefix'] = prefix
         if unique_groups:
             rq['unique_groups'] = unique_groups == 'on'
+        else:
+            rq['unique_groups'] = scim.get('unique_groups') is True
 
         api.communicate(params, rq)
         api.query_enterprise(params)
