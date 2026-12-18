@@ -192,6 +192,7 @@ class TestPAMGatewayRemoveCommandEnforcement(unittest.TestCase):
     def test_allowed_when_enforcement_true(
             self, mock_base64_url_encode, mock_get_all_gateways, mock_remove_gateway, mock_get_app_record):
         params = _params_with_enforcement('allowed')
+        mock_get_app_record.return_value = {'record_uid': 'app_uid'}
         gateway = MagicMock(controllerUid=b'controller_uid', controllerName='pocbyuser')
         mock_get_all_gateways.return_value = [gateway]
         mock_base64_url_encode.return_value = 'gateway_uid'
@@ -272,6 +273,7 @@ class TestLegacyPAMGatewayRemoveCommandEnforcement(unittest.TestCase):
     def test_allowed_when_enforcement_true(
             self, mock_base64_url_encode, mock_get_all_gateways, mock_remove_gateway, mock_get_app_record):
         params = _params_with_enforcement('allowed')
+        mock_get_app_record.return_value = {'record_uid': 'app_uid'}
         gateway = MagicMock(controllerUid=b'controller_uid', controllerName='pocbyuser')
         mock_get_all_gateways.return_value = [gateway]
         mock_base64_url_encode.return_value = 'gateway_uid'
