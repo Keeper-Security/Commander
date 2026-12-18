@@ -738,7 +738,7 @@ class RecordGetUidCommand(Command):
                     # 'note' = Secured Note — sensitive, masked by design.
                     # 'passkey' omitted: early-exit handler renders only non-sensitive sub-fields.
                     _MASKED_FIELD_TYPES = frozenset({
-                        'secret', 'pinCode', 'note', 'json', 'oneTimeCode',
+                        'secret', 'pinCode', 'note', 'json', 'oneTimeCode', 'password',
                         'paymentCard', 'bankAccount', 'keyPair', 'securityQuestion', 'cnappSettings',
                     })
                     unmask = kwargs.get('unmask') is True
