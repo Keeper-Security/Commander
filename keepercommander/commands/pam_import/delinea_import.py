@@ -330,7 +330,9 @@ class DelineaMapper:
 
         self._map_reference_secrets(state, secret_mapper)
         self._record_post_map_findings(state.plan.rotations)
-        state.plan.resources = secret_mapper.merge_resources(state.plan.resources)
+        state.plan.resources = secret_mapper.merge_resources(
+            state.plan.resources, state.plan.secret_grants,
+        )
         return state.plan
 
     def _ensure_folder_context(
