@@ -20,9 +20,8 @@ record edited in Commander and one edited in the Vault are identical.
 3. [Importing files](#importing-files)
 4. [Reading and exporting](#reading-and-exporting)
 5. [record-add / record-update](#record-add--record-update)
-6. [Legacy formats and `migrate`](#legacy-formats-and-migrate)
-7. [Universal Secret Sync](#universal-secret-sync)
-8. [Service Mode](#service-mode)
+6. [Universal Secret Sync](#universal-secret-sync)
+7. [Service Mode](#service-mode)
 
 ---
 
@@ -82,7 +81,6 @@ matching ids. `--expected-revision` makes an edit fail without changes if the re
 | `property-file group-remove RECORD (-g GROUP \| --all)` | Delete groups |
 | `property-file import RECORD --file PATH [-g GROUP \| --new-group [N]] [--mode replace\|merge\|append] [--remove-key K] [--on-conflict P]` | Import local files |
 | `property-file resolve-duplicates RECORD [-g GROUP] --keep first\|last` | Keep one value per name that repeats with different values |
-| `property-file migrate RECORD [--dry-run]` | Convert legacy-format variables into groups |
 
 Values may be given as `$BASE64:<base64>` for characters that are awkward on a command line.
 
@@ -138,6 +136,12 @@ the same rules whenever it edits a group (`set`, `unset`, `rename-key`, `import 
 be fixed with `property-file resolve-duplicates --keep first|last`, or by `set NAME=VALUE` (which sets every row
 of that name) or `unset NAME`.
 
+Names, notes and the parsers trim exactly the characters JavaScript's `String.prototype.trim()` removes (as the
+Vault does), not Python's set: U+FEFF is trimmed, while U+001C-U+001F and U+0085 are kept.
+
+Only this format is supported. Variables are always stored in the `keyValuePairs` field as groups; a field
+element that is not a valid group is ignored, as in the Vault.
+
 ## Reading and exporting
 
 - `get RECORD` (text) shows each group and its variables, with values masked unless `--unmask` (as in the Vault).
@@ -160,17 +164,6 @@ record-update -r "App" keyValuePairs=      # clears every group (one empty group
 
 `keyValuePairs=$JSON:` **replaces every group**; groups given without an `id` get a new one (which breaks any
 Desktop mount of the old group). Use the `property-file` commands to change single groups or variables.
-
-## Legacy formats and `migrate`
-
-Earlier tools stored property file variables in formats the Vault 18.7 does not show:
-
-1. A `text` field labelled `keyValuePairs` holding JSON text (written by earlier Commander builds).
-2. A `keyValuePairs` field holding flat `{key, value, notes}` entries instead of groups.
-
-Commander never rewrites or drops this data on its own. `get` and `list` point it out, and the `property-file`
-edit commands refuse to change such a record until `property-file migrate RECORD` converts the legacy
-variables into a group (use `--dry-run` to see what would change).
 
 ## Universal Secret Sync
 

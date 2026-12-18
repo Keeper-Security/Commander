@@ -63,6 +63,29 @@ _EXTENSIONS = {
 Pair = Dict[str, str]
 Block = Dict[str, Any]
 
+# ECMAScript WhiteSpace + LineTerminator: exactly what the Vault's String.prototype.trim() and regex \s match.
+# Python's str.strip() and re's \s differ: they also remove U+001C-U+001F and U+0085 but keep U+FEFF.
+JS_WHITESPACE = ('\t\n\x0b\x0c\r \xa0\u1680' + ''.join(chr(c) for c in range(0x2000, 0x200b)) +
+                 '\u2028\u2029\u202f\u205f\u3000\ufeff')
+_JS_WS = '[' + ''.join('\\u%04x' % ord(c) for c in JS_WHITESPACE) + ']'
+# JavaScript's regex "." (no s flag): any character except a line terminator
+_JS_DOT = '[^\\n\\r\\u2028\\u2029]'
+
+
+def js_trim(text):   # type: (str) -> str
+    """``String.prototype.trim()``."""
+    return text.strip(JS_WHITESPACE)
+
+
+def js_trim_start(text):   # type: (str) -> str
+    """``String.prototype.trimStart()``."""
+    return text.lstrip(JS_WHITESPACE)
+
+
+def js_trim_end(text):   # type: (str) -> str
+    """``String.prototype.trimEnd()``."""
+    return text.rstrip(JS_WHITESPACE)
+
 
 class PropertyFileError(ValueError):
     """A property-file operation that cannot be applied. The message never carries a value."""
@@ -102,7 +125,7 @@ def _to_block(obj):   # type: (Any) -> Optional[Block]
 def parse_blocks(value):   # type: (Any) -> List[Block]
     """Well-formed groups from a stored field value, as the Vault reads them.
 
-    Malformed elements (including legacy flat ``{key, value, notes}`` entries) and repeated ids are dropped.
+    Malformed elements and repeated ids are dropped.
     """
     if not isinstance(value, list):
         return []
@@ -148,10 +171,6 @@ def _is_typed_field(field):   # type: (Any) -> bool
     return getattr(field, 'type', None) == FIELD_TYPE
 
 
-def _is_legacy_text_field(field):   # type: (Any) -> bool
-    return getattr(field, 'type', None) == 'text' and getattr(field, 'label', None) == FIELD_TYPE
-
-
 def find_field(record):   # type: (Any) -> Optional[Any]
     """The record's ``keyValuePairs`` field: the one in ``fields``, otherwise the one in ``custom``."""
     for section in (getattr(record, 'fields', None) or [], getattr(record, 'custom', None) or []):
@@ -172,95 +191,6 @@ def is_property_file(record):   # type: (Any) -> bool
 
 
 # ---------------------------------------------------------------------------
-# Legacy shapes
-# ---------------------------------------------------------------------------
-
-def _legacy_pair_from_object(obj):   # type: (Any) -> Optional[Pair]
-    if not isinstance(obj, dict):
-        return None
-    key = obj.get('key') if 'key' in obj else obj.get('label', obj.get('name'))
-    if key is None or isinstance(key, (dict, list)):
-        return None
-    value = obj.get('value')
-    notes = obj.get('notes')
-    return new_pair(_scalar_str(key).strip(), '' if value is None else _scalar_str(value),
-                    notes if isinstance(notes, str) else '')
-
-
-def decode_legacy_entries(values):   # type: (Iterable[Any]) -> Tuple[List[Pair], int]
-    """Pairs from legacy values: flat ``{key|label, value, notes}`` objects, JSON strings of those (or of
-    arrays of those), and bare labels. Returns (pairs, number of elements that could not be read)."""
-    pairs = []    # type: List[Pair]
-    unreadable = 0
-    for value in values:
-        if isinstance(value, str):
-            text = value.strip()
-            if text[:1] in ('[', '{'):
-                try:
-                    parsed = json.loads(text)
-                except ValueError:
-                    unreadable += 1
-                    continue
-                items = parsed if isinstance(parsed, list) else [parsed]
-                for item in items:
-                    pair = _legacy_pair_from_object(item)
-                    if pair and pair['key']:
-                        pairs.append(pair)
-                    else:
-                        unreadable += 1
-            elif text:
-                pairs.append(new_pair(text, ''))
-            continue
-        pair = _legacy_pair_from_object(value)
-        if pair and pair['key']:
-            pairs.append(pair)
-        else:
-            unreadable += 1
-    return pairs, unreadable
-
-
-class LegacyData:
-    """Variables a record holds outside well-formed groups: data the Vault 18.7 does not show."""
-
-    def __init__(self):
-        self.pairs = []             # type: List[Pair]
-        self.idless_blocks = []     # type: List[dict]
-        self.unreadable = 0
-        self.text_fields = []       # type: list
-
-    def __bool__(self):
-        return bool(self.pairs or self.idless_blocks or self.unreadable or self.text_fields)
-
-
-def find_legacy_data(record):   # type: (Any) -> LegacyData
-    legacy = LegacyData()
-    field = find_field(record)
-    if field is not None and isinstance(field.value, list):
-        seen = set()
-        for element in field.value:
-            block = _to_block(element)
-            if block is not None:
-                if block['id'] in seen:
-                    legacy.idless_blocks.append(element)
-                seen.add(block['id'])
-                continue
-            if isinstance(element, dict) and isinstance(element.get('pairs'), list):
-                legacy.idless_blocks.append(element)
-                continue
-            pairs, unreadable = decode_legacy_entries([element])
-            legacy.pairs.extend(pairs)
-            legacy.unreadable += unreadable
-    for section in (getattr(record, 'fields', None) or [], getattr(record, 'custom', None) or []):
-        for text_field in section:
-            if _is_legacy_text_field(text_field) and text_field.value:
-                legacy.text_fields.append(text_field)
-                pairs, unreadable = decode_legacy_entries(text_field.value)
-                legacy.pairs.extend(pairs)
-                legacy.unreadable += unreadable
-    return legacy
-
-
-# ---------------------------------------------------------------------------
 # Record-level helpers
 # ---------------------------------------------------------------------------
 
@@ -269,7 +199,7 @@ def ensure_field(record, create_default_block=True):   # type: (Any, bool) -> Op
 
     * A field that only sits in ``custom`` (after a type change away and back) moves to ``fields``.
     * A missing field is added at the front; an empty one gets one empty group.
-    * Existing content is never rewritten, so legacy data is kept until it is migrated explicitly.
+    * Existing groups are not rewritten here; edits store the well-formed groups (as the Vault does).
 
     For any other record type, ``keyValuePairs`` fields without data are dropped from ``custom``, like the
     Vault does on a type change; fields with data are kept so they survive a change back.
@@ -295,15 +225,10 @@ def ensure_field(record, create_default_block=True):   # type: (Any, bool) -> Op
 
 
 def require_editable_blocks(record):   # type: (Any) -> Tuple[Any, List[Block]]
-    """The field and its groups, ready to modify. Refuses records whose field holds data the Vault would drop."""
+    """The field and its well-formed groups, ready to modify (malformed elements are ignored, as in the Vault)."""
     if not is_property_file(record):
         raise PropertyFileError('The record is not a property file (record type "propertyFile").')
     field = ensure_field(record)
-    legacy = find_legacy_data(record)
-    if legacy.pairs or legacy.idless_blocks or legacy.unreadable:
-        raise PropertyFileError(
-            'The record holds variables in a legacy format that the Keeper Vault does not show. '
-            'Run "property-file migrate" on the record first.')
     return field, parse_blocks(field.value)
 
 
@@ -312,49 +237,6 @@ def set_field_blocks(field, blocks):   # type: (Any, List[Block]) -> None
     field.value = [{'id': b['id'], 'name': b['name'],
                     'pairs': [new_pair(p['key'], p['value'], p['notes']) for p in b['pairs']]}
                    for b in blocks] or [new_block()]
-
-
-def migrate_legacy(record):   # type: (Any) -> Dict[str, int]
-    """Convert legacy variable data on a property file record into groups the Vault shows.
-
-    * Groups that lack an id (or repeat one) get a new id.
-    * Flat pairs and the legacy ``text`` field labelled ``keyValuePairs`` become variables of one group:
-      the first group when it is empty and unnamed, otherwise a new group.
-    * Elements that cannot be read are dropped and counted.
-    """
-    if not is_property_file(record):
-        raise PropertyFileError('The record is not a property file (record type "propertyFile").')
-    field = ensure_field(record, create_default_block=False)
-    legacy = find_legacy_data(record)
-    blocks = parse_blocks(field.value)
-    used_ids = {b['id'] for b in blocks}
-    for element in legacy.idless_blocks:
-        name = element.get('name')
-        pairs, unreadable = decode_legacy_entries(element.get('pairs') or [])
-        legacy.unreadable += unreadable
-        block_id = element.get('id')
-        if not isinstance(block_id, str) or not block_id or block_id in used_ids:
-            block_id = None
-        block = new_block(name if isinstance(name, str) else '', pairs, block_id)
-        used_ids.add(block['id'])
-        blocks.append(block)
-    legacy_pairs = collapse_identical(legacy.pairs)
-    if legacy_pairs:
-        if blocks and not blocks[0]['name'] and not blocks[0]['pairs']:
-            blocks[0]['pairs'] = legacy_pairs
-        else:
-            blocks.append(new_block('', legacy_pairs))
-    for text_field in legacy.text_fields:
-        for section in (record.fields, record.custom):
-            if text_field in section:
-                section.remove(text_field)
-    set_field_blocks(field, blocks)
-    return {
-        'variables': len(legacy.pairs),
-        'groups': len(legacy.idless_blocks),
-        'text_fields': len(legacy.text_fields),
-        'dropped': legacy.unreadable,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -387,7 +269,7 @@ def find_block_index(blocks, selector, required=True):   # type: (List[Block], O
 
 
 def normalize_key(key):   # type: (Any) -> str
-    key = _scalar_str(key).strip() if key is not None else ''
+    key = js_trim(_scalar_str(key)) if key is not None else ''
     if not key:
         raise PropertyFileError('A variable name cannot be empty.')
     return key
@@ -398,7 +280,7 @@ def duplicate_keys(pairs):   # type: (Sequence[Pair]) -> List[str]
     seen = set()
     duplicates = []
     for pair in pairs:
-        key = (pair.get('key') or '').strip()
+        key = js_trim(pair.get('key') or '')
         if key in seen and key not in duplicates:
             duplicates.append(key)
         seen.add(key)
@@ -409,7 +291,7 @@ def check_pairs(pairs, context='the group'):   # type: (Sequence[Pair], str) -> 
     """Rules for variables that Commander builds itself (new groups, records and strict imports):
     names are non-blank and unique, and a group holds at most MAX_VARIABLES."""
     for pair in pairs:
-        if not pair['key'].strip():
+        if not js_trim(pair['key']):
             raise PropertyFileError(f'A variable in {context} has an empty name.')
     duplicates = duplicate_keys(pairs)
     if duplicates:
@@ -428,7 +310,7 @@ def collapse_identical(pairs):   # type: (Sequence[Pair]) -> List[Pair]
     first_value = {}   # type: Dict[str, str]
     result = []    # type: List[Pair]
     for pair in pairs:
-        key = (pair.get('key') or '').strip()
+        key = js_trim(pair.get('key') or '')
         if not key:
             continue
         value = pair.get('value') or ''
@@ -444,7 +326,7 @@ def _dedupe_by_value(occurrences):   # type: (List[dict]) -> List[dict]
     seen = set()
     result = []
     for occurrence in occurrences:
-        marker = (occurrence['value'] or '').strip()
+        marker = js_trim(occurrence['value'] or '')
         if marker in seen:
             continue
         seen.add(marker)
@@ -459,7 +341,7 @@ def build_inline_conflicts(pairs):   # type: (Sequence[Pair]) -> List[dict]
     """
     occurrences = collections.OrderedDict()   # type: collections.OrderedDict
     for i, pair in enumerate(pairs):
-        key = (pair.get('key') or '').strip()
+        key = js_trim(pair.get('key') or '')
         if key:
             occurrences.setdefault(key, []).append(
                 {'value': pair.get('value') or '', 'notes': pair.get('notes') or '', 'index': i})
@@ -482,7 +364,7 @@ def detect_import_conflicts(imported, existing):   # type: (Sequence[Pair], Sequ
     def by_key(pairs):
         result = collections.OrderedDict()   # type: collections.OrderedDict
         for i, pair in enumerate(pairs):
-            key = (pair.get('key') or '').strip()
+            key = js_trim(pair.get('key') or '')
             if key:
                 result.setdefault(key, []).append(i)
         return result
@@ -512,7 +394,7 @@ def detect_import_conflicts(imported, existing):   # type: (Sequence[Pair], Sequ
 def apply_resolutions(pairs, resolutions):   # type: (Sequence[Pair], collections.OrderedDict) -> List[Pair]
     """``applyResolutions`` (keep mode): every row of a resolved name is removed and the chosen variable is
     appended at the end, in resolution order."""
-    result = [dict(p) for p in pairs if not ((p.get('key') or '').strip() in resolutions)]
+    result = [dict(p) for p in pairs if not (js_trim(p.get('key') or '') in resolutions)]
     for key, (value, notes) in resolutions.items():
         result.append(new_pair(key, value, notes))
     return result
@@ -582,7 +464,7 @@ def upsert_pairs(pairs, updates):   # type: (List[Pair], Sequence[Pair]) -> Tupl
     updated = added = 0
     for update in updates:
         key = normalize_key(update['key'])
-        matches = [p for p in result if (p.get('key') or '').strip() == key]
+        matches = [p for p in result if js_trim(p.get('key') or '') == key]
         if matches:
             for existing in matches:
                 if 'value' in update:
@@ -599,21 +481,21 @@ def upsert_pairs(pairs, updates):   # type: (List[Pair], Sequence[Pair]) -> Tupl
 def remove_pairs(pairs, keys):   # type: (List[Pair], Iterable[str]) -> Tuple[List[Pair], List[str]]
     """Remove every row of the given names (compared after trimming). Returns (pairs, names not found)."""
     wanted = [normalize_key(k) for k in keys]
-    present = {(p.get('key') or '').strip() for p in pairs}
+    present = {js_trim(p.get('key') or '') for p in pairs}
     missing = [k for k in wanted if k not in present]
     remove = set(wanted)
-    return [dict(p) for p in pairs if (p.get('key') or '').strip() not in remove], missing
+    return [dict(p) for p in pairs if js_trim(p.get('key') or '') not in remove], missing
 
 
 def rename_pair(pairs, old_key, new_key):   # type: (List[Pair], str, str) -> List[Pair]
     old_key = normalize_key(old_key)
     new_key = normalize_key(new_key)
-    present = {(p.get('key') or '').strip() for p in pairs}
+    present = {js_trim(p.get('key') or '') for p in pairs}
     if old_key not in present:
         raise PropertyFileError(f'Variable "{old_key}" was not found.')
     if old_key != new_key and new_key in present:
         raise PropertyFileError(f'Variable "{new_key}" already exists in the group.')
-    return [dict(p, key=new_key) if (p.get('key') or '').strip() == old_key else dict(p) for p in pairs]
+    return [dict(p, key=new_key) if js_trim(p.get('key') or '') == old_key else dict(p) for p in pairs]
 
 
 def imported_variables(existing, incoming, mode='replace', remove_keys=None):
@@ -676,7 +558,7 @@ def blocks_from_json_value(value):   # type: (Any) -> List[Block]
                 raise PropertyFileError(f'Variable group {i + 1}: "name" must be a string.')
             pairs = pairs_from_json_value(element['pairs']) if element['pairs'] else []
             # saved like the Vault editor saves a group: identical repeats collapse, differing ones are refused
-            block = new_block((name or '').strip(), persist_pairs(pairs, f'variable group {i + 1}'), block_id)
+            block = new_block(js_trim(name or ''), persist_pairs(pairs, f'variable group {i + 1}'), block_id)
             check_pairs(block['pairs'], f'variable group {i + 1}')
             seen.add(block['id'])
             blocks.append(block)
@@ -695,7 +577,8 @@ MASK = '********'
 
 def _env_value(value):   # type: (str) -> str
     # A bare "==" would be read back as a base64 token, not a value
-    if value and re.fullmatch(r'[^\s"\'`#\\]+', value) and not re.fullmatch(r'=+', value):
+    # Unquoted values are trimmed and cut at whitespace + "#" by the Vault parser, so any whitespace means quotes
+    if value and not re.search(_JS_WS + r'|\s|["\'`#\\]', value) and not re.fullmatch(r'=+', value):
         return value
     escaped = value.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n').replace('\r', '\\r') \
         .replace('\t', '\\t')
@@ -703,7 +586,8 @@ def _env_value(value):   # type: (str) -> str
 
 
 def _comment_lines(notes, marker='#'):   # type: (str, str) -> List[str]
-    return [f'{marker} {line}'.rstrip() for line in notes.splitlines()] if notes else []
+    # Split like the Vault parsers split lines; each line comes back trimmed as a note line
+    return [js_trim_end(f'{marker} {line}') for line in _LINE_SPLIT.split(notes)] if notes else []
 
 
 def to_env(pairs):   # type: (Sequence[Pair]) -> str
@@ -778,7 +662,7 @@ def display_lines(blocks, unmask=False, key_width=28):   # type: (Sequence[Block
             value = pair['value'] if unmask or not pair['value'] else MASK
             line = '{0:>{w}s}: {1}'.format(pair['key'], value, w=key_width)
             lines.append(line)
-            for note in (pair['notes'] or '').splitlines():
+            for note in _LINE_SPLIT.split(pair['notes']) if pair['notes'] else []:
                 lines.append('{0:>{w}s}  # {1}'.format('', note, w=key_width))
     return lines
 
@@ -817,7 +701,7 @@ def _scalar_str(value):   # type: (Any) -> str
 
 
 def looks_like_markup(content):   # type: (str) -> bool
-    return re.match(r'^<(!DOCTYPE|[?!]xml|/?html[\s>])', content.lstrip(), re.IGNORECASE) is not None
+    return re.match(r'^<(!DOCTYPE|[?!]xml|/?html(?:' + _JS_WS + r'|>))', js_trim_start(content), re.IGNORECASE | re.ASCII) is not None
 
 
 _LINE_SPLIT = re.compile(r'\r\n|\r|\n')
@@ -861,27 +745,27 @@ def parse_env(content):   # type: (str) -> ParseResult
 
     i = 0
     while i < len(lines):
-        line = lines[i].strip()
+        line = js_trim(lines[i])
         if line == '':
             pending.clear()
             i += 1
             continue
         if line.startswith('#'):
-            pending.append(line[1:].strip())
+            pending.append(js_trim(line[1:]))
             i += 1
             continue
-        stripped = re.sub(r'^export\s+', '', line)
+        stripped = re.sub(r'^export' + _JS_WS + '+', '', line)
         eq = stripped.find('=')
         if eq == -1:
             skip(i + 1, 'missing_separator', 'not a KEY=value line - skipped.')
             i += 1
             continue
-        key = stripped[:eq].strip()
+        key = js_trim(stripped[:eq])
         if not key:
             skip(i + 1, 'empty_key', 'empty key - skipped.')
             i += 1
             continue
-        rest = stripped[eq + 1:].lstrip()
+        rest = js_trim_start(stripped[eq + 1:])
         if re.fullmatch(r'=+', rest):
             skip(i + 1, 'missing_separator', 'not a KEY=value line - skipped.')
             i += 1
@@ -901,7 +785,7 @@ def parse_env(content):   # type: (str) -> ParseResult
             pending.clear()
             i = last_line + 1
             continue
-        value = re.sub(r'\s+#.*$', '', rest).strip()
+        value = js_trim(re.sub(_JS_WS + r'+#' + _JS_DOT + r'*\Z', '', rest, count=1))
         pairs.append(_with_notes(key, value, pending))
         positions.append({'line': i + 1})
         pending.clear()
@@ -928,17 +812,17 @@ def _properties_logical_lines(content):   # type: (str) -> List[Tuple[str, int, 
     i = 0
     while i < len(physical):
         start = i
-        text = physical[i].lstrip()
+        text = js_trim_start(physical[i])
         if text.startswith('#') or text.startswith('!'):
-            result.append((text.rstrip(), start + 1, True))
+            result.append((js_trim_end(text), start + 1, True))
             i += 1
             continue
         while _ends_with_continuation(text) and i + 1 < len(physical):
             i += 1
-            text = text[:-1] + physical[i].lstrip()
+            text = text[:-1] + js_trim_start(physical[i])
         if _ends_with_continuation(text):
             text = text[:-1]
-        result.append(('' if text.strip() == '' else text, start + 1, False))
+        result.append(('' if js_trim(text) == '' else text, start + 1, False))
         i += 1
     return result
 
@@ -985,7 +869,7 @@ def parse_properties(content):   # type: (str) -> ParseResult
             pending.clear()
             continue
         if comment:
-            pending.append(text[1:].strip())
+            pending.append(js_trim(text[1:]))
             continue
         raw_key, raw_value, separator = _properties_split(text)
         if separator == '=' and re.fullmatch(r'=+', raw_value):
@@ -1064,7 +948,7 @@ def _json_scalar(value):   # type: (Any) -> Optional[str]
 def _json_flatten(obj, prefix, out):   # type: (dict, str, ParseResult) -> None
     for key, val in obj.items():
         full_key = f'{prefix}.{key}' if prefix else key
-        if not key.strip():
+        if not js_trim(key):
             out.warnings.append('A key is empty - skipped.')
             out.issues.append({'code': 'empty_key'})
             continue
@@ -1100,7 +984,7 @@ def _json_array(items):   # type: (list) -> ParseResult
             key = _json_scalar(item.get(name))
             if key is not None:
                 break
-        key = (key or '').strip()
+        key = js_trim(key or '')
         if not key:
             out.warnings.append(f'Item at index {i} has no "key", "label", or "name" field - skipped.')
             out.issues.append({'code': 'empty_key', 'index': i})
@@ -1189,6 +1073,10 @@ def _yaml_entries(node, budget):
     return entries
 
 
+class _YamlTabRetryRefused(Exception):
+    pass
+
+
 class _YamlDuplicateKey(Exception):
     def __init__(self, line):   # type: (int) -> None
         super().__init__(line)
@@ -1199,14 +1087,14 @@ def _yaml_notes_above(lines, line):   # type: (List[str], int) -> List[str]
     if not line or line > len(lines):
         return []
     target = lines[line - 1]
-    indent = len(target) - len(target.lstrip())
+    indent = len(target) - len(js_trim_start(target))
     notes = []
     i = line - 2
     while i >= 0:
-        text = lines[i].strip()
-        if not text.startswith('#') or len(lines[i]) - len(lines[i].lstrip()) != indent:
+        text = js_trim(lines[i])
+        if not text.startswith('#') or len(lines[i]) - len(js_trim_start(lines[i])) != indent:
             break
-        notes.insert(0, text[1:].strip())
+        notes.insert(0, js_trim(text[1:]))
         i -= 1
     return notes
 
@@ -1219,17 +1107,53 @@ def parse_yaml(content):   # type: (str) -> ParseResult
     except ImportError:
         return _failure('YAML support requires the PyYAML package (pip install pyyaml).')
 
-    loader = yaml.SafeLoader(content)
+    # js-yaml reads YAML 1.2, where U+0085, U+2028 and U+2029 are ordinary characters; PyYAML (YAML 1.1) treats
+    # them as line breaks. They are hidden behind unused private-use characters while parsing and restored after.
+    placeholders = {}
+    free = (chr(c) for c in range(0xE000, 0xF900) if chr(c) not in content)
+    yaml_content = content
+    for ch in ('\x85', '\u2028', '\u2029'):
+        if ch in yaml_content:
+            placeholder = next(free)
+            placeholders[placeholder] = ch
+            yaml_content = yaml_content.replace(ch, placeholder)
+
+    def restore(text):   # type: (str) -> str
+        for placeholder, ch in placeholders.items():
+            text = text.replace(placeholder, ch)
+        return text
+
+    def compose(text):
+        loader = None
+        try:
+            # The reader rejects non-printable characters while it is constructed, as js-yaml does when loading
+            loader = yaml.SafeLoader(text)
+            return loader.get_node() if loader.check_node() else None
+        finally:
+            if loader is not None:
+                loader.dispose()
+
+    tab_comment_lines = set()
     try:
-        root = loader.get_node() if loader.check_node() else None
+        try:
+            root = compose(yaml_content)
+        except yaml.YAMLError:
+            # js-yaml accepts a tab before a full-line comment; PyYAML does not. Retry with those tabs as spaces;
+            # the retry is used only if no parsed value comes from a changed line (see below).
+            text_lines = _LINE_SPLIT.split(yaml_content)
+            for i, line in enumerate(text_lines):
+                if re.match(r'^[ \t]*\t[ \t]*#', line):
+                    tab_comment_lines.add(i)
+                    text_lines[i] = line.replace('\t', ' ')
+            if not tab_comment_lines:
+                raise
+            root = compose('\n'.join(text_lines))
     except yaml.YAMLError as e:
         mark = getattr(e, 'problem_mark', None)
         issue = {'code': 'invalid_syntax'}
         if mark is not None:
             issue['line'] = mark.line + 1
         return _failure('Invalid YAML - the file could not be parsed.', [issue])
-    finally:
-        loader.dispose()
 
     out = ParseResult(True)
     lines = _LINE_SPLIT.split(content)
@@ -1247,7 +1171,9 @@ def parse_yaml(content):   # type: (str) -> ParseResult
                 if value.value == '' and value.style is None:
                     skip(line, f'Key "{full_key}" has no value - skipped.')
                     continue
-                out.pairs.append(_with_notes(full_key, value.value, _yaml_notes_above(lines, line)))
+                if any(value.start_mark.line <= i <= value.end_mark.line for i in tab_comment_lines):
+                    raise _YamlTabRetryRefused()
+                out.pairs.append(_with_notes(restore(full_key), restore(value.value), _yaml_notes_above(lines, line)))
                 out.positions.append({'line': line})
             elif isinstance(value, yaml.SequenceNode):
                 skip(line, f'Key "{full_key}" is a list - skipped (only single values are imported).')
@@ -1267,6 +1193,8 @@ def parse_yaml(content):   # type: (str) -> ParseResult
         return _failure('The YAML file expands to too many values.', [{'code': 'invalid_value'}])
     except _YamlDuplicateKey as e:
         return _failure('Invalid YAML - the file could not be parsed.', [{'code': 'invalid_syntax', 'line': e.line}])
+    except _YamlTabRetryRefused:
+        return _failure('Invalid YAML - the file could not be parsed.', [{'code': 'invalid_syntax'}])
 
     out.issues.sort(key=lambda x: x.get('line') or 0)
     if not out.pairs:
@@ -1347,11 +1275,11 @@ def _toml_scan(content):   # type: (str) -> Tuple[Dict[tuple, Tuple[int, Optiona
         if depth > 0:
             depth += _toml_bracket_delta(raw)
             continue
-        stripped = raw.strip()
+        stripped = js_trim(raw)
         if not stripped:
             continue
         if stripped.startswith('#'):
-            comments[line_no] = stripped[1:].strip()
+            comments[line_no] = js_trim(stripped[1:])
             continue
         if stripped.startswith('['):
             is_array = stripped.startswith('[[')
@@ -1364,7 +1292,7 @@ def _toml_scan(content):   # type: (str) -> Tuple[Dict[tuple, Tuple[int, Optiona
         if parts is None or end >= len(raw) or raw[end] != '=':
             continue
         path = tuple(prefix + parts)
-        rest = raw[end + 1:].strip()
+        rest = raw[end + 1:].strip(' \t')
         text = None    # type: Optional[str]
         if rest.startswith('"""') or rest.startswith("'''"):
             delimiter = rest[:3]
@@ -1375,7 +1303,7 @@ def _toml_scan(content):   # type: (str) -> Tuple[Dict[tuple, Tuple[int, Optiona
         elif rest.startswith('{'):
             _toml_inline_facts(rest, list(path), line_no, facts)
         elif rest[:1] not in ('"', "'"):
-            scalar = rest.split('#', 1)[0].strip()
+            scalar = rest.split('#', 1)[0].strip(' \t')
             if scalar:
                 text = scalar.replace('_', '') if re.match(r'^[+-]?(\d|inf|nan)', scalar) and \
                     not re.match(r'^\d{4}-\d{2}-\d{2}', scalar) and not re.match(r'^\d{2}:\d{2}', scalar) \
@@ -1411,7 +1339,7 @@ def _toml_bracket_delta(text):   # type: (str) -> int
 def _toml_inline_facts(text, prefix, line_no, facts):
     # type: (str, List[str], int, Dict[tuple, Tuple[int, Optional[str]]]) -> None
     """Record the line of keys inside a single-line inline table; values come from the TOML library."""
-    for match in re.finditer(r'(?:\{|,)\s*([A-Za-z0-9_\-."\' ]+?)\s*=', text):
+    for match in re.finditer(r'(?:\{|,)[ \t]*([A-Za-z0-9_\-."\' ]+?)[ \t]*=', text):
         parts, _ = _toml_read_key(match.group(1), 0)
         if parts:
             facts.setdefault(tuple(prefix + parts), (line_no, None))
@@ -1505,9 +1433,6 @@ def parse_content(fmt, content):   # type: (str, str) -> ParseResult
     parser = _PARSERS.get(fmt)
     if parser is None:
         raise PropertyFileError(f'Unsupported format "{fmt}". Supported: {", ".join(FORMATS)}')
-    # The Vault's String.trim() drops a byte order mark; Python's strip() does not
-    if content.startswith('\ufeff'):
-        content = content[1:]
     return parser(content)
 
 
@@ -1660,7 +1585,7 @@ def read_file_lenient(path, fmt=None):   # type: (str, Optional[str]) -> Tuple[L
     with open(path, 'rb') as f:
         content = decode_content(f.read(MAX_LENIENT_IMPORT_BYTES + 1))
     name = os.path.basename(path)
-    if not content.strip():
+    if not js_trim(content):
         raise PropertyFileError(f'"{name}": the file is empty.')
     if looks_like_markup(content):
         raise PropertyFileError(f'"{name}": the file appears to be HTML or XML, not a key-value config file.')

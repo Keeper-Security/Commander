@@ -168,10 +168,6 @@ resolve_parser.add_argument('--keep', dest='keep', choices=['first', 'last'], re
                             help='keep the first or the last value of each repeated name')
 _add_revision_argument(resolve_parser)
 
-migrate_parser = _parser('migrate', 'Convert property file variables stored in a legacy format (which the '
-                                    'Keeper Vault does not show) into variable groups.')
-_add_record_argument(migrate_parser)
-migrate_parser.add_argument('--dry-run', dest='dry_run', action='store_true', help='report without saving')
 
 
 # ---------------------------------------------------------------------------
@@ -316,7 +312,7 @@ def _parse_assignments(variables, notes_for, allow_note_only_keys=True):
             by_key[key] = update
             updates.append(update)
         # the Vault trims a note when it is edited
-        update['notes'] = note.strip()
+        update['notes'] = pf.js_trim(note)
     return updates
 
 
@@ -375,7 +371,6 @@ class PropertyFileCommand(GroupCommand):
         self.register_command('import', PropertyFileImportCommand(), 'Import a local file into a variable group')
         self.register_command('resolve-duplicates', PropertyFileResolveDuplicatesCommand(),
                               'Keep one value per repeated variable name')
-        self.register_command('migrate', PropertyFileMigrateCommand(), 'Convert legacy variables into groups')
         self.default_verb = 'list'
 
 
@@ -388,7 +383,6 @@ class PropertyFileListCommand(Command):
         target = _resolve(params, kwargs.get('record') or '', command)
         record = _load(params, target, command)
         blocks = pf.get_record_blocks(record)
-        legacy = pf.find_legacy_data(record)
         params.queue_audit_event('open_record', record_uid=target.record_uid)
         if kwargs.get('format') == 'json':
             return json.dumps({
@@ -396,13 +390,9 @@ class PropertyFileListCommand(Command):
                 'title': record.title,
                 'revision': _revision(params, target, record),
                 'groups': [{'id': b['id'], 'name': b['name'], 'variables': len(b['pairs'])} for b in blocks],
-                'legacy_variables': len(legacy.pairs),
             }, indent=2)
         rows = [[i + 1, b['id'], b['name'] or '(unnamed)', len(b['pairs'])] for i, b in enumerate(blocks)]
         dump_report_data(rows, ['#', 'Group ID', 'Name', 'Variables'])
-        if legacy:
-            logging.warning('The record also holds %d variable(s) in a legacy format that the Keeper Vault does not '
-                            'show. Run "property-file migrate" to convert them.', len(legacy.pairs))
 
 
 class PropertyFileGetCommand(Command):
@@ -431,9 +421,6 @@ class PropertyFileGetCommand(Command):
             print('{0:>24s}: {1}'.format('Revision', _revision(params, target, record)))
             for line in pf.display_lines(blocks, unmask=kwargs.get('unmask') is True):
                 print(line)
-            if pf.find_legacy_data(record):
-                logging.warning('The record also holds variables in a legacy format that the Keeper Vault does not '
-                                'show. Run "property-file migrate" to convert them.')
             return
         if fmt == 'json':
             text = json.dumps({
@@ -444,7 +431,7 @@ class PropertyFileGetCommand(Command):
             }, indent=2, ensure_ascii=False) + '\n'
         else:
             # Same projection as a Keeper Desktop mount: every group in order, keys trimmed, blank keys skipped
-            pairs = [dict(p, key=p['key'].strip()) for b in blocks for p in b['pairs'] if p['key'].strip()]
+            pairs = [dict(p, key=pf.js_trim(p['key'])) for b in blocks for p in b['pairs'] if pf.js_trim(p['key'])]
             text = pf.to_env(pairs) if fmt == 'env' else pf.to_properties(pairs)
         result = _write_output(params, text, output, command)
         return result.rstrip('\n') if result is not None else None
@@ -456,7 +443,7 @@ class PropertyFileCreateCommand(Command):
 
     def execute(self, params, **kwargs):
         command = 'property-file create'
-        title = (kwargs.get('title') or '').strip()
+        title = pf.js_trim(kwargs.get('title') or '')
         if not title:
             raise CommandError(command, 'A title is required.')
         try:
@@ -464,7 +451,7 @@ class PropertyFileCreateCommand(Command):
                                    kwargs.get('file_format'))
         except pf.PropertyFileError as e:
             raise CommandError(command, str(e))
-        block = pf.new_block((kwargs.get('group_name') or '').strip(), pairs)
+        block = pf.new_block(pf.js_trim(kwargs.get('group_name') or ''), pairs)
         fields = [f'{pf.FIELD_TYPE}=$JSON:{json.dumps([block])}']
         folder = kwargs.get('folder')
         add_kwargs = {'title': title, 'record_type': pf.PROPERTY_FILE_RECORD_TYPE, 'fields': fields,
@@ -564,7 +551,7 @@ class PropertyFileRenameKeyCommand(Command):
 
         block = _edit(params, kwargs.get('record') or '', command, mutate, kwargs.get('expected_revision'))
         logging.info('Variable group %s: renamed "%s" to "%s".', _group_label(block),
-                     (kwargs.get('old_key') or '').strip(), (kwargs.get('new_key') or '').strip())
+                     pf.js_trim(kwargs.get('old_key') or ''), pf.js_trim(kwargs.get('new_key') or ''))
 
 
 class PropertyFileGroupAddCommand(Command):
@@ -581,7 +568,7 @@ class PropertyFileGroupAddCommand(Command):
 
         def mutate(record):
             field, blocks = pf.require_editable_blocks(record)
-            block = pf.new_block((kwargs.get('name') or '').strip(), pairs)
+            block = pf.new_block(pf.js_trim(kwargs.get('name') or ''), pairs)
             blocks.append(block)
             pf.set_field_blocks(field, blocks)
             return block
@@ -603,7 +590,7 @@ class PropertyFileGroupRenameCommand(Command):
         def mutate(record):
             field, blocks = pf.require_editable_blocks(record)
             index = pf.find_block_index(blocks, kwargs.get('group'))
-            blocks[index]['name'] = (kwargs.get('name') or '').strip()
+            blocks[index]['name'] = pf.js_trim(kwargs.get('name') or '')
             pf.set_field_blocks(field, blocks)
             return blocks[index]
 
@@ -652,7 +639,7 @@ class PropertyFileImportCommand(Command):
             raise CommandError(command, '--file is required.')
         if len(files) > 1 and mode != 'append':
             raise CommandError(command, 'Several --file options can only be used with --mode append.')
-        remove_keys = [k.strip() for k in (kwargs.get('remove_keys') or [])]
+        remove_keys = [pf.js_trim(k) for k in (kwargs.get('remove_keys') or [])]
         if any(not k for k in remove_keys):
             raise CommandError(command, '--remove-key needs a non-empty name.')
         if remove_keys and mode != 'merge':
@@ -689,7 +676,7 @@ class PropertyFileImportCommand(Command):
         def mutate(record):
             field, blocks = pf.require_editable_blocks(record)
             if new_group is not None:
-                blocks.append(pf.new_block(new_group.strip(), []))
+                blocks.append(pf.new_block(pf.js_trim(new_group), []))
                 index = len(blocks) - 1
             else:
                 index = pf.find_block_index(blocks, kwargs.get('group'))
@@ -739,38 +726,3 @@ class PropertyFileResolveDuplicatesCommand(Command):
         resolved = _edit(params, kwargs.get('record') or '', command, mutate, kwargs.get('expected_revision'))
         for block, keys in resolved:
             logging.info('Variable group %s: kept the %s value of %s.', _group_label(block), keep, ', '.join(keys))
-
-
-class PropertyFileMigrateCommand(Command):
-    def get_parser(self):
-        return migrate_parser
-
-    def execute(self, params, **kwargs):
-        command = 'property-file migrate'
-        if kwargs.get('dry_run'):
-            target = _resolve(params, kwargs.get('record') or '', command)
-            record = _load(params, target, command)
-            legacy = pf.find_legacy_data(record)
-            if not legacy:
-                logging.info('Nothing to migrate.')
-                return
-            logging.info('Would convert %d variable(s), %d group(s) without a valid id and %d legacy text field(s); '
-                         '%d element(s) cannot be read and would be dropped.', len(legacy.pairs),
-                         len(legacy.idless_blocks), len(legacy.text_fields), legacy.unreadable)
-            return
-
-        def mutate(record):
-            if not pf.find_legacy_data(record):
-                return None
-            return pf.migrate_legacy(record)
-
-        target = _resolve(params, kwargs.get('record') or '', command)
-        if not pf.find_legacy_data(_load(params, target, command)):
-            logging.info('Nothing to migrate.')
-            return
-        stats = _edit(params, kwargs.get('record') or '', command, mutate)
-        if stats:
-            logging.info('Converted %d variable(s), %d group(s) and %d legacy text field(s).',
-                         stats['variables'], stats['groups'], stats['text_fields'])
-            if stats['dropped']:
-                logging.warning('%d element(s) could not be read and were dropped.', stats['dropped'])

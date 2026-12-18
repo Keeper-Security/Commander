@@ -888,9 +888,6 @@ class RecordEditMixin:
     def ensure_property_file_field(self, record):   # type: (vault.TypedRecord) -> None
         """A property file always holds its keyValuePairs field with at least one group (Vault behaviour)."""
         property_file.ensure_field(record)
-        if property_file.is_property_file(record) and property_file.find_legacy_data(record):
-            logging.info('Record "%s" holds property file variables in a legacy format that the Keeper Vault '
-                         'does not show. Run "property-file migrate" to convert them.', record.title or record.record_uid)
 
     def assign_property_file_variables(self, record, parsed_field):
         # type: (vault.TypedRecord, ParsedFieldValue) -> None

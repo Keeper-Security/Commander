@@ -233,9 +233,6 @@ class Record:
         print('{0:>20s}:'.format('Variables'))
         for line in property_file.display_lines(blocks, unmask=unmask):
             print(line)
-        if len(blocks) < len([x for x in values if x is not None]):
-            print('{0:>28s}  {1}'.format('', 'Some variables are stored in a legacy format the Keeper Vault does not '
-                                             'show. Run "property-file migrate" to convert them.'))
 
     def display(self, unmask=False):
         print('')

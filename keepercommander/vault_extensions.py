@@ -477,8 +477,8 @@ def extract_typed_field(field):     # type: (vault.TypedField) -> dict
     field_values = []
     default_value = None    # type: Union[None, str, int, Dict[str, str]]
     if field_type == 'keyValuePairs':
-        # Property file groups are stored as written: filling in default properties would turn legacy
-        # elements into malformed groups, and dropping elements would lose variables.
+        # Property file groups are stored exactly as built (property_file.set_field_blocks); the generic
+        # default-filling below is for single-object field types.
         field_values = [x for x in (field.value if isinstance(field.value, list) else [field.value])
                         if x is not None]
         result = {'type': field_type, 'value': field_values}

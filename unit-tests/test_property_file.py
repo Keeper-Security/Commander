@@ -65,7 +65,7 @@ class TestDataModel(TestCase):
         self.assertFalse(pf.has_data([]))
         self.assertFalse(pf.has_data([{'id': 'a', 'name': '', 'pairs': []}]))
         self.assertTrue(pf.has_data([{'id': 'a', 'name': 'x', 'pairs': []}]))
-        self.assertTrue(pf.has_data([{'key': 'legacy', 'value': 'v'}]))
+        self.assertTrue(pf.has_data([{'key': 'malformed', 'value': 'v'}]))     # counts as data, like the Vault
 
     def test_find_field_prefers_fields_over_custom(self):
         record = make_record([block('f')], custom=[vault.TypedField.new_field('keyValuePairs', [block('c')])])
@@ -83,11 +83,11 @@ class TestDataModel(TestCase):
         self.assertNotIn('#', field.value[0]['id'])
 
     def test_ensure_field_moves_custom_field_and_keeps_content(self):
-        legacy = [{'key': 'OLD', 'value': '1'}]
-        record = make_record(custom=[vault.TypedField.new_field('keyValuePairs', legacy, 'x')])
+        groups = [block('c', 'n', ('K', 'v', ''))]
+        record = make_record(custom=[vault.TypedField.new_field('keyValuePairs', groups, 'x')])
         field = pf.ensure_field(record)
         self.assertEqual(record.custom, [])
-        self.assertEqual(field.value, legacy)    # never rewritten
+        self.assertEqual(field.value, groups)
         self.assertEqual(field.label, '')
 
     def test_ensure_field_on_other_types_drops_only_empty_custom_fields(self):
@@ -97,30 +97,6 @@ class TestDataModel(TestCase):
         self.assertIsNone(pf.ensure_field(record))
         self.assertEqual(record.custom, [full])
 
-    def test_legacy_detection_and_editing_refused(self):
-        text_field = vault.TypedField.new_field('text', ['[{"label": "A", "value": "1"}]', 'BARE'], 'keyValuePairs')
-        record = make_record([block('a'), {'key': 'FLAT', 'value': 'x'}], custom=[text_field])
-        legacy = pf.find_legacy_data(record)
-        self.assertEqual([p['key'] for p in legacy.pairs], ['FLAT', 'A', 'BARE'])
-        self.assertEqual(legacy.text_fields, [text_field])
-        with self.assertRaises(pf.PropertyFileError):
-            pf.require_editable_blocks(record)
-
-    def test_migrate_legacy(self):
-        text_field = vault.TypedField.new_field('text', ['{"label": "A", "value": "1"}'], 'keyValuePairs')
-        record = make_record([block('a'), {'key': 'FLAT', 'value': 'x', 'notes': 'n'},
-                              {'name': 'no id', 'pairs': [{'key': 'G', 'value': 'g'}]}, 42],
-                             custom=[text_field])
-        stats = pf.migrate_legacy(record)
-        self.assertEqual(stats, {'variables': 2, 'groups': 1, 'text_fields': 1, 'dropped': 1})
-        self.assertEqual(record.custom, [])
-        blocks = pf.get_record_blocks(record)
-        self.assertEqual(blocks[0]['id'], 'a')
-        self.assertEqual([p['key'] for p in blocks[0]['pairs']], ['FLAT', 'A'])    # empty first group reused
-        self.assertEqual(blocks[1]['name'], 'no id')
-        self.assertTrue(pf.is_well_formed(record.fields[0].value))
-        self.assertFalse(pf.find_legacy_data(record))
-
     def test_set_field_blocks_keeps_one_group(self):
         field = vault.TypedField.new_field('keyValuePairs', [block('a')])
         pf.set_field_blocks(field, [])
@@ -128,7 +104,7 @@ class TestDataModel(TestCase):
         self.assertNotEqual(field.value[0]['id'], 'a')
 
     def test_extract_typed_field_stores_value_as_written(self):
-        value = [block('a', 'n', ('K', 'v', '')), {'key': 'legacy'}]
+        value = [block('a', 'n', ('K', 'v', ''))]
         field = vault.TypedField.new_field('keyValuePairs', value)
         self.assertEqual(vault_extensions.extract_typed_field(field), {'type': 'keyValuePairs', 'value': value})
         self.assertIn('keyValuePairs', record_types.RecordFields)
@@ -312,8 +288,9 @@ class TestParserParity(TestCase):
                     actual = {'ok': False, 'errors': [{k: v for k, v in (('code', x['code']), ('line', x.get('line')),
                                                                          ('index', x.get('index'))) if v is not None}
                                                       for x in e.errors]}
-                if case['fmt'] == 'toml' and not expected['ok']:
-                    # TOML syntax-error line numbers are specific to each parser library
+                if case['fmt'] in ('toml', 'yaml') and not expected['ok'] and \
+                        any(e['code'] == 'invalid_syntax' for e in expected['errors']):
+                    # YAML/TOML syntax-error line numbers are specific to each parser library; the outcome is not
                     strip = lambda r: [{'code': e['code']} for e in r['errors']]
                     self.assertEqual(strip(actual), strip(expected))
                 else:
@@ -438,7 +415,7 @@ class TestRecordEditIntegration(TestCase):
         [group] = pf.get_record_blocks(record)
         self.assertEqual(group['name'], 'prod')
         self.assertEqual(group['pairs'], [pf.new_pair('PORT', '443')])
-        self.assertEqual([x.type for x in record.custom], [])      # never a legacy text field
+        self.assertEqual([x.type for x in record.custom], [])      # never a separate text field
 
     def test_record_add_json_map_becomes_one_group(self):
         record, _ = self._add(['keyValuePairs=$JSON:{"a": "on"}'])
@@ -468,12 +445,12 @@ class TestRecordEditIntegration(TestCase):
         self.assertNotEqual(group['id'], 'a')
         self.assertEqual(group['pairs'], [])
 
-    def test_update_other_fields_keeps_legacy_value(self):
-        legacy = [{'key': 'FLAT', 'value': 'x'}]
-        record = make_record(legacy)
+    def test_update_other_fields_does_not_rewrite_groups(self):
+        groups = [block('g', 'n', (' K ', 'v', ''))]
+        record = make_record(groups)
         mixin = _Mixin()
         mixin.assign_typed_fields(record, [record_edit.RecordEditMixin.parse_field('text.Other=1')])
-        self.assertEqual(record.fields[0].value, legacy)
+        self.assertEqual(record.fields[0].value, groups)
 
 
 class TestPropertyFileCommands(TestCase):
@@ -633,16 +610,6 @@ class TestPropertyFileCommands(TestCase):
         self.run_cmd('set', variables=['A=2'], expected_revision=7)
         self.assertEqual(len(self.saved), 1)
 
-    def test_legacy_record_requires_migration(self):
-        self.record.fields[0].value.append({'key': 'FLAT', 'value': 'v'})
-        with self.assertRaises(CommandError) as ctx:
-            self.run_cmd('set', variables=['A=2'])
-        self.assertIn('migrate', str(ctx.exception))
-        self.run_cmd('migrate')
-        self.assertEqual([b['id'] for b in self.blocks()][:2], ['g1', 'g2'])
-        self.assertEqual(self.blocks()[2]['pairs'], [pf.new_pair('FLAT', 'v')])
-        self.run_cmd('set', variables=['A=2'])
-
     def test_get_env_json_and_table(self):
         env = self.run_cmd('get', format='env')
         self.assertEqual(env, '# note a\nA=1\nB=2\nA=x')
@@ -725,8 +692,7 @@ class TestServiceMode(TestCase):
 
 class TestExportImportAndTypeChange(TestCase):
     GROUPS = [{'id': 'g1', 'name': 'prod', 'pairs': [{'key': 'A', 'value': ' 1 ', 'notes': 'n'}]},
-              {'id': 'g2', 'name': '', 'pairs': []},
-              {'key': 'LEGACY', 'value': 'kept as written'}]
+              {'id': 'g2', 'name': '', 'pairs': []}]
 
     def test_keeper_json_round_trip_is_lossless(self):
         from keepercommander.importer import imp_exp
@@ -770,3 +736,24 @@ class TestExportImportAndTypeChange(TestCase):
         mixin.adjust_typed_record_fields(record, [{'$ref': 'login'}])
         mixin.assign_typed_fields(record, [])
         self.assertEqual(record.custom, [])
+
+
+class TestJavaScriptTrim(TestCase):
+    """The Vault trims with String.prototype.trim(); Python's str.strip() removes a different set of characters."""
+
+    def test_js_trim_set(self):
+        self.assertEqual(pf.js_trim('\ufeff\u3000 A\xa0\u2028'), 'A')
+        for ch in ('\x1c', '\x1d', '\x1e', '\x1f', '\x85', '\u200b', '\u180e'):
+            with self.subTest(ch=hex(ord(ch))):
+                self.assertEqual(pf.js_trim(ch + 'A' + ch), ch + 'A' + ch)
+
+    def test_names_are_compared_after_js_trim(self):
+        self.assertEqual(pf.collapse_identical([pf.new_pair('A\ufeff', '1'), pf.new_pair('A', '1')]), [pf.new_pair('A', '1')])
+        self.assertEqual(len(pf.collapse_identical([pf.new_pair('A\x1c', '1'), pf.new_pair('A', '1')])), 2)
+        with self.assertRaises(pf.PropertyFileError):
+            pf.normalize_key('\ufeff\u3000')
+        self.assertEqual(pf.normalize_key('\x85'), '\x85')
+
+    def test_env_value_round_trips_unusual_whitespace(self):
+        pairs = [pf.new_pair(f'K{i}', v) for i, v in enumerate(('x\ufeff', '\x1cx', 'x\x85', 'a\u2028#b', '\xa0'))]
+        self.assertEqual(pf.parse_strict('env', pf.to_env(pairs)), pairs)
