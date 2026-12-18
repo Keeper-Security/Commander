@@ -1060,5 +1060,96 @@ class TestKSMAutoShareFolders(unittest.TestCase):
         send.assert_not_called()
 
 
+class TestKSMShareNewFoldersWithAppMembers(unittest.TestCase):
+    """add_app_share: newly linked folders are shared read-only with the app's v2 members."""
+
+    def setUp(self):
+        from keepercommander import utils
+        self.folder = bytes(range(16))
+        self.uid = utils.base64_url_encode(self.folder)
+        self.team_bytes = bytes(range(16, 32))
+        self.team_uid = utils.base64_url_encode(self.team_bytes)
+        self.params = MagicMock()
+        self.params.user = 'caller@example.com'
+        self.params.shared_folder_cache = {self.uid: {'shared_folder_uid': self.uid}}
+
+    @staticmethod
+    def _user(user_id, is_owner=False):
+        u = MagicMock()
+        u.userId = user_id
+        u.isOwner = is_owner
+        return u
+
+    def _run(self, users=(), teams=(), secret_uids=None, usernames=None):
+        ai = MagicMock()
+        ai.users = list(users)
+        ai.teams = [MagicMock(teamUid=t) for t in teams]
+        usernames = usernames or {}
+        with patch('keepercommander.commands.ksm.KSMCommand.get_app_info', return_value=[ai]), \
+             patch('keepercommander.commands.ksm.KSMCommand.resolve_username_by_user_id',
+                   side_effect=lambda _p, uid: usernames.get(uid, str(uid))), \
+             patch('keepercommander.commands.register.ShareFolderCommand.prepare_request') as prepare, \
+             patch('keepercommander.commands.register.ShareFolderCommand.send_requests') as send:
+            KSMCommand._share_new_folders_with_app_members(
+                self.params, 'appUid', secret_uids if secret_uids is not None else [self.uid])
+        return prepare, send
+
+    def test_members_get_read_only_folder_grant(self):
+        prepare, send = self._run(users=[self._user(1)], teams=[self.team_bytes],
+                                  usernames={1: 'a@example.com'})
+        args = prepare.call_args[0]
+        self.assertEqual('off', args[1]['manage_records'])
+        self.assertEqual('off', args[1]['manage_users'])
+        self.assertEqual(['a@example.com'], args[3])
+        self.assertEqual([self.team_uid], args[4], 'teams are granted as a team, not per member')
+        send.assert_called_once()
+
+    def test_owner_caller_and_unresolved_users_are_skipped(self):
+        prepare, _ = self._run(
+            users=[self._user(1, is_owner=True), self._user(2), self._user(3), self._user(4)],
+            usernames={1: 'owner@example.com', 2: 'CALLER@example.com', 4: 'ok@example.com'})
+        self.assertEqual(['ok@example.com'], prepare.call_args[0][3])
+
+    def test_records_only_sends_nothing(self):
+        prepare, send = self._run(users=[self._user(1)], usernames={1: 'a@example.com'},
+                                  secret_uids=['someRecordUid'])
+        prepare.assert_not_called()
+        send.assert_not_called()
+
+    def test_users_and_teams_already_on_folder_are_not_downgraded(self):
+        self.params.shared_folder_cache[self.uid].update(
+            {'users': [{'username': 'A@example.com'}], 'teams': [{'team_uid': self.team_uid}]})
+        prepare, send = self._run(users=[self._user(1), self._user(2)], teams=[self.team_bytes],
+                                  usernames={1: 'a@example.com', 2: 'b@example.com'})
+        self.assertEqual(['b@example.com'], prepare.call_args[0][3])
+        self.assertEqual([], prepare.call_args[0][4])
+
+    def test_folder_with_everyone_already_present_is_skipped(self):
+        self.params.shared_folder_cache[self.uid]['users'] = [{'username': 'a@example.com'}]
+        prepare, send = self._run(users=[self._user(1)], usernames={1: 'a@example.com'})
+        prepare.assert_not_called()
+        send.assert_not_called()
+
+    def test_app_info_failure_only_warns(self):
+        with patch('keepercommander.commands.ksm.KSMCommand.get_app_info', side_effect=Exception('boom')):
+            with self.assertLogs(level='WARNING') as logs:
+                KSMCommand._share_new_folders_with_app_members(self.params, 'appUid', [self.uid])
+        self.assertIn('could not share the folder with some members', logs.output[0])
+
+    def test_share_failure_only_warns(self):
+        ai = MagicMock()
+        ai.users = [self._user(1)]
+        ai.teams = []
+        with patch('keepercommander.commands.ksm.KSMCommand.get_app_info', return_value=[ai]), \
+             patch('keepercommander.commands.ksm.KSMCommand.resolve_username_by_user_id',
+                   return_value='a@example.com'), \
+             patch('keepercommander.commands.register.ShareFolderCommand.prepare_request'), \
+             patch('keepercommander.commands.register.ShareFolderCommand.send_requests',
+                   side_effect=Exception('500')):
+            with self.assertLogs(level='WARNING') as logs:
+                KSMCommand._share_new_folders_with_app_members(self.params, 'appUid', [self.uid])
+        self.assertIn('Linked to the app, but could not share the folder', logs.output[0])
+
+
 if __name__ == '__main__':
     unittest.main()

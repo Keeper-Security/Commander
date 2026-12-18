@@ -1284,6 +1284,39 @@ class KSMCommand(Command):
         # Update user-permissions for new app share
         api.sync_down(params)
         KSMCommand.update_secrets_user_permissions(params, app_record_uid)
+        KSMCommand._share_new_folders_with_app_members(params, app_record_uid, resolved_uids)
+
+    @staticmethod
+    def _share_new_folders_with_app_members(params, app_uid, secret_uids):
+        # type: (KeeperParams, str, List[str]) -> None
+        """KA-6845: read-only courtesy grant of newly linked shared folders (no records) to the app's
+        app_user/app_team members. The share is already linked, so a failure is only a warning."""
+        folder_uids = [uid for uid in secret_uids if uid in params.shared_folder_cache]
+        if not folder_uids:
+            return
+        try:
+            users, teams = [], []
+            for ai in KSMCommand.get_app_info(params, app_uid):
+                for member in ai.users:
+                    if member.isOwner:
+                        continue
+                    username = KSMCommand.resolve_username_by_user_id(params, member.userId)
+                    if not username or username == str(member.userId):
+                        logging.debug('Skipping app member user id %s: username not resolved', member.userId)
+                        continue
+                    if params.user and username.casefold() == params.user.casefold():
+                        continue
+                    users.append(username)
+                teams.extend(utils.base64_url_encode(t.teamUid) for t in ai.teams)
+        except Exception as e:
+            logging.warning('Linked to the app, but could not share the folder with some members (%s). '
+                            'Ask someone who manages that folder to share it.', e)
+            return
+        if users or teams:
+            KSMCommand._auto_share_app_folders(
+                params, app_uid, users=users, teams=teams, folder_uids=folder_uids,
+                failure_message='Linked to the app, but could not share the folder with some members (%s). '
+                                'Ask someone who manages that folder to share it.')
 
     @staticmethod
     def record_data_as_dict(record_dict):
@@ -1376,20 +1409,25 @@ class KSMCommand(Command):
         return rs.appInfo
 
     @staticmethod
-    def _auto_share_app_folders(params, app_uid, *, users=None, teams=None):
-        # type: (KeeperParams, str, Optional[List[str]], Optional[List[str]]) -> None
+    def _auto_share_app_folders(params, app_uid, *, users=None, teams=None, folder_uids=None,
+                                failure_message=None):
+        # type: (KeeperParams, str, Optional[List[str]], Optional[List[str]], Optional[List[str]], Optional[str]) -> None
         """Grant new app_user/app_team members read-only access to the app's linked
         top-level shared folders (KA-6845 auto-add-to-shares). The membership is already added by
-        now, so a failure here is only a warning."""
+        now, so a failure here is only a warning. folder_uids restricts the folders considered;
+        users/teams already on a folder are left alone so their permissions are never downgraded."""
         from .register import ShareFolderCommand
 
         try:
-            app_info = KSMCommand.get_app_info(params, app_uid)
-            share_folder_uids = {
-                utils.base64_url_encode(s.secretUid)
-                for ai in app_info for s in ai.shares
-                if s.shareType == APIRequest_pb2.SHARE_TYPE_FOLDER
-            }
+            if folder_uids is None:
+                app_info = KSMCommand.get_app_info(params, app_uid)
+                share_folder_uids = {
+                    utils.base64_url_encode(s.secretUid)
+                    for ai in app_info for s in ai.shares
+                    if s.shareType == APIRequest_pb2.SHARE_TYPE_FOLDER
+                }
+            else:
+                share_folder_uids = set(folder_uids)
             share_folder_uids &= params.shared_folder_cache.keys()
             if not share_folder_uids:
                 return
@@ -1398,12 +1436,20 @@ class KSMCommand(Command):
             requests = []
             for sf_uid in share_folder_uids:
                 curr_sf = params.shared_folder_cache[sf_uid]
+                existing_users = {u.get('username', '').casefold() for u in curr_sf.get('users', [])}
+                existing_teams = {t.get('team_uid') for t in curr_sf.get('teams', [])}
+                sf_users = [u for u in (users or []) if u.casefold() not in existing_users]
+                sf_teams = [t for t in (teams or []) if t not in existing_teams]
+                if not sf_users and not sf_teams:
+                    continue
                 rq = ShareFolderCommand.prepare_request(
-                    params, kwargs, curr_sf, users or [], teams or [], [])
+                    params, kwargs, curr_sf, sf_users, sf_teams, [])
                 requests.append(rq)
-            ShareFolderCommand.send_requests(params, [requests])
+            if requests:
+                ShareFolderCommand.send_requests(params, [requests])
         except Exception as e:
-            logging.warning('Added to the app, but could not share its folders with the new member (%s). '
+            logging.warning(failure_message or
+                            'Added to the app, but could not share its folders with the new member (%s). '
                             'Ask someone who manages those folders to share them.', e)
 
     @staticmethod
