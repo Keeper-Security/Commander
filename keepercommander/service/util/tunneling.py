@@ -47,13 +47,15 @@ def start_ngrok(port, auth_token=None, subdomain=None):
 
     if subdomain:
         ngrok_cmd += ["--subdomain", subdomain]
+    env = os.environ.copy()
     if auth_token:
-        ngrok_cmd += ["--authtoken", auth_token]
+        # NGROK_AUTHTOKEN, not --authtoken: command lines are visible to every local user.
+        env["NGROK_AUTHTOKEN"] = auth_token
 
 
     service_core_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core")
     log_file = get_tunnel_log_file("ngrok_subprocess.log")
-    process = spawn_detached_process(ngrok_cmd, log_file, cwd=service_core_dir, env=os.environ.copy())
+    process = spawn_detached_process(ngrok_cmd, log_file, cwd=service_core_dir, env=env)
     utils.set_file_permissions(log_file)
 
     time.sleep(NGROK_STARTUP_CHECK_DELAY_SECONDS)
