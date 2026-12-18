@@ -809,10 +809,8 @@ class GuacamoleHandler:
             end_instruction = self._format_instruction('end', stream_index)
             self._send_to_gateway(end_instruction)
 
-            # Log for debugging
-            if logging.getLogger().isEnabledFor(logging.DEBUG):
-                preview = data[:20].decode('utf-8', errors='replace') if len(data) <= 20 else data[:20].decode('utf-8', errors='replace') + '...'
-                logging.debug(f"STDIN: sent {len(data)} bytes: {repr(preview)}")
+            # Never log content: typed input may be a password at a remote prompt
+            logging.debug("STDIN: sent %d bytes", len(data))
 
         except Exception as e:
             logging.error(f"Error sending stdin: {e}")
@@ -902,9 +900,9 @@ class GuacamoleHandler:
             self._send_to_gateway(instruction)
             # Log key events for debugging (only press, not release to reduce spam)
             if pressed:
-                # Show printable chars, hex for control/special keys
+                # Don't log printable chars: they may be a password typed at a remote prompt
                 if 32 <= keysym < 127:
-                    logging.debug(f"KEY: '{chr(keysym)}' (0x{keysym:04X})")
+                    logging.debug("KEY: printable")
                 else:
                     logging.debug(f"KEY: 0x{keysym:04X} (special)")
         except Exception as e:
