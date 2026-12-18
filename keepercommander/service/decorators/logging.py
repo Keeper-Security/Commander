@@ -112,16 +112,16 @@ def debug_decorator(fn: Callable) -> Callable:
     """Debug decorator - only active when logging level is DEBUG"""
     @wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
+        # Names and types only: decorated functions take and return tunnel tokens, API keys and
+        # private keys that no pattern in sanitize_debug_data can reliably recognize.
         if logger._logger.isEnabledFor(logging.DEBUG):
-            args_repr = [sanitize_debug_data(repr(a)) for a in args]
-            kwargs_repr = [f"{k}={sanitize_debug_data(repr(v))}" for k, v in kwargs.items()]
-            signature = ", ".join(args_repr + kwargs_repr)
-            logger.debug(f"Call: {fn.__name__}({signature})")
+            names = [type(a).__name__ for a in args] + [f"{k}={type(v).__name__}" for k, v in kwargs.items()]
+            logger.debug(f"Call: {fn.__name__}({', '.join(names)})")
 
         value = fn(*args, **kwargs)
 
-        if logger._logger.isEnabledFor(logging.INFO):
-            logger.debug(f"Return: {fn.__name__} → {sanitize_debug_data(repr(value))}")
+        if logger._logger.isEnabledFor(logging.DEBUG):
+            logger.debug(f"Return: {fn.__name__} → {type(value).__name__}")
         
         return value
     return wrapper
