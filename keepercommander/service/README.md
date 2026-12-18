@@ -291,7 +291,7 @@ curl -X POST 'http://localhost:<port>/api/v1/executecommand' \
 
 - Automatic temporary file creation and cleanup
 - Sensitive data automatically masked in logs
-- **PAM project import / extend / update: attachment and script files are disabled.** A request must not make Commander read the host disk, and a script is run by the Gateway. A `filedata` that names a file under `attachments` or `scripts` is rejected with HTTP 403.
+- **PAM project import / extend / update: attachment and script files are disabled.** A request must not make Commander read the host disk, and a script is run by the Gateway. A `filedata` that names a file under `attachments` or `scripts` is rejected with HTTP 403. The commands also accept only the request's own `filedata` file as `--filename`: any other path or inline JSON is refused with one constant message, without touching the disk.
 - **`pam project update --format json` result:** plan errors (nothing was written) return `"status": "error"` (HTTP 400) with the complete list in `data.errors`. A failure while writing returns `"status": "success"`; check `data.summary.failed` and `data.apply.errors`, then repeat the request to finish. A write run needs `-y`.
 
 ### Base64-Encoded Configuration (credential-provision)
