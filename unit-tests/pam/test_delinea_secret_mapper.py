@@ -184,6 +184,35 @@ class TestSecretMapperParity(unittest.TestCase):
             finding.category == 'Administrative credentials' and 'AdminB' in finding.action
             for finding in findings))
 
+    def test_merge_keeps_resources_with_different_acls_apart(self):
+        mapper, _ = _mapper({}, {})
+        alice = {
+            'type': 'pamMachine', 'host': 'web01', 'port': '3389',
+            'folder_path': 'F/F - Resources', 'title': 'web01',
+            '_source_acl': (('user', 1, 'viewer'),),
+            'users': [{'title': 'alice', 'password': 'alice-secret'}],
+            'pam_settings': {'connection': {'administrative_credentials': 'AliceAdmin'}},
+        }
+        bob = {
+            'type': 'pamMachine', 'host': 'web01', 'port': '3389',
+            'folder_path': 'F/F - Resources', 'title': 'web01',
+            '_source_acl': (('user', 2, 'viewer'),),
+            'users': [{'title': 'bob', 'password': 'bob-secret'}],
+            'pam_settings': {'connection': {'administrative_credentials': 'BobAdmin'}},
+        }
+        merged = mapper.merge_resources([alice, bob])
+        self.assertEqual(len(merged), 2)
+        by_user = {
+            resource['users'][0]['title']: resource for resource in merged
+        }
+        self.assertEqual(
+            by_user['alice']['pam_settings']['connection']['administrative_credentials'],
+            'AliceAdmin')
+        self.assertEqual(by_user['bob']['users'][0]['password'], 'bob-secret')
+        self.assertNotIn('bob', [user['title'] for user in by_user['alice']['users']])
+        self.assertNotEqual(by_user['alice']['title'], by_user['bob']['title'])
+        self.assertTrue(all('_source_acl' not in resource for resource in merged))
+
 
 if __name__ == '__main__':
     unittest.main()

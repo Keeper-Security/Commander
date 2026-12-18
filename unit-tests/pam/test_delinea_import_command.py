@@ -464,6 +464,36 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.assertEqual([grant.secret_id for grant in mapped.secret_grants], [1])
         self.assertEqual(len(mapped.folder_grants['Servers']), 1)
 
+    def test_same_host_different_secret_acls_stay_separate_on_import(self):
+        self.client.list_users = lambda: {
+            10: {'userName': 'alice', 'emailAddress': 'alice@example.com'},
+            11: {'userName': 'bob', 'emailAddress': 'bob@example.com'},
+        }
+        self.client.secrets = {
+            1: secret(1, 'alice-login', 6007, folderId=5, autoChangeEnabled=False,
+                      enableInheritPermissions=False,
+                      items=items(machine='web01', username='alice', password='alice-secret')),
+            2: secret(2, 'bob-login', 6007, folderId=5, autoChangeEnabled=False,
+                      enableInheritPermissions=False,
+                      items=items(machine='web01', username='bob', password='bob-secret')),
+        }
+        self.client.folder_permission_rows = {
+            5: [{'userId': 10, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'View'}],
+        }
+        self.client.secret_permission_rows = {
+            1: [{'userId': 10, 'secretAccessRoleName': 'View'}],
+            2: [{'userId': 11, 'secretAccessRoleName': 'View'}],
+        }
+        mapped = self.orchestrator(folders=['Servers']).map(Crosswalk())
+        self.assertEqual(len(mapped.resources), 2)
+        by_user = {resource['users'][0]['title']: resource for resource in mapped.resources}
+        self.assertEqual(by_user['alice-login']['users'][0]['password'], 'alice-secret')
+        self.assertEqual(by_user['bob-login']['users'][0]['password'], 'bob-secret')
+        self.assertNotEqual(by_user['alice-login']['title'], by_user['bob-login']['title'])
+        grants = {grant.record_title: grant.resource_title for grant in mapped.secret_grants}
+        self.assertEqual(grants['alice-login'], by_user['alice-login']['title'])
+        self.assertEqual(grants['bob-login'], by_user['bob-login']['title'])
+
     def test_skip_permissions_reads_no_permissions(self):
         mapped = self.orchestrator(skip_permissions=True).map(Crosswalk())
         self.client.list_folder_permissions.assert_not_called()
