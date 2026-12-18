@@ -71,8 +71,56 @@ _ON_DEMAND_ROTATION = {
 # 1. Constants
 # =====================================================================
 
+# Every image is pinned by digest (``tag@sha256:...``) so a later pull can never
+# silently swap the container that receives GATEWAY_CONFIG or the lab credentials.
+# The tag is informational only - Docker resolves the digest.  Digests are the
+# multi-arch index digests (the compose file forces ``platform: linux/amd64``)
+# resolved on 2026-12-18; to refresh one:
+#   docker buildx imagetools inspect <image>:<tag> --format '{{.Manifest.Digest}}'
+
 #: Gateway image per KeeperPAM Setup Steps (supersedes origin gateway-dev:x.y.z).
-GATEWAY_IMAGE = "keeper/gateway:latest"
+GATEWAY_IMAGE = (
+    "keeper/gateway:1.9.2"
+    "@sha256:de5645f820a29ae82cb71725f4fb04ece5afb566d0d0a49fcfc488ea3eea9634"
+)
+
+#: Backend images for the playground services.
+MYSQL_IMAGE = (
+    "mysql/mysql-server:8.0"
+    "@sha256:d6c8301b7834c5b9c2b733b10b7e630f441af7bc917c74dba379f24eeeb6a313"
+)
+POSTGRES_IMAGE = (
+    "postgres:19"
+    "@sha256:ffa9a6909478743bc0d0ad74a0540bba05b2986730665aa4ad8b092ec0422553"
+)
+MARIADB_IMAGE = (
+    "mariadb:10.8"
+    "@sha256:456709ab146585d6189da05669b84384518baecd83670c9e5221f8c20a47cf1e"
+)
+MSSQL_IMAGE = (
+    "mcr.microsoft.com/mssql/server:2022-latest"
+    "@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff"
+)
+SSH_IMAGE = (
+    "lscr.io/linuxserver/openssh-server:10.3_p1-r2-ls247"
+    "@sha256:8cdd15198d23b44b2d5f2c229927f02f02a4cdce2e11cb430d0ef406160fb210"
+)
+VNC_IMAGE = (
+    "keeper/playground-vnc-xfce:latest"
+    "@sha256:d468b080b896ec2b71f4adf6f804a4e3ac57b587095c9466001c88cbf9174915"
+)
+RDP_IMAGE = (
+    "keeper/playground-rdp-xfce:latest"
+    "@sha256:7c9fda66e2897480af4f2aca468761d103a1b141ca4c71f49c20a5b1ed4aa891"
+)
+TELNET_IMAGE = (
+    "ddhhz/nyancat-server:latest"
+    "@sha256:75ae166f9fa39b3abd51bb5971fe3c8c7cf807bf6a4d0269c4e011249501c5f9"
+)
+OPENLDAP_IMAGE = (
+    "rroemhild/test-openldap:latest"
+    "@sha256:ee9b80948b97a66f1577b847777a27bb9ec79a84d952907ec5d3d1444fc397cc"
+)
 
 #: Subnet for the generated docker network (matches discovery-playground origin).
 NETWORK_SUBNET = "192.168.1.0/24"
@@ -1106,7 +1154,7 @@ def build_compose(network_id: str, gateway_config_b64: str, creds: PlaygroundCre
 
     parts.append(_gateway_block(network_id, gateway_config_b64))
 
-    parts.append(_backend_block("db-mysql-1", "mysql/mysql-server:8.0", [
+    parts.append(_backend_block("db-mysql-1", MYSQL_IMAGE, [
         ("MYSQL_ROOT_HOST", "%"),
         ("MYSQL_ROOT_PASSWORD", creds.mysql_root_password),
         ("MYSQL_DATABASE", "salesdb"),
@@ -1114,13 +1162,13 @@ def build_compose(network_id: str, gateway_config_b64: str, creds: PlaygroundCre
         ("MYSQL_PASSWORD", creds.mysql_user_password),
     ], network_id, extra=_ephemeral_data_tmpfs("/var/lib/mysql")))
 
-    parts.append(_backend_block("db-postgres-1", "postgres", [
+    parts.append(_backend_block("db-postgres-1", POSTGRES_IMAGE, [
         ("POSTGRES_DB", "postgres"),
         ("POSTGRES_USER", "postgres"),
         ("POSTGRES_PASSWORD", creds.postgres_password),
     ], network_id, extra=_ephemeral_data_tmpfs("/var/lib/postgresql")))
 
-    parts.append(_backend_block("db-mariadb-1", "mariadb:10.8", [
+    parts.append(_backend_block("db-mariadb-1", MARIADB_IMAGE, [
         ("MARIADB_ROOT_HOST", "%"),
         ("MARIADB_ROOT_PASSWORD", creds.mariadb_root_password),
         ("MARIADB_DATABASE", "mydb"),
@@ -1133,7 +1181,7 @@ def build_compose(network_id: str, gateway_config_b64: str, creds: PlaygroundCre
         "    published: 33306",
     ]))
 
-    parts.append(_backend_block("db-mssql", "mcr.microsoft.com/mssql/server:2022-latest", [
+    parts.append(_backend_block("db-mssql", MSSQL_IMAGE, [
         ("MSSQL_SA_PASSWORD", creds.mssql_sa_password),
         ("MSSQL_PID", "Developer"),
         ("ACCEPT_EULA", "Y"),
@@ -1152,7 +1200,7 @@ def build_compose(network_id: str, gateway_config_b64: str, creds: PlaygroundCre
     #     ("EXPERIMENTAL_DOCKER_DESKTOP_FORCE_QEMU", "1"),
     # ], network_id))
 
-    parts.append(_backend_block("server-ssh-with-pwd-1", "lscr.io/linuxserver/openssh-server", [
+    parts.append(_backend_block("server-ssh-with-pwd-1", SSH_IMAGE, [
         ("PUID", "1000"),
         ("PGID", "1000"),
         ("TZ", "America/Los_Angeles"),
@@ -1162,7 +1210,7 @@ def build_compose(network_id: str, gateway_config_b64: str, creds: PlaygroundCre
         ("USER_PASSWORD", creds.ssh_password),
     ], network_id))
 
-    parts.append(_backend_block("server-ssh-with-key-1", "lscr.io/linuxserver/openssh-server", [
+    parts.append(_backend_block("server-ssh-with-key-1", SSH_IMAGE, [
         ("PUID", "1000"),
         ("PGID", "1000"),
         ("TZ", "America/Los_Angeles"),
@@ -1172,12 +1220,12 @@ def build_compose(network_id: str, gateway_config_b64: str, creds: PlaygroundCre
         ("PASSWORD_ACCESS", "false"),
     ], network_id))
 
-    parts.append(_backend_block("server-vnc", "keeper/playground-vnc-xfce:latest", [
+    parts.append(_backend_block("server-vnc", VNC_IMAGE, [
         ("VNC_PW", creds.vnc_password),
         ("VNC_RESOLUTION", "1010x760"),
     ], network_id))
 
-    parts.append(_backend_block("server-rdp", "keeper/playground-rdp-xfce:latest", [
+    parts.append(_backend_block("server-rdp", RDP_IMAGE, [
         ("USER", "linuxuser"),
         ("PASSWORD", creds.rdp_user_password),
         ("ROOT_PASSWORD", creds.rdp_root_password),
@@ -1193,10 +1241,10 @@ def build_compose(network_id: str, gateway_config_b64: str, creds: PlaygroundCre
     ]))
 
     # server-telnet: nyancat, no auth / no env.
-    parts.append(_backend_block("server-telnet", "ddhhz/nyancat-server", [], network_id))
+    parts.append(_backend_block("server-telnet", TELNET_IMAGE, [], network_id))
 
     # server-openldap-1: rroemhild/test-openldap, image-fixed creds / no env.
-    parts.append(_backend_block("server-openldap-1", "rroemhild/test-openldap", [], network_id))
+    parts.append(_backend_block("server-openldap-1", OPENLDAP_IMAGE, [], network_id))
 
     return "".join(parts)
 
