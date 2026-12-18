@@ -117,7 +117,7 @@ if not hvac_token:
 hvac_url = os.environ.get('VAULT_ADDR', 'http://localhost:8200')
 client = hvac.Client(url=hvac_url, token=hvac_token)
 
-if os.environ.get('VAULT_SKIP_VERIFY'):
+if os.environ.get('VAULT_SKIP_VERIFY', '').strip().lower() in ('1', 'true', 'yes'):
     import requests
     rs = requests.Session()
     client.session = rs
