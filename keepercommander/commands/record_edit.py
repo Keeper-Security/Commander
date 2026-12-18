@@ -26,6 +26,7 @@ from urllib.parse import urlunparse
 from .base import Command, RecordMixin, FolderMixin
 from .helpers.timeout import parse_timeout
 from .. import api, utils, vault, record_types, generator, crypto, attachment, record_facades, record_management
+from .. import property_file
 from ..breachwatch import BreachWatch
 from ..commands import recordv3
 from ..enforcement import PasswordComplexityEnforcer, RecordTypeEnforcer
@@ -183,6 +184,11 @@ paymentCard       Payment Card           object         {"cardNumber": "", "card
 bankAccount       Bank Account           object         {"accountType": "", "routingNumber": "", "accountNumber": ""}
                                                         Checking: 123456789 987654321
 keyPair           Key Pair               object         {"publicKey": "", "privateKey": ""}
+keyValuePairs     Property file          array of       [{"id": "", "name": "", "pairs": [{"key": "", "value": "", "notes": ""}]}]
+                  variable groups        groups         keyValuePairs=$JSON:'[{"name": "prod", "pairs": [{"key": "PORT", "value": "443"}]}]'
+                  (propertyFile only)                   keyValuePairs=$JSON:'{"PORT": "443"}'  (one unnamed group)
+                                                        Replaces every group; a group without "id" gets a new id.
+                                                        Use the "property-file" command to edit single groups/variables.
 
 oneTimeCode       TOTP URL               string         otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP&issuer=Keeper
 note              Masked multiline text  string
@@ -708,6 +714,9 @@ class RecordEditMixin:
                 continue
             field_type = parsed_field.type or 'text'
             field_label = parsed_field.label or ''
+            if field_type == property_file.FIELD_TYPE:
+                self.assign_property_file_variables(record, parsed_field)
+                continue
             skip_validation = not parsed_field.value or parsed_field.value.startswith('$JSON')
             if field_type not in record_types.RecordFields:
                 if not skip_validation:
@@ -873,6 +882,41 @@ class RecordEditMixin:
                     index = next((i for i, x in enumerate(record.custom) if x is record_field), -1)
                     if 0 <= index < len(record.custom):
                         record.custom.pop(index)
+
+        self.ensure_property_file_field(record)
+
+    def ensure_property_file_field(self, record):   # type: (vault.TypedRecord) -> None
+        """A property file always holds its keyValuePairs field with at least one group (Vault behaviour)."""
+        property_file.ensure_field(record)
+        if property_file.is_property_file(record) and property_file.find_legacy_data(record):
+            logging.info('Record "%s" holds property file variables in a legacy format that the Keeper Vault '
+                         'does not show. Run "property-file migrate" to convert them.', record.title or record.record_uid)
+
+    def assign_property_file_variables(self, record, parsed_field):
+        # type: (vault.TypedRecord, ParsedFieldValue) -> None
+        """keyValuePairs=$JSON:<groups or variables> replaces the record's variable groups; an empty value clears them."""
+        if not property_file.is_property_file(record):
+            self.on_error(f'Field "{property_file.FIELD_TYPE}" holds property file variables and is only supported '
+                          f'on "{property_file.PROPERTY_FILE_RECORD_TYPE}" records.')
+            return
+        if parsed_field.label:
+            self.on_warning(f'Field "{property_file.FIELD_TYPE}" does not take a label: a property file has a single '
+                            f'variables field. Label "{parsed_field.label}" is ignored.')
+        field = property_file.ensure_field(record, create_default_block=False)
+        if not parsed_field.value:
+            property_file.set_field_blocks(field, [])
+            return
+        if parsed_field.value.startswith('$JSON:'):
+            try:
+                # parsed here rather than by is_json_value so numbers keep their source text, as in the Vault
+                blocks = property_file.blocks_from_json_value(property_file.loads_json_text(parsed_field.value[6:]))
+            except property_file.PropertyFileError as e:
+                self.on_error(f'Field "{property_file.FIELD_TYPE}": {e}')
+                return
+            property_file.set_field_blocks(field, blocks)
+        else:
+            self.on_error(f'Field "{property_file.FIELD_TYPE}": use {property_file.FIELD_TYPE}=$JSON:<groups or variables>, '
+                          'or the "property-file" command to edit groups and variables.')
 
     def upload_attachments(self, params, record, files, stop_on_error):
         # type: (KeeperParams, Union[vault.PasswordRecord, vault.TypedRecord], List[ParsedFieldValue], bool) -> None
