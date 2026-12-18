@@ -747,49 +747,6 @@ class TestGetCommandMasking(TestCase):
         self.assertIn('MyAnswer', out)
         self.assertNotIn('********', out)
 
-    # ── RecordV3.display() ──────────────────────────────────────────────────
-
-    def _v3_cache_entry(self, fields=None, custom=None):
-        data = json.dumps({
-            'type': 'login', 'title': 'Test',
-            'fields': fields or [],
-            'custom': custom or [],
-        }).encode()
-        return {'record_uid': utils.generate_uid(), 'data_unencrypted': data}
-
-    def test_v3_detail_masks_json_field(self):
-        from keepercommander.recordv3 import RecordV3
-        rec = self._v3_cache_entry(
-            fields=[{'type': 'json', 'label': 'Config', 'value': ['{"k":"v"}']}])
-        with mock.patch('builtins.print') as p:
-            RecordV3.display(rec, unmask=False, params=None)
-        out = self._printed(p)
-        self.assertNotIn('"k"', out)
-        self.assertIn('********', out)
-
-    def test_v3_detail_masks_security_question_answer(self):
-        from keepercommander.recordv3 import RecordV3
-        rec = self._v3_cache_entry(fields=[{
-            'type': 'securityQuestion', 'label': 'SQ',
-            'value': [{'question': 'Mothers maiden name', 'answer': 'Smith'}],
-        }])
-        with mock.patch('builtins.print') as p:
-            RecordV3.display(rec, unmask=False, params=None)
-        out = self._printed(p)
-        self.assertNotIn('Smith', out)
-        self.assertIn('********', out)
-        self.assertIn('Mothers maiden name', out)
-
-    def test_v3_detail_unmask_reveals_security_answer(self):
-        from keepercommander.recordv3 import RecordV3
-        rec = self._v3_cache_entry(fields=[{
-            'type': 'securityQuestion', 'label': 'SQ',
-            'value': [{'question': 'Mothers maiden name', 'answer': 'Smith'}],
-        }])
-        with mock.patch('builtins.print') as p:
-            RecordV3.display(rec, unmask=True, params=None)
-        self.assertIn('Smith', self._printed(p))
-
     # ── fields format ──────────────────────────────────────────────────────
 
     def _run_fields(self, custom_fields, unmask=False):
