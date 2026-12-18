@@ -739,7 +739,7 @@ class RecordGetUidCommand(Command):
                     # 'passkey' omitted: early-exit handler renders only non-sensitive sub-fields.
                     _MASKED_FIELD_TYPES = frozenset({
                         'secret', 'pinCode', 'note', 'json', 'oneTimeCode',
-                        'paymentCard', 'bankAccount', 'keyPair', 'securityQuestion',
+                        'paymentCard', 'bankAccount', 'keyPair', 'securityQuestion', 'cnappSettings',
                     })
                     unmask = kwargs.get('unmask') is True
                     for cf in (r.custom_fields or []):

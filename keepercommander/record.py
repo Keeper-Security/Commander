@@ -281,7 +281,7 @@ class Record:
                 # 'passkey' omitted: early-exit handler above renders only non-sensitive sub-fields.
                 _MASKED_TYPES = frozenset({
                     'secret', 'pinCode', 'note', 'json', 'oneTimeCode',
-                    'paymentCard', 'bankAccount', 'keyPair', 'securityQuestion',
+                    'paymentCard', 'bankAccount', 'keyPair', 'securityQuestion', 'cnappSettings',
                 })
                 is_secret_field = c.get('type') in _MASKED_TYPES
                 for prefix in field_type_prefixes:

@@ -16,7 +16,7 @@ SENSITIVE_FIELD_NAMES: Set[str] = {
 # Typed field types masked by `get` (see _MASKED_FIELD_TYPES in commands/record.py), plus password
 SENSITIVE_FIELD_TYPES: Set[str] = {
     'password', 'secret', 'pincode', 'note', 'json', 'onetimecode', 'otp',
-    'paymentcard', 'bankaccount', 'keypair', 'securityquestion',
+    'paymentcard', 'bankaccount', 'keypair', 'securityquestion', 'cnappsettings',
 }
 
 
