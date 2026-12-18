@@ -10,6 +10,7 @@
 #
 
 import csv
+import io
 import os
 import zipfile
 from typing import Union, Iterable
@@ -24,20 +25,15 @@ class DashlaneImporter(importer.BaseFileImporter):
         
         # Handle zip file containing multiple CSV files
         if filename.endswith('.zip'):
+            # Read the CSV files straight from the archive so no plaintext copies are left on disk.
             with zipfile.ZipFile(filename, 'r') as zf:
-                # Extract files to temporary directory
-                temp_dir = kwargs.get('tmpdir') or os.path.dirname(filename)
-                zf.extractall(temp_dir)
-                
+                names = set(zf.namelist())
                 # Check for files in root or in dashlane-credential-export subdirectory
-                base_dirs = ['', 'dashlane-credential-export']
-                
-                # Process each CSV file
                 for csv_file in ['credentials.csv', 'securenotes.csv', 'payments.csv', 'ids.csv', 'personalinfo.csv']:
-                    for base_dir in base_dirs:
-                        csv_path = os.path.join(temp_dir, base_dir, csv_file)
-                        if os.path.exists(csv_path):
-                            yield from self._process_csv_file(csv_path, csv_file)
+                    for base_dir in ('', 'dashlane-credential-export/'):
+                        if base_dir + csv_file in names:
+                            with zf.open(base_dir + csv_file) as f:
+                                yield from self._process_csv_stream(io.TextIOWrapper(f, encoding='utf-8'), csv_file)
                             break  # Found the file, no need to check other directories
         else:
             # Handle individual CSV file
@@ -45,18 +41,21 @@ class DashlaneImporter(importer.BaseFileImporter):
 
     def _process_csv_file(self, filename, file_type):
         with open(filename, 'r', encoding='utf-8') as csvfile:
-            reader = csv.DictReader(csvfile)
-            
-            if file_type == 'credentials.csv':
-                yield from self._process_credentials(reader)
-            elif file_type == 'securenotes.csv':
-                yield from self._process_secure_notes(reader)
-            elif file_type == 'payments.csv':
-                yield from self._process_payments(reader)
-            elif file_type == 'ids.csv':
-                yield from self._process_ids(reader)
-            elif file_type == 'personalinfo.csv':
-                yield from self._process_personal_info(reader)
+            yield from self._process_csv_stream(csvfile, file_type)
+
+    def _process_csv_stream(self, csvfile, file_type):
+        reader = csv.DictReader(csvfile)
+
+        if file_type == 'credentials.csv':
+            yield from self._process_credentials(reader)
+        elif file_type == 'securenotes.csv':
+            yield from self._process_secure_notes(reader)
+        elif file_type == 'payments.csv':
+            yield from self._process_payments(reader)
+        elif file_type == 'ids.csv':
+            yield from self._process_ids(reader)
+        elif file_type == 'personalinfo.csv':
+            yield from self._process_personal_info(reader)
 
     def _process_credentials(self, reader):
         for row in reader:
