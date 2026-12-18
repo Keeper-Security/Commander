@@ -45,7 +45,10 @@ class Connection(ConnectionBase):
                          use_write_protobuf=use_write_protobuf)
 
         self.params = params
-        self.verify_ssl = value_to_boolean(os.environ.get("VERIFY_SSL", verify_ssl))
+        # VERIFY_SSL=false (or verify_ssl=False) turns verification off; otherwise the graph is verified with
+        # the same CA bundle as Commander's own calls (KEEPER_SSL_CERT_FILE, else the system store or certifi).
+        self.verify_ssl = (utils.resolve_http_ssl_verify(params)
+                           if value_to_boolean(os.environ.get("VERIFY_SSL", verify_ssl)) else False)
         self.is_ws = is_ws
 
         # Deprecated; setting this will override the per-transaction values.

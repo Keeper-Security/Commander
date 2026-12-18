@@ -34,6 +34,21 @@ class TestSslVerify(unittest.TestCase):
         params = KeeperParams()
         self.assertFalse(params.ssl_verify)
 
+    def test_dag_connection_uses_keeper_ssl_cert_file(self):
+        from keepercommander.keeper_dag.connection.commander import Connection
+        with tempfile.NamedTemporaryFile(suffix='.pem', delete=False) as ca:
+            ca_path = ca.name
+        try:
+            os.environ['KEEPER_SSL_CERT_FILE'] = ca_path
+            self.assertEqual(Connection(params=KeeperParams()).verify_ssl, ca_path)
+        finally:
+            os.unlink(ca_path)
+
+    def test_dag_connection_verify_ssl_false(self):
+        from keepercommander.keeper_dag.connection.commander import Connection
+        os.environ['VERIFY_SSL'] = 'FALSE'
+        self.assertFalse(Connection(params=KeeperParams()).verify_ssl)
+
     def test_verify_ssl_false_legacy_fallback(self):
         os.environ['VERIFY_SSL'] = 'FALSE'
         self.assertFalse(utils.resolve_ssl_verify())
