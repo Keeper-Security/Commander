@@ -309,10 +309,13 @@ class TestSecretServerVersion(unittest.TestCase):
                 return _version_response('11.0.000000')
             return secret_body
 
+        # Patch the module's own `time` reference, not the global time.time:
+        # logging also calls time.time() for each record and would use up the
+        # side_effect values when INFO logs are captured (e.g. under pytest).
         with mock.patch(REQUESTS_GET, side_effect=get), mock.patch(
-            'keepercommander.importer.thycotic.thycotic.time.time',
-            side_effect=[0, 30, 91],
-        ):
+            'keepercommander.importer.thycotic.thycotic.time',
+        ) as fake_time:
+            fake_time.time.side_effect = [0, 30, 91]
             self.assertEqual(auth.read_secret(42), ReadSecretResult.ok({'id': 42}))
             self.assertEqual(auth.read_secret(43), ReadSecretResult.ok({'id': 42}))
             self.assertEqual(len(version_calls), 1)
