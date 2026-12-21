@@ -2890,6 +2890,19 @@ def prepare_nsf_record_link(params, records):
     return {folder_uid: sorted(record_uids) for folder_uid, record_uids in nsf_links.items()}
 
 
+def _shared_folder_uid_for_permission(folder, shared_folder_cache, shared_folder_lookup):
+    """Resolve the shared folder a permission entry updates.
+
+    A UID is trusted only when the path was cleared to pin one folder among
+    same-named duplicates. Every other entry is resolved by path.
+    """
+    path = getattr(folder, 'path', None)
+    uid = getattr(folder, 'uid', None)
+    if not path and uid and uid in shared_folder_cache:
+        return uid
+    return shared_folder_lookup.get(path)
+
+
 def prepare_folder_permission(params, folders, full_sync, unsafe=False):
     # type: (KeeperParams, List[ImportSharedFolder], bool) -> list
     """Prepare a list of API interactions for changes to folder permissions."""
@@ -2904,7 +2917,9 @@ def prepare_folder_permission(params, folders, full_sync, unsafe=False):
     emails_to_add = set()
     teams_to_add = set()
     for fol in folders:
-        shared_folder_uid = shared_folder_lookup.get(fol.path)
+        shared_folder_uid = _shared_folder_uid_for_permission(
+            fol, params.shared_folder_cache, shared_folder_lookup
+        )
         if not shared_folder_uid:
             logging.debug('Cannot resolve shared folder UID by path: %s', fol.path)
             continue
@@ -2968,7 +2983,9 @@ def prepare_folder_permission(params, folders, full_sync, unsafe=False):
 
     folder_permissions = []
     for fol in folders:
-        shared_folder_uid = shared_folder_lookup.get(fol.path)
+        shared_folder_uid = _shared_folder_uid_for_permission(
+            fol, params.shared_folder_cache, shared_folder_lookup
+        )
         if not shared_folder_uid:
             continue
         shared_folder = params.shared_folder_cache.get(shared_folder_uid)
