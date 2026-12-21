@@ -614,29 +614,10 @@ class DownloadMembershipCommand(Command):
                         folder.path = PathDelimiter.join([import_into, folder.path]) if folder.path else import_into
                 added_records.append(obj)
 
-        # process shared sub folders
+        # process shared sub folders. Identical paths are all kept; only a path
+        # under another folder (ancestor + delimiter) is ignored or flattened.
         sub_folder_action = kwargs.get('sub_folder') or 'ignore'
-        sf = {x.uid.lower(): x for x in added_folders if x.path}
-        paths = list(sf.keys())
-        paths.sort()
-        pos = 0
-        while pos < len(paths):
-            next_pos = 1
-            p1 = paths[pos]
-            while pos + next_pos < len(paths):
-                p2 = paths[pos + next_pos]
-                if p2.startswith(p1 + PathDelimiter):
-                    if sub_folder_action == 'flatten':
-                        folder = sf[p2]
-                        folder.path = folder.path[:len(p1)] + folder.path[len(p1):].replace(PathDelimiter, ' - ', )
-                    else:
-                        del sf[p2]
-                    next_pos += 1
-                else:
-                    break
-            pos += next_pos
-
-        added_folders = list(sf.values())
+        added_folders = _apply_shared_subfolder_policy(added_folders, sub_folder_action)
 
         shared_folders = {}  # type: Dict[str, SharedFolder]
         teams = {}           # type: Dict[str, Team]
@@ -684,6 +665,53 @@ class DownloadMembershipCommand(Command):
                 logging.info('%d secret permission lists added.', len(added_records))
         else:
             logging.info('No folder memberships downloaded.')
+
+def _nested_shared_folder_prefix_lengths(path_keys):
+    """Map each nested path to the length of its outermost shared-folder ancestor.
+
+    Comparison is case-insensitive. A path equal to another path is not nested;
+    only ``ancestor + delimiter + rest`` is.
+    """
+    sorted_paths = sorted(set(path_keys))
+    ancestor_stack = []
+    nested_prefix_lengths = {}
+    for path_key in sorted_paths:
+        while ancestor_stack and not path_key.startswith(ancestor_stack[-1] + PathDelimiter):
+            ancestor_stack.pop()
+        if ancestor_stack:
+            nested_prefix_lengths[path_key] = len(ancestor_stack[0])
+        ancestor_stack.append(path_key)
+    return nested_prefix_lengths
+
+def _flatten_nested_shared_folder(folder, prefix_lengths):
+    """Rewrite a nested shared-folder path to ``Ancestor - Child`` form."""
+    prefix_len = prefix_lengths.get(folder.path.lower())
+    if prefix_len is None:
+        return folder
+    folder.path = folder.path[:prefix_len] + folder.path[prefix_len:].replace(PathDelimiter, ' - ')
+    return folder
+
+def _apply_shared_subfolder_policy(folders, sub_folder_action):
+    """Drop or flatten nested shared folders without collapsing identical paths.
+
+    Folder UIDs are not used as keys: external importers such as Thycotic use
+    integer folder ids.
+    """
+    if not folders:
+        return []
+    folders_with_path = [folder for folder in folders if getattr(folder, 'path', None)]
+    prefix_lengths = _nested_shared_folder_prefix_lengths(
+        folder.path.lower() for folder in folders_with_path
+    )
+    if sub_folder_action == 'flatten':
+        return [
+            _flatten_nested_shared_folder(folder, prefix_lengths)
+            for folder in folders_with_path
+        ]
+    return [
+        folder for folder in folders_with_path
+        if folder.path.lower() not in prefix_lengths
+    ]
 
 def _build_classic_folder_lookup(folder_cache, nsf_folders):
     """Build (casefolded_name, parent_uid) -> [(uid, folder_type)] for non-NSF folders."""
@@ -772,7 +800,7 @@ def _prompt_for_target_folder(folder_path, matching_folders, input_fn=input):
     while True:
         try:
             choice = (input_fn(prompt) or '').strip().lower()
-        except (EOFError, KeyboardInterrupt):
+        except EOFError:
             return None
         if choice in ('s', 'skip'):
             return None
@@ -806,59 +834,77 @@ def resolve_duplicate_shared_folders(params, shared_folders, input_fn=None):
 
     is_batch = bool(getattr(params, 'batch_mode', False))
     can_prompt = (not is_batch) and (input_fn is not None or (hasattr(sys.stdin, 'isatty') and sys.stdin.isatty()))
-    # Tracks UIDs already claimed so duplicate entries don't reuse the same folder.
-    # Entries whose UID already exists in this vault claim that folder up front.
-    selected_uids = {f.uid for f in shared_folders if getattr(f, 'uid', None) and f.uid in shared_folder_cache}
+    # UIDs already pinned by an earlier entry. Ambiguous path-only entries must
+    # not reuse one, and must not be auto-pinned to whatever folder is left.
+    selected_uids = set()
 
     resolved_folders = []
     for folder in shared_folders:
-        if getattr(folder, 'uid', None) and folder.uid in shared_folder_cache:
-            # Pin so import_user_permissions' single-value path lookup can't redirect it to a same-named folder
-            resolved_folders.append(_pin_folder_uid(folder, folder.uid))
-            continue
-
+        folder_path = getattr(folder, 'path', None)
+        folder_uid = getattr(folder, 'uid', None)
         all_matches = find_classic_shared_folder_matches(
-            params, getattr(folder, 'path', None), folder_lookup=folder_lookup
+            params, folder_path, folder_lookup=folder_lookup
         )
-        available_matches = [m for m in all_matches if m[0] not in selected_uids]
-
-        if len(all_matches) == 0:
-            resolved_folders.append(folder)
-            continue
-
-        if len(all_matches) == 1:
-            resolved_folders.append(_pin_folder_uid(folder, all_matches[0][0]))
-            continue
-
-        if len(available_matches) == 1:
-            remaining_uid = available_matches[0][0]
-            selected_uids.add(remaining_uid)
-            resolved_folders.append(_pin_folder_uid(folder, remaining_uid))
-            continue
-
-        if len(available_matches) == 0:
-            logging.warning(
-                'All classic shared folders matching path "%s" were already selected. Skipping.',
-                folder.path,
-            )
-            continue
-
-        if not can_prompt:
-            uids_str = ', '.join(uid for uid, _ in available_matches)
-            logging.warning(
-                'Multiple classic shared folders match path "%s" (UIDs: %s). Skipping in non-interactive mode.',
-                folder.path, uids_str,
-            )
-            continue
-
-        selected_uid = _prompt_for_target_folder(folder.path, available_matches, input_fn=input_fn or input)
-        if selected_uid:
-            selected_uids.add(selected_uid)
-            resolved_folders.append(_pin_folder_uid(folder, selected_uid))
-        else:
-            logging.info('Skipped ambiguous shared folder "%s".', folder.path)
+        resolved = _resolve_one_shared_folder(
+            folder, folder_path, folder_uid, all_matches, selected_uids, can_prompt, input_fn
+        )
+        if resolved is not None:
+            resolved_folders.append(resolved)
 
     return resolved_folders
+
+def _matching_uid(folder_uid, matches):
+    """Return folder_uid when it is one of the classic path matches."""
+    if not folder_uid:
+        return None
+    for uid, _display_path in matches:
+        if uid == folder_uid:
+            return uid
+    return None
+
+def _resolve_one_shared_folder(folder, folder_path, folder_uid, all_matches, selected_uids, can_prompt, input_fn):
+    """Pin one classic folder, keep an unmatched entry unchanged, or skip it.
+
+    Returns the folder to import, or None when the entry should be skipped.
+    ``selected_uids`` is updated with the UID that was pinned.
+    """
+    if not all_matches:
+        # Leave the stored UID and path alone. Path lookup then misses and the
+        # entry is skipped, including when the UID still exists in the vault.
+        return folder
+
+    if len(all_matches) == 1:
+        target_uid = all_matches[0][0]
+        selected_uids.add(target_uid)
+        return _pin_folder_uid(folder, target_uid)
+
+    pinned_uid = _matching_uid(folder_uid, all_matches)
+    if pinned_uid:
+        selected_uids.add(pinned_uid)
+        return _pin_folder_uid(folder, pinned_uid)
+
+    available_matches = [match for match in all_matches if match[0] not in selected_uids]
+    if not available_matches:
+        logging.warning(
+            'All classic shared folders matching path "%s" were already selected. Skipping.',
+            folder_path,
+        )
+        return None
+
+    if not can_prompt:
+        uids_str = ', '.join(uid for uid, _ in available_matches)
+        logging.warning(
+            'Multiple classic shared folders match path "%s" (UIDs: %s). Skipping in non-interactive mode.',
+            folder_path, uids_str,
+        )
+        return None
+
+    selected_uid = _prompt_for_target_folder(folder_path, available_matches, input_fn=input_fn or input)
+    if not selected_uid:
+        logging.info('Skipped ambiguous shared folder "%s".', folder_path)
+        return None
+    selected_uids.add(selected_uid)
+    return _pin_folder_uid(folder, selected_uid)
 
 class ApplyMembershipCommand(Command):
     def get_parser(self):

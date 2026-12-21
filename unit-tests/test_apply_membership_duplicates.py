@@ -9,6 +9,9 @@
 # Contact: ops@keepersecurity.com
 #
 
+import json
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -106,6 +109,9 @@ class TestResolveDuplicateSharedFolders(unittest.TestCase):
         result = commands.resolve_duplicate_shared_folders(params, [fol], input_fn=input_mock)
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0].uid, 'uid_a')
+        self.assertEqual(result[0].path, '')
+        self.assertEqual(fol.uid, 'uid_a')
+        self.assertEqual(fol.path, 'Safe_1')
         input_mock.assert_not_called()
 
     def test_interactive_selection_picks_uid_and_clears_path(self):
@@ -170,7 +176,7 @@ class TestResolveDuplicateSharedFolders(unittest.TestCase):
         self.assertEqual(len(result), 1)
         input_mock.assert_not_called()
 
-    def test_second_duplicate_entry_auto_pins_remaining_uid(self):
+    def test_second_duplicate_entry_prompts_instead_of_auto_pin(self):
         sf1 = _make_node(SharedFolderNode, 'uid_a', 'Safe_1')
         sf2 = _make_node(SharedFolderNode, 'uid_c', 'Safe_1')
         params = _make_params([sf1, sf2], ['uid_a', 'uid_c'])
@@ -181,14 +187,79 @@ class TestResolveDuplicateSharedFolders(unittest.TestCase):
         f2.path = 'Safe_1'
 
         prompts = []
+        answers = iter(['1', 's'])
 
         def fake_input(prompt):
             prompts.append(prompt)
-            return '1'
+            return next(answers)
 
         result = commands.resolve_duplicate_shared_folders(params, [f1, f2], input_fn=fake_input)
-        self.assertEqual(len(prompts), 1)
-        self.assertEqual([(f.uid, f.path) for f in result], [('uid_a', ''), ('uid_c', '')])
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual([(f.uid, f.path) for f in result], [('uid_a', '')])
+
+    def test_unique_path_overrides_different_cached_uid(self):
+        root = _make_node(SharedFolderNode, 'uid_root', 'Safe_1')
+        archive = _make_node(UserFolderNode, 'uid_archive', 'Archive')
+        nested = _make_node(SharedFolderNode, 'uid_nested', 'Safe_1', parent_uid='uid_archive')
+        params = _make_params([root, archive, nested], ['uid_root', 'uid_nested'])
+        fol = SharedFolder()
+        fol.uid = 'uid_root'
+        fol.path = PathDelimiter.join(['Archive', 'Safe_1'])
+
+        input_mock = mock.Mock()
+        result = commands.resolve_duplicate_shared_folders(params, [fol], input_fn=input_mock)
+        self.assertEqual([(folder.uid, folder.path) for folder in result], [('uid_nested', '')])
+        self.assertEqual(fol.uid, 'uid_root')
+        self.assertEqual(fol.path, PathDelimiter.join(['Archive', 'Safe_1']))
+        input_mock.assert_not_called()
+
+    def test_cached_uid_with_unmatched_path_is_left_unchanged(self):
+        root = _make_node(SharedFolderNode, 'uid_root', 'Safe_1')
+        params = _make_params([root], ['uid_root'])
+        fol = SharedFolder()
+        fol.uid = 'uid_root'
+        fol.path = 'Gone'
+
+        result = commands.resolve_duplicate_shared_folders(params, [fol])
+        self.assertEqual(result, [fol])
+        self.assertEqual(fol.uid, 'uid_root')
+        self.assertEqual(fol.path, 'Gone')
+
+    def test_keyboard_interrupt_propagates(self):
+        sf1 = _make_node(SharedFolderNode, 'uid_a', 'Safe_1')
+        sf2 = _make_node(SharedFolderNode, 'uid_c', 'Safe_1')
+        unique = _make_node(SharedFolderNode, 'uid_b', 'Safe_2')
+        params = _make_params([sf1, sf2, unique], ['uid_a', 'uid_b', 'uid_c'])
+        ambiguous = SharedFolder()
+        ambiguous.path = 'Safe_1'
+        other = SharedFolder()
+        other.path = 'Safe_2'
+
+        def raise_interrupt(_prompt):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            commands.resolve_duplicate_shared_folders(
+                params, [ambiguous, other], input_fn=raise_interrupt
+            )
+
+    def test_eof_skips_ambiguous_folder_and_keeps_the_rest(self):
+        sf1 = _make_node(SharedFolderNode, 'uid_a', 'Safe_1')
+        sf2 = _make_node(SharedFolderNode, 'uid_c', 'Safe_1')
+        unique = _make_node(SharedFolderNode, 'uid_b', 'Safe_2')
+        params = _make_params([sf1, sf2, unique], ['uid_a', 'uid_b', 'uid_c'])
+        ambiguous = SharedFolder()
+        ambiguous.path = 'Safe_1'
+        other = SharedFolder()
+        other.path = 'Safe_2'
+
+        def raise_eof(_prompt):
+            raise EOFError
+
+        result = commands.resolve_duplicate_shared_folders(
+            params, [ambiguous, other], input_fn=raise_eof
+        )
+        self.assertEqual([(folder.uid, folder.path) for folder in result], [('uid_b', '')])
 
     def test_coexisting_nsf_and_classic_pam_trees_pins_classic_in_both_orders(self):
         nsf_root = _make_node(NestedShareFolderNode, 'nsf_root', 'PAM Environments')
@@ -263,6 +334,129 @@ class TestPrepareFolderPermissionUsesPinnedUid(unittest.TestCase):
         self.assertEqual(imp_exp.utils.base64_url_encode(rqs[0].sharedFolderUid), uid_a)
         self.assertEqual(len(rqs[0].sharedFolderUpdateUser), 1)
         self.assertEqual(rqs[0].sharedFolderUpdateUser[0].manageUsers, imp_exp.folder_pb2.BOOLEAN_TRUE)
+
+    def test_non_empty_path_uses_path_lookup_not_cached_uid(self):
+        uid_a = 'AAAAAAAAAAAAAAAAAAAAAA'
+        uid_c = 'BBBBBBBBBBBBBBBBBBBBBB'
+        params = _permission_params(uid_a, uid_c)
+        params.shared_folder_cache[uid_a]['users'] = [
+            {'username': 'alice@example.com', 'manage_users': True, 'manage_records': True},
+        ]
+        params.shared_folder_cache[uid_c]['users'] = [
+            {'username': 'alice@example.com', 'manage_users': False, 'manage_records': False},
+        ]
+        fol = _permission_folder(uid_a, 'Safe_1')
+
+        with mock.patch.object(imp_exp.api, 'load_available_teams'), \
+             mock.patch.object(imp_exp.api, 'load_user_public_keys'):
+            rqs = imp_exp.prepare_folder_permission(params, [fol], full_sync=True)
+
+        self.assertEqual(
+            [rq.sharedFolderUid for rq in rqs],
+            [imp_exp.utils.base64_url_decode(uid_c)],
+        )
+
+    def test_unmatched_path_does_not_update_cached_uid(self):
+        uid_a = 'AAAAAAAAAAAAAAAAAAAAAA'
+        uid_c = 'BBBBBBBBBBBBBBBBBBBBBB'
+        params = _permission_params(uid_a, uid_c)
+        fol = _permission_folder(uid_a, 'Gone')
+
+        with mock.patch.object(imp_exp.api, 'load_available_teams'), \
+             mock.patch.object(imp_exp.api, 'load_user_public_keys'):
+            rqs = imp_exp.prepare_folder_permission(params, [fol], full_sync=True)
+
+        self.assertEqual(rqs, [])
+
+
+def _permission_params(uid_a, uid_c):
+    sf1 = _make_node(SharedFolderNode, uid_a, 'Safe_1')
+    sf2 = _make_node(SharedFolderNode, uid_c, 'Safe_1')
+    return SimpleNamespace(
+        user='admin@example.com',
+        folder_cache={uid_a: sf1, uid_c: sf2},
+        shared_folder_cache={
+            uid_a: {
+                'shared_folder_uid': uid_a,
+                'shared_folder_key_unencrypted': b'k' * 32,
+                'users': [{'username': 'alice@example.com', 'manage_users': False, 'manage_records': False}],
+                'teams': [],
+            },
+            uid_c: {
+                'shared_folder_uid': uid_c,
+                'shared_folder_key_unencrypted': b'm' * 32,
+                'users': [],
+                'teams': [],
+            },
+        },
+        available_team_cache=[],
+    )
+
+
+def _permission_folder(uid, path):
+    fol = SharedFolder()
+    fol.uid = uid
+    fol.path = path
+    perm = Permission()
+    perm.name = 'alice@example.com'
+    perm.manage_users = True
+    perm.manage_records = True
+    fol.permissions = [perm]
+    return fol
+
+
+def _membership_folder(path, uid):
+    folder = SharedFolder()
+    folder.path = path
+    folder.uid = uid
+    return folder
+
+
+class TestDownloadMembershipSubfolders(unittest.TestCase):
+    def _download(self, folders, **kwargs):
+        plugin = mock.Mock()
+        plugin.download_membership.return_value = iter(folders)
+        module = mock.Mock()
+        module.MembershipDownload.return_value = plugin
+        with tempfile.TemporaryDirectory() as directory:
+            file_name = os.path.join(directory, 'membership.json')
+            with mock.patch.object(commands.importlib, 'import_module', return_value=module):
+                commands.DownloadMembershipCommand().execute(
+                    mock.Mock(), source='thycotic', name=file_name, **kwargs
+                )
+            with open(file_name, encoding='utf-8') as handle:
+                return json.load(handle).get('shared_folders') or []
+
+    def test_integer_uids_keep_duplicate_paths_and_ignore_nested(self):
+        written = self._download([
+            _membership_folder('Parent', 42),
+            _membership_folder('parent', 43),
+            _membership_folder('Parent\\Child', 44),
+            _membership_folder('Safe', None),
+            _membership_folder('Safe2', 7),
+        ])
+        self.assertEqual(
+            [(row['path'], row.get('uid')) for row in written],
+            [('Parent', 42), ('parent', 43), ('Safe', None), ('Safe2', 7)],
+        )
+
+    def test_flatten_rewrites_nested_paths_and_keeps_duplicates(self):
+        written = self._download([
+            _membership_folder('Parent', 1),
+            _membership_folder('Parent', 2),
+            _membership_folder('Parent\\Child', 3),
+            _membership_folder('Parent\\Child\\Grand', 4),
+        ], sub_folder='flatten')
+        self.assertEqual(
+            [(row['path'], row['uid']) for row in written],
+            [
+                ('Parent', 1),
+                ('Parent', 2),
+                ('Parent - Child', 3),
+                ('Parent - Child - Grand', 4),
+            ],
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
