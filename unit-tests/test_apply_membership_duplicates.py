@@ -412,6 +412,177 @@ def _membership_folder(path, uid):
     return folder
 
 
+def _perm(name, manage_users=False, manage_records=False):
+    perm = Permission()
+    perm.name = name
+    perm.manage_users = manage_users
+    perm.manage_records = manage_records
+    return perm
+
+
+def _entry(path, uid=None, perms=None):
+    folder = SharedFolder()
+    folder.path = path
+    folder.uid = uid
+    folder.permissions = list(perms or [])
+    return folder
+
+
+class TestNestedSharedFolderDetection(unittest.TestCase):
+    def _policy(self, paths, action='ignore'):
+        folders = [SimpleNamespace(path=p) for p in paths]
+        return [f.path for f in commands._apply_shared_subfolder_policy(folders, action)]
+
+    def test_sibling_sorting_between_parent_and_child_does_not_hide_nesting(self):
+        child = PathDelimiter.join(['Finance', 'Sub'])
+        self.assertEqual(
+            self._policy(['Finance', 'Finance-EU', 'Finance 2', 'Finance.old', child]),
+            ['Finance', 'Finance-EU', 'Finance 2', 'Finance.old'],
+        )
+
+    def test_digit_suffix_sibling_does_not_hide_nesting(self):
+        self.assertEqual(
+            self._policy(['Safe', 'Safe2', PathDelimiter.join(['Safe', 'Child'])]),
+            ['Safe', 'Safe2'],
+        )
+
+    def test_flatten_uses_outermost_ancestor_with_interleaved_siblings(self):
+        self.assertEqual(
+            self._policy(
+                ['Safe', 'Safe-B', PathDelimiter.join(['Safe', 'A', 'B'])], action='flatten'
+            ),
+            ['Safe', 'Safe-B', 'Safe - A - B'],
+        )
+
+    def test_name_prefix_without_delimiter_is_not_nested(self):
+        self.assertEqual(self._policy(['Safe', 'SafeHouse']), ['Safe', 'SafeHouse'])
+
+
+class TestResolverOrderAndSameTarget(unittest.TestCase):
+    def _two_safes(self):
+        sf1 = _make_node(SharedFolderNode, 'uid_a', 'Safe')
+        sf2 = _make_node(SharedFolderNode, 'uid_b', 'Safe')
+        return _make_params([sf1, sf2], ['uid_a', 'uid_b'])
+
+    def test_explicit_uid_is_reserved_before_prompting_path_only_entry(self):
+        params = self._two_safes()
+        path_only = _entry('Safe', perms=[_perm('bob@example.com')])
+        explicit = _entry('Safe', uid='uid_a', perms=[_perm('alice@example.com')])
+
+        prompts = []
+
+        def fake_input(prompt):
+            prompts.append(prompt)
+            return '1'
+
+        with mock.patch('builtins.print') as print_mock:
+            result = commands.resolve_duplicate_shared_folders(
+                params, [path_only, explicit], input_fn=fake_input
+            )
+
+        printed = ' '.join(str(c.args[0]) for c in print_mock.call_args_list if c.args)
+        self.assertNotIn('uid_a', printed)
+        self.assertEqual(len(prompts), 1)
+        # Output keeps file order.
+        self.assertEqual([(f.uid, f.path) for f in result], [('uid_b', ''), ('uid_a', '')])
+
+    def test_unique_path_entry_later_in_file_is_reserved_first(self):
+        archive = _make_node(UserFolderNode, 'uid_archive', 'Archive')
+        root = _make_node(SharedFolderNode, 'uid_root', 'Safe')
+        nested = _make_node(SharedFolderNode, 'uid_nested', 'Safe', parent_uid='uid_archive')
+        root_dup = _make_node(SharedFolderNode, 'uid_root2', 'Safe')
+        params = _make_params([archive, root, nested, root_dup], ['uid_root', 'uid_nested', 'uid_root2'])
+
+        ambiguous = _entry('Safe', perms=[_perm('bob@example.com')])
+        unique = _entry(PathDelimiter.join(['Archive', 'Safe']), perms=[_perm('alice@example.com')])
+        with mock.patch('builtins.print'):
+            result = commands.resolve_duplicate_shared_folders(
+                params, [ambiguous, unique], input_fn=lambda _p: '1'
+            )
+        self.assertEqual([f.uid for f in result], ['uid_root', 'uid_nested'])
+
+    def test_two_entries_for_single_target_are_merged(self):
+        sf = _make_node(SharedFolderNode, 'uid_a', 'Safe')
+        params = _make_params([sf], ['uid_a'])
+        first = _entry('Safe', perms=[_perm('alice@example.com')])
+        second = _entry('safe', perms=[_perm('bob@example.com', manage_records=True)])
+
+        with self.assertLogs(level='WARNING'):
+            result = commands.resolve_duplicate_shared_folders(
+                params, [first, second], input_fn=mock.Mock()
+            )
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].uid, 'uid_a')
+        self.assertEqual(
+            [(p.name, p.manage_records) for p in result[0].permissions],
+            [('alice@example.com', False), ('bob@example.com', True)],
+        )
+        # Source entries are not mutated.
+        self.assertEqual([p.name for p in first.permissions], ['alice@example.com'])
+
+    def test_merge_keeps_the_stronger_grant_for_the_same_user(self):
+        sf = _make_node(SharedFolderNode, 'uid_a', 'Safe')
+        params = _make_params([sf], ['uid_a'])
+        first = _entry('Safe', perms=[_perm('Alice@example.com', manage_users=True)])
+        second = _entry('Safe', perms=[_perm('alice@example.com', manage_records=True)])
+
+        with self.assertLogs(level='WARNING'):
+            result = commands.resolve_duplicate_shared_folders(
+                params, [first, second], input_fn=mock.Mock()
+            )
+
+        self.assertEqual(len(result[0].permissions), 1)
+        self.assertTrue(result[0].permissions[0].manage_users)
+        self.assertTrue(result[0].permissions[0].manage_records)
+        self.assertFalse(first.permissions[0].manage_records)
+
+    def test_full_sync_with_merged_entries_sends_one_request_and_removes_nobody_granted(self):
+        uid_a = 'AAAAAAAAAAAAAAAAAAAAAA'
+        uid_c = 'BBBBBBBBBBBBBBBBBBBBBB'
+        params = _permission_params(uid_a, uid_c)
+        params.folder_cache = {uid_a: _make_node(SharedFolderNode, uid_a, 'Safe_1')}
+        del params.shared_folder_cache[uid_c]
+        params.shared_folder_cache[uid_a]['users'] = [
+            {'username': 'alice@example.com', 'manage_users': False, 'manage_records': False},
+            {'username': 'bob@example.com', 'manage_users': False, 'manage_records': False},
+        ]
+        params.nested_share_folders = {}
+        params.batch_mode = True
+        first = _entry('Safe_1', perms=[_perm('alice@example.com')])
+        second = _entry('Safe_1', perms=[_perm('bob@example.com')])
+
+        with self.assertLogs(level='WARNING'):
+            resolved = commands.resolve_duplicate_shared_folders(params, [first, second])
+        with mock.patch.object(imp_exp.api, 'load_available_teams'), \
+             mock.patch.object(imp_exp.api, 'load_user_public_keys'):
+            rqs = imp_exp.prepare_folder_permission(params, resolved, full_sync=True)
+
+        # Both users are already members with matching flags: nothing to send,
+        # and in particular no request that removes alice or bob.
+        removed = [u for rq in rqs for u in rq.sharedFolderRemoveUser]
+        self.assertEqual(removed, [])
+        self.assertLessEqual(len(rqs), 1)
+
+
+class TestApplyMembershipSyncsBeforeResolving(unittest.TestCase):
+    def test_sync_down_runs_before_resolver(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            file_name = os.path.join(directory, 'membership.json')
+            with open(file_name, 'w', encoding='utf-8') as handle:
+                json.dump({'shared_folders': [
+                    {'path': 'Safe', 'permissions': [{'name': 'a@example.com'}]}
+                ]}, handle)
+            with mock.patch.object(commands.api, 'sync_down',
+                                   side_effect=lambda *a, **k: calls.append('sync')), \
+                 mock.patch.object(commands, 'resolve_duplicate_shared_folders',
+                                   side_effect=lambda p, f: calls.append('resolve') or []), \
+                 mock.patch.object(commands.imp_exp, 'import_user_permissions'):
+                commands.ApplyMembershipCommand().execute(mock.Mock(), name=file_name)
+        self.assertEqual(calls, ['sync', 'resolve'])
+
+
 class TestDownloadMembershipSubfolders(unittest.TestCase):
     def _download(self, folders, **kwargs):
         plugin = mock.Mock()
@@ -438,6 +609,17 @@ class TestDownloadMembershipSubfolders(unittest.TestCase):
         self.assertEqual(
             [(row['path'], row.get('uid')) for row in written],
             [('Parent', 42), ('parent', 43), ('Safe', None), ('Safe2', 7)],
+        )
+
+    def test_nested_folder_dropped_when_sibling_sorts_between(self):
+        written = self._download([
+            _membership_folder('Finance', 1),
+            _membership_folder('Finance-EU', 2),
+            _membership_folder('Finance\\Sub', 3),
+        ])
+        self.assertEqual(
+            [(row['path'], row['uid']) for row in written],
+            [('Finance', 1), ('Finance-EU', 2)],
         )
 
     def test_flatten_rewrites_nested_paths_and_keeps_duplicates(self):

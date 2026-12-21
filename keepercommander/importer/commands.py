@@ -671,16 +671,21 @@ def _nested_shared_folder_prefix_lengths(path_keys):
 
     Comparison is case-insensitive. A path equal to another path is not nested;
     only ``ancestor + delimiter + rest`` is.
+
+    Each path's delimiter-bounded prefixes are checked against the set directly,
+    so siblings that sort between a parent and its child (``Finance-EU`` between
+    ``Finance`` and ``Finance\\Sub``) cannot hide the nesting.
     """
-    sorted_paths = sorted(set(path_keys))
-    ancestor_stack = []
+    path_set = set(path_keys)
     nested_prefix_lengths = {}
-    for path_key in sorted_paths:
-        while ancestor_stack and not path_key.startswith(ancestor_stack[-1] + PathDelimiter):
-            ancestor_stack.pop()
-        if ancestor_stack:
-            nested_prefix_lengths[path_key] = len(ancestor_stack[0])
-        ancestor_stack.append(path_key)
+    for path_key in path_set:
+        pos = path_key.find(PathDelimiter)
+        while pos > 0:
+            # Shortest prefix first, so this records the outermost ancestor.
+            if path_key[:pos] in path_set:
+                nested_prefix_lengths[path_key] = pos
+                break
+            pos = path_key.find(PathDelimiter, pos + 1)
     return nested_prefix_lengths
 
 def _flatten_nested_shared_folder(folder, prefix_lengths):
@@ -834,24 +839,95 @@ def resolve_duplicate_shared_folders(params, shared_folders, input_fn=None):
 
     is_batch = bool(getattr(params, 'batch_mode', False))
     can_prompt = (not is_batch) and (input_fn is not None or (hasattr(sys.stdin, 'isatty') and sys.stdin.isatty()))
-    # UIDs already pinned by an earlier entry. Ambiguous path-only entries must
-    # not reuse one, and must not be auto-pinned to whatever folder is left.
+    # UIDs pinned by a definite entry or an earlier choice. Ambiguous path-only
+    # entries must not reuse one, and must not be auto-pinned to whatever is left.
     selected_uids = set()
 
-    resolved_folders = []
+    entries = []
     for folder in shared_folders:
         folder_path = getattr(folder, 'path', None)
         folder_uid = getattr(folder, 'uid', None)
         all_matches = find_classic_shared_folder_matches(
             params, folder_path, folder_lookup=folder_lookup
         )
-        resolved = _resolve_one_shared_folder(
+        entries.append((folder, folder_path, folder_uid, all_matches))
+
+    # Pass 1: entries whose target is certain (unmatched, single match, or a
+    # stored UID among the matches), so their UIDs are reserved before any
+    # prompt regardless of the order of entries in the file.
+    resolved_by_index = {}
+    ambiguous_indexes = []
+    for index, (folder, folder_path, folder_uid, all_matches) in enumerate(entries):
+        if len(all_matches) > 1 and not _matching_uid(folder_uid, all_matches):
+            ambiguous_indexes.append(index)
+            continue
+        resolved_by_index[index] = _resolve_one_shared_folder(
             folder, folder_path, folder_uid, all_matches, selected_uids, can_prompt, input_fn
         )
-        if resolved is not None:
-            resolved_folders.append(resolved)
 
-    return resolved_folders
+    # Pass 2: ambiguous path-only entries, in file order.
+    for index in ambiguous_indexes:
+        folder, folder_path, folder_uid, all_matches = entries[index]
+        resolved_by_index[index] = _resolve_one_shared_folder(
+            folder, folder_path, folder_uid, all_matches, selected_uids, can_prompt, input_fn
+        )
+
+    resolved_folders = [resolved_by_index[index] for index in range(len(entries))
+                        if resolved_by_index.get(index) is not None]
+    return _merge_entries_with_same_target(resolved_folders)
+
+def _permission_key(permission):
+    uid = getattr(permission, 'uid', None)
+    if uid:
+        return 'uid:{0}'.format(uid)
+    return 'name:{0}'.format((getattr(permission, 'name', None) or '').casefold())
+
+def _merge_permission_lists(target_permissions, extra_permissions):
+    """Union two permission lists. A grant present in either list is kept."""
+    merged = [copy.copy(perm) for perm in (target_permissions or [])]
+    by_key = {_permission_key(perm): perm for perm in merged}
+    for perm in extra_permissions or []:
+        key = _permission_key(perm)
+        existing = by_key.get(key)
+        if existing is None:
+            perm = copy.copy(perm)
+            merged.append(perm)
+            by_key[key] = perm
+            continue
+        if perm.manage_users:
+            existing.manage_users = True
+        if perm.manage_records:
+            existing.manage_records = True
+        if not getattr(existing, 'role', None) and getattr(perm, 'role', None):
+            existing.role = perm.role
+    return merged
+
+def _merge_entries_with_same_target(resolved_folders):
+    """Combine pinned entries that resolved to the same shared folder UID.
+
+    Each entry becomes its own update request, computed from the same current
+    state. Two requests for one folder would send duplicate adds, and with
+    --full-sync the second would remove members the first one granted.
+    """
+    merged = []
+    pinned_by_uid = {}
+    for folder in resolved_folders:
+        uid = getattr(folder, 'uid', None)
+        # Only pinned entries (path cleared) are known to target ``uid``.
+        if getattr(folder, 'path', None) or not uid:
+            merged.append(folder)
+            continue
+        first = pinned_by_uid.get(uid)
+        if first is None:
+            pinned_by_uid[uid] = folder
+            merged.append(folder)
+            continue
+        logging.warning(
+            'Several membership entries resolve to shared folder UID %s. Their permissions are merged.',
+            uid,
+        )
+        first.permissions = _merge_permission_lists(first.permissions, folder.permissions)
+    return merged
 
 def _matching_uid(folder_uid, matches):
     """Return folder_uid when it is one of the classic path matches."""
@@ -954,6 +1030,7 @@ class ApplyMembershipCommand(Command):
         full_sync = kwargs.get('full_sync') is True
         unsafe = kwargs.get('unsafe') is True
         if len(shared_folders) > 0:
+            api.sync_down(params)
             shared_folders = resolve_duplicate_shared_folders(params, shared_folders)
         if len(shared_folders) > 0:
             imp_exp.import_user_permissions(params, shared_folders, full_sync, unsafe)
