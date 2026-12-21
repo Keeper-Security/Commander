@@ -50,7 +50,9 @@ from .constants import (
 )
 from ... import record_types, vault, api
 from .nsf_acl import (
+    DOWNGRADED_ACCESS_ACTION,
     REVOKED_ACCESS_ACTION,
+    downgraded_folder_roles,
     merge_nsf_roles,
     folder_roles_by_email,
     nsf_acl_log,
@@ -1155,6 +1157,9 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         # {(secret_id, title, email, folder_role), ...} for non-inheriting secrets that
         # omit a folder principal — NSF cannot express a deny share.
         self._nsf_revoked_access = []
+        # {(secret_id, title, email, folder_role, secret_role), ...} where the folder
+        # role grants more than the secret role — NSF cannot reduce folder access.
+        self._nsf_downgraded_access = []
         self._nsf_team_cache = {}  # type: Dict[str, Optional[str]]
         self._nsf_folder_permission_cache = {}  # type: Dict[int, list]
 
@@ -1882,10 +1887,12 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
     def do_import(self, filename, **kwargs):
         # type: (ThycoticImporter, str, ...) -> Iterable[Union[Record, SharedFolder]]
         self._nsf_revoked_access = []
+        self._nsf_downgraded_access = []
         try:
             yield from self._do_import_body(filename, **kwargs)
         finally:
             self.print_nsf_revoked_access()
+            self.print_nsf_downgraded_access()
 
     def _do_import_body(self, filename, **kwargs):
         # type: (ThycoticImporter, str, ...) -> Iterable[Union[Record, SharedFolder]]
@@ -2437,6 +2444,21 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         print(tabulate(table, headers='keys', maxcolwidths=[None, 40, None, None]), end='\n\n')
         print(f'  {REVOKED_ACCESS_ACTION}\n')
 
+    def print_nsf_downgraded_access(self):
+        """Surface principals whose secret role is lower than their folder role (no NSF reduce)."""
+        rows = getattr(self, '_nsf_downgraded_access', None) or []
+        if not rows:
+            return
+        table = [
+            {'Secret ID': secret_id, 'Title': title, 'Email': email,
+             'Folder role': folder_role, 'Secret role': secret_role}
+            for secret_id, title, email, folder_role, secret_role in rows
+        ]
+        print(f'\nNSF ACL warning: {len(table)} principal(s) have a lower role on a secret in Delinea '
+              f'than on its folder, but keep the folder role in Keeper (NSF cannot reduce folder access):')
+        print(tabulate(table, headers='keys', maxcolwidths=[None, 40, None, None, None]), end='\n\n')
+        print(f'  {DOWNGRADED_ACCESS_ACTION}\n')
+
     def _build_nsf_folder_permission(
         self,
         perm_row: Dict,
@@ -2695,6 +2717,22 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                 secret_id, title, email, folder_role, REVOKED_ACCESS_ACTION)
             tracked.append((secret_id, title, email, folder_role))
 
+    def _warn_nsf_downgraded_access(self, record, secret_id, folder_baseline, record_roles):
+        # type: (Record, int, Dict[str, str], Dict[str, str]) -> None
+        """Warn when a secret role is lower than the folder role (a record share cannot reduce it)."""
+        downgraded = downgraded_folder_roles(folder_baseline, record_roles)
+        if not downgraded:
+            return
+        title = record.title or ''
+        tracked = getattr(self, '_nsf_downgraded_access', None)
+        if tracked is None:
+            self._nsf_downgraded_access = tracked = []
+        for email, folder_role, secret_role in downgraded:
+            logging.warning(
+                'NSF ACL: secret id=%s title=%r: %s has folder role %s but secret role %s',
+                secret_id, title, email, folder_role, secret_role)
+            tracked.append((secret_id, title, email, folder_role, secret_role))
+
     def _attach_secret_nsf_permissions(
         self,
         record,
@@ -2744,6 +2782,10 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
 
         if check_revocations:
             self._warn_nsf_revoked_access(record, secret_id, folder_baseline or {}, record_roles, import_user)
+        # Applies whether or not the secret inherits: a folder row such as
+        # Owner/View still leaves the user with full-manager on the record.
+        if folder_baseline:
+            self._warn_nsf_downgraded_access(record, secret_id, folder_baseline, record_roles)
 
         shares = nsf_record_shares_for_secret_acl(record_roles, folder_baseline)
         shared_emails = {email for email, _ in shares}
