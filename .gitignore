@@ -3,6 +3,7 @@
 *.iml
 .cache/
 .cursor/
+.claude/
 venv/
 *.json
 *.pyc
