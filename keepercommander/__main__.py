@@ -169,6 +169,23 @@ def _is_known_command(token):
         or name in aliases
     )
 
+_CLI_BUILTIN_COMMANDS = {'debug', 'cls'}
+
+
+def _shadows_command_name(token):
+    """True if ``token`` names any Commander command, alias or shell built-in.
+
+    Used to stop a same-named file in the cwd (e.g. a downloaded attachment
+    called ``sync-down``) from being run as a batch script in place of the
+    command. Matches case-insensitively because macOS and Windows filesystems
+    are case-insensitive by default.
+    """
+    from .commands.base import command_info
+    return any(
+        _is_known_command(name) or name in _CLI_BUILTIN_COMMANDS or name in command_info
+        for name in {token, token.lower()}
+    )
+
 
 def _extract_shell_log_file(parser, argv):
     """Extract startup ``--file`` / ``--file=PATH`` when launching the shell.
@@ -481,7 +498,7 @@ def main(from_package=False):
                 # set the file sentinel for this session so any subsequent login
                 # uses file-based storage, without forcing a re-login now.
                 params.config[loader.CONFIG_STORAGE_URL] = 'file'
-        elif opts.command and os.path.isfile(opts.command):
+        elif opts.command and not _shadows_command_name(opts.command) and os.path.isfile(opts.command):
             with open(opts.command, 'r') as f:
                 lines = f.readlines()
                 params.commands.extend([x.strip() for x in lines])
