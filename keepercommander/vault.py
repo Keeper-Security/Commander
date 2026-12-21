@@ -537,8 +537,8 @@ class TypedField(object):
 
     @staticmethod
     def import_key_value_pairs_field(value, name=None):   # type: (str, Optional[str]) -> Optional[List[dict]]
-        """Parse inline 'KEY=VALUE; KEY2=VALUE2' text, or '@<file>' to load a property file, into one group.
-        Inline groups are unnamed and file groups are named after the file unless ``name`` is given."""
+        """Parse inline 'KEY=VALUE; KEY2=VALUE2' text, or '@<file>' to load a property file, into one group
+        named ``name`` (unnamed by default)."""
         if isinstance(value, str) and value:
             if value.startswith('@'):
                 return key_value_pairs.parse_file(value[1:].strip(), name)

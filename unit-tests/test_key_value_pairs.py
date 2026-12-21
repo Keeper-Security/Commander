@@ -140,7 +140,7 @@ class TestKeyValuePairParsers(TestCase):
                                 'TABBED=x\t# tab comment\n'
                                 'HASH=a#b\n'
                                 'not a pair\n')
-        self.assertEqual(_named(key_value_pairs.parse_file(path)), [('app.env', [
+        self.assertEqual(_named(key_value_pairs.parse_file(path)), [('', [
             _pair('DB_HOST', 'localhost'), _pair('DB_PORT', '5432'),
             _pair('GREETING', 'hello # not a comment'), _pair('SINGLE', 'a b'), _pair('EMPTY', ''),
             _pair('TABBED', 'x'), _pair('HASH', 'a#b')])])
@@ -167,7 +167,7 @@ class TestKeyValuePairParsers(TestCase):
     def test_parse_json_file(self):
         path = self.files.write('connections.json', json.dumps({
             'connections': 'on', 'connections-recording': 'on', 'connections-override-port': 443}))
-        self.assertEqual(_named(key_value_pairs.parse_file(path)), [('connections.json', [
+        self.assertEqual(_named(key_value_pairs.parse_file(path)), [('', [
             _pair('connections', 'on'), _pair('connections-recording', 'on'),
             _pair('connections-override-port', '443')])])
         grouped = self.files.write('grouped.json', json.dumps(UI_GROUPS))
@@ -198,18 +198,6 @@ class TestKeyValuePairParsers(TestCase):
         path = self.files.write('app.toml', 'title = "demo"\nport = 443\n[db]\nhost = "x"\n')
         self.assertEqual(key_value_pairs.parse_file(path)[0]['pairs'],
                          [_pair('title', 'demo'), _pair('port', '443'), _pair('db.host', 'x')])
-
-    def test_password_keys(self):
-        for key in ('password', 'DB_PASSWORD', 'db-pass', 'pwd', 'apiKey', 'API_KEY', 'client_secret',
-                    'secretKey', 'auth.token', 'PRIVATE_KEY', 'aws_access_key_id', 'passphrase'):
-            self.assertTrue(key_value_pairs.is_password_key(key), key)
-        for key in ('connections', 'key-events', 'connections-override-port', 'name', 'email',
-                    'isActive', 'passport', 'bypass', 'keyboard', 'address.city', 'monkey'):
-            self.assertFalse(key_value_pairs.is_password_key(key), key)
-        plain, passwords = key_value_pairs.split_password_pairs(
-            [_pair('host', 'db'), _pair('DB_PASSWORD', 's3cr3t')])
-        self.assertEqual(plain, [_pair('host', 'db')])
-        self.assertEqual(passwords, [_pair('DB_PASSWORD', 's3cr3t')])
 
     def test_parse_file_errors(self):
         with self.assertRaises(ValueError):
@@ -327,7 +315,7 @@ class TestPropertyFileRecordAdd(TestCase):
         path = self.files.write('connections.env', 'connections=on\nconnections-override-port=443\n')
         record = self._run_add([f'keyValuePairs=@{path}'], force=True)
         self.assertEqual(self._groups(record),
-                         [('connections.env', [_pair('connections', 'on'), _pair('connections-override-port', '443')])])
+                         [('', [_pair('connections', 'on'), _pair('connections-override-port', '443')])])
 
     def test_named_groups(self):
         env = self.files.write('app.env', 'Name1=UK\ncompany=MT\n')
@@ -352,6 +340,18 @@ class TestPropertyFileRecordAdd(TestCase):
         self._assign(record, ['keyValuePairs='])
         self.assertEqual(record.fields[0].value, [])
 
+    def test_unnamed_groups_are_added(self):
+        ui_unnamed = [{'id': 'S3uSroFx98a0jTyGgpYunQ', 'name': '', 'pairs': [_pair('APP_NAME', 'DemoApplication')]}]
+        record = self._property_file_record(json.loads(json.dumps(ui_unnamed)))
+        self._assign(record, ['keyValuePairs=Name=UK; Location=MH', 'keyValuePairs=city=pune'])
+        self.assertEqual(_named(record.fields[0].value), [('', [_pair('APP_NAME', 'DemoApplication')]),
+                                                          ('', [_pair('Name', 'UK'), _pair('Location', 'MH')]),
+                                                          ('', [_pair('city', 'pune')])])
+        self.assertEqual(record.fields[0].value[0]['id'], 'S3uSroFx98a0jTyGgpYunQ')
+
+        record = self._run_add([], force=True, key_value_pairs=['a=1', 'b=2'])
+        self.assertEqual(self._groups(record), [('', [_pair('a', '1')]), ('', [_pair('b', '2')])])
+
     def test_update_legacy_flat_pairs(self):
         record = self._property_file_record([_pair('a', '1')])
         self._assign(record, ['f.keyValuePairs.Vars=b=2'])
@@ -373,21 +373,18 @@ class TestPropertyFileRecordAdd(TestCase):
             'address': {'street': '123 Maple Street', 'city': 'New York'},
             'isActive': True}))
         record = self._run_add([f'keyValuePairs=@{path}'], force=True)
-        self.assertEqual(self._groups(record), [('example.json', [
+        self.assertEqual(self._groups(record), [('', [
             _pair('name', 'John Doe'), _pair('email', 'john.doe@example.com'),
             _pair('address.street', '123 Maple Street'), _pair('address.city', 'New York'),
             _pair('isActive', 'true')])])
 
-    def test_password_pairs_become_password_fields(self):
-        path = self.files.write('db.env', 'DB_HOST=localhost\nDB_PASSWORD=s3cr3t\nAPI_KEY=abc123\n')
-        record = self._run_add([f'keyValuePairs=@{path}', 'keyValuePairs=token=t0k; mode=on'], force=True)
-        self.assertEqual(self._groups(record), [('db.env', [_pair('DB_HOST', 'localhost')]),
-                                                ('', [_pair('mode', 'on')])])
-        for label, secret in (('db.env.DB_PASSWORD', 's3cr3t'), ('db.env.API_KEY', 'abc123'), ('token', 't0k')):
-            field = record.get_typed_field('password', label)
-            self.assertIsNotNone(field, label)
-            self.assertIn(field, record.custom)
-            self.assertEqual(field.value, [secret])
+    def test_password_keys_stay_in_group(self):
+        path = self.files.write('test.env', 'DB_HOST=localhost\nDB_PASSWORD=s3cr3t\nAPI_KEY=abc123\n')
+        record = self._run_add([f'f.keyValuePairs.Variables1=@{path}', 'keyValuePairs=token=t0k'], force=True)
+        self.assertEqual(self._groups(record), [
+            ('Variables1', [_pair('DB_HOST', 'localhost'), _pair('DB_PASSWORD', 's3cr3t'), _pair('API_KEY', 'abc123')]),
+            ('', [_pair('token', 't0k')])])
+        self.assertEqual(record.custom, [])
 
     def test_password_fields_are_masked_in_get(self):
         rec = Record()
@@ -416,7 +413,7 @@ class TestPropertyFileRecordAdd(TestCase):
         path = self.files.write('app.env', 'DB_HOST=localhost\n')
         for kvp, expected in (('connections=on; key-events=on', [('', [_pair('connections', 'on'), _pair('key-events', 'on')])]),
                               ('$JSON:{"name": "John Doe"}', [('', [_pair('name', 'John Doe')])]),
-                              (f'@{path}', [('app.env', [_pair('DB_HOST', 'localhost')])])):
+                              (f'@{path}', [('', [_pair('DB_HOST', 'localhost')])])):
             record = self._run_add([], force=True, key_value_pairs=kvp)
             self.assertEqual(self._groups(record), expected, kvp)
 
@@ -430,16 +427,8 @@ class TestPropertyFileRecordAdd(TestCase):
         self.assertEqual(record_edit.record_update_parser.parse_args(['-kvf', env]).key_value_file, [env])
 
         record = self._run_add([], force=True, key_value_file=[env, f'Server={props}'])
-        self.assertEqual(self._groups(record), [('app.env', [_pair('DB_HOST', 'localhost')]),
+        self.assertEqual(self._groups(record), [('', [_pair('DB_HOST', 'localhost')]),
                                                 ('Server', [_pair('port', '443')])])
-
-    def test_no_auto_mask_option(self):
-        self.assertTrue(record_edit.record_add_parser.parse_args(['--no-auto-mask']).no_auto_mask)
-        self.assertFalse(record_edit.record_update_parser.parse_args([]).no_auto_mask)
-        record = self._run_add(['keyValuePairs=DB_PASSWORD=s3cr3t; TOKEN_URL=https://x', 'c.password.API_KEY=k'],
-                               force=True, no_auto_mask=True)
-        self.assertEqual(self._groups(record), [('', [_pair('DB_PASSWORD', 's3cr3t'), _pair('TOKEN_URL', 'https://x')])])
-        self.assertEqual([(f.type, f.label) for f in record.custom if f.type == 'password'], [('password', 'API_KEY')])
 
     def test_missing_file_aborts(self):
         with self.assertLogs(level='WARNING'):
@@ -483,10 +472,9 @@ class TestPropertyFileNsfRecordAdd(TestCase):
         self.assertEqual(data['type'], 'propertyFile')
         self.assertEqual([f['type'] for f in data['fields']], ['keyValuePairs', 'oneTimeCode', 'fileRef'])
         self.assertEqual(_named(data['fields'][0]['value']), [
-            ('Variables1', [_pair('connections', 'on'), _pair('connections-recording', 'on')])])
-        self.assertEqual([(f['type'], f['label']) for f in data['custom']],
-                         [('password', 'Variables1.admin_password'), ('keyValuePairs', 'Extra')])
-        self.assertEqual(data['custom'][0]['value'], ['pw1'])
+            ('Variables1', [_pair('connections', 'on'), _pair('connections-recording', 'on'),
+                            _pair('admin_password', 'pw1')])])
+        self.assertEqual([(f['type'], f['label']) for f in data['custom']], [('keyValuePairs', 'Extra')])
 
     def test_nsf_key_value_pairs_option(self):
         from keepercommander.commands.nested_share_folder.parsers import (

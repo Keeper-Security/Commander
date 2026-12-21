@@ -103,7 +103,6 @@ class NestedShareRecordAddCommand(Command, RecordEditMixin):
 
         notes = kwargs.get('notes')
         record_fields, add_attachments = _parse_field_specs(get_field_specs(kwargs), 'nsf-record-add')
-        self.auto_mask_pairs = not kwargs.get('no_auto_mask')
         folder_uid = self._resolve_folder(params, kwargs.get('folder_uid'))
 
         data = self._build_record_data(
@@ -246,7 +245,6 @@ class NestedShareRecordUpdateCommand(Command, RecordEditMixin):
                                    f'Record type "{record_type}" cannot be found.')
 
         record_fields, attachments = _parse_field_specs(get_field_specs(kwargs), 'nsf-record-update')
-        self.auto_mask_pairs = not kwargs.get('no_auto_mask')
 
         if attachments:
             _unsupported_attachment_warning(attachments, 'nsf-record-update')

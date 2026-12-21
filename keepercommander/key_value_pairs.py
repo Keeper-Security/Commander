@@ -22,7 +22,7 @@ Pairs can be supplied as inline text, as JSON, or loaded from a property file
 import json
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from . import utils
 
@@ -33,14 +33,6 @@ _PAIR_PROPERTIES = ('key', 'value', 'notes')
 _GROUP_PROPERTIES = ('id', 'name', 'pairs')
 _ENV_INLINE_COMMENT = re.compile(r'\s#')
 _PROPERTIES_ESCAPES = {'t': '\t', 'n': '\n', 'r': '\r', 'f': '\f'}
-
-_PASSWORD_WORDS = frozenset((
-    'password', 'passwd', 'pwd', 'pass', 'passphrase', 'secret', 'token', 'apikey',
-    'credential', 'credentials', 'privatekey', 'secretkey', 'accesskey',
-))
-_PASSWORD_WORD_PAIRS = frozenset((
-    ('api', 'key'), ('private', 'key'), ('secret', 'key'), ('access', 'key'), ('client', 'secret'),
-))
 
 
 def _to_str(value):   # type: (Any) -> str
@@ -291,7 +283,7 @@ _FILE_PARSERS = {
 
 def parse_file(file_name, name=None):   # type: (str, Optional[str]) -> List[Group]
     """Load a property file as groups; the format is selected by file extension.
-    The group is named ``name`` or, when omitted, after the file."""
+    The group is named ``name``; like the Vault UI import it is unnamed by default."""
     path = os.path.expanduser(file_name)
     if not os.path.isfile(path):
         raise ValueError(f'Property file "{file_name}" not found')
@@ -305,46 +297,9 @@ def parse_file(file_name, name=None):   # type: (str, Optional[str]) -> List[Gro
     with open(path, 'r', encoding='utf-8-sig') as f:
         content = f.read()
     try:
-        return to_groups(parser(content), os.path.basename(path) if name is None else name)
+        return to_groups(parser(content), name or '')
     except ValueError as e:
         raise ValueError(f'Property file "{file_name}": {e}')
-
-
-def _key_words(key):   # type: (str) -> List[str]
-    """Split a key on non-alphanumerics and camelCase: 'dbAdmin_PASSWORD' -> ['db', 'admin', 'password']"""
-    words = []
-    current = ''
-    prev = ''
-    for ch in key:
-        if not ch.isalnum():
-            if current:
-                words.append(current)
-            current = ''
-        elif ch.isupper() and prev.islower() and current:
-            words.append(current)
-            current = ch
-        else:
-            current += ch
-        prev = ch
-    if current:
-        words.append(current)
-    return [w.lower() for w in words]
-
-
-def is_password_key(key):   # type: (str) -> bool
-    """True when the key names a password-type value, e.g. DB_PASSWORD, apiKey, client-secret."""
-    words = _key_words(key)
-    return (any(w in _PASSWORD_WORDS for w in words) or
-            any(pair in _PASSWORD_WORD_PAIRS for pair in zip(words, words[1:])))
-
-
-def split_password_pairs(pairs):   # type: (List[Pair]) -> Tuple[List[Pair], List[Pair]]
-    """Split pairs into (plain pairs, password pairs) based on the key name."""
-    plain = []
-    passwords = []
-    for pair in pairs:
-        (passwords if is_password_key(pair['key']) else plain).append(pair)
-    return plain, passwords
 
 
 def export_pair(pair):   # type: (Any) -> str
