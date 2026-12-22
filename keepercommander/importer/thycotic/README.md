@@ -272,7 +272,7 @@ Where the record role comes from:
 
 **Direct record shares** are created only when a user's record role differs from the role they get on the record's Keeper folder, or when the user has no folder role (not on the folder, or the secret has no folder). The record stays in its folder; Keeper applies the record-level role over the folder role. Group members covered by a team folder grant are compared at the team's role, and the importing user is never shared to.
 
-**Revocation gap (warned, not auto-fixed):** If a secret breaks inheritance and **removes** a user/group that still has the folder role, Keeper NSF has no deny/no-access record share. Import logs a warning and lists those principals in the end-of-import NSF ACL summary — remediate manually (move the secret or adjust folder membership).
+**Narrowed secret ACL (auto-isolated):** Keeper NSF cannot deny or lower access on a single record while the principal still has the folder role. If a secret breaks inheritance and **removes** a folder principal, **lowers** their role, or its permissions cannot be read, the importer moves that secret into a top-level shared folder named `<original folder> - Restricted` (with ` #2`, ` #3` suffixes when needed). That Restricted folder is granted only the secret ACL. Secrets that only add access stay in the original folder with direct record shares. Secrets that share the same narrowed ACL reuse one Restricted folder. The import report lists each isolated secret and its Restricted folder.
 
 Example: folder Owner + secret View gives full-manager on the folder and a viewer share on each record; folder Edit + secret Edit gives content-manager on the folder and no record share.
 

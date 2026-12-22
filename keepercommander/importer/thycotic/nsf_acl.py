@@ -50,6 +50,11 @@ REVOKED_ACCESS_ACTION = (
     'user still has the folder role — remediate manually (separate folder / remove folder grant)'
 )
 
+ISOLATED_ACCESS_ACTION = (
+    'Secret ACL removes or lowers folder access; Keeper NSF cannot deny access on one '
+    'record, so the secret was moved to a Restricted shared folder with the secret ACL only'
+)
+
 
 def thycotic_folder_role_to_nsf_role(
     folder_access_role_name: Optional[str],
@@ -348,11 +353,36 @@ def revoked_folder_emails(
     """Emails on the folder ACL omitted from a non-inheriting secret ACL.
 
     Keeper NSF has no deny/no-access record share, so folder cascade would keep
-    these principals on the record. Callers must warn; they cannot revoke via share.
+    these principals on the record. Callers isolate those secrets or warn.
     """
     effective_folder_roles = folder_roles or {}
     effective_secret_roles = secret_roles or {}
     return sorted(email for email in effective_folder_roles if email not in effective_secret_roles)
+
+
+def narrowed_folder_emails(
+    folder_roles: Optional[Dict[str, str]],
+    secret_roles: Optional[Dict[str, str]],
+) -> List[str]:
+    """Emails whose folder role is missing from or lower than the secret role.
+
+    A missing secret role is a revocation. A secret role with a lower
+    ``NSF_ROLE_WEIGHTS`` value than the folder role is a downgrade. Both need
+    isolation because Keeper NSF cannot deny or lower access on one record.
+    """
+    effective_folder_roles = folder_roles or {}
+    effective_secret_roles = secret_roles or {}
+    narrowed: List[str] = []
+    for email, folder_role in effective_folder_roles.items():
+        secret_role = effective_secret_roles.get(email)
+        if secret_role is None:
+            narrowed.append(email)
+            continue
+        folder_weight = NSF_ROLE_WEIGHTS.get(_norm_role(folder_role) or '', 0)
+        secret_weight = NSF_ROLE_WEIGHTS.get(_norm_role(secret_role) or '', 0)
+        if secret_weight < folder_weight:
+            narrowed.append(email)
+    return sorted(narrowed)
 
 def nsf_record_shares_for_secret_acl(
     secret_roles: Optional[Dict[str, str]],
