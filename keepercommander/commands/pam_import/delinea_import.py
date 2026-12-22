@@ -45,17 +45,7 @@ from ...importer.thycotic.pam import (
     SecretPolicyResolver,
     SecretServerClient,
 )
-from ...importer.thycotic.pam.constants import (
-    DATABASE_SLUGS,
-    DISTINGUISHED_NAME_SLUGS,
-    DOMAIN_SLUGS,
-    HOST_SLUGS,
-    LOGIN_SLUGS,
-    PORT_SLUGS,
-    PRIVATE_FILE_MODE,
-    REDACTED_SECRET_VALUE,
-    URL_SLUGS,
-)
+from ...importer.thycotic.pam.constants import PRIVATE_FILE_MODE, REDACTED_SECRET_VALUE
 from ...importer.thycotic.pam.parsers import normalize_folder_path, parse_positive_int
 from ...importer.thycotic.pam.secret_mapper import (
     build_resources_folder_path,
@@ -94,16 +84,16 @@ _EXACT_CREDENTIAL_KEYS = frozenset((
 ))
 _CREDENTIAL_SUFFIXES = ('_password', '_secret', '_token', '_api_key', '_private_key')
 # Notes are excluded on purpose: free-text fields often hold secrets.
-_NON_SENSITIVE_ITEM_SLUGS = (
-    HOST_SLUGS
-    | DOMAIN_SLUGS
-    | LOGIN_SLUGS
-    | PORT_SLUGS
-    | URL_SLUGS
-    | DISTINGUISHED_NAME_SLUGS
-    | DATABASE_SLUGS
-    | frozenset(('public-key',))
-)
+_NON_SENSITIVE_ITEM_SLUGS = frozenset((
+    'machine', 'server', 'host', 'ip-address---host-name',  # HOST_SLUGS
+    'domain',  # DOMAIN_SLUGS
+    'username',  # LOGIN_SLUGS
+    'port',  # PORT_SLUGS
+    'url', 'website',  # URL_SLUGS
+    'distinguished-name', 'distinguishedname',  # DISTINGUISHED_NAME_SLUGS
+    'database', 'database-name', 'initial-catalog',  # DATABASE_SLUGS
+    'public-key',
+))
 
 
 def _folder_matches(folder: dict, wanted: List[str]) -> bool:
