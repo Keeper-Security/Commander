@@ -97,6 +97,85 @@ class TestRecord(TestCase):
             self.assertIsNotNone(field)
             self.assertEqual(field.get_default_value(str), 'BBB')
 
+    def test_record_add_rejects_shared_folder_without_manage_records(self):
+        params = get_synced_params()
+        sf_uid = utils.generate_uid()
+        sf = subfolder.SharedFolderNode()
+        sf.uid = sf_uid
+        sf.name = 'Restricted'
+        params.folder_cache[sf_uid] = sf
+        params.shared_folder_cache[sf_uid] = {
+            'owner_account_uid': utils.generate_uid(),
+            'users': [{
+                'username': params.user,
+                'account_uid': utils.base64_url_encode(params.account_uid_bytes),
+                'manage_records': False,
+            }],
+            'teams': [],
+            # Share-administrator status grants sharing privileges, not the
+            # ability to add content when manage_records is disabled.
+            'share_admins': [params.user],
+        }
+        cmd = record_edit.RecordAddCommand()
+        with mock.patch.object(record_edit.FolderMixin, 'resolve_folder', return_value=sf_uid), \
+                mock.patch('keepercommander.record_management.add_record_to_folder') as add_record:
+            with self.assertRaises(CommandError) as ctx:
+                cmd.execute(params, folder=sf_uid, title='Must not be created', record_type='login')
+
+        self.assertIn('required privilege', str(ctx.exception))
+        add_record.assert_not_called()
+
+    def test_record_add_allows_shared_folder_manage_records_permission(self):
+        params = get_synced_params()
+        sf_uid = utils.generate_uid()
+        sf = subfolder.SharedFolderNode()
+        sf.uid = sf_uid
+        sf.name = 'Allowed'
+        params.folder_cache[sf_uid] = sf
+        params.shared_folder_cache[sf_uid] = {
+            'owner_account_uid': utils.generate_uid(),
+            'users': [{
+                'username': params.user,
+                'account_uid': utils.base64_url_encode(params.account_uid_bytes),
+                'manage_records': True,
+            }],
+            'teams': [],
+        }
+
+        # Permission checking should pass; subsequent validation should complain
+        # about the missing title, before any record is created.
+        with mock.patch.object(record_edit.FolderMixin, 'resolve_folder', return_value=sf_uid), \
+                mock.patch('keepercommander.record_management.add_record_to_folder') as add_record:
+            with self.assertRaises(CommandError) as ctx:
+                record_edit.RecordAddCommand().execute(
+                    params, folder=sf_uid, record_type='login')
+
+        self.assertIn('Title parameter is required', str(ctx.exception))
+        add_record.assert_not_called()
+
+    def test_record_add_honors_team_manage_records_for_shared_folder_subfolder(self):
+        params = get_synced_params()
+        sf_uid = utils.generate_uid()
+        team_uid = utils.generate_uid()
+        sf_folder_uid = utils.generate_uid()
+        sf_folder = subfolder.SharedFolderFolderNode()
+        sf_folder.uid = sf_folder_uid
+        sf_folder.shared_folder_uid = sf_uid
+        params.folder_cache[sf_folder_uid] = sf_folder
+        params.shared_folder_cache[sf_uid] = {
+            'owner_account_uid': utils.generate_uid(),
+            'users': [],
+            'teams': [{'team_uid': team_uid, 'manage_records': True}],
+        }
+        params.team_cache[team_uid] = {}
+
+        # The team grant is accepted, so execution proceeds to normal required
+        # argument validation rather than raising a permissions error.
+        with self.assertRaises(CommandError) as ctx:
+            record_edit.RecordAddCommand().execute(
+                params, folder=sf_folder_uid, record_type='login')
+        self.assertIn('Title parameter is required', str(ctx.exception))
+
     @mock.patch('keepercommander.commands.record_edit.FolderMixin.resolve_folder',
                 return_value=None)
     @mock.patch('keepercommander.record_management.add_record_to_folder')
@@ -821,4 +900,304 @@ class TestGetCommandMasking(TestCase):
         self.assertIsInstance(f['value'], dict)
         self.assertEqual(f['value']['question'], 'MyQuestion')
         self.assertEqual(f['value']['answer'], 'MyAnswer')
+
+    @staticmethod
+    def _make_nsf_history(params):
+        uid = utils.generate_uid()
+        key = os.urandom(32)
+        params.nested_share_records[uid] = {
+            'record_uid': uid,
+            'version': 3,
+            'revision': 10,
+            'record_key_unencrypted': key,
+        }
+        params.nested_share_record_data[uid] = {
+            'data_json': {
+                'type': 'login',
+                'title': 'NSF history title',
+                'fields': [{'type': 'fileRef', 'value': ['new-file']}],
+            }
+        }
+        current = {
+            'record_uid': uid,
+            'version': 3,
+            'revision': 10,
+            'record_key_unencrypted': key,
+            'client_modified_time': 2000,
+            'data_unencrypted': json.dumps({
+                'type': 'login',
+                'title': 'NSF history title',
+                'fields': [{'type': 'fileRef', 'value': ['new-file']}],
+            }).encode(),
+        }
+        previous = {
+            'record_uid': uid,
+            'version': 3,
+            'revision': 9,
+            'record_key_unencrypted': key,
+            'client_modified_time': 1000,
+            'data_unencrypted': json.dumps({
+                'type': 'login',
+                'title': 'NSF history title',
+                'fields': [{'type': 'fileRef', 'value': ['old-file']}],
+            }).encode(),
+        }
+        return uid, [current, previous]
+
+    def test_record_history_loads_history_from_nsf_cache(self):
+        params = get_synced_params()
+        uid, _ = self._make_nsf_history(params)
+        key = params.nested_share_records[uid]['record_key_unencrypted']
+        encrypted_data = crypto.encrypt_aes_v2(
+            json.dumps({'type': 'login', 'title': 'Encrypted history'}).encode(), key)
+        with mock.patch('keepercommander.api.communicate', return_value={'history': [
+            {
+                'record_uid': uid,
+                'revision': 10,
+                'version': 3,
+                'data': utils.base64_url_encode(encrypted_data),
+            }
+        ]}) as communicate:
+            history = record.RecordHistoryCommand.load_record_history(params, uid)
+
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]['record_key_unencrypted'],
+                         params.nested_share_records[uid]['record_key_unencrypted'])
+        self.assertEqual(
+            json.loads(history[0]['data_unencrypted'].decode())['title'],
+            'Encrypted history')
+        self.assertEqual(communicate.call_args.args[1]['record_uid'], uid)
+
+    def test_record_history_resolves_nsf_title_in_folder(self):
+        params = get_synced_params()
+        uid, history = self._make_nsf_history(params)
+        folder_uid = utils.generate_uid()
+        folder = subfolder.NestedShareFolderNode()
+        folder.uid = folder_uid
+        folder.name = 'NSF History Folder'
+        params.folder_cache[folder_uid] = folder
+        params.root_folder.subfolders.append(folder_uid)
+        params.subfolder_record_cache[folder_uid] = {uid}
+        command = record.RecordHistoryCommand()
+        with mock.patch.object(command, 'load_record_history', return_value=history) as load_history, \
+                mock.patch('keepercommander.commands.record.base.dump_report_data'):
+            command.execute(
+                params, record='NSF History Folder/NSF history title', action='list')
+
+        load_history.assert_called_once_with(params, uid)
+
+    def test_record_history_loads_nsf_json_string_data(self):
+        params = get_synced_params()
+        uid, _ = self._make_nsf_history(params)
+        params.nested_share_record_data[uid]['data_json'] = json.dumps({
+            'type': 'login',
+            'title': 'String JSON title',
+            'fields': [],
+        })
+
+        loaded = record.RecordHistoryCommand._load_record(params, uid)
+        self.assertIsInstance(loaded, vault.TypedRecord)
+        self.assertEqual(loaded.title, 'String JSON title')
+
+    def test_record_history_nsf_view_and_diff(self):
+        params = get_synced_params()
+        uid, history = self._make_nsf_history(params)
+        command = record.RecordHistoryCommand()
+        with mock.patch.object(command, 'load_record_history', return_value=history), \
+                mock.patch('builtins.print') as print_mock:
+            command.execute(params, record=uid, action='view', revision=1, format='json')
+
+        viewed = json.loads(print_mock.call_args.args[0])
+        self.assertEqual(viewed['title'], 'NSF history title')
+        self.assertEqual(viewed['fields'][0]['value'], ['old-file'])
+
+        with mock.patch.object(command, 'load_record_history', return_value=history), \
+                mock.patch('keepercommander.commands.record.base.dump_report_data',
+                           return_value=[]) as dump_report:
+            command.execute(params, record=uid, action='diff', format='json')
+
+        rows = dump_report.call_args.args[0]
+        file_ref_change = next(row for row in rows if row[1] == '(fileRef)')
+        self.assertEqual(file_ref_change[0], 'Current')
+        self.assertEqual(file_ref_change[2], 'new-file')
+        self.assertEqual(file_ref_change[3], 'old-file')
+
+    def test_record_history_nsf_restore_uses_nsf_update(self):
+        params = get_synced_params()
+        uid, history = self._make_nsf_history(params)
+        params.record_history[uid] = history
+        command = record.RecordHistoryCommand()
+        with mock.patch.object(command, 'load_record_history', return_value=history), \
+                mock.patch('keepercommander.nested_share_folder.update_record_v3',
+                           return_value={'success': True}) as update_nsf, \
+                mock.patch('keepercommander.api.update_record_v3') as update_classic:
+            command.execute(params, record=uid, action='restore', revision=1)
+
+        update_nsf.assert_called_once()
+        self.assertEqual(update_nsf.call_args.args[1], uid)
+        self.assertEqual(update_nsf.call_args.kwargs['data']['fields'][0]['value'], ['old-file'])
+        update_classic.assert_not_called()
+        self.assertTrue(params.sync_data)
+
+    def test_record_history_nsf_restore_out_of_sync_suggests_retry(self):
+        params = get_synced_params()
+        uid, history = self._make_nsf_history(params)
+        params.record_history[uid] = history
+        command = record.RecordHistoryCommand()
+        with mock.patch.object(command, 'load_record_history', return_value=history), \
+                mock.patch('keepercommander.nested_share_folder.update_record_v3',
+                           return_value={'success': False, 'status': 'RS_OUT_OF_SYNC'}):
+            with self.assertRaises(CommandError) as ctx:
+                command.execute(params, record=uid, action='restore', revision=1)
+
+        self.assertIn('Sync down and retry', str(ctx.exception))
+        self.assertIn(uid, params.record_history)
+
+    def test_record_history_nsf_legacy_restore_has_clear_error(self):
+        params = get_synced_params()
+        uid, history = self._make_nsf_history(params)
+        history[1] = {
+            'record_uid': uid,
+            'version': 2,
+            'revision': 9,
+            'record_key_unencrypted': params.nested_share_records[uid]['record_key_unencrypted'],
+            'data_unencrypted': json.dumps({
+                'title': 'Legacy revision',
+                'secret1': 'username',
+                'secret2': 'password',
+            }).encode(),
+        }
+        params.record_history[uid] = history
+        command = record.RecordHistoryCommand()
+        with mock.patch.object(command, 'load_record_history', return_value=history), \
+                mock.patch('keepercommander.nested_share_folder.update_record_v3') as update_nsf:
+            with self.assertRaises(CommandError) as ctx:
+                command.execute(params, record=uid, action='restore', revision=1)
+
+        self.assertIn('only typed (version 3+) records are supported', str(ctx.exception))
+        update_nsf.assert_not_called()
+
+    def test_record_history_classic_restore_uses_server_revert(self):
+        params = get_synced_params()
+        uid = next(
+            uid for uid in params.record_cache
+            if isinstance(vault.KeeperRecord.load(params, uid), vault.TypedRecord))
+        current = params.record_cache[uid]
+        rec = vault.KeeperRecord.load(params, uid)
+        historical = {
+            'record_uid': uid,
+            'version': 3,
+            'revision': max(1, current['revision'] - 1),
+            'record_key_unencrypted': current['record_key_unencrypted'],
+            'data_unencrypted': json.dumps({
+                'type': rec.type_name,
+                'title': 'Restored classic title',
+                'fields': [],
+            }).encode(),
+        }
+        params.record_history[uid] = []
+        response = record.record_pb2.RecordsModifyResponse()
+        result = response.records.add()
+        result.record_uid = utils.base64_url_decode(uid)
+        result.status = record.record_pb2.RS_SUCCESS
+        command = record.RecordHistoryCommand()
+        with mock.patch.object(command, 'load_record_history', return_value=[
+                {'record_uid': uid, 'revision': current['revision'], 'version': 3},
+                historical]), \
+                mock.patch('keepercommander.api.communicate_rest', return_value=response) as revert, \
+                mock.patch('keepercommander.api.update_record_v3') as update_classic, \
+                mock.patch('keepercommander.nested_share_folder.update_record_v3') as update_nsf:
+            command.execute(params, record=uid, action='restore', revision=1)
+
+        self.assertEqual(revert.call_args.args[2], 'vault/records_revert')
+        self.assertEqual(revert.call_args.args[1].records[0].revert_to_revision,
+                         historical['revision'])
+        update_classic.assert_not_called()
+        update_nsf.assert_not_called()
+
+    def test_record_history_legacy_classic_restore_uses_server_revert(self):
+        params = get_synced_params()
+        uid = next(
+            uid for uid in params.record_cache
+            if isinstance(vault.KeeperRecord.load(params, uid), vault.PasswordRecord))
+        current = params.record_cache[uid]
+        historical = {
+            'record_uid': uid,
+            'version': 2,
+            'revision': max(1, current['revision'] - 1),
+            'record_key_unencrypted': current['record_key_unencrypted'],
+            'data_unencrypted': json.dumps({
+                'title': 'Restored legacy title',
+                'secret1': 'legacy-user',
+                'secret2': 'legacy-password',
+                'link': 'https://example.com',
+            }).encode(),
+            'extra_unencrypted': b'{}',
+        }
+        params.record_history[uid] = []
+        response = record.record_pb2.RecordsModifyResponse()
+        result = response.records.add()
+        result.record_uid = utils.base64_url_decode(uid)
+        result.status = record.record_pb2.RS_SUCCESS
+
+        with mock.patch.object(record.RecordHistoryCommand, 'load_record_history',
+                               return_value=[
+                                   {'record_uid': uid, 'revision': current['revision'], 'version': 2},
+                                   historical]), \
+                mock.patch('keepercommander.api.communicate_rest', return_value=response) as revert, \
+                mock.patch('keepercommander.api.update_record_v3') as update_classic:
+            record.RecordHistoryCommand().execute(
+                params, record=uid, action='restore', revision=1)
+
+        self.assertEqual(revert.call_args.args[2], 'vault/records_revert')
+        self.assertEqual(revert.call_args.args[1].records[0].revert_to_revision,
+                         historical['revision'])
+        update_classic.assert_not_called()
+
+    def test_nsf_record_history_alias(self):
+        aliases = {}
+        command_info = {}
+        record.register_command_info(aliases, command_info)
+        self.assertEqual(aliases['nsf-record-history'], 'record-history')
+
+    def test_record_history_missing_key_is_reported(self):
+        params = get_synced_params()
+        uid = utils.generate_uid()
+        params.nested_share_records[uid] = {'revision': 1}
+
+        with self.assertRaises(CommandError) as ctx:
+            record.RecordHistoryCommand.load_record_history(params, uid)
+
+        self.assertIn('encryption key is unavailable', str(ctx.exception))
+
+    def test_record_history_api_error_is_reported(self):
+        params = get_synced_params()
+        uid = utils.generate_uid()
+        params.nested_share_records[uid] = {
+            'revision': 1,
+            'record_key_unencrypted': os.urandom(32),
+        }
+        with mock.patch('keepercommander.api.communicate', return_value={
+                'error': 'ACCESS_DENIED', 'message': 'History is unavailable'}):
+            with self.assertRaises(CommandError) as ctx:
+                record.RecordHistoryCommand.load_record_history(params, uid)
+
+        self.assertIn('History is unavailable', str(ctx.exception))
+
+    def test_record_history_decryption_error_is_clear(self):
+        params = get_synced_params()
+        uid = utils.generate_uid()
+        params.nested_share_records[uid] = {
+            'revision': 2,
+            'record_key_unencrypted': os.urandom(32),
+        }
+        with mock.patch('keepercommander.api.communicate', return_value={'history': [{
+                'revision': 1,
+                'version': 3,
+                'data': utils.base64_url_encode(b'invalid ciphertext'),
+        }]}):
+            with self.assertRaises(CommandError) as ctx:
+                record.RecordHistoryCommand.load_record_history(params, uid)
+
+        self.assertIn('previous record key', str(ctx.exception))
 

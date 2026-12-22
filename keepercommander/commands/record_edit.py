@@ -31,7 +31,8 @@ from ..commands import recordv3
 from ..enforcement import PasswordComplexityEnforcer, RecordTypeEnforcer
 from ..error import CommandError
 from ..params import KeeperParams, LAST_RECORD_UID
-from ..subfolder import try_resolve_path, find_folders, get_folder_path
+from ..subfolder import try_resolve_path, find_folders, get_folder_path, \
+    SharedFolderFolderNode, SharedFolderNode
 from ..proto import APIRequest_pb2
 from ..recordv3 import RecordV3
 
@@ -966,6 +967,54 @@ class RecordAddCommand(Command, RecordEditMixin):
     def get_parser(self):
         return record_add_parser
 
+    @staticmethod
+    def _check_shared_folder_add_permission(params, folder_uid):
+        """Reject record creation in a shared folder unless the user can manage records."""
+        folder = params.folder_cache.get(folder_uid) if folder_uid else None
+        if isinstance(folder, SharedFolderNode):
+            shared_folder_uid = folder.uid
+        elif isinstance(folder, SharedFolderFolderNode):
+            shared_folder_uid = folder.shared_folder_uid
+        else:
+            return
+
+        shared_folder = params.shared_folder_cache.get(shared_folder_uid)
+        # This is a client-side guard for a server path that may accept an
+        # unauthorized add, so fail closed when the shared-folder ACL is missing.
+        if not shared_folder:
+            raise CommandError(
+                'record-add',
+                'You do not have the required privilege to perform this operation.')
+
+        account_uid = utils.base64_url_encode(params.account_uid_bytes) \
+            if getattr(params, 'account_uid_bytes', None) else None
+        owner_uid = shared_folder.get('owner_account_uid')
+        owner_name = shared_folder.get('owner_username')
+        if owner_uid and account_uid and owner_uid == account_uid:
+            return
+        if owner_name and params.user and owner_name.casefold() == params.user.casefold():
+            return
+
+        user_has_permission = any(
+            (user.get('account_uid') and user.get('account_uid') == account_uid
+             or user.get('username') and params.user
+             and user['username'].casefold() == params.user.casefold())
+            and user.get('manage_records') is True
+            for user in shared_folder.get('users', []))
+        if user_has_permission:
+            return
+
+        team_has_permission = any(
+            team.get('manage_records') is True
+            and team.get('team_uid') in (getattr(params, 'team_cache', {}) or {})
+            for team in shared_folder.get('teams', []))
+        if team_has_permission:
+            return
+
+        raise CommandError(
+            'record-add',
+            'You do not have the required privilege to perform this operation.')
+
     def execute(self, params, **kwargs):
         if kwargs.get('syntax_help') is True:
             print(record_fields_description)
@@ -1022,6 +1071,7 @@ class RecordAddCommand(Command, RecordEditMixin):
         folder_uid = FolderMixin.resolve_folder(params, folder_name)
         if folder_name and not folder_uid:
             raise CommandError('record-add', f'Folder "{folder_name}" cannot be found')
+        self._check_shared_folder_add_permission(params, folder_uid)
 
         self.warnings.clear()
         title = kwargs.get('title')
