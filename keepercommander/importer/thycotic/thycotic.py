@@ -2842,7 +2842,9 @@ class ThycoticAuth:
         self._server_version = None  # type: Optional[Tuple[int, int]]
         self._version_lock = threading.Lock()
         self._version_probe_failed_at = None  # type: Optional[float]
-        warnings.simplefilter('ignore', InsecureRequestWarning)
+        self.verify_tls = True
+        if not self.verify_tls:
+            warnings.simplefilter('ignore', InsecureRequestWarning)
 
     def authenticate(self, username, password, on_totp=None):  # type: (str, str, Optional[Callable[[], str]]) -> None
         if isinstance(username, str):
@@ -2860,7 +2862,7 @@ class ThycoticAuth:
             'Secret Server token request password_length=%d proxy=%s',
             len(password or ''), 'yes' if self.proxy else 'no')
         rs = requests.post(self.base_url + 'oauth2/token', data=request_data, headers=headers,
-                           verify=False, proxies=self.proxy)
+                           verify=self.verify_tls, proxies=self.proxy)
         if rs.status_code != 200:
             if rs.status_code == 400:
                 error = self._json_message(rs, 'error')
@@ -2869,7 +2871,7 @@ class ThycoticAuth:
                     if code:
                         request_data['OTP'] = code
                         rs = requests.post(self.base_url + 'oauth2/token', data=request_data, headers=headers,
-                                           verify=False, proxies=self.proxy)
+                                           verify=self.verify_tls, proxies=self.proxy)
         if rs.status_code == 200:
             auth_rs = rs.json()
             self.access_token = auth_rs['access_token']
@@ -2891,7 +2893,7 @@ class ThycoticAuth:
             'Content-Type': 'application/x-www-form-urlencoded'
         }
         rs = requests.post(self.base_url + 'oauth2/token', data=request_data, headers=headers,
-                           verify=False, proxies=self.proxy)
+                           verify=self.verify_tls, proxies=self.proxy)
         if rs.status_code == 200:
             auth_rs = rs.json()
             self.access_token = auth_rs['access_token']
@@ -2922,7 +2924,7 @@ class ThycoticAuth:
         """GET that waits and retries when Secret Server answers 429 Too Many Requests."""
         attempt = 0
         while True:
-            rs = requests.get(url, verify=False, proxies=self.proxy, **kwargs)
+            rs = requests.get(url, verify=self.verify_tls, proxies=self.proxy, **kwargs)
             if rs.status_code != 429 or attempt >= self.max_throttle_retries:
                 return rs
             attempt += 1
