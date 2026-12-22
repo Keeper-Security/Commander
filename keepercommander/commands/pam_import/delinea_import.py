@@ -17,6 +17,7 @@ import re
 import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
+from collections.abc import Sized
 
 from ..base import Command, user_choice
 from ... import api, utils
@@ -256,24 +257,20 @@ class DelineaRedactor:
         if not isinstance(value, dict):
             return
 
-        if 'slug' in value and value.get('itemValue') and cls._is_sensitive_item(value):
-            value['itemValue'] = REDACTED_SECRET_VALUE
+        is_sensitive_item = 'slug' in value and cls._is_sensitive_item(value)
 
-        for key, child in list(value.items()):
+        for key, child in value.items():
             key_lower = str(key).casefold()
-            if cls._is_credential_key(key_lower):
+            if (is_sensitive_item and key_lower == 'itemvalue') or cls._is_credential_key(key_lower):
                 value[key] = cls._redact_credential_value(child)
             else:
                 cls._redact_value(child)
 
-    @classmethod
-    def _redact_credential_value(cls, value: Any) -> Any:
-        if isinstance(value, list):
-            return [cls._redact_credential_value(item) for item in value]
-        if isinstance(value, dict):
-            cls._redact_value(value)
+    @staticmethod
+    def _redact_credential_value(value: Any) -> Any:
+        if value is None or (isinstance(value, Sized) and len(value) == 0):
             return value
-        return REDACTED_SECRET_VALUE if value else value
+        return REDACTED_SECRET_VALUE
 
     @staticmethod
     def _is_sensitive_item(item: dict) -> bool:
