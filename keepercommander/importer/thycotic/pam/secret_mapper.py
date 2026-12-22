@@ -254,7 +254,7 @@ class _CachedPermissionReader:
             self._failures.add(key)
             raise
         self._rows_by_key[key] = list(rows or [])
-        return rows
+        return self._rows_by_key[key]
 
     def __getattr__(self, item: str) -> Any:
         return getattr(self._original, item)
@@ -395,7 +395,7 @@ class SecretMapper:
                 if secret_id:
                     break
             if not secret_id:
-                return ()
+                return (('unmapped', 0, ''),)
             try:
                 secret = self._client.get_secret(secret_id)
             except Exception:
@@ -408,7 +408,7 @@ class SecretMapper:
             if key in self._permission_failures:
                 return (('secret', secret_id, ''),)
             if key not in self._permission_rows:
-                return ()
+                return (('unknown_permissions', secret_id, ''),)
             rows = self._permission_rows[key]
             parsed = []
             for row in rows:
