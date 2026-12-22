@@ -1,5 +1,6 @@
 """Crosswalk CSV round-trip, discovery and checks; NSF config lookup; secret grants."""
 
+import csv
 import json
 import os
 import sys
@@ -24,7 +25,13 @@ from keepercommander.importer.thycotic.pam import (
     SecretGrantTarget,
     SecretPolicyResolver,
 )
-from keepercommander.importer.thycotic.pam.crosswalk import DEFAULT_CROSSWALK
+from keepercommander.importer.thycotic.pam.crosswalk import (
+    DEFAULT_CROSSWALK,
+    _escape_csv_formula,
+    _skip_ignorable,
+
+    _unescape_csv_formula,
+)
 
 sys.path.insert(0, os.path.dirname(__file__))
 from _delinea_fixtures import items, secret  # noqa: E402
@@ -188,6 +195,65 @@ class TestCrosswalk(unittest.TestCase):
         missing = secret(2, 'ad', items=items(username='u', password='p'))
         self.assertNotIn('no host', CrosswalkAuditor._find_mapping_problems(mapping, present))
         self.assertIn('no host', CrosswalkAuditor._find_mapping_problems(mapping, missing))
+
+
+class TestCsvFormulaEscaping(unittest.TestCase):
+    UNSAFE = (
+        '=1+1', '+1', '-1', '@SUM(A1)', ' =x',
+        '\n=1+1', '\r\n=1+1', '\x0b@SUM(A1)', '\x0c+1', '\u00a0=x',
+        '\x00=cmd', '\x01=cmd', '\x1b-1', '\x7f=x', '\x81=x', '\x9f@x',
+        '\tfoo', '\rfoo',
+    )
+    SAFE = ('', 'plain', 'Unix Account (SSH)', 'a=b', "it's", '\x01plain')
+
+    def test_skip_ignorable_returns_first_significant_index(self):
+        self.assertEqual(_skip_ignorable(''), 0)
+        self.assertEqual(_skip_ignorable('abc'), 0)
+        self.assertEqual(_skip_ignorable(' \n\x01\x7f\x85=x'), 5)
+        self.assertEqual(_skip_ignorable('\n\t '), 3)
+        self.assertEqual(_skip_ignorable('ab  c', 2), 4)
+        self.assertEqual(_skip_ignorable('abc', 10), 10)
+
+    def test_skip_ignorable_rejects_negative_start(self):
+        with self.assertRaises(ValueError):
+            _skip_ignorable('abc', -1)
+
+    def test_escape_prefixes_unsafe_values(self):
+        for value in self.UNSAFE:
+            with self.subTest(value=value):
+                self.assertEqual(_escape_csv_formula(value), "'" + value)
+
+    def test_escape_leaves_safe_values(self):
+        for value in self.SAFE:
+            with self.subTest(value=value):
+                self.assertEqual(_escape_csv_formula(value), value)
+        self.assertEqual(_escape_csv_formula(None), '')
+        self.assertEqual(_escape_csv_formula(42), '42')
+
+    def test_unescape_reverses_escape(self):
+        for value in self.UNSAFE:
+            with self.subTest(value=value):
+                self.assertEqual(_unescape_csv_formula(_escape_csv_formula(value)), value)
+
+    def test_unescape_keeps_quote_on_non_formula(self):
+        self.assertEqual(_unescape_csv_formula("'plain"), "'plain")
+        self.assertEqual(_unescape_csv_formula('  plain  '), 'plain')
+        self.assertEqual(_unescape_csv_formula(None), '')
+
+    def test_csv_file_round_trip_guards_control_prefixed_names(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        path = os.path.join(temp_dir.name, 'cw.csv')
+        names = ('\n=HYPERLINK("x")', '\x01=cmd', '\x0b@SUM(A1)')
+        rows = [CrosswalkRow(i, name, templates=[name], secret_count=1, mapping=None)
+                for i, name in enumerate(names, 1)]
+        Crosswalk.write_crosswalk_csv(rows, path)
+        with open(path, encoding='utf-8', newline='') as csv_file:
+            exported = list(csv.DictReader(csv_file))
+        for name, row in zip(names, exported):
+            with self.subTest(name=name):
+                self.assertEqual(row['changer_name'], "'" + name)
+                self.assertEqual(row['templates'], "'" + name)
 
 
 class TestSecretsForTemplate(unittest.TestCase):
