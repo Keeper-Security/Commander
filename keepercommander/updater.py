@@ -274,8 +274,16 @@ def extract_archive(archive, dest):  # type: (str, str) -> None
             m.mode &= 0o777                       # no setuid / setgid / sticky bits
             if hasattr(os, 'getuid'):
                 m.uid, m.gid = os.getuid(), os.getgid()   # never apply ownership recorded in the archive
-        for m in members:
-            tf.extract(m, root)
+        # The checks above see the disk before any link is extracted; the data filter checks each member as it is
+        # extracted, so a link created by an earlier member cannot redirect a later one outside root.
+        if hasattr(tarfile, 'data_filter'):
+            try:
+                tf.extractall(root, members=members, filter='data')
+            except tarfile.FilterError as e:
+                raise UpdateError('archive contains an unsafe entry: {0}'.format(e))
+        else:
+            for m in members:
+                tf.extract(m, root)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

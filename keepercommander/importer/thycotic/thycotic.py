@@ -50,7 +50,9 @@ from .constants import (
 )
 from ... import record_types, vault, api
 from .nsf_acl import (
+    DOWNGRADED_ACCESS_ACTION,
     REVOKED_ACCESS_ACTION,
+    downgraded_folder_roles,
     merge_nsf_roles,
     folder_roles_by_email,
     nsf_acl_log,
@@ -1155,6 +1157,9 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         # {(secret_id, title, email, folder_role), ...} for non-inheriting secrets that
         # omit a folder principal — NSF cannot express a deny share.
         self._nsf_revoked_access = []
+        # {(secret_id, title, email, folder_role, secret_role), ...} where the folder
+        # role grants more than the secret role — NSF cannot reduce folder access.
+        self._nsf_downgraded_access = []
         self._nsf_team_cache = {}  # type: Dict[str, Optional[str]]
         self._nsf_folder_permission_cache = {}  # type: Dict[int, list]
 
@@ -1882,10 +1887,12 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
     def do_import(self, filename, **kwargs):
         # type: (ThycoticImporter, str, ...) -> Iterable[Union[Record, SharedFolder]]
         self._nsf_revoked_access = []
+        self._nsf_downgraded_access = []
         try:
             yield from self._do_import_body(filename, **kwargs)
         finally:
             self.print_nsf_revoked_access()
+            self.print_nsf_downgraded_access()
 
     def _do_import_body(self, filename, **kwargs):
         # type: (ThycoticImporter, str, ...) -> Iterable[Union[Record, SharedFolder]]
@@ -2423,19 +2430,35 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             print(f'\nSkipped {len(skipped_fields)} Fields:')
             print(tabulate(skipped_fields, headers='keys', maxcolwidths=[None, 40, None, None, 80]), end='\n\n')
 
-    def print_nsf_revoked_access(self):
-        """Surface folder principals omitted from non-inheriting secret ACLs (no NSF deny)."""
-        rows = getattr(self, '_nsf_revoked_access', None) or []
+    def _print_nsf_acl_table(self, attr_name, headers, heading, action):
+        # type: (str, List[str], str, str) -> None
+        """Print the tracked ``self.<attr_name>`` rows as a table, then the follow-up action."""
+        rows = getattr(self, attr_name, None) or []
         if not rows:
             return
-        table = [
-            {'Secret ID': secret_id, 'Title': title, 'Email': email, 'Folder role': folder_role}
-            for secret_id, title, email, folder_role in rows
-        ]
-        print(f'\nNSF ACL warning: {len(table)} principal(s) removed from a secret in Delinea '
-              f'but still have folder access in Keeper (NSF cannot deny record access):')
-        print(tabulate(table, headers='keys', maxcolwidths=[None, 40, None, None]), end='\n\n')
-        print(f'  {REVOKED_ACCESS_ACTION}\n')
+        table = [dict(zip(headers, row)) for row in rows]
+        maxcolwidths = [None, 40] + [None] * (len(headers) - 2)
+        print(f'\nNSF ACL warning: {len(table)} {heading}:')
+        print(tabulate(table, headers='keys', maxcolwidths=maxcolwidths), end='\n\n')
+        print(f'  {action}\n')
+
+    def print_nsf_revoked_access(self):
+        """Surface folder principals omitted from non-inheriting secret ACLs (no NSF deny)."""
+        self._print_nsf_acl_table(
+            '_nsf_revoked_access',
+            ['Secret ID', 'Title', 'Email', 'Folder role'],
+            'principal(s) removed from a secret in Delinea but still have folder access in Keeper '
+            '(NSF cannot deny record access)',
+            REVOKED_ACCESS_ACTION)
+
+    def print_nsf_downgraded_access(self):
+        """Surface principals whose secret role is lower than their folder role (no NSF reduce)."""
+        self._print_nsf_acl_table(
+            '_nsf_downgraded_access',
+            ['Secret ID', 'Title', 'Email', 'Folder role', 'Secret role'],
+            'principal(s) have a lower role on a secret in Delinea than on its folder, but keep the '
+            'folder role in Keeper (NSF cannot reduce folder access)',
+            DOWNGRADED_ACCESS_ACTION)
 
     def _build_nsf_folder_permission(
         self,
@@ -2675,25 +2698,40 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             params=params,
         )
 
+    def _track_nsf_acl_warnings(self, attr_name, record, secret_id, rows, log_format, log_suffix=()):
+        # type: (str, Record, int, List[Tuple[str, ...]], str, Tuple) -> None
+        """Log each ``(email, folder_role, ...)`` row and append it to ``self.<attr_name>``."""
+        if not rows:
+            return
+        title = record.title or ''
+        tracked = getattr(self, attr_name, None)
+        if tracked is None:
+            tracked = []
+            setattr(self, attr_name, tracked)
+        for row in rows:
+            logging.warning(log_format, secret_id, title, *row, *log_suffix)
+            tracked.append((secret_id, title, *row))
+
     def _warn_nsf_revoked_access(self, record, secret_id, folder_baseline, record_roles, import_user=''):
         # type: (Record, int, Dict[str, str], Dict[str, str], str) -> None
         """Warn when folder principals are omitted from a non-inheriting secret (no NSF deny)."""
         revoked = revoked_folder_emails(folder_baseline, record_roles)
         if import_user:
             revoked = [email for email in revoked if email.strip().lower() != import_user]
-        if not revoked:
-            return
-        title = record.title or ''
-        tracked = getattr(self, '_nsf_revoked_access', None)
-        if tracked is None:
-            self._nsf_revoked_access = tracked = []
-        for email in revoked:
-            folder_role = folder_baseline.get(email) or '-'
-            logging.warning(
-                'NSF ACL: secret id=%s title=%r: %s has folder role %s but was removed from the '
-                'secret ACL — %s',
-                secret_id, title, email, folder_role, REVOKED_ACCESS_ACTION)
-            tracked.append((secret_id, title, email, folder_role))
+        rows = [(email, folder_baseline.get(email) or '-') for email in revoked]
+        self._track_nsf_acl_warnings(
+            '_nsf_revoked_access', record, secret_id, rows,
+            'NSF ACL: secret id=%s title=%r: %s has folder role %s but was removed from the '
+            'secret ACL — %s',
+            log_suffix=(REVOKED_ACCESS_ACTION,))
+
+    def _warn_nsf_downgraded_access(self, record, secret_id, folder_baseline, record_roles):
+        # type: (Record, int, Dict[str, str], Dict[str, str]) -> None
+        """Warn when a secret role is lower than the folder role (a record share cannot reduce it)."""
+        downgraded = downgraded_folder_roles(folder_baseline, record_roles)
+        self._track_nsf_acl_warnings(
+            '_nsf_downgraded_access', record, secret_id, downgraded,
+            'NSF ACL: secret id=%s title=%r: %s has folder role %s but secret role %s')
 
     def _attach_secret_nsf_permissions(
         self,
@@ -2744,6 +2782,10 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
 
         if check_revocations:
             self._warn_nsf_revoked_access(record, secret_id, folder_baseline or {}, record_roles, import_user)
+        # Applies whether or not the secret inherits: a folder row such as
+        # Owner/View still leaves the user with full-manager on the record.
+        if folder_baseline:
+            self._warn_nsf_downgraded_access(record, secret_id, folder_baseline, record_roles)
 
         shares = nsf_record_shares_for_secret_acl(record_roles, folder_baseline)
         shared_emails = {email for email, _ in shares}
@@ -2800,7 +2842,9 @@ class ThycoticAuth:
         self._server_version = None  # type: Optional[Tuple[int, int]]
         self._version_lock = threading.Lock()
         self._version_probe_failed_at = None  # type: Optional[float]
-        warnings.simplefilter('ignore', InsecureRequestWarning)
+        self.verify_tls = True
+        if not self.verify_tls:
+            warnings.simplefilter('ignore', InsecureRequestWarning)
 
     def authenticate(self, username, password, on_totp=None):  # type: (str, str, Optional[Callable[[], str]]) -> None
         if isinstance(username, str):
@@ -2818,7 +2862,7 @@ class ThycoticAuth:
             'Secret Server token request password_length=%d proxy=%s',
             len(password or ''), 'yes' if self.proxy else 'no')
         rs = requests.post(self.base_url + 'oauth2/token', data=request_data, headers=headers,
-                           verify=False, proxies=self.proxy)
+                           verify=self.verify_tls, proxies=self.proxy)
         if rs.status_code != 200:
             if rs.status_code == 400:
                 error = self._json_message(rs, 'error')
@@ -2827,7 +2871,7 @@ class ThycoticAuth:
                     if code:
                         request_data['OTP'] = code
                         rs = requests.post(self.base_url + 'oauth2/token', data=request_data, headers=headers,
-                                           verify=False, proxies=self.proxy)
+                                           verify=self.verify_tls, proxies=self.proxy)
         if rs.status_code == 200:
             auth_rs = rs.json()
             self.access_token = auth_rs['access_token']
@@ -2849,7 +2893,7 @@ class ThycoticAuth:
             'Content-Type': 'application/x-www-form-urlencoded'
         }
         rs = requests.post(self.base_url + 'oauth2/token', data=request_data, headers=headers,
-                           verify=False, proxies=self.proxy)
+                           verify=self.verify_tls, proxies=self.proxy)
         if rs.status_code == 200:
             auth_rs = rs.json()
             self.access_token = auth_rs['access_token']
@@ -2880,7 +2924,7 @@ class ThycoticAuth:
         """GET that waits and retries when Secret Server answers 429 Too Many Requests."""
         attempt = 0
         while True:
-            rs = requests.get(url, verify=False, proxies=self.proxy, **kwargs)
+            rs = requests.get(url, verify=self.verify_tls, proxies=self.proxy, **kwargs)
             if rs.status_code != 429 or attempt >= self.max_throttle_retries:
                 return rs
             attempt += 1
@@ -3325,10 +3369,7 @@ class ThycoticMembershipDownload(BaseDownloadMembership, ThycoticMixin):
                             sf_groups.add(group_id)
             yield shared_folder
 
-        if kwargs.get('folders_only') is True:
-            return
-
-        if len(sf_groups) > 0:
+        if kwargs.get('folders_only') is not True and len(sf_groups) > 0:
             shown = False
 
             def progress(position, total):
@@ -3357,7 +3398,11 @@ class ThycoticMembershipDownload(BaseDownloadMembership, ThycoticMixin):
 
                     yield team
 
-        yield from ThycoticMembershipDownload.iter_secret_shares(auth, folders, kwargs.get('workers'))
+        if kwargs.get('include_record_shares') is True:
+            logging.info('Including Delinea secret shares')
+            yield from ThycoticMembershipDownload.iter_secret_shares(auth, folders, kwargs.get('workers'))
+        else:
+            logging.debug('Delinea secret shares omitted; pass --include-record-shares to include them')
 
 
 class ThycoticRecordTypeDownload(BaseDownloadRecordType, ThycoticMixin):

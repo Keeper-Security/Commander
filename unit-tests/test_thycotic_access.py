@@ -167,7 +167,7 @@ class TestThycoticFolderAcl(TestCase):
 
 
 class TestThycoticSecretRecordPermissions(TestCase):
-    def _download(self, secret, permission_rows):
+    def _download(self, secret, permission_rows, include_record_shares=True):
         calls = []
 
         def search(self, endpoint):
@@ -189,7 +189,8 @@ class TestThycoticSecretRecordPermissions(TestCase):
         auth = mock.Mock()
         auth.thycotic_search.side_effect = search.__get__(auth, type(auth))
         with mock.patch.object(thycotic.ThycoticMixin, 'connect_to_server', return_value=auth):
-            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(None))
+            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(
+                None, include_record_shares=include_record_shares))
         records = [item for item in downloaded if getattr(item, 'shares', None)]
         return records, calls
 
@@ -203,6 +204,15 @@ class TestThycoticSecretRecordPermissions(TestCase):
 
     def _shares(self, record):
         return {share.name: (share.can_edit, share.can_share) for share in record.shares or []}
+
+    def test_record_shares_stay_out_until_the_flag_is_set(self):
+        records, calls = self._download(self._secret(False), [
+            {'userId': 5, 'secretId': 100, 'secretAccessRoleName': 'View'},
+        ], include_record_shares=False)
+        self.assertEqual(records, [])
+        self.assertFalse(any(
+            call.startswith('/v2/secrets') or call.startswith('/v1/secret-permissions')
+            for call in calls))
 
     def test_broken_inheritance_maps_provisioned_email(self):
         records, calls = self._download(self._secret(False), [
@@ -265,7 +275,8 @@ class TestThycoticSecretRecordPermissions(TestCase):
         auth = mock.Mock()
         auth.thycotic_search.side_effect = search.__get__(auth, type(auth))
         with mock.patch.object(thycotic.ThycoticMixin, 'connect_to_server', return_value=auth):
-            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(None))
+            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(
+                None, include_record_shares=True))
         records = [item for item in downloaded if getattr(item, 'shares', None)]
         self.assertEqual(self._shares(records[0]), {
             'owner@example.com': (True, False),
@@ -313,7 +324,8 @@ class TestThycoticSecretRecordPermissions(TestCase):
         auth = mock.Mock()
         auth.thycotic_search.side_effect = search.__get__(auth, type(auth))
         with mock.patch.object(thycotic.ThycoticMixin, 'connect_to_server', return_value=auth):
-            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(None))
+            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(
+                None, include_record_shares=True))
         records = [item for item in downloaded if getattr(item, 'shares', None)]
         self.assertEqual(self._shares(records[0]), {
             'owner@example.com': (True, False),
@@ -369,7 +381,7 @@ class TestThycoticSecretRecordPermissions(TestCase):
         auth = mock.Mock()
         auth.thycotic_search.side_effect = search.__get__(auth, type(auth))
         with mock.patch.object(thycotic.ThycoticMixin, 'connect_to_server', return_value=auth):
-            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(None))
+            downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(None, include_record_shares=True))
         records = [item for item in downloaded if getattr(item, 'shares', None)]
         self.assertEqual(self._shares(records[0]), {
             'owner@example.com': (False, False),
@@ -1516,3 +1528,49 @@ class TestLocateLogsSkippedRecords(TestCase):
         self.assertEqual(len(located), 1)
         warning.assert_not_called()
         info.assert_not_called()
+
+class TestThycoticAuthTlsVerification(TestCase):
+    @staticmethod
+    def _token_response(status_code=200, payload=None):
+        rs = mock.Mock()
+        rs.status_code = status_code
+        rs.json.return_value = payload if payload is not None else {
+            'access_token': 'tok',
+            'expires_in': 1200,
+            'refresh_token': 'ref',
+        }
+        return rs
+
+    def test_authenticate_verifies_tls(self):
+        auth = thycotic.ThycoticAuth('https://ss.example.com')
+        with mock.patch.object(thycotic.requests, 'post', return_value=self._token_response()) as post:
+            auth.authenticate('alice', 'secret')
+        post.assert_called_once()
+        self.assertIs(post.call_args.kwargs['verify'], True)
+
+    def test_authenticate_totp_retry_verifies_tls(self):
+        auth = thycotic.ThycoticAuth('https://ss.example.com')
+        totp_required = self._token_response(status_code=400, payload={'error': 'TOTP required'})
+        ok = self._token_response()
+        with mock.patch.object(thycotic.requests, 'post', side_effect=[totp_required, ok]) as post:
+            auth.authenticate('alice', 'secret', on_totp=lambda: '123456')
+        self.assertEqual(post.call_count, 2)
+        for call in post.call_args_list:
+            self.assertIs(call.kwargs['verify'], True)
+
+    def test_refresh_auth_token_verifies_tls(self):
+        auth = thycotic.ThycoticAuth('https://ss.example.com')
+        auth.refresh_token = 'ref-old'
+        with mock.patch.object(thycotic.requests, 'post', return_value=self._token_response()) as post:
+            auth.refresh_auth_token()
+        post.assert_called_once()
+        self.assertIs(post.call_args.kwargs['verify'], True)
+
+    def test_get_verifies_tls(self):
+        auth = thycotic.ThycoticAuth('https://ss.example.com')
+        ok = mock.Mock(status_code=200)
+        with mock.patch.object(thycotic.requests, 'get', return_value=ok) as get:
+            auth._get('https://ss.example.com/api/v1/secrets/1')
+        get.assert_called_once()
+        self.assertIs(get.call_args.kwargs['verify'], True)
+

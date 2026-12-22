@@ -3199,7 +3199,7 @@ class KSMCommand(Command):
                 config_dict['appOwnerPublicKey'] = bytes_to_base64(owner_public_key)
 
         config_str = KSMCommand.convert_config_dict(config_dict, config_init)
-        fd = os.open(config_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(config_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0), 0o600)
         with os.fdopen(fd, 'w') as f:
             f.write(config_str)
         os.chmod(config_file, 0o600)

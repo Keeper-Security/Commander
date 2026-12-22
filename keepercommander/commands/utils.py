@@ -1739,6 +1739,13 @@ class KeepAliveCommand(Command):
         """Just send the keepalive."""
         api.send_keepalive(params)
 
+_PROXY_PASSWORD_RE = re.compile(r'(://[^:/@]*:)[^/]*@')
+
+
+def _proxy_for_display(proxy):   # type: (str) -> str
+    return _PROXY_PASSWORD_RE.sub(r'\1***@', proxy or '')
+
+
 class ProxyCommand(Command):
     def get_parser(self):  # type: () -> Optional[argparse.ArgumentParser]
         return proxy_parser
@@ -1757,7 +1764,7 @@ class ProxyCommand(Command):
                         is_valid = True
                         break
                 if not is_valid:
-                    logging.warning('Proxy server "%s" does not appear to be a valid proxy URL', proxy_server)
+                    logging.warning('Proxy server "%s" does not appear to be a valid proxy URL', _proxy_for_display(proxy_server))
                     proxy_server = ''
             else:
                 logging.warning('"add" action requires "proxy" parameter.')
@@ -1770,7 +1777,7 @@ class ProxyCommand(Command):
             params.proxy = None
 
         if params.proxy:
-            logging.info('Proxy server: %s', params.proxy)
+            logging.info('Proxy server: %s', _proxy_for_display(params.proxy))
         else:
             logging.info('Proxy is not configured.')
 
@@ -2100,7 +2107,7 @@ class LogoutCommand(Command):
 
             sp_url_builder = sp_url_builder._replace(path=sp_url_builder.path.replace('/login', '/logout'), query=urllib.parse.urlencode(sp_url_query, doseq=True))
             sp_url = urllib.parse.urlunparse(sp_url_builder)
-            logging.info('SSO Logout URL\n%s', sp_url)
+            print(f'SSO Logout URL\n{sp_url}')
 
         # Preserve commands queue (clear_session() clears it, but we need 'q' to exit)
         saved_commands = list(params.commands)

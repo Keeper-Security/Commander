@@ -142,13 +142,14 @@ class PAMDebugInfoCommand(PAMGatewayActionDiscoverCommandBase):
                       f"Value(s): {display_value}")
             elif f.label == "privatePEMKey":
                 display_value = f"{bcolors.OKGREEN}Private Key is set{bcolors.ENDC}"
-                if field.value == 0 or len(f.value) == 0:
+                if f.value == 0 or len(f.value) == 0:
                     display_value = f"{bcolors.WARNING}Private Key IS NOT set{bcolors.ENDC}"
                 print(f"   * Type: {f.type}, Label: {f.label or bcolors.OKBLUE + 'NO LABEL' + bcolors.ENDC}, "
                       f"Value(s): {display_value}")
-            elif f.type == "secret":
+            elif f.type in ("secret", "oneTimeCode", "otp", "pinCode", "keyPair", "note",
+                            "securityQuestion", "paymentCard", "bankAccount", "json", "cnappSettings"):
                 display_value = f"{bcolors.OKGREEN}Secret value is set{bcolors.ENDC}"
-                if field.value == 0 or len(f.value) == 0:
+                if f.value == 0 or len(f.value) == 0:
                     display_value = f"Secret value IS NOT set"
                 print(f"   * Type: {f.type}, Label: {f.label or bcolors.OKBLUE + 'NO LABEL' + bcolors.ENDC}, "
                       f"Value(s): {display_value}")

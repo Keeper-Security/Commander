@@ -22,7 +22,7 @@ import requests
 from keeper_secrets_manager_core.utils import url_safe_str_to_bytes
 
 from .base import Command, GroupCommand, user_choice, dump_report_data, report_output_parser, json_output_parser, field_to_title, FolderMixin
-from .discoveryrotation import PAMLegacyCommand, ensure_gateway_management_allowed
+from .discoveryrotation import PAMLegacyCommand, ensure_gateway_management_allowed, ensure_gateway_application_access
 from .folder import FolderMoveCommand
 from .ksm import KSMCommand
 from .pam import gateway_helper, router_helper
@@ -1720,6 +1720,7 @@ class PAMGatewayRemoveCommand(Command):
                         if utils.base64_url_encode(x.controllerUid) == gateway_name
                         or x.controllerName.lower() == gateway_name.lower()), None)
         if gateway:
+            ensure_gateway_application_access(params, gateway, 'dr-remove-gateway')
             gateway_helper.remove_gateway(params, gateway.controllerUid)
             logging.info('Gateway %s has been removed.', gateway.controllerName)
         else:

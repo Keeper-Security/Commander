@@ -99,6 +99,7 @@ def register_command_info(aliases, command_info):
     aliases['lsf'] = 'list-sf'
     aliases['lt'] = 'list-team'
     aliases['rh'] = 'record-history'
+    aliases['nsf-record-history'] = 'record-history'
     aliases['srr'] = 'shared-records-report'
     aliases['ra'] = 'record-add'
     aliases['ru'] = 'record-update'
@@ -738,8 +739,8 @@ class RecordGetUidCommand(Command):
                     # 'note' = Secured Note — sensitive, masked by design.
                     # 'passkey' omitted: early-exit handler renders only non-sensitive sub-fields.
                     _MASKED_FIELD_TYPES = frozenset({
-                        'secret', 'pinCode', 'note', 'json', 'oneTimeCode',
-                        'paymentCard', 'bankAccount', 'keyPair', 'securityQuestion',
+                        'secret', 'pinCode', 'note', 'json', 'oneTimeCode', 'password',
+                        'paymentCard', 'bankAccount', 'keyPair', 'securityQuestion', 'cnappSettings',
                     })
                     unmask = kwargs.get('unmask') is True
                     for cf in (r.custom_fields or []):
@@ -2098,6 +2099,13 @@ class TrashMixin:
     deleted_shared_folder_cache = {}
 
     @staticmethod
+    def clear_cache():   # type: () -> None
+        TrashMixin.last_revision = 0
+        TrashMixin.deleted_record_cache.clear()
+        TrashMixin.orphaned_record_cache.clear()
+        TrashMixin.deleted_shared_folder_cache.clear()
+
+    @staticmethod
     def _ensure_deleted_records_loaded(params, reload=False):   # type: (KeeperParams, bool) -> None
         if params.revision != TrashMixin.last_revision or reload:
             # 1
@@ -2767,7 +2775,8 @@ class RecordHistoryCommand(Command, RecordMixin):
         verbose = kwargs.get('verbose') or False
 
         record_uid = None
-        if record_name in params.record_cache:
+        nested_records = getattr(params, 'nested_share_records', {}) or {}
+        if record_name in params.record_cache or record_name in nested_records:
             record_uid = record_name
         else:
             rs = try_resolve_path(params, record_name)
@@ -2777,8 +2786,8 @@ class RecordHistoryCommand(Command, RecordMixin):
                     folder_uid = folder.uid or ''
                     if folder_uid in params.subfolder_record_cache:
                         for uid in params.subfolder_record_cache[folder_uid]:
-                            r = api.get_record(params, uid)
-                            if r.title.lower() == record_name.lower():
+                            r = self._load_record(params, uid)
+                            if r and r.title.lower() == record_name.lower():
                                 record_uid = uid
                                 break
 
@@ -2814,7 +2823,7 @@ class RecordHistoryCommand(Command, RecordMixin):
 
             if action == 'view':
                 rev = history[index]
-                record = vault.KeeperRecord.load(params, rev)
+                record = self._load_record(params, rev)
                 fmt = kwargs.get('format') or ''
 
                 if fmt == 'json':
@@ -2868,6 +2877,7 @@ class RecordHistoryCommand(Command, RecordMixin):
                             output += '.json'
                         with open(output, 'w') as f:
                             json.dump(ro, f, indent=2)
+                        utils.set_file_permissions(output)
                     else:
                         print(json.dumps(ro, indent=2))
                     return
@@ -2876,7 +2886,7 @@ class RecordHistoryCommand(Command, RecordMixin):
                 for name, value in record.enumerate_fields():
                     if value:
                         if isinstance(value, list):
-                            value = '\n'.join(value)
+                            value = self._history_value_to_text(value)
                         # if len(value) > 100:
                         #     value = value[:99] + '...'
                         rows.append([name, value])
@@ -2888,21 +2898,21 @@ class RecordHistoryCommand(Command, RecordMixin):
 
             elif action == 'diff':
                 count = length - 1
-                current = vault.KeeperRecord.load(params, history[index])
+                current = self._load_record(params, history[index])
                 rows = []
                 while count >= 0 and current:
-                    previous = vault.KeeperRecord.load(params, history[index + 1]) if index < (length - 1) else None
+                    previous = self._load_record(params, history[index + 1]) if index < (length - 1) else None
                     cur = collections.OrderedDict()
                     last_pos = len(rows)
                     for name, value in current.enumerate_fields():
                         if isinstance(value, list):
-                            value = '\n'.join(value)
+                            value = self._history_value_to_text(value)
                         cur[name] = value
                     pre = collections.OrderedDict()
                     if previous:
                         for name, value in previous.enumerate_fields():
                             if isinstance(value, list):
-                                value = '\n'.join(value)
+                                value = self._history_value_to_text(value)
                             pre[name] = value
                     for name, value in cur.items():
                         if name in pre:
@@ -2916,7 +2926,7 @@ class RecordHistoryCommand(Command, RecordMixin):
                     for name, value in pre.items():
                         if value:
                             if isinstance(value, list):
-                                value = '\n'.join(value)
+                                value = self._history_value_to_text(value)
                             rows.append(['', name, '', value])
 
                     version = 'Current' if index == 0 else f'V.{length - index}'
@@ -2948,27 +2958,89 @@ class RecordHistoryCommand(Command, RecordMixin):
                 if revision == 0:
                     raise CommandError('history', f'Invalid revision to restore: Revisions: 1-{length - 1}')
                 rev = history[index]
-                record = vault.KeeperRecord.load(params, rev)
+                record = self._load_record(params, rev)
+                if not record:
+                    raise CommandError('history', f'Cannot load record revision V.{revision}')
 
-                r_uid = utils.base64_url_decode(record.record_uid)
-                roq = record_pb2.RecordRevert()
-                roq.record_uid = r_uid
-                roq.revert_to_revision = record.revision
+                if record_uid in nested_records:
+                    if not isinstance(record, vault.TypedRecord):
+                        raise CommandError(
+                            'history',
+                            'Cannot restore this Nested Share Folder history revision: '
+                            'only typed (version 3+) records are supported.')
+                    from .. import nested_share_folder as _nsf
+                    result = _nsf.update_record_v3(
+                        params, record_uid,
+                        data=vault_extensions.extract_typed_record_data(record))
+                    if not result or not result.get('success'):
+                        status = result.get('status') if isinstance(result, dict) else None
+                        if status == 'RS_OUT_OF_SYNC':
+                            raise CommandError(
+                                'history',
+                                'The Nested Share Folder record changed during restore. '
+                                'Sync down and retry the restore.')
+                        message = result.get('message', '') if isinstance(result, dict) else ''
+                        error_detail = message or status or 'record update failed'
+                        raise CommandError(
+                            'history',
+                            f'Failed to restore record \"{record.record_uid}\": '
+                            f'{error_detail}')
+                else:
+                    r_uid = utils.base64_url_decode(record.record_uid)
+                    roq = record_pb2.RecordRevert()
+                    roq.record_uid = r_uid
+                    roq.revert_to_revision = record.revision
 
-                rq = record_pb2.RecordsRevertRequest()
-                rq.records.append(roq)
+                    rq = record_pb2.RecordsRevertRequest()
+                    rq.records.append(roq)
 
-                rs = api.communicate_rest(params, rq, 'vault/records_revert', rs_type=record_pb2.RecordsModifyResponse)
+                    rs = api.communicate_rest(
+                        params, rq, 'vault/records_revert',
+                        rs_type=record_pb2.RecordsModifyResponse)
 
-                ros = next((x for x in rs.records if x.record_uid == r_uid), None)
-                if ros:
-                    if ros.status != record_pb2.RS_SUCCESS:
-                        raise CommandError('history', f'Failed to restore record \"{record.record_uid}\": {ros.message}')
+                    ros = next((x for x in rs.records if x.record_uid == r_uid), None)
+                    if ros and ros.status != record_pb2.RS_SUCCESS:
+                        raise CommandError(
+                            'history',
+                            f'Failed to restore record \"{record.record_uid}\": {ros.message}')
 
                 del params.record_history[record.record_uid]
                 params.queue_audit_event('revision_restored', record_uid=record_uid)
                 params.sync_data = True
                 logging.info('Record \"%s\" revision V.%d has been restored', record.title, revision)
+
+    @staticmethod
+    def _load_record(params, record):
+        """Load classic or NSF records, including historical record dictionaries."""
+        if isinstance(record, str):
+            nested_record = (getattr(params, 'nested_share_records', {}) or {}).get(record)
+            if nested_record:
+                loaded = vault.KeeperRecord.load(params, nested_record)
+                if loaded:
+                    return loaded
+                nsf_data = (getattr(params, 'nested_share_record_data', {}) or {}).get(record, {})
+                data = nsf_data.get('data_json')
+                if isinstance(data, (str, bytes, bytearray)):
+                    try:
+                        data = json.loads(data)
+                    except (TypeError, ValueError) as e:
+                        logging.warning('Cannot parse NSF record data for %s: %s', record, e)
+                        return None
+                if isinstance(data, dict):
+                    loaded = vault.TypedRecord(version=3)
+                    loaded.record_uid = record
+                    loaded.revision = nested_record.get('revision', 0)
+                    loaded.load_record_data(data, None)
+                    return loaded
+        return vault.KeeperRecord.load(params, record)
+
+    @staticmethod
+    def _history_value_to_text(values):
+        return '\n'.join(
+            value if isinstance(value, str) else
+            json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else
+            str(value)
+            for value in values)
 
 
 class SharedRecordsReport(Command):

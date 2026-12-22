@@ -16,6 +16,7 @@ from os.path import expandvars, expanduser, isfile
 
 from botocore.exceptions import ClientError
 
+from ... import utils
 from ..aws_common import AWSRotator, AWS_INVALID_CLIENT_MSG
 from ..commands import update_custom_text_fields
 
@@ -135,8 +136,10 @@ class Rotator(AWSRotator):
             cp.set(sync_profile, AWS_CREDS_FILE_KEY_SECRET_OPTION, self.new_secret)
             backup_file = f'{creds_filename}{AWS_CREDS_FILE_BACKUP_EXTENSION}'
             shutil.copy2(creds_filename, backup_file)
+            utils.set_file_permissions(backup_file)
             with open(creds_filename, 'w') as f:
                 cp.write(f)
+            utils.set_file_permissions(creds_filename)
             logging.info(
                 f'Synced AWS key rotation with AWS credential file "{creds_filename}"'
                 f' and backed up original file to "{backup_file}"'

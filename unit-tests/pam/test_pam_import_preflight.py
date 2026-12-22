@@ -382,3 +382,50 @@ class TestExtendLookupsSeeNewAndExistingMachines:
         msgs, _ = self._run_real([], [new_machine], tdag=tdag)
         assert msgs == []
         tdag.check_if_resource_has_admin.assert_not_called()
+
+
+class TestJitDomainDirectory:
+    DIR = 'D' * 22
+
+    def _jit_machine(self, dir_uid=None, tag='new', title='M1'):
+        m = _machine(tag=tag, title=title)
+        m.pam_settings = MagicMock()
+        m.pam_settings.jit_settings.pam_directory_uid = dir_uid or self.DIR
+        return m
+
+    def _new_dir(self, tag='new'):
+        return MagicMock(type='pamDirectory', uid=self.DIR, title='AD1', _extend_tag=tag, pam_settings=None)
+
+    def test_new_directory_without_admin_is_reported(self):
+        with patch.object(preflight, 'get_admin_credential', return_value=''):
+            msgs = _run(resources=[self._new_dir(), self._jit_machine()])
+        assert any('"AD1"' in m and 'M1' in m and 'JIT domain link will be skipped' in m for m in msgs)
+
+    def test_new_directory_with_admin_is_quiet(self):
+        with patch.object(preflight, 'get_admin_credential', return_value='ADMINUID'):
+            assert _run(resources=[self._new_dir(), self._jit_machine()]) == []
+
+    def test_vault_directory_without_admin_is_reported_from_the_graph(self):
+        tdag = MagicMock()
+        tdag.check_if_resource_has_admin.return_value = False
+        msgs = _run(resources=[self._jit_machine()], tdag=tdag)
+        tdag.check_if_resource_has_admin.assert_called_once_with(self.DIR)
+        assert any(self.DIR in m and 'JIT domain link will be skipped' in m for m in msgs)
+
+    def test_vault_directory_with_admin_is_quiet(self):
+        tdag = MagicMock()
+        tdag.check_if_resource_has_admin.return_value = 'ADMINUID'
+        assert _run(resources=[self._jit_machine()], tdag=tdag) == []
+
+    def test_vault_directory_without_graph_is_not_guessed(self):
+        assert _run(resources=[self._jit_machine()], tdag=None) == []
+
+    def test_existing_machine_is_ignored(self):
+        tdag = MagicMock()
+        tdag.check_if_resource_has_admin.return_value = False
+        assert _run(resources=[self._jit_machine(tag='existing')], tdag=tdag) == []
+
+    def test_graph_is_needed_only_for_directories_outside_the_import(self):
+        assert preflight.jit_domain_vault_directories([self._new_dir(), self._jit_machine()]) == []
+        found = preflight.jit_domain_vault_directories([self._jit_machine()])
+        assert [uid for _m, uid in found] == [self.DIR]

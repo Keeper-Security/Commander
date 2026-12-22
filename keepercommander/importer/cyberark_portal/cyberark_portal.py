@@ -665,7 +665,7 @@ class CyberArkPortalImporter(BaseImporter):
                 challenge_mechs = []
                 advance_auth_request |= password_operation
 
-            logging.debug(f"Advance Authentication Request: {advance_auth_request}")
+            logging.debug(f"Advance Authentication Request for tenant {tenant_name}")
             response = requests.post(
                 self.get_url(identity_base_url, "/Security/AdvanceAuthentication"),
                 json=advance_auth_request,
@@ -684,7 +684,7 @@ class CyberArkPortalImporter(BaseImporter):
                     f"Unexpected authentication summary: {advance_auth_result.get('Summary')}, response: {response.text}"
                 )
                 return
-            logging.debug(f"Advance Authentication Result: {advance_auth_result}")
+            logging.debug(f"Advance Authentication Summary: {advance_auth_result.get('Summary')}")
 
             # Iterate through the challenge mechanisms until we get a successful login or run out of mechanisms
             while challenge_mechs and advance_auth_result.get("Summary") == "OobPending":

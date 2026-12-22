@@ -460,7 +460,7 @@ class ConvertCommand(Command):
 
         for pattern in pattern_list:
             if pattern in params.record_cache:
-                record = api.get_record(params, pattern)
+                record = ConvertCommand._get_convertible_record(params, pattern, include_attachments, ignore_owner)
                 if record:
                     if '' not in folder_path:
                         folder_path[''] = ''
@@ -505,19 +505,26 @@ class ConvertCommand(Command):
         return record_uids, record_names
 
     @staticmethod
+    def _get_convertible_record(params, uid, include_attachments, ignore_owner):
+        if not ignore_owner and not ConvertHelper.is_record_owner(params, uid):
+            return None
+        if not ConvertHelper.is_v2_record(params, uid):
+            return None
+        r = api.get_record(params, uid)
+        if not r:
+            return None
+        if not include_attachments and r.attachments:
+            return None
+        return r
+
+    @staticmethod
     def _get_matching_records_from_folder(params, folder_uid, regex, url_regex, include_attachments, ignore_owner):
         records = []
         if folder_uid not in params.subfolder_record_cache:
             return records
         for uid in params.subfolder_record_cache[folder_uid]:
-            if not ignore_owner and not ConvertHelper.is_record_owner(params, uid):
-                continue
-            if not ConvertHelper.is_v2_record(params, uid):
-                continue
-            r = api.get_record(params, uid)
+            r = ConvertCommand._get_convertible_record(params, uid, include_attachments, ignore_owner)
             if not r:
-                continue
-            if not include_attachments and r.attachments:
                 continue
             r_attrs = (r.title, r.record_uid)
             if not any(isinstance(a, str) and a and regex(a) is not None for a in r_attrs):

@@ -24,6 +24,8 @@ class PAMActionSaasUserCommand(PAMGatewayActionDiscoverCommandBase):
                         help='The UID of the User record')
     parser.add_argument('--format', dest='format', action='store', choices=['text', 'json'],
                         default='text', help='Output format (text, json)')
+    parser.add_argument('--unmask', dest='unmask', action='store_true',
+                        help='Display secret field values in text output')
 
     def get_parser(self):
         return PAMActionSaasUserCommand.parser
@@ -33,6 +35,7 @@ class PAMActionSaasUserCommand(PAMGatewayActionDiscoverCommandBase):
         user_uid = kwargs.get("user_uid")  # type: str
         format_type = kwargs.get("format") or "text"
         as_json = format_type == "json"
+        unmask = kwargs.get("unmask") is True
 
         def _fail(message: str):
             if as_json:
@@ -220,6 +223,8 @@ class PAMActionSaasUserCommand(PAMGatewayActionDiscoverCommandBase):
                                     value = f"{value} ({bcolors.OKBLUE}Default{bcolors.ENDC})"
                                 elif not field_info["set"]:
                                     value = f"{bcolors.FAIL}Not Set{bcolors.ENDC}"
+                                elif field.is_secret and not unmask:
+                                    value = "********"
                                 print(f"     {bcolors.BOLD}{field.label}{bcolors.ENDC}: {value}")
                         print("")
 

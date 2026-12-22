@@ -20,7 +20,7 @@ from ....display import bcolors
 from ....error import CommandError
 from ....utils import is_email
 from ...docker import (
-    DockerComposeBuilder, DockerSetupPrinter, SailPointConfig, SetupResult, ServiceConfig, write_compose_file,
+    DockerComposeBuilder, DockerSetupPrinter, SailPointConfig, SetupResult, ServiceConfig,
 )
 from .integration_setup_base import IntegrationSetupCommand
 from .sailpoint.command_policy import SailPointCommandPolicy
@@ -191,6 +191,7 @@ class SailPointAppSetupCommand(IntegrationSetupCommand):
             )
 
         try:
+            self._write_ksm_secret_files(setup_result)
             cfg = asdict(service_config)
             cfg['commands'] = self.sanitize_service_commands(cfg.get('commands') or '')
             builder = DockerComposeBuilder(
@@ -203,7 +204,7 @@ class SailPointAppSetupCommand(IntegrationSetupCommand):
                     self.get_record_env_key(): record_uid,
                 },
             )
-            write_compose_file(compose_file, builder.build())
+            self._write_private_file(compose_file, builder.build())
             DockerSetupPrinter.print_success(
                 'docker-compose.yml regenerated successfully'
                 if compose_exists else 'docker-compose.yml created successfully'

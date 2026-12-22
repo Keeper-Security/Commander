@@ -627,7 +627,7 @@ def runcommands(params, commands=None, command_delay=0, quiet=False):
                 time.sleep(command_delay)
 
             if not quiet:
-                logging.info('Executing [%s]...', command)
+                logging.info('Executing [%s]...', redact_command_for_log(command))
             try:
                 result = do_command(params, command)
                 if result is not None:
@@ -771,6 +771,11 @@ class DebugManager:
 
             needs_newline = _file_missing_trailing_newline(validated_path)
             file_handler = logging.FileHandler(validated_path, mode='a', encoding='utf-8')
+            try:
+                from . import utils
+                utils.set_file_permissions(file_handler.baseFilename)
+            except Exception:
+                logging.warning('Failed to set permissions on log file %s', file_handler.baseFilename)
             if file_handler.stream is not None:
                 stamp = datetime.datetime.now().astimezone().isoformat(timespec='seconds')
                 prefix = '\n' if needs_newline else ''
@@ -795,11 +800,6 @@ class DebugManager:
                     if h.level == logging.NOTSET and self.logger.level != logging.NOTSET:
                         h.setLevel(self.logger.level)
                 self.logger.setLevel(logging.DEBUG)
-            try:
-                from . import utils
-                utils.set_file_permissions(file_handler.baseFilename)
-            except Exception:
-                logging.warning('Failed to set permissions on log file %s', file_handler.baseFilename)
             return file_handler.baseFilename
         except (ValueError, OSError) as e:
             logging.error('Failed to set up log file: %s', e)
@@ -1093,7 +1093,7 @@ def loop(params, skip_init=False, suppress_goodbye=False, new_login=False):  # t
                 suppress_errno = True
                 command = command[1:]
             if params.batch_mode:
-                logging.info('> %s', command)
+                logging.info('> %s', redact_command_for_log(command))
             error_no = 1
             result = do_command(params, command)
             error_no = 0

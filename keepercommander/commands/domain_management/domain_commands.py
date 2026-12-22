@@ -170,7 +170,7 @@ class ReserveDomainCommand(EnterpriseCommand):
         self._refresh_enterprise_data(params, 'added')
 
     def _handle_delete_action(self, params, rq, domain, output_format, force=False):
-        if not force and output_format != 'json':
+        if not force:
             domain_exists = self._check_domain_exists(params, domain)
             if domain_exists:
                 confirm = input(

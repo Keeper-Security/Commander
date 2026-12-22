@@ -18,7 +18,7 @@ SENSITIVE_FIELD_TYPES = frozenset({
     'privatekey', 'passphrase', 'paymentcard', 'bankaccount',
     'securityquestion', 'passkey', 'accountnumber', 'routingnumber',
     'cardnumber', 'cardsecuritycode', 'publickey', 'licensenumber',
-    'note', 'encryptednote'
+    'note', 'encryptednote', 'cnappsettings'
 })
 
 SENSITIVE_DICT_KEYS = frozenset({'password', 'secret', 'token', 'key',
@@ -26,7 +26,8 @@ SENSITIVE_DICT_KEYS = frozenset({'password', 'secret', 'token', 'key',
                                   'cardsecuritycode', 'privatekey', 'publickey',
                                   'licensenumber', 'keypair', 'encryptednote',
                                   'sessiontoken', 'session_token', 'encryptedsessiontoken',
-                                  'fromsessiontoken'}) | SENSITIVE_FIELD_TYPES
+                                  'fromsessiontoken', 'encryption_key',
+                                  'secret_key_gen_api_token'}) | SENSITIVE_FIELD_TYPES
 
 
 def mask_field_value(value: Any) -> Union[str, list, dict]:

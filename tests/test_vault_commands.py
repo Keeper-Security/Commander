@@ -8,6 +8,8 @@ import pytest
 
 _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 _VAULT_CONFIG = os.path.join(_TESTS_DIR, 'vault.json')
+# These tests wipe the test account in setUpClass, so running them takes an explicit opt-in.
+_DISPOSABLE_ACCOUNT = os.environ.get('KEEPER_TEST_DISPOSABLE_ACCOUNT') == '1'
 
 from data_config import read_config_file
 from keepercommander.params import KeeperParams
@@ -66,8 +68,9 @@ def _first_attachment_id(params, record_uid):
 
 @pytest.mark.integration
 @skipUnless(
-    os.path.isfile(_VAULT_CONFIG),
-    'tests/vault.json not found (integration credentials; optional fixture)',
+    os.path.isfile(_VAULT_CONFIG) and _DISPOSABLE_ACCOUNT,
+    'These tests delete every folder and record in the test account. To run them, put the config of '
+    'a disposable account in tests/vault.json and set KEEPER_TEST_DISPOSABLE_ACCOUNT=1.',
 )
 class TestConnectedCommands(TestCase):
     params = None

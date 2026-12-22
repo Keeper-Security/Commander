@@ -1753,6 +1753,23 @@ def get_resource_domain_dir_uid(
         return None
 
 
+def get_resource_admin_uid(linking_dag, resource_uid: str) -> Optional[str]:
+    """UID of the user holding an is_admin ACL edge on *resource_uid* in an already loaded graph, else None.
+
+    This is the prerequisite KRouter's configure_resource enforces for a domain link (RRC_BAD_STATE when the
+    pamDirectory is not administered by any user); direct graph writes must check it themselves.
+    """
+    resource_vertex = linking_dag.get_vertex(resource_uid)
+    if resource_vertex is None:
+        return None
+    for user_vertex in resource_vertex.has_vertices(EdgeType.ACL):
+        acl_edge = user_vertex.get_edge(resource_vertex, EdgeType.ACL)
+        content = acl_edge.content_as_dict if acl_edge else None
+        if content and content.get('is_admin'):
+            return user_vertex.uid
+    return None
+
+
 def set_resource_domain_dir(
     params: KeeperParams,
     resource_uid: str,
@@ -1837,6 +1854,19 @@ def _set_resource_domain_dir_legacy(
             logging.warning(f"Resource vertex {resource_uid} not found in DAG")
             return False
 
+        dir_vertex = linking_dag.get_vertex_by_uid(dir_uid)
+        if not dir_vertex:
+            logging.warning(f"Directory vertex {dir_uid} not found in DAG")
+            return False
+
+        # Same prerequisite as KRouter's configure_resource: the directory must be administered by a user.
+        # Checked before the old link is disconnected so a refused link leaves the resource unchanged.
+        if not get_resource_admin_uid(linking_dag, dir_uid):
+            logging.error(
+                f"Domain link {resource_uid} -> {dir_uid} refused: the directory has no administrative "
+                "credential (is_admin ACL)")
+            return False
+
         # If a domain LINK to a different pamDirectory exists, disconnect it first.
         old_dir_uid = None
         for edge in resource_vertex.edges:
@@ -1849,11 +1879,6 @@ def _set_resource_domain_dir_legacy(
             if old_dir_vertex:
                 resource_vertex.disconnect_from(old_dir_vertex)
                 logging.debug(f"Disconnected old domain LINK edge to {old_dir_uid}")
-
-        dir_vertex = linking_dag.get_vertex_by_uid(dir_uid)
-        if not dir_vertex:
-            logging.warning(f"Directory vertex {dir_uid} not found in DAG")
-            return False
 
         resource_vertex.belongs_to(dir_vertex, EdgeType.LINK, path="domain", content={})
         linking_dag.save()

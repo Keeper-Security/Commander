@@ -76,7 +76,7 @@ def run_extend(dry_run=False, map_errors=0, new_records=1, autodetect_errors=0, 
                 patch.object(extend, 'BatchPamImportEngine'), patch.object(extend, 'print_dry_run_plan'), \
                 patch('builtins.print') as printed:
             try:
-                cmd.execute(MagicMock(), file_name=path, config='cfg', dry_run=dry_run)
+                cmd.execute(MagicMock(service_mode=False), file_name=path, config='cfg', dry_run=dry_run)
             except Exception as err:   # pylint: disable=broad-except
                 cmd.raised = err
     cmd.printed = ' '.join(str(c.args[0]) for c in printed.call_args_list if c.args)

@@ -35,7 +35,7 @@ from .ksm_scope import collect_ksm_scope
 from .nsf_helpers import find_pam_configuration, get_ksm_app_folders, nsf_record_can_edit, refresh_stale_nsf_records
 from .port_forward_validation import preflight_port_forward
 from .record_matcher import RecordIndex
-from .service_files import service_mode_files_warning, strip_files
+from .service_files import require_service_input_file, service_mode_files_warning, strip_files
 from .update_apply import _comparator as change_comparator, apply_graph
 from .update_records import apply_records
 from .update_files import apply_files
@@ -336,6 +336,7 @@ class PAMProjectUpdateCommand(Command):
     def build_plan(self, params, kwargs: Dict[str, Any], mode: str, include_passwords: bool) -> up.UpdatePlan:
         file_name = str(kwargs.get('file_name') or '')
         config_name = str(kwargs.get('config') or '')
+        require_service_input_file(params, file_name, PROG)     # Service Mode: only this request's FILEDATA file
         api.sync_down(params)
         configuration = find_pam_configuration(params, config_name)
         if not (configuration and isinstance(configuration, vault.TypedRecord) and configuration.version == 6):

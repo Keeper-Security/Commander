@@ -104,6 +104,9 @@ class TestResolve(unittest.TestCase):
         self.assertEqual(us.resolve('url', 'login').field, 'url')
         self.assertTrue(us.resolve('password', 'pamUser').secret)
         self.assertEqual(us.resolve('private_pem_key', 'pamUser').label, 'privatePEMKey')
+        self.assertEqual(us.resolve('public_pem_key', 'pamUser').label, 'publicKey')
+        self.assertEqual(us.resolve('private_key_passphrase', 'pamUser').label, 'privateKeyPassphrase')
+        self.assertTrue(us.resolve('private_key_passphrase', 'pamUser').secret)
         self.assertEqual(us.resolve('account_identifier', 'pamCloudResource').field, 'accountNumber')
 
     def test_identity_files_nested_and_legacy(self):

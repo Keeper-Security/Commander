@@ -1,4 +1,5 @@
 from __future__ import annotations
+import getpass
 import json
 from ..pam.router_helper import router_send_action_to_gateway
 from ..pam.pam_dto import GatewayAction
@@ -344,11 +345,10 @@ def get_plugins_map(params: KeeperParams, gateway_context: GatewayContext) -> Op
 
 def make_script_signature(plugin_code_bytes: bytes) -> str:
 
-    # To use HMAC, we need to have a key; the key is not a secret, we just want to make a unique digest.
-    # NOTE: this is an integrity check against corruption/mismatch, NOT an authentication
-    # boundary. The key is public and any party supplying both the bytes and the digest can
-    # produce a matching value. Do not use it to decide whether content is trusted; path and
-    # URL handling must be safe without relying on this signature.
+    # HMAC needs a key; this one is public and only makes the digest unique.
+    # The digest detects corruption or a mismatch between the plugin bytes and the
+    # catalog entry. Anyone who has the bytes can compute it, so it does not show
+    # that the content is trusted.
     this_is_not_a_secret = b"NOT_IMPORTANT"
     return hmac.new(this_is_not_a_secret, plugin_code_bytes, hashlib.sha256).hexdigest()
 
@@ -376,13 +376,14 @@ def get_field_input(params: KeeperParams,
             extra_text.append(f"Allowed values: {bcolors.BOLD}" +
                               f"{bcolors.ENDC}, {bcolors.BOLD}".join(valid_values) + bcolors.ENDC)
         if current_value is not None:
-            extra_text.append(f"Enter for current value '{bcolors.OKGREEN}{current_value}{bcolors.ENDC}'")
+            shown_value = "********" if field.is_secret else current_value
+            extra_text.append(f"Enter for current value '{bcolors.OKGREEN}{shown_value}{bcolors.ENDC}'")
         if field.default_value is not None:
             extra_text.append(f"Enter for default value '{bcolors.OKBLUE}{field.default_value}{bcolors.ENDC}'")
         if len(extra_text) > 0:
             prompt += f" (" + "; ".join(extra_text) + ")"
         prompt += " > "
-        value = input(prompt).strip()
+        value = (getpass.getpass(prompt) if field.is_secret else input(prompt)).strip()
         if value == "":
             if current_value is not None:
                 value = current_value
