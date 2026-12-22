@@ -704,6 +704,138 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
             ('priya@example.com', 'full-manager'),
         })
 
+    def test_inherit_break_folder_is_yielded_without_permission_rows(self):
+        """A Delinea folder that breaks inheritance must still become an NSF boundary."""
+        folders = {
+            11: {
+                'id': 11,
+                'folderPath': 'Scenario1-Parent-Empty',
+                'inheritPermissions': False,
+            },
+        }
+        yielded = list(self.importer._yield_nsf_shared_folders(
+            self.auth, folders, USERS, GROUPS))
+        self.assertEqual(len(yielded), 1)
+        self.assertEqual(yielded[0].path, 'Scenario1-Parent-Empty')
+        self.assertTrue(yielded[0].break_inheritance)
+        self.assertEqual(yielded[0].permissions, [])
+
+
+class TestKeeperFolderPathsAfterInheritBreak(unittest.TestCase):
+    """Inherit-off Delinea folders are imported beside their parent in Keeper."""
+
+    def _keeper_paths(self, folders):
+        ThycoticImporter._rewrite_folder_paths_for_keeper(folders)
+        return {folder_id: folder['folderPath'] for folder_id, folder in folders.items()}
+
+    def test_inherit_off_child_becomes_sibling_of_parent(self):
+        folders = {
+            10: {
+                'id': 10, 'folderName': 'Break Inheritance Testing',
+                'parentFolderId': None, 'inheritPermissions': False,
+                'folderPath': 'Break Inheritance Testing',
+            },
+            11: {
+                'id': 11, 'folderName': 'Scenario1-Parent-Empty',
+                'parentFolderId': 10, 'inheritPermissions': False,
+                'folderPath': 'Break Inheritance Testing\\Scenario1-Parent-Empty',
+            },
+            12: {
+                'id': 12, 'folderName': 'Scenario1-Child',
+                'parentFolderId': 11, 'inheritPermissions': True,
+                'folderPath': 'Break Inheritance Testing\\Scenario1-Parent-Empty\\Scenario1-Child',
+            },
+        }
+        paths = self._keeper_paths(folders)
+        self.assertEqual(paths[10], 'Break Inheritance Testing')
+        self.assertEqual(paths[11], 'Scenario1-Parent-Empty')
+        self.assertEqual(paths[12], 'Scenario1-Parent-Empty\\Scenario1-Child')
+        self.assertEqual(
+            folders[11]['delineaFolderPath'],
+            'Break Inheritance Testing\\Scenario1-Parent-Empty')
+
+    def test_inheriting_grandchild_stays_under_relocated_child(self):
+        folders = {
+            10: {
+                'id': 10, 'folderName': 'Break Inheritance Testing',
+                'parentFolderId': None, 'inheritPermissions': False,
+            },
+            11: {
+                'id': 11, 'folderName': 'Child folder1',
+                'parentFolderId': 10, 'inheritPermissions': False,
+            },
+            12: {
+                'id': 12, 'folderName': 'Grandchild',
+                'parentFolderId': 11, 'inheritPermissions': True,
+            },
+        }
+        paths = self._keeper_paths(folders)
+        self.assertEqual(paths[11], 'Child folder1')
+        self.assertEqual(paths[12], 'Child folder1\\Grandchild')
+
+    def test_nested_inherit_off_child_becomes_sibling_under_grandparent(self):
+        folders = {
+            1: {
+                'id': 1, 'folderName': 'A',
+                'parentFolderId': None, 'inheritPermissions': False,
+                'folderPath': 'A',
+            },
+            2: {
+                'id': 2, 'folderName': 'B',
+                'parentFolderId': 1, 'inheritPermissions': True,
+                'folderPath': 'A\\B',
+            },
+            3: {
+                'id': 3, 'folderName': 'C',
+                'parentFolderId': 2, 'inheritPermissions': False,
+                'folderPath': 'A\\B\\C',
+            },
+        }
+        paths = self._keeper_paths(folders)
+        self.assertEqual(paths[2], 'A\\B')
+        self.assertEqual(paths[3], 'A\\C')
+
+    def test_filtered_root_keeps_original_ancestor_path(self):
+        folders = {
+            10: {
+                'id': 10, 'folderName': 'Break Inheritance Testing',
+                'parentFolderId': 9, 'inheritPermissions': False,
+                'folderPath': 'Company\\Break Inheritance Testing',
+            },
+            11: {
+                'id': 11, 'folderName': 'Scenario1-Parent-Empty',
+                'parentFolderId': 10, 'inheritPermissions': False,
+                'folderPath': 'Company\\Break Inheritance Testing\\Scenario1-Parent-Empty',
+            },
+        }
+        paths = self._keeper_paths(folders)
+        self.assertEqual(paths[10], 'Company\\Break Inheritance Testing')
+        self.assertEqual(paths[11], 'Company\\Scenario1-Parent-Empty')
+
+    def test_duplicate_relocated_names_are_uniquified(self):
+        folders = {
+            10: {
+                'id': 10, 'folderName': 'Parent One',
+                'parentFolderId': None, 'inheritPermissions': False,
+            },
+            20: {
+                'id': 20, 'folderName': 'Parent Two',
+                'parentFolderId': None, 'inheritPermissions': False,
+            },
+            11: {
+                'id': 11, 'folderName': 'Child folder1',
+                'parentFolderId': 10, 'inheritPermissions': False,
+            },
+            21: {
+                'id': 21, 'folderName': 'Child folder1',
+                'parentFolderId': 20, 'inheritPermissions': False,
+            },
+        }
+        paths = self._keeper_paths(folders)
+        self.assertEqual(paths[11], 'Child folder1')
+        self.assertEqual(paths[21], 'Child folder1 (Parent Two)')
+        self.assertNotEqual(paths[11], paths[21])
+
 
 class TestPamRevokedOverride(unittest.TestCase):
     def test_record_revoked_override_finding(self):
