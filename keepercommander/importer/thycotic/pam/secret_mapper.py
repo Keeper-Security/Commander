@@ -386,14 +386,15 @@ class SecretMapper:
             preset = resource.get('_source_acl')
             if isinstance(preset, tuple):
                 return preset
-            secret_id = 0
+            secret_ids = []
             known = {
                 title.casefold(): sid for sid, title in self._titles_by_id.items()
             }
             for user in resource.get('users') or []:
-                secret_id = known.get(str(user.get('title') or '').casefold()) or 0
-                if secret_id:
-                    break
+                sid = known.get(str(user.get('title') or '').casefold()) or 0
+                if sid and sid not in secret_ids:
+                    secret_ids.append(sid)
+            secret_id = secret_ids[0] if secret_ids else 0
             if not secret_id:
                 return (('unmapped', 0, ''),)
             try:
@@ -469,15 +470,21 @@ class SecretMapper:
         if not secret_grants:
             return
         title_by_user = {}
-        for resource in resources:
+        for idx, resource in enumerate(resources):
             resource_title = str(resource.get('title') or '')
             for user in resource.get('users') or []:
                 user_title = str(user.get('title') or '')
                 if user_title:
-                    title_by_user[user_title.casefold()] = resource_title
+                    key = (idx, user_title.casefold())
+                    title_by_user[key] = resource_title
         for grant in secret_grants:
             record_title = str(getattr(grant, 'record_title', '') or '')
-            resource_title = title_by_user.get(record_title.casefold())
+            resource_title = None
+            for idx in range(len(resources)):
+                key = (idx, record_title.casefold())
+                if key in title_by_user:
+                    resource_title = title_by_user[key]
+                    break
             if not resource_title:
                 continue
             if resource_title.casefold() == record_title.casefold():
