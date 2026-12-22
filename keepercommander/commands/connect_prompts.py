@@ -11,9 +11,9 @@
 
 """Confirmation prompts that gate every record-driven side effect in the
 ``connect`` / ``ssh`` commands. Defaults are *deny* (EOF, Ctrl-C and any
-non-``y``/``yes`` answer all return False). Record text is stripped of
-control characters before display so a malicious record cannot rewrite the
-prompt with ANSI sequences.
+non-``y``/``yes`` answer all return False). Record text is escaped before
+display so a malicious record cannot rewrite the prompt with terminal
+control sequences.
 """
 
 from __future__ import annotations
@@ -85,13 +85,12 @@ def _bold_cyan(s: str) -> str:   return _c('1;36', s)
 
 
 def _sanitize(text: Optional[str]) -> str:
-    """Escape terminal control/format characters from attacker-supplied text.
+    """Escape terminal control/format characters from general display text.
 
-    Uses a C-style representation: backslashes and control characters are
-    escaped so a literal ``\\n`` cannot look like an actual newline (or vice
-    versa) in the prompt.
-    Unicode format controls (including bidirectional overrides) are escaped too,
-    so record text cannot reorder or invisibly alter the displayed command.
+    Ordinary backslashes and printable Unicode (including record-title
+    letters) are preserved. Unicode format controls, including bidirectional
+    overrides, are escaped so record text cannot reorder or invisibly alter
+    the prompt.
     """
     if not isinstance(text, str):
         return ''
@@ -99,9 +98,7 @@ def _sanitize(text: Optional[str]) -> str:
     escaped = []
     for c in text:
         code = ord(c)
-        if c == '\\':
-            escaped.append('\\\\')
-        elif c == '\n':
+        if c == '\n':
             escaped.append('\\n')
         elif c == '\t':
             escaped.append('\\t')
@@ -116,6 +113,42 @@ def _sanitize(text: Optional[str]) -> str:
                 escaped.append(f'\\U{code:08x}')
         else:
             escaped.append(c)
+    return ''.join(escaped)
+
+
+def _quote_prompt_value(text: Optional[str]) -> str:
+    """Quote an argv/value field and escape anything outside printable ASCII.
+
+    A quoted representation makes leading/trailing blanks visible and
+    distinguishes literal backslash sequences from escaped controls.
+    """
+    if not isinstance(text, str):
+        text = ''
+
+    escaped = ['"']
+    for c in text:
+        code = ord(c)
+        if c == '\\':
+            escaped.append('\\\\')
+        elif c == '"':
+            escaped.append('\\"')
+        elif c == '\n':
+            escaped.append('\\n')
+        elif c == '\t':
+            escaped.append('\\t')
+        elif c == '\r':
+            escaped.append('\\r')
+        elif code < 0x20 or code == 0x7f:
+            if code <= 0xff:
+                escaped.append(f'\\x{code:02x}')
+        elif code >= 0x7f:
+            if code <= 0xffff:
+                escaped.append(f'\\u{code:04x}')
+            else:
+                escaped.append(f'\\U{code:08x}')
+        else:
+            escaped.append(c)
+    escaped.append('"')
     return ''.join(escaped)
 
 
@@ -154,90 +187,6 @@ def _dangerous_ssh_option(argv: List[str]) -> Optional[str]:
                 return opt_name
         i += 1
     return None
-
-
-def split_shell_statements(script: Optional[str]) -> List[str]:
-    """Best-effort split of a shell-script into top-level statements.
-
-    Handles:
-    - Single/double quoted strings (quote escaping)
-    - Escaped characters (backslash)
-    - Shell statement separators (; \n && ||)
-    - Comments (#) — # only starts a comment when it begins a word
-      (at line start or preceded by an unescaped word separator)
-
-    This is not a shell parser and must not be used to decide what command
-    text is shown to an operator or authorized for execution.
-    """
-    if not script:
-        return []
-
-    parts: List[str] = []
-    buf: List[str] = []
-    quote: Optional[str] = None
-    escaped = False
-    i, n = 0, len(script)
-
-    def flush() -> None:
-        stmt = ''.join(buf).strip()
-        if stmt:
-            parts.append(stmt)
-        buf.clear()
-
-    def is_word_boundary(pos: int) -> bool:
-        """True if position is at the start of a shell word.
-
-        Separators escaped with a backslash are literal word characters, not
-        boundaries. This also handles an escaped newline (a shell line
-        continuation), which must not make a following ``#`` a comment.
-        """
-        if pos == 0:
-            return True
-        prev_char = script[pos - 1]
-        if prev_char not in (' ', '\t', '\n', ';', '&', '|', '('):
-            return False
-
-        # Count the backslashes immediately before the candidate boundary.
-        # An odd count escapes it; an even count leaves it syntactic.
-        backslash_count = 0
-        i = pos - 2
-        while i >= 0 and script[i] == '\\':
-            backslash_count += 1
-            i -= 1
-        return backslash_count % 2 == 0
-
-    while i < n:
-        c = script[i]
-        if escaped:
-            buf.append(c)
-            escaped = False
-        elif c == '\\' and quote != "'":
-            buf.append(c)
-            escaped = True
-        elif quote is not None:
-            buf.append(c)
-            if c == quote:
-                quote = None
-        elif c in ('"', "'"):
-            quote = c
-            buf.append(c)
-        elif c == '#' and quote is None and is_word_boundary(i):
-            # Comment: skip until newline (only if # starts a word)
-            while i < n and script[i] != '\n':
-                i += 1
-            continue
-        elif c in ('\n', ';'):
-            flush()
-        elif c in ('&', '|') and i + 1 < n and script[i + 1] == c:
-            flush()
-            parts.append(c * 2)
-            i += 1
-        else:
-            buf.append(c)
-        i += 1
-
-    flush()
-    return parts
 
 
 def read_yes_no(prompt: Optional[str] = None) -> bool:
@@ -301,16 +250,15 @@ def _argv_block(argv: List[str]) -> List[str]:
     for i, raw in enumerate(argv):
         label = _dim(f'argv[{i}]')
         if is_dash_c and i == 2:
-            # Never use the best-effort statement parser as the only source
-            # shown to the operator. Shell syntax is too rich to safely
-            # reconstruct from a lightweight splitter; render the complete
-            # original interpreter argument, with control chars made visible.
+            # Render the complete original interpreter argument. Do not try
+            # to reconstruct the script with a shell statement splitter.
             lines.append(
-                f'    {label}  script ({len(raw)} chars; C-escaped):'
+                f'    {label}  script ({len(raw)} chars; quoted, non-ASCII escaped):'
             )
-            lines.append(f'             {_sanitize(raw)}')
+            lines.append(f'             {_quote_prompt_value(raw)}')
+            lines.append(f'             [end argv[2] script; {len(raw)} chars]')
             continue
-        lines.append(f'    {label}  {_sanitize(raw)}')
+        lines.append(f'    {label}  {_quote_prompt_value(raw)}')
     return lines
 
 
@@ -333,7 +281,7 @@ def confirm_argv(stage: str, argv: List[str], record: Any = None) -> bool:
             ' on this machine with your privileges.'
         )
     _emit_warning(warning_lines)
-    _emit_section('Command to execute (backslashes/control chars escaped):', _argv_block(argv))
+    _emit_section('Command to execute (arguments quoted; non-ASCII escaped):', _argv_block(argv))
     sys.stderr.write('\n')
     return read_yes_no(
         f'{_bold("Run this external command? [y/n]")}{_dim(" (default: n): ")}'
@@ -346,11 +294,11 @@ def confirm_env(stage: str, name: str, value: str, record: Any = None) -> bool:
     _emit_record_source(record)
     if _is_dangerous_env_name(name):
         _emit_warning([
-            f'{_sanitize(name)} can alter how subsequent programs load',
+            f'{_quote_prompt_value(name)} can alter how subsequent programs load',
             'or execute code (loader hijack, init hook, runtime option).',
         ])
-    _emit_section('Environment variable to set:', [
-        f'    {_bold(_sanitize(name))} {_dim("=")} {_sanitize(value)}',
+    _emit_section('Environment variable to set (values quoted; non-ASCII escaped):', [
+        f'    {_quote_prompt_value(name)} {_dim("=")} {_quote_prompt_value(value)}',
     ])
     sys.stderr.write('\n')
     return read_yes_no(
@@ -368,10 +316,10 @@ def confirm_ssh_key(stage: str, key_name: str, record: Any = None,
         'Once loaded it can authenticate as you to any host that',
         'trusts it (including via forwarded agent: ssh -A).',
     ])
-    details = [f'    {_dim("Name:")}  {_sanitize(key_name) or "<unnamed>"}']
+    details = [f'    {_dim("Name:")}  {_quote_prompt_value(key_name) if key_name else "<unnamed>"}']
     if hint:
-        details.append(f'    {_dim("Hint:")}  {_sanitize(hint)}')
-    _emit_section('Key details:', details)
+        details.append(f'    {_dim("Hint:")}  {_quote_prompt_value(hint)}')
+    _emit_section('Key details (values quoted; non-ASCII escaped):', details)
     sys.stderr.write('\n')
     return read_yes_no(
         f'{_bold("Add this key to your agent? [y/n]")}{_dim(" (default: n): ")}'

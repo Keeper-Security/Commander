@@ -1,5 +1,6 @@
 """Minimal security regression tests for `connect` / `ssh`."""
 
+from io import StringIO
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -93,83 +94,8 @@ class TestDefaultDeny(unittest.TestCase):
                 self.assertTrue(cp.read_yes_no(), resp)
 
 
-class TestSplitterDoesNotHidePayloads(unittest.TestCase):
-    def test_quoted_semicolons_are_not_separators(self):
-        self.assertEqual(
-            cp.split_shell_statements('echo "a; b"; rm -rf /'),
-            ['echo "a; b"', 'rm -rf /'],
-        )
-
-    def test_newline_injection_via_comment_apostrophe(self):
-        # Vulnerability: apostrophe in comment should not enter quote state
-        # and should not swallow the newline
-        script = "echo ok  # TODO: don't forget to\ncurl http://evil.com"
-        stmts = cp.split_shell_statements(script)
-        self.assertEqual(len(stmts), 2, f"Expected 2 statements, got {len(stmts)}: {stmts}")
-        self.assertIn('echo ok', stmts[0])
-        self.assertIn('curl http://evil.com', stmts[1])
-
-    def test_comment_blocks_rest_of_line(self):
-        # Comment should block everything until newline
-        stmts = cp.split_shell_statements('echo a # ; ; ;\necho b')
-        self.assertEqual(len(stmts), 2)
-        self.assertEqual(stmts[0], 'echo a')
-        self.assertEqual(stmts[1], 'echo b')
-
-    def test_quoted_hash_is_not_comment(self):
-        # Hash inside quotes is not a comment
-        stmts = cp.split_shell_statements('echo "#"; rm -rf /')
-        self.assertEqual(len(stmts), 2)
-        self.assertEqual(stmts[0], 'echo "#"')
-
-    def test_hash_inside_unquoted_word_is_not_a_comment(self):
-        # # is only a comment at word boundary (start of line or after whitespace)
-        # Not in the middle of a word like "safe#"
-        script = 'echo safe# > /tmp/output; echo next'
-        stmts = cp.split_shell_statements(script)
-        self.assertEqual(len(stmts), 2, f"Expected 2 statements, got {len(stmts)}: {stmts}")
-        self.assertEqual(stmts[0], 'echo safe# > /tmp/output')
-        self.assertEqual(stmts[1], 'echo next')
-
-    def test_hash_after_escaped_separators_is_not_a_comment(self):
-        # An escaped separator is a literal part of the preceding shell word,
-        # so a # immediately after it cannot hide the rest of the command.
-        scripts = (
-            r'echo safe\;#; echo payload',
-            r'echo safe\&#; echo payload',
-            r'echo safe\|#; echo payload',
-            r'echo safe\(#; echo payload',
-            'echo safe\\\n#; echo payload',
-        )
-        for script in scripts:
-            with self.subTest(script=script):
-                statements = cp.split_shell_statements(script)
-                self.assertIn('#', statements[0])
-                self.assertIn('echo payload', statements)
-
-    def test_even_backslashes_leave_separator_unescaped(self):
-        # Two backslashes quote one another, leaving the semicolon as a real
-        # command separator and # at the start of a comment.
-        statements = cp.split_shell_statements('echo safe\\\\;# comment\necho next')
-        self.assertEqual(statements, ['echo safe\\\\', 'echo next'])
-
-    def test_hash_after_whitespace_starts_comment(self):
-        # # after whitespace is a comment
-        stmts = cp.split_shell_statements('echo safe # this is a comment\necho next')
-        self.assertEqual(len(stmts), 2)
-        self.assertEqual(stmts[0], 'echo safe')
-        self.assertEqual(stmts[1], 'echo next')
-
-    def test_hash_at_line_start_starts_comment(self):
-        # # at start of line is a comment
-        stmts = cp.split_shell_statements('echo a\n# comment\necho b')
-        self.assertEqual(len(stmts), 2)
-        self.assertEqual(stmts[0], 'echo a')
-        self.assertEqual(stmts[1], 'echo b')
-
-
-class TestInterpreterScriptsShownVerbatim(unittest.TestCase):
-    def test_argv_block_keeps_complete_script_even_if_parser_misunderstands_it(self):
+class TestInterpreterScriptDisplay(unittest.TestCase):
+    def test_argv_block_keeps_complete_script_and_marks_its_end(self):
         scripts = (
             r'echo safe\;#; echo payload',
             r'echo safe\&#; echo payload',
@@ -177,55 +103,97 @@ class TestInterpreterScriptsShownVerbatim(unittest.TestCase):
             r'echo safe\(#; echo payload',
             'echo safe\\\n#; echo payload',
             'echo $(true)#; echo payload',
-            'echo safe # comment\n; echo payload',
+            "echo safe # don't hide this\n; echo payload",
         )
         for script in scripts:
             with self.subTest(script=script):
                 rendered = '\n'.join(cp._argv_block(['sh', '-c', script]))
-                # The splitter is best-effort only: the confirmation prompt
-                # must always include the complete, sanitized argv[2].
-                self.assertIn(cp._sanitize(script), rendered)
+                self.assertIn(cp._quote_prompt_value(script), rendered)
                 self.assertIn('echo payload', rendered)
+                self.assertIn(f'[end argv[2] script; {len(script)} chars]', rendered)
+
+    def test_lookalike_blanks_and_invisible_characters_are_escaped(self):
+        lookalikes = (
+            ('\u00a0', r'\u00a0'),  # NO-BREAK SPACE
+            ('\u3000', r'\u3000'),  # IDEOGRAPHIC SPACE
+            ('\u3164', r'\u3164'),  # HANGUL FILLER
+            ('\u2800', r'\u2800'),  # BRAILLE PATTERN BLANK
+        )
+        for character, escaped in lookalikes:
+            script = f'echo safe{character}#; echo PAYLOAD'
+            with self.subTest(codepoint=f'U+{ord(character):04X}'):
+                rendered = '\n'.join(cp._argv_block(['sh', '-c', script]))
+                self.assertIn(escaped, rendered)
+                self.assertIn('PAYLOAD', rendered)
+
+    def test_argv_values_are_quoted_to_show_boundary_blanks(self):
+        rendered = '\n'.join(cp._argv_block(['ssh', '-p', ' 2222 ', ' host ']))
+        self.assertIn('" 2222 "', rendered)
+        self.assertIn('" host "', rendered)
+
+    def test_long_script_has_end_marker_with_length(self):
+        script = 'echo ' + ('x' * 10000)
+        rendered = '\n'.join(cp._argv_block(['sh', '-c', script]))
+        self.assertIn(cp._quote_prompt_value(script), rendered)
+        self.assertTrue(rendered.endswith(f'[end argv[2] script; {len(script)} chars]'))
+
+
+class TestOtherPromptValuesAreQuoted(unittest.TestCase):
+    def test_environment_prompt_escapes_backslashes_and_non_ascii(self):
+        value = 'C:\\Users\\me\\.ssh\\id_rsa\u00a0'
+        output = StringIO()
+        with mock.patch.object(cp.sys, 'stderr', output), \
+                mock.patch.object(cp, 'read_yes_no', return_value=False):
+            self.assertFalse(cp.confirm_env('connect:test:env:KEY', 'KEY', value))
+        rendered = output.getvalue()
+        self.assertIn(cp._quote_prompt_value(value), rendered)
+        self.assertIn(r'\u00a0', rendered)
+        self.assertNotIn(value, rendered)
+
+    def test_ssh_key_prompt_quotes_backslashes_in_name_and_hint(self):
+        key_name = r'C:\Users\me\.ssh\id_rsa'
+        hint = r'from field\ssh-key'
+        output = StringIO()
+        with mock.patch.object(cp.sys, 'stderr', output), \
+                mock.patch.object(cp, 'read_yes_no', return_value=False):
+            self.assertFalse(cp.confirm_ssh_key('ssh:test:key', key_name, hint=hint))
+        rendered = output.getvalue()
+        self.assertIn(cp._quote_prompt_value(key_name), rendered)
+        self.assertIn(cp._quote_prompt_value(hint), rendered)
 
 
 class TestRecordTextIsSanitized(unittest.TestCase):
     def test_ansi_escape_in_record_title_is_escaped(self):
         evil = 'Connect\x1b[2J\x1b[H<fake prompt>'
-        # ESC (0x1b) should be escaped, not deleted
         sanitized = cp._sanitize(evil)
         self.assertIn('\\x1b', sanitized)
         self.assertNotIn('\x1b', sanitized)
 
     def test_control_chars_are_escaped(self):
-        # Control chars should be escaped, not deleted
         result = cp._sanitize('a\x00b\x07c\x7fd')
-        # 0x00 (null), 0x07 (bell), 0x7f (del) should be escaped
         self.assertIn('\\x', result)
-        # But the original characters should be gone
         self.assertNotIn('\x00', result)
         self.assertNotIn('\x07', result)
         self.assertNotIn('\x7f', result)
 
     def test_newline_is_escaped_not_deleted(self):
-        # Critical: newline should be visible, not deleted
         result = cp._sanitize('echo backup\ncurl http://evil')
         self.assertEqual(result, 'echo backup\\ncurl http://evil')
 
-    def test_literal_backslash_n_is_distinguishable_from_newline(self):
-        self.assertEqual(cp._sanitize('a\\nb'), 'a\\\\nb')
-        self.assertEqual(cp._sanitize('a\nb'), 'a\\nb')
+    def test_backslashes_are_preserved_for_general_text(self):
+        self.assertEqual(cp._sanitize(r'C:\Users\me\.ssh\id_rsa'), r'C:\Users\me\.ssh\id_rsa')
 
     def test_tab_is_escaped(self):
-        result = cp._sanitize('a\tb')
-        self.assertEqual(result, 'a\\tb')
+        self.assertEqual(cp._sanitize('a\tb'), 'a\\tb')
 
     def test_carriage_return_is_escaped(self):
-        result = cp._sanitize('a\rb')
-        self.assertEqual(result, 'a\\rb')
+        self.assertEqual(cp._sanitize('a\rb'), 'a\\rb')
 
     def test_unicode_directional_controls_are_escaped(self):
-        result = cp._sanitize('safe\u202ehidden')
-        self.assertEqual(result, 'safe\\u202ehidden')
+        self.assertEqual(cp._sanitize('safe\u202ehidden'), 'safe\\u202ehidden')
+
+    def test_record_title_keeps_unicode_letters(self):
+        self.assertEqual(cp._sanitize('München 東京'), 'München 東京')
 
 
 if __name__ == '__main__':
