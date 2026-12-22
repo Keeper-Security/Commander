@@ -214,16 +214,60 @@ def create_nsf_folder(params, name, parent_uid=''):
     return results[0]
 
 
+def _unpack_nsf_create_item(item):
+    # type: (Tuple) -> Tuple[str, str, bool]
+    """Return ``(name, parent_uid, inherit_permissions)`` for one create item."""
+    name = item[0]
+    parent_uid = item[1] if len(item) > 1 else ''
+    inherit_permissions = item[2] if len(item) > 2 else True
+    return name, parent_uid or '', bool(inherit_permissions)
+
+
+def _nsf_create_specs(items):
+    # type: (List[Tuple]) -> List[Dict[str, Any]]
+    """Build ``create_folders_batch_v3`` specs from create items."""
+    specs = []
+    for item in items:
+        name, parent_uid, inherit_permissions = _unpack_nsf_create_item(item)
+        specs.append({
+            'name': name,
+            'parent_uid': parent_uid or None,
+            'inherit_permissions': inherit_permissions,
+        })
+    return specs
+
+
+def _record_nsf_create_results(params, items, results, created_uids):
+    # type: (KeeperParams, List[Tuple], List, List[str]) -> None
+    """Seed caches and collect UIDs from one NSF folder-create batch."""
+    from ..commands.pam_import.nsf_helpers import seed_nsf_folder_cache
+
+    for item, result in zip(items, results):
+        name, parent_uid, _inherit = _unpack_nsf_create_item(item)
+        if not isinstance(result, dict) or result.get('success') is False:
+            message = (result or {}).get('message') if isinstance(result, dict) else None
+            raise CommandError(
+                'import',
+                message or f'Failed to create NSF folder "{name}"',
+            )
+        folder_uid = result['folder_uid']
+        seed_nsf_folder_cache(
+            params, folder_uid, name, parent_uid or None,
+            result.get('folder_key_unencrypted'),
+        )
+        created_uids.append(folder_uid)
+
+
 def create_nsf_folders_batch(params, folders):
-    # type: (KeeperParams, List[Tuple[str, str]]) -> List[str]
+    # type: (KeeperParams, List[Tuple]) -> List[str]
     """Create many NSF folders that share the same depth (parents already exist).
 
-    *folders* is a list of ``(name, parent_uid)`` pairs. Returns UIDs in the
-    same order. Uses ``vault/folders/v3/add`` batches of up to 100 with
-    throttle retries.
+    *folders* is a list of ``(name, parent_uid)`` pairs, or
+    ``(name, parent_uid, inherit_permissions)`` when a folder must be created
+    without inheriting its parent. Returns UIDs in the same order. Uses
+    ``vault/folders/v3/add`` batches of up to 100 with throttle retries.
     """
     from ..nested_share_folder.folder_api import create_folders_batch_v3
-    from ..commands.pam_import.nsf_helpers import seed_nsf_folder_cache
 
     if not folders:
         return []
@@ -231,14 +275,7 @@ def create_nsf_folders_batch(params, folders):
     created_uids = []  # type: List[str]
     for start in range(0, len(folders), NSF_FOLDER_BATCH_SIZE):
         chunk = folders[start:start + NSF_FOLDER_BATCH_SIZE]
-        specs = [
-            {
-                'name': name,
-                'parent_uid': parent_uid or None,
-                'inherit_permissions': True,
-            }
-            for name, parent_uid in chunk
-        ]
+        specs = _nsf_create_specs(chunk)
         results = call_with_throttle_retry(
             'NSF folder create',
             create_folders_batch_v3,
@@ -250,20 +287,29 @@ def create_nsf_folders_batch(params, folders):
                 'import',
                 f'NSF folder batch returned {len(results)} results for {len(chunk)} folders',
             )
-        for (name, parent_uid), result in zip(chunk, results):
-            if not isinstance(result, dict) or result.get('success') is False:
-                message = (result or {}).get('message') if isinstance(result, dict) else None
-                raise CommandError(
-                    'import',
-                    message or f'Failed to create NSF folder "{name}"',
-                )
-            folder_uid = result['folder_uid']
-            seed_nsf_folder_cache(
-                params, folder_uid, name, parent_uid or None,
-                result.get('folder_key_unencrypted'),
-            )
-            created_uids.append(folder_uid)
+        _record_nsf_create_results(params, chunk, results, created_uids)
     return created_uids
+
+
+def _disable_nsf_folder_inheritance(params, folder_uid, folder_path):
+    # type: (KeeperParams, str, str) -> bool
+    """Turn off inheritance on an existing NSF folder. Returns False on failure."""
+    from ..nested_share_folder.folder_api import update_folder_v3
+
+    try:
+        call_with_throttle_retry(
+            f'NSF folder break inheritance for "{folder_path}"',
+            update_folder_v3,
+            params,
+            folder_uid,
+            inherit_permissions=False,
+        )
+        return True
+    except Exception as exc:
+        logging.error(
+            'Failed to break inheritance on NSF folder "%s": %s',
+            folder_path, exc)
+        return False
 
 
 def ensure_nsf_path(params, comps, parent_uid=''):
@@ -333,6 +379,32 @@ def _folder_comp_lists(folders, records, folder_depth=None):
     return targets
 
 
+def _inherit_break_paths(folders, effective_depth):
+    # type: (List[ImportSharedFolder], int) -> Set[Tuple[str, ...]]
+    """Return flattened paths of import folders that must break inheritance."""
+    inherit_break_paths = set()  # type: Set[Tuple[str, ...]]
+    for fol in folders or []:
+        if getattr(fol, 'break_inheritance', False) is not True or not fol.path:
+            continue
+        folder_path_parts = [c for c in path_components(fol.path) if c]
+        if not folder_path_parts:
+            continue
+        inherit_break_paths.add(tuple(flatten_path_components(folder_path_parts, effective_depth)))
+    return inherit_break_paths
+
+
+def _build_nsf_folder_create_items(pending, inherit_break_paths):
+    # type: (List[Tuple[Tuple[str, ...], str, str]], Set[Tuple[str, ...]]) -> List[Tuple]
+    """Build create-batch items, turning inheritance off for break-inheritance paths."""
+    batch_input = []
+    for path_tuple, name, parent_uid in pending:
+        if path_tuple in inherit_break_paths:
+            batch_input.append((name, parent_uid, False))
+        else:
+            batch_input.append((name, parent_uid))
+    return batch_input
+
+
 def prepare_nsf_folders(params, folders, records, base_parent_uid='', folder_depth=None):
     # type: (KeeperParams, List[ImportSharedFolder], List[ImportRecord], str, Optional[int]) -> Tuple[int, List[Tuple[str, str, str]]]
     """Create NSF folder trees for import shared folders and record folders.
@@ -360,6 +432,8 @@ def prepare_nsf_folders(params, folders, records, base_parent_uid='', folder_dep
 
     targets = _folder_comp_lists(folders, records, effective_depth)
 
+    inherit_break_paths = _inherit_break_paths(folders, effective_depth)
+
     # path_tuple -> folder_uid
     uid_by_path = {}  # type: Dict[Tuple[str, ...], str]
     if base_parent_uid:
@@ -385,6 +459,13 @@ def prepare_nsf_folders(params, folders, records, base_parent_uid='', folder_dep
             existing = find_nsf_child(params, name, parent_uid)
             if existing:
                 uid_by_path[path_tuple] = existing
+                if path_tuple in inherit_break_paths:
+                    folder_path = PathDelimiter.join(path_tuple)
+                    if not _disable_nsf_folder_inheritance(params, existing, folder_path):
+                        raise CommandError(
+                            'import',
+                            f'Failed to break inheritance on NSF folder "{folder_path}"',
+                        )
                 continue
             seen.add(path_tuple)
             pending.append((path_tuple, name, parent_uid))
@@ -392,7 +473,7 @@ def prepare_nsf_folders(params, folders, records, base_parent_uid='', folder_dep
         if not pending:
             continue
 
-        batch_input = [(name, parent_uid) for _, name, parent_uid in pending]
+        batch_input = _build_nsf_folder_create_items(pending, inherit_break_paths)
         created_uids = create_nsf_folders_batch(params, batch_input)
         for (path_tuple, _name, _parent_uid), folder_uid in zip(pending, created_uids):
             uid_by_path[path_tuple] = folder_uid
@@ -511,7 +592,7 @@ def apply_nsf_folder_permissions(
     full-manager, …). When ``role`` is absent, classic manage_users /
     manage_records flags are mapped via ``classic_perms_to_nsf_role``.
     """
-    from ..nested_share_folder.folder_api import grant_folder_access_v3, update_folder_v3
+    from ..nested_share_folder.folder_api import grant_folder_access_v3
     from ..nested_share_folder.permissions import resolve_role_name
 
     default_role = classic_perms_to_nsf_role(
@@ -538,26 +619,15 @@ def apply_nsf_folder_permissions(
     inheritance_failures: List[str] = []
     for fol in nsf_folders:
         if getattr(fol, 'break_inheritance', False) is True:
-            label = fol.path or fol.uid
-            try:
-                call_with_throttle_retry(
-                    f'NSF folder break inheritance for "{label}"',
-                    update_folder_v3,
-                    params,
-                    fol.uid,
-                    inherit_permissions=False,
-                )
-            except Exception as exc:
+            folder_path = fol.path or fol.uid
+            if not _disable_nsf_folder_inheritance(params, fol.uid, folder_path):
                 failed_inheritance_uids.add(fol.uid)
-                inheritance_failures.append(label)
-                logging.error(
-                    'Failed to break inheritance on NSF folder "%s": %s',
-                    label, exc)
+                inheritance_failures.append(folder_path)
     if inheritance_failures:
         logging.error(
             'These folders still inherit access from their parent and were '
             'skipped for permission grants — manual review required: %s',
-            '; '.join(str(label) for label in inheritance_failures))
+            '; '.join(str(folder_path) for folder_path in inheritance_failures))
 
     granted = 0
     for fol in nsf_folders:

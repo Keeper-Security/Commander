@@ -39,7 +39,7 @@ from typing import Tuple, Optional, Iterable, Union, Dict, Callable, Any, List
 
 from ..importer import (BaseImporter, BaseDownloadMembership, Record, SharedFolder, Folder, EmptyFolder, Attachment, Permission,
                         RecordField, RecordShare, BytesAttachment, Team, BaseDownloadRecordType, RecordType,
-                        RecordTypeField,
+                        RecordTypeField, PathDelimiter,
                         replace_email_domain, NsfRecordShare)
 from ...constants import EMAIL_PATTERN
 from ...params import KeeperParams
@@ -465,6 +465,70 @@ class ThycoticMixin:
         # type: (Dict[int, Dict]) -> None
         for folder in folders.values():
             folder['folderPath'] = ThycoticMixin._compose_folder_path(folder, folders)
+
+    @staticmethod
+    def _keeper_path_for_folder(folder_id, folders, keeper_path_by_folder_id, assigned_keeper_paths):
+        # type: (int, Dict[int, Dict], Dict[int, str], set) -> str
+        """Keeper NSF path for one Delinea folder.
+
+        A folder that inherits stays under its parent's Keeper path. A folder
+        with inheritPermissions=false is placed beside that parent, so parent
+        members do not receive the restricted folder. Descendants that inherit
+        stay under the relocated folder. If the parent is outside this import
+        set, the original Delinea path is kept.
+        """
+        if folder_id in keeper_path_by_folder_id:
+            return keeper_path_by_folder_id[folder_id]
+        folder = folders.get(folder_id) or {}
+        folder_name = str(folder.get('folderName') or folder_id)
+        delinea_path = str(folder.get('delineaFolderPath') or folder.get('folderPath') or folder_name)
+        parent_id = folder.get('parentFolderId')
+        parent_in_import = isinstance(parent_id, int) and parent_id in folders and parent_id != folder_id
+        if not parent_in_import:
+            keeper_path = delinea_path or folder_name
+        else:
+            parent_keeper_path = ThycoticMixin._keeper_path_for_folder(
+                parent_id, folders, keeper_path_by_folder_id, assigned_keeper_paths)
+            if folder.get('inheritPermissions') is False:
+                parent_keeper_parts = [part for part in parent_keeper_path.split(PathDelimiter) if part]
+                grandparent_parts = parent_keeper_parts[:-1]
+                keeper_path = PathDelimiter.join(grandparent_parts + [folder_name]) if grandparent_parts else folder_name
+            else:
+                keeper_path = parent_keeper_path + PathDelimiter + folder_name if parent_keeper_path else folder_name
+
+        if keeper_path.casefold() in assigned_keeper_paths:
+            parent = folders.get(parent_id) if parent_in_import else None
+            parent_name = str((parent or {}).get('folderName') or '').strip()
+            suffix = parent_name or str(folder_id)
+            unique_path = f'{keeper_path} ({suffix})'
+            if unique_path.casefold() in assigned_keeper_paths:
+                unique_path = f'{keeper_path} ({folder_id})'
+            keeper_path = unique_path
+        assigned_keeper_paths.add(keeper_path.casefold())
+        keeper_path_by_folder_id[folder_id] = keeper_path
+        return keeper_path
+
+    @staticmethod
+    def _rewrite_folder_paths_for_keeper(folders):
+        # type: (Dict[int, Dict]) -> None
+        """Rewrite ``folderPath`` to the Keeper NSF location for each folder."""
+        keeper_path_by_folder_id = {}  # type: Dict[int, str]
+        assigned_keeper_paths = set()
+        # Parents first so a relocated folder claims its sibling path before
+        # inheriting descendants are attached under the rewritten parent path.
+        folders_by_depth = sorted(
+            folders,
+            key=lambda folder_id: (
+                str(folders[folder_id].get('folderPath') or '').count('\\'),
+                folder_id,
+            ),
+        )
+        for folder_id in folders_by_depth:
+            folder = folders[folder_id]
+            if 'delineaFolderPath' not in folder:
+                folder['delineaFolderPath'] = folder.get('folderPath') or ''
+            folder['folderPath'] = ThycoticMixin._keeper_path_for_folder(
+                folder_id, folders, keeper_path_by_folder_id, assigned_keeper_paths)
 
     @staticmethod
     def interactive_folder_picker(folders):
@@ -2046,6 +2110,10 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         if use_nsf and debug_ids:
             folders = self._folders_for_selected_secrets(auth, folders, secrets_ids)
 
+        if use_nsf:
+            ThycoticImporter._rewrite_folder_paths_for_keeper(folders)
+            self._log_folders_moved_beside_parent(folders)
+
         # NSF: yield shared folders with NSF ACL before secrets
         users_by_id = {}  # type: Dict[int, Dict]
         groups_by_id = {}  # type: Dict[int, Dict]
@@ -2489,23 +2557,35 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
 
     def _yield_nsf_shared_folders(self, auth, folders, users_by_id, groups_by_id=None, **kwargs):
         # type: (ThycoticAuth, Dict[int, Dict], Dict[int, Dict], Optional[Dict[int, Dict]], ...) -> Iterable[SharedFolder]
-        """Yield NSF SharedFolder objects with NSF role permissions from Delinea folders."""
+        """Yield NSF SharedFolder objects with NSF role permissions from Delinea folders.
+
+        Folders with inheritPermissions=false are yielded with break_inheritance
+        set, so Keeper creates them without copying parent grants.
+        """
         old_domain = kwargs.get('old_domain')
         new_domain = kwargs.get('new_domain')
         params = kwargs.get('params')
         groups_by_id = groups_by_id or {}
 
-        for folder in folders.values():
-            if folder.get('inheritPermissions', True) or 'permissions' not in folder:
+        for folder_id, folder in folders.items():
+            if folder.get('inheritPermissions') is not False:
                 continue
-            permissions = folder.get('permissions', [])
-            if not isinstance(permissions, list) or not permissions:
-                continue
+            permissions = folder.get('permissions')
+            if not isinstance(permissions, list):
+                permissions = []
 
             shared_folder = SharedFolder()
             shared_folder.uid = None
             shared_folder.path = folder['folderPath']
-            shared_folder.break_inheritance = folder.get('inheritPermissions') is False
+            shared_folder.break_inheritance = True
+
+            if self._folder_acl_is_narrower_than_parent(folders, folder_id):
+                logging.info(
+                    'Folder "%s" has restricted access vs parent; importing as "%s" with inheritance off',
+                    folder.get('delineaFolderPath') or folder.get('folderPath'),
+                    folder.get('folderPath'),
+                )
+
             # The same user or team can appear on more than one row. Keep a
             # role that covers every row, so a later View cannot replace Owner.
             chosen = {}  # type: Dict[Tuple[str, str], Permission]
@@ -2530,8 +2610,115 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                     current.role, perm.role) or current.role
 
             shared_folder.permissions = list(chosen.values())
-            if shared_folder.permissions:
-                yield shared_folder
+            # Inherit-break folders must still be declared so Keeper creates
+            # them without parent grants, even when the Delinea ACL is empty.
+            yield shared_folder
+
+    @staticmethod
+    def _principals_with_roles(permissions):
+        # type: (Optional[list]) -> Dict[Tuple[str, int], tuple]
+        """Map each folder principal to its folder and secret role IDs.
+
+        Returns a dict mapping (principal_type, principal_id) -> (folderAccessRoleId, secretAccessRoleId).
+        principal_type is 'user' or 'group'.
+        """
+        principals_with_roles = {}
+        if not isinstance(permissions, list):
+            return principals_with_roles
+        for row in permissions:
+            if not isinstance(row, dict):
+                continue
+            user_id = row.get('userId') or 0
+            group_id = row.get('groupId') or 0
+            roles = (row.get('folderAccessRoleId'), row.get('secretAccessRoleId'))
+            if user_id > 0:
+                principals_with_roles[('user', user_id)] = roles
+            elif group_id > 0:
+                principals_with_roles[('group', group_id)] = roles
+        return principals_with_roles
+
+    @staticmethod
+    def _folder_acl_is_narrower_than_parent(folders, folder_id):
+        # type: (Dict[int, Dict], Optional[int]) -> bool
+        """Return True when this inherit-off folder grants fewer principals than its parent.
+
+        A folder is narrower when:
+        - It breaks inheritance (inheritPermissions=False)
+        - It has fewer principals with access than its nearest custom-ACL ancestor
+        - Some principals from the parent are missing
+        """
+        if not isinstance(folders, dict) or not folder_id or folder_id not in folders:
+            return False
+
+        folder = folders[folder_id]
+        if folder.get('inheritPermissions') is not False:
+            return False
+
+        folder_acl = ThycoticImporter._principals_with_roles(folder.get('permissions'))
+        if not folder_acl:
+            return True
+
+        parent_id = folder.get('parentFolderId')
+        while parent_id and parent_id in folders and parent_id != folder_id:
+            parent = folders[parent_id]
+            if parent.get('inheritPermissions') is False:
+                parent_acl = ThycoticImporter._principals_with_roles(parent.get('permissions'))
+                if parent_acl and len(parent_acl) > len(folder_acl):
+                    return True
+                for principal in parent_acl:
+                    if principal not in folder_acl:
+                        return True
+                return False
+            parent_id = parent.get('parentFolderId')
+
+        return True
+
+    def _log_folders_moved_beside_parent(self, folders):
+        # type: (Dict[int, Dict]) -> None
+        """Log inherit-off folders whose Keeper path differs from the Delinea path."""
+        moved_folders = self._collect_folders_moved_beside_parent(folders)
+
+        if not moved_folders:
+            return
+
+        logging.warning(
+            'Permission model difference detected: %d folder(s) in Delinea have '
+            'more restrictive permissions than their parent(s). '
+            'These folders will be imported beside their parent so Keeper inheritance '
+            'does not grant parent members access.',
+            len(moved_folders)
+        )
+        self._log_moved_folder_details(moved_folders)
+
+    def _collect_folders_moved_beside_parent(self, folders):
+        # type: (Dict[int, Dict]) -> List[Dict]
+        """Return inherit-off folders whose Keeper path differs from the Delinea path."""
+        moved_folders = []
+        for folder_id, folder in folders.items():
+            if not self._folder_acl_is_narrower_than_parent(folders, folder_id):
+                continue
+            delinea_path = folder.get('delineaFolderPath') or folder.get('folderPath')
+            keeper_path = folder.get('folderPath')
+            if delinea_path == keeper_path:
+                continue
+            moved_folders.append({
+                'delinea_path': delinea_path,
+                'keeper_path': keeper_path,
+                'folder_id': folder_id,
+            })
+        return moved_folders
+
+    @staticmethod
+    def _log_moved_folder_details(moved_folders):
+        # type: (List[Dict]) -> None
+        """Log each inherit-off folder and the Keeper path it will use."""
+        for moved_folder in moved_folders:
+            logging.info(
+                'Folder "%s" (ID %d) will be imported as "%s"',
+                moved_folder.get('delinea_path'),
+                moved_folder.get('folder_id'),
+                moved_folder.get('keeper_path'),
+            )
 
     @staticmethod
     def _effective_folder_rows(folders, folder_id):
@@ -2548,8 +2735,10 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             permissions = folder.get('permissions')
             # Stop at the custom-ACL folder even when its permission list is empty;
             # do not walk past it to a parent (empty means no folder grants here).
-            if folder.get('inheritPermissions') is False and isinstance(permissions, list):
-                return permissions
+            # Note: when permissions is None (fetch failed), still stop at custom-ACL
+            # folders to prevent inheriting from parent when the child breaks inheritance.
+            if folder.get('inheritPermissions') is False:
+                return permissions if isinstance(permissions, list) else []
             folder_id = folder.get('parentFolderId')
         return []
 
@@ -2627,6 +2816,8 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         baseline_rows = self._effective_folder_rows(folders, folder_id) if in_folder else []
         folder_rows = baseline_rows
         if in_folder and not folder_rows:
+            # Try to get rows from API: needed if fetch failed during get_folders,
+            # or for folders with custom ACL that weren't in the folders list initially.
             folder_rows = self._folder_permission_rows_for_folder(auth, folder_id)
 
         if secret_inherits and secret_rows and folder_rows \

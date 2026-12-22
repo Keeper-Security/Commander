@@ -335,6 +335,57 @@ class TestNsfImport(TestCase):
         self.assertIn('still inherit access from their parent', joined)
         self.assertIn('Restricted', joined)
 
+    def test_prepare_creates_inherit_break_folder_without_parent_grants(self):
+        params = _params({
+            'parent': {'name': 'Break Inheritance Testing', 'parent_uid': ''},
+        })
+        child = SharedFolder()
+        child.path = 'Scenario1-Parent-Empty'
+        child.break_inheritance = True
+        rec, fol = _record('Scenario1-Parent-Empty')
+
+        with mock.patch(CREATE, return_value=['child1']) as create:
+            nsf_import.prepare_nsf_folders(params, [child], [rec])
+
+        create.assert_called_once_with(params, [('Scenario1-Parent-Empty', '', False)])
+        self.assertEqual(child.uid, 'child1')
+        self.assertEqual(fol.uid, 'child1')
+
+    def test_prepare_breaks_inheritance_on_existing_folder(self):
+        params = _params({
+            'child1': {'name': 'Scenario1-Parent-Empty', 'parent_uid': ''},
+        })
+        child = SharedFolder()
+        child.path = 'Scenario1-Parent-Empty'
+        child.break_inheritance = True
+
+        update = 'keepercommander.nested_share_folder.folder_api.update_folder_v3'
+        with mock.patch(CREATE) as create, \
+                mock.patch(update, return_value={'success': True}) as inherit_off:
+            nsf_import.prepare_nsf_folders(params, [child], [])
+
+        create.assert_not_called()
+        inherit_off.assert_called_once()
+        self.assertEqual(inherit_off.call_args.args[1], 'child1')
+        self.assertEqual(child.uid, 'child1')
+
+    def test_prepare_stops_when_existing_folder_keeps_inheritance(self):
+        params = _params({
+            'child1': {'name': 'Scenario1-Parent-Empty', 'parent_uid': ''},
+        })
+        child = SharedFolder()
+        child.path = 'Scenario1-Parent-Empty'
+        child.break_inheritance = True
+
+        update = 'keepercommander.nested_share_folder.folder_api.update_folder_v3'
+        with mock.patch(CREATE) as create, \
+                mock.patch(update, side_effect=KeeperApiError('denied', 'nope')), \
+                self.assertRaises(CommandError) as raised:
+            nsf_import.prepare_nsf_folders(params, [child], [])
+
+        create.assert_not_called()
+        self.assertIn('Failed to break inheritance on NSF folder "Scenario1-Parent-Empty"', str(raised.exception))
+
     def test_record_permissions_run_without_declared_nsf_folders(self):
         """M-11: record shares apply even when no NSF folders were declared."""
         record = Record()
