@@ -21,11 +21,13 @@ import re
 import sys
 import threading
 import time
+import warnings
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
+from urllib3.exceptions import InsecureRequestWarning
 
 import xml.etree.ElementTree as ET
 
@@ -2799,6 +2801,7 @@ class ThycoticAuth:
         self._version_lock = threading.Lock()
         self._version_probe_failed_at = None  # type: Optional[float]
         self.verify_tls = True
+        warnings.simplefilter('ignore', InsecureRequestWarning)
 
     def authenticate(self, username, password, on_totp=None):  # type: (str, str, Optional[Callable[[], str]]) -> None
         if isinstance(username, str):
