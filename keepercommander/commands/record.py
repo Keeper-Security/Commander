@@ -2956,24 +2956,45 @@ class RecordHistoryCommand(Command, RecordMixin):
 
                 if record_uid in nested_records:
                     if not isinstance(record, vault.TypedRecord):
-                        raise CommandError('history', 'Nested Share Folder record history must contain a typed record')
+                        raise CommandError(
+                            'history',
+                            'Cannot restore this Nested Share Folder history revision: '
+                            'only typed (version 3+) records are supported.')
                     from .. import nested_share_folder as _nsf
                     result = _nsf.update_record_v3(
                         params, record_uid,
                         data=vault_extensions.extract_typed_record_data(record))
                     if not result or not result.get('success'):
+                        status = result.get('status') if isinstance(result, dict) else None
+                        if status == 'RS_OUT_OF_SYNC':
+                            raise CommandError(
+                                'history',
+                                'The Nested Share Folder record changed during restore. '
+                                'Sync down and retry the restore.')
                         message = result.get('message', '') if isinstance(result, dict) else ''
+                        error_detail = message or status or 'record update failed'
                         raise CommandError(
                             'history',
-                            f'Failed to restore record \"{record.record_uid}\": {message or "record update failed"}')
+                            f'Failed to restore record \"{record.record_uid}\": '
+                            f'{error_detail}')
                 else:
-                    # The history item has the old record contents and key, but
-                    # optimistic concurrency needs the current record revision.
-                    current = params.record_cache.get(record_uid)
-                    if current:
-                        record.revision = current.get('revision', record.revision)
-                    if not api.update_record_v3(params, record):
-                        raise CommandError('history', f'Failed to restore record \"{record.record_uid}\"')
+                    r_uid = utils.base64_url_decode(record.record_uid)
+                    roq = record_pb2.RecordRevert()
+                    roq.record_uid = r_uid
+                    roq.revert_to_revision = record.revision
+
+                    rq = record_pb2.RecordsRevertRequest()
+                    rq.records.append(roq)
+
+                    rs = api.communicate_rest(
+                        params, rq, 'vault/records_revert',
+                        rs_type=record_pb2.RecordsModifyResponse)
+
+                    ros = next((x for x in rs.records if x.record_uid == r_uid), None)
+                    if ros and ros.status != record_pb2.RS_SUCCESS:
+                        raise CommandError(
+                            'history',
+                            f'Failed to restore record \"{record.record_uid}\": {ros.message}')
 
                 del params.record_history[record.record_uid]
                 params.queue_audit_event('revision_restored', record_uid=record_uid)
@@ -2991,12 +3012,16 @@ class RecordHistoryCommand(Command, RecordMixin):
                     return loaded
                 nsf_data = (getattr(params, 'nested_share_record_data', {}) or {}).get(record, {})
                 data = nsf_data.get('data_json')
+                if isinstance(data, (str, bytes, bytearray)):
+                    try:
+                        data = json.loads(data)
+                    except (TypeError, ValueError) as e:
+                        logging.warning('Cannot parse NSF record data for %s: %s', record, e)
+                        return None
                 if isinstance(data, dict):
                     loaded = vault.TypedRecord(version=3)
                     loaded.record_uid = record
                     loaded.revision = nested_record.get('revision', 0)
-                    if isinstance(data, str):
-                        data = json.loads(data)
                     loaded.load_record_data(data, None)
                     return loaded
         return vault.KeeperRecord.load(params, record)

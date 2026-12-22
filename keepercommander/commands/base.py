@@ -1004,7 +1004,9 @@ class RecordMixin:
 
         record_key = current_rec.get('record_key_unencrypted')
         if record_key is None:
-            return None
+            raise error.CommandError(
+                'history',
+                f'Cannot load record history for {record_uid}: the record encryption key is unavailable.')
 
         if record_uid not in params.record_history:
             rq = {
@@ -1013,7 +1015,15 @@ class RecordMixin:
                 'client_time': utils.current_milli_time()
             }
             rs = api.communicate(params, rq)
-            history = rs['history']   # type: list
+            history = rs.get('history') if isinstance(rs, dict) else None
+            if not isinstance(history, list):
+                detail = ''
+                if isinstance(rs, dict):
+                    detail = rs.get('message') or rs.get('error') or ''
+                suffix = f': {detail}' if detail else ''
+                raise error.CommandError(
+                    'history',
+                    f'Unable to retrieve record history for {record_uid}{suffix}.')
             history.sort(key=lambda x: x.get('revision', 0), reverse=True)
             for rec in history:
                 rec['record_key_unencrypted'] = record_key
@@ -1033,8 +1043,12 @@ class RecordMixin:
                                 rec['extra_unencrypted'] = crypto.decrypt_aes_v1(extra, record_key)
                             else:
                                 rec['extra_unencrypted'] = crypto.decrypt_aes_v2(extra, record_key)
-                    except Exception as e:
-                        logging.warning('Cannot decrypt record history revision: %s', e)
+                    except Exception:
+                        revision = rec.get('revision', '?')
+                        raise error.CommandError(
+                            'history',
+                            f'Cannot decrypt record history revision {revision} for {record_uid}. '
+                            'The revision may be encrypted with a previous record key.')
 
             params.record_history[record_uid] = history
 
