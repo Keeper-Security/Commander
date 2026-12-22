@@ -84,15 +84,16 @@ _EXACT_CREDENTIAL_KEYS = frozenset((
     'checkout_comment',
 ))
 _CREDENTIAL_SUFFIXES = ('_password', '_secret', '_token', '_api_key', '_private_key')
-_SENSITIVE_ITEM_SLUGS = frozenset((
-    'password',
-    'private-key',
-    'private-key-passphrase',
-    'passphrase',
-    'secret',
-    'client-secret',
-    'token',
-    'api-key',
+# Notes are excluded on purpose: free-text fields often hold secrets.
+_NON_SENSITIVE_ITEM_SLUGS = frozenset((
+    'machine', 'server', 'host', 'ip-address---host-name',  # HOST_SLUGS
+    'domain',  # DOMAIN_SLUGS
+    'username',  # LOGIN_SLUGS
+    'port',  # PORT_SLUGS
+    'url', 'website',  # URL_SLUGS
+    'distinguished-name', 'distinguishedname',  # DISTINGUISHED_NAME_SLUGS
+    'database', 'database-name', 'initial-catalog',  # DATABASE_SLUGS
+    'public-key',
 ))
 
 
@@ -233,7 +234,12 @@ class _MappingState:
 
 
 class DelineaRedactor:
-    """Schema-specific credential redactor for Delinea PAM import documents."""
+    """Schema-specific credential redactor for Delinea PAM import documents.
+
+    Secret Server items (dicts carrying a ``slug``) have their ``itemValue``
+    masked unless the slug is known to be non-sensitive. Items flagged
+    ``isPassword`` or ``isFile`` are always masked.
+    """
 
     @classmethod
     def redact(cls, import_data: dict) -> dict:
@@ -251,9 +257,8 @@ class DelineaRedactor:
         if not isinstance(value, dict):
             return
 
-        slug = value.get('slug')
-        is_sensitive_item = (isinstance(slug, str) and slug.strip().casefold() in _SENSITIVE_ITEM_SLUGS)
-        
+        is_sensitive_item = 'slug' in value and cls._is_sensitive_item(value)
+
         for key, child in value.items():
             key_lower = str(key).casefold()
             if (is_sensitive_item and key_lower == 'itemvalue') or cls._is_credential_key(key_lower):
@@ -266,6 +271,13 @@ class DelineaRedactor:
         if value is None or (isinstance(value, Sized) and len(value) == 0):
             return value
         return REDACTED_SECRET_VALUE
+
+    @staticmethod
+    def _is_sensitive_item(item: dict) -> bool:
+        if item.get('isPassword') is True or item.get('isFile') is True:
+            return True
+        slug = str(item.get('slug') or '').strip().casefold()
+        return slug not in _NON_SENSITIVE_ITEM_SLUGS
 
     @staticmethod
     def _is_credential_key(key_lower: str) -> bool:

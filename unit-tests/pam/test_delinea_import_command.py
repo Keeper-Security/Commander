@@ -533,6 +533,30 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
             '***',
         )
 
+    def test_redactor_masks_unknown_item_slugs(self):
+        items = [
+            {'slug': 'totp-secret', 'itemValue': 'otpauth://totp/x?secret=ABCD'},
+            {'slug': 'custom-field', 'itemValue': 'api-key-123'},
+            {'slug': 'notes', 'itemValue': 'root pw is hunter2'},
+            {'slug': 'backup-code', 'itemValue': 'bc-1', 'isPassword': True},
+            {'slug': 'username', 'itemValue': 'svc', 'isPassword': True},
+            {'slug': 'machine', 'itemValue': 'key-blob', 'isFile': True},
+            {'slug': 'machine', 'itemValue': 'web01'},
+            {'slug': 'port', 'itemValue': '22'},
+            {'slug': 'username', 'itemValue': 'admin'},
+            {'slug': 'domain', 'itemValue': 'corp.local'},
+            {'slug': 'URL', 'itemValue': 'https://web01'},
+            {'slug': 'totp-secret', 'itemValue': ''},
+        ]
+        document = {'pam_data': {'resources': [{'items': items}]}}
+        redacted = DelineaRedactor.redact(document)
+        values = [item['itemValue'] for item in redacted['pam_data']['resources'][0]['items']]
+        self.assertEqual(values, [
+            '***', '***', '***', '***', '***', '***',
+            'web01', '22', 'admin', 'corp.local', 'https://web01', '',
+        ])
+        self.assertEqual(items[0]['itemValue'], 'otpauth://totp/x?secret=ABCD')
+
     def test_declined_prompt_does_not_import(self):
         with mock.patch(f'{DELINEA_IMPORT}.user_choice', return_value='n') as prompt, \
                 mock.patch(f'{DELINEA_IMPORT}.run_with_classic_fallback') as fallback:
@@ -697,9 +721,9 @@ class TestDelineaRedactor(unittest.TestCase):
         }
         self.assertEqual(DelineaRedactor.redact(document), document)
 
-    def test_non_string_slug_does_not_redact_item_value(self):
+    def test_non_string_slug_redacts_unknown_item_value(self):
         document = {'items': [{'slug': 1, 'itemValue': 'raw-value'}]}
-        self.assertEqual(DelineaRedactor.redact(document)['items'][0]['itemValue'], 'raw-value')
+        self.assertEqual(DelineaRedactor.redact(document)['items'][0]['itemValue'], '***')
 
     def test_item_value_key_is_case_insensitive(self):
         document = {'items': [{'slug': 'client-secret', 'ItemValue': 'oauth-secret'}]}
