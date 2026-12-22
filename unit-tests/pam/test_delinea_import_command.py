@@ -647,6 +647,114 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.assertIn('Rotation: enabled 1, disabled 3', out.getvalue())
 
 
+class TestDelineaRedactor(unittest.TestCase):
+    SENSITIVE_SLUGS = (
+        'password',
+        'private-key',
+        'private-key-passphrase',
+        'passphrase',
+        'secret',
+        'client-secret',
+        'token',
+        'api-key',
+    )
+
+    def test_redacts_every_sensitive_item_slug(self):
+        document = {
+            'items': [
+                {'slug': slug, 'itemValue': f'{slug}-value', 'fieldName': slug}
+                for slug in self.SENSITIVE_SLUGS
+            ],
+        }
+        redacted = DelineaRedactor.redact(document)
+        self.assertEqual(
+            [(item['slug'], item['itemValue'], item['fieldName']) for item in redacted['items']],
+            [(slug, '***', slug) for slug in self.SENSITIVE_SLUGS],
+        )
+        self.assertEqual(
+            [item['itemValue'] for item in document['items']],
+            [f'{slug}-value' for slug in self.SENSITIVE_SLUGS],
+        )
+
+    def test_sensitive_slug_matching_is_case_and_whitespace_insensitive(self):
+        document = {
+            'items': [
+                {'slug': ' Client-Secret ', 'itemValue': 'oauth-secret'},
+                {'slug': 'PRIVATE-KEY-PASSPHRASE', 'itemValue': 'key-pass'},
+            ],
+        }
+        redacted = DelineaRedactor.redact(document)
+        self.assertEqual(redacted['items'][0]['itemValue'], '***')
+        self.assertEqual(redacted['items'][1]['itemValue'], '***')
+
+    def test_non_sensitive_item_values_are_kept(self):
+        document = {
+            'items': [
+                {'slug': 'username', 'itemValue': 'root'},
+                {'slug': 'machine', 'itemValue': 'web01'},
+                {'slug': 'public-key', 'itemValue': 'ssh-rsa AAAA'},
+            ],
+        }
+        self.assertEqual(DelineaRedactor.redact(document), document)
+
+    def test_non_string_slug_does_not_redact_item_value(self):
+        document = {'items': [{'slug': 1, 'itemValue': 'raw-value'}]}
+        self.assertEqual(DelineaRedactor.redact(document)['items'][0]['itemValue'], 'raw-value')
+
+    def test_item_value_key_is_case_insensitive(self):
+        document = {'items': [{'slug': 'client-secret', 'ItemValue': 'oauth-secret'}]}
+        self.assertEqual(DelineaRedactor.redact(document)['items'][0]['ItemValue'], '***')
+
+    def test_empty_and_none_credential_values_are_preserved(self):
+        document = {
+            'password': '',
+            'token': None,
+            'secret': [],
+            'api_key': {},
+            'items': [
+                {'slug': 'password', 'itemValue': ''},
+                {'slug': 'client-secret', 'itemValue': None},
+                {'slug': 'private-key-passphrase', 'itemValue': []},
+            ],
+        }
+        self.assertEqual(DelineaRedactor.redact(document), document)
+
+    def test_nested_credential_values_are_masked_entirely(self):
+        document = {
+            'password': {'value': 'secret-pw', 'label': 'Password'},
+            'token': [{'value': 'nested-list-secret'}],
+            'items': [{'slug': 'client-secret', 'itemValue': {'value': 'oauth-secret'}}],
+        }
+        redacted = DelineaRedactor.redact(document)
+        self.assertEqual(redacted['password'], '***')
+        self.assertEqual(redacted['token'], '***')
+        self.assertEqual(redacted['items'][0]['itemValue'], '***')
+        self.assertNotIn('secret-pw', str(redacted))
+        self.assertNotIn('nested-list-secret', str(redacted))
+        self.assertNotIn('oauth-secret', str(redacted))
+
+    def test_nonempty_falsy_credential_values_are_masked(self):
+        document = {'password': 0, 'token': False, 'secret': '0'}
+        self.assertEqual(
+            DelineaRedactor.redact(document),
+            {'password': '***', 'token': '***', 'secret': '***'},
+        )
+
+    def test_nested_non_credential_dicts_still_redact_inner_keys(self):
+        document = {
+            'users': [{'login': 'root', 'password': 'secret-pw', 'private_pem_key': 'PEM'}],
+            'pam_settings': {'connection': {'launch_credentials': 'root'}},
+        }
+        redacted = DelineaRedactor.redact(document)
+        self.assertEqual(redacted['users'][0], {
+            'login': 'root',
+            'password': '***',
+            'private_pem_key': '***',
+        })
+        self.assertEqual(redacted['pam_settings']['connection']['launch_credentials'], 'root')
+        self.assertEqual(document['users'][0]['password'], 'secret-pw')
+
+
 class TestPermissionMapperPrincipals(unittest.TestCase):
     def test_none_user_and_group_maps_fall_back_to_ids(self):
         mapper = PermissionMapper(None, None, FindingCollector())
