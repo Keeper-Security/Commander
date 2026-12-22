@@ -4499,6 +4499,11 @@ class PAMRbiEditCommand(Command):
                         help='Allow file uploads in RBI sessions (on/off/default)')
     parser.add_argument('--allow-file-downloads', '-fd', dest='allow_file_downloads', choices=choices,
                         help='Allow file downloads in RBI sessions (on/off/default)')
+    parser.add_argument('--suppress-js-dialogs', dest='suppress_js_dialogs', choices=choices,
+                        help='Suppress JavaScript dialogs in RBI sessions (on/off/default)')
+    parser.add_argument('--accepted-language-codes', '--accept-language', dest='accepted_language_codes',
+                        type=str,
+                        help='Set accepted language codes (HTTP Accept-Language value); use "default" to unset')
 
     # URL Filtering
     parser.add_argument('--allowed-urls', '-au', dest='allowed_urls', action='append',
@@ -4565,6 +4570,8 @@ class PAMRbiEditCommand(Command):
         ignore_server_cert = kwargs.get('ignore_server_cert')  # on/off/default/None
         allow_file_uploads = kwargs.get('allow_file_uploads')  # on/off/default/None
         allow_file_downloads = kwargs.get('allow_file_downloads')  # on/off/default/None
+        suppress_js_dialogs = kwargs.get('suppress_js_dialogs')  # on/off/default/None
+        accepted_language_codes = kwargs.get('accepted_language_codes')  # string / default / None
         allowed_urls = kwargs.get('allowed_urls')  # list or None
         allowed_resource_urls = kwargs.get('allowed_resource_urls')  # list or None
         autofill_targets = kwargs.get('autofill_targets')  # list or None
@@ -4594,6 +4601,8 @@ class PAMRbiEditCommand(Command):
             ignore_server_cert is not None,
             allow_file_uploads is not None,
             allow_file_downloads is not None,
+            suppress_js_dialogs is not None,
+            accepted_language_codes is not None,
             allowed_urls is not None,
             allowed_resource_urls is not None,
             autofill_targets is not None,
@@ -4773,6 +4782,28 @@ class PAMRbiEditCommand(Command):
                 else:
                     logging.debug(f'{field_name} is already set to {new_value!r} on record={record_uid}')
 
+        # Text inputs that may be reset to the Gateway/Vault default.
+        def update_connection_text(field_name, value):
+            nonlocal dirty
+            rbs_fld = record.get_typed_field('pamRemoteBrowserSettings')
+            if rbs_fld and rbs_fld.value and isinstance(rbs_fld.value[0], dict):
+                _coerce_settings_subdicts(rbs_fld.value[0], 'connection')
+                connection = rbs_fld.value[0]['connection']
+                normalized = value.strip()
+                if not normalized or normalized.lower() == 'default':
+                    if field_name in connection:
+                        connection.pop(field_name, None)
+                        dirty = True
+                        logging.debug(f'Removed {field_name} (set to default) on record={record_uid}')
+                    else:
+                        logging.debug(f'{field_name} is already unset on record={record_uid}')
+                elif connection.get(field_name) != normalized:
+                    connection[field_name] = normalized
+                    dirty = True
+                    logging.debug(f'Set {field_name}={normalized!r} on record={record_uid}')
+                else:
+                    logging.debug(f'{field_name} is already set to {normalized!r} on record={record_uid}')
+
         # Helper function for integer fields
         def update_connection_int(field_name, value):
             nonlocal dirty
@@ -4826,6 +4857,14 @@ class PAMRbiEditCommand(Command):
         # Browser Settings - allowFileDownloads (on/off/default)
         if allow_file_downloads:
             update_connection_toggle('allowFileDownloads', allow_file_downloads)
+
+        # Suppress JavaScript dialogs - suppressJsDialogs (on/off/default)
+        if suppress_js_dialogs:
+            update_connection_toggle('suppressJsDialogs', suppress_js_dialogs)
+
+        # Accepted language codes - acceptLanguage (default/empty removes the override)
+        if accepted_language_codes is not None:
+            update_connection_text('acceptLanguage', accepted_language_codes)
 
         # URL Filtering - allowedUrlPatterns (multi-value, joined with newlines)
         if allowed_urls is not None:
