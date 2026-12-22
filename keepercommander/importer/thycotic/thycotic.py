@@ -2801,7 +2801,8 @@ class ThycoticAuth:
         self._version_lock = threading.Lock()
         self._version_probe_failed_at = None  # type: Optional[float]
         self.verify_tls = True
-        warnings.simplefilter('ignore', InsecureRequestWarning)
+        if not self.verify_tls:
+            warnings.simplefilter('ignore', InsecureRequestWarning)
 
     def authenticate(self, username, password, on_totp=None):  # type: (str, str, Optional[Callable[[], str]]) -> None
         if isinstance(username, str):
