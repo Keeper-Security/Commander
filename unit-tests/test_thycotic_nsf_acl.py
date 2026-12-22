@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 from keepercommander.importer.importer import Record
 from keepercommander.importer.thycotic.nsf_acl import (
     REVOKED_ACCESS_ACTION,
+    downgraded_folder_roles,
     merge_nsf_roles,
     thycotic_secret_role_to_nsf_role,
     nsf_record_shares_for_secret_acl,
@@ -484,6 +485,40 @@ class TestRevokedFolderEmails(unittest.TestCase):
         self.assertEqual(revoked_folder_emails(folder, secret), ['alice@example.com'])
 
 
+class TestDowngradedFolderRoles(unittest.TestCase):
+    """Secret role lower than folder role — a record share cannot reduce folder access."""
+
+    def test_owner_folder_view_secret_is_downgrade(self):
+        folder = {'alice@example.com': 'full-manager'}
+        secret = {'alice@example.com': 'viewer'}
+        self.assertEqual(downgraded_folder_roles(folder, secret),
+                         [('alice@example.com', 'full-manager', 'viewer')])
+
+    def test_equal_roles_not_flagged(self):
+        folder = {'alice@example.com': 'content-manager'}
+        secret = {'alice@example.com': 'content-manager'}
+        self.assertEqual(downgraded_folder_roles(folder, secret), [])
+
+    def test_higher_secret_role_not_flagged(self):
+        folder = {'alice@example.com': 'viewer'}
+        secret = {'alice@example.com': 'content-manager'}
+        self.assertEqual(downgraded_folder_roles(folder, secret), [])
+
+    def test_incomparable_roles_flagged(self):
+        """share-manager grants update-access that content-manager lacks."""
+        folder = {'alice@example.com': 'share-manager'}
+        secret = {'alice@example.com': 'content-manager'}
+        self.assertEqual(downgraded_folder_roles(folder, secret),
+                         [('alice@example.com', 'share-manager', 'content-manager')])
+
+    def test_omitted_and_no_folder_role_not_flagged(self):
+        folder = {'alice@example.com': 'full-manager'}
+        secret = {'bob@example.com': 'viewer'}
+        self.assertEqual(downgraded_folder_roles(folder, secret), [])
+        self.assertEqual(downgraded_folder_roles({}, secret), [])
+        self.assertEqual(downgraded_folder_roles(None, None), [])
+
+
 class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
     """End-to-end ThycoticImporter._apply_nsf_secret_acl behavior."""
 
@@ -507,6 +542,51 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
             users, groups, secret_permissions, folder_baselines, self.auth,
             params=params)
         return record
+
+    def test_downgrade_warns_when_folder_owner_has_view_on_secret(self):
+        """Priya Owner on folder; inherit OFF secret gives Priya View → warn downgrade."""
+        parent_rows = [
+            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+            {'userId': 3, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
+        ]
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': parent_rows,
+            },
+        }
+        secret = {'id': 99, 'name': 'Executive Comp', 'enableInheritPermissions': False}
+        secret_rows = [
+            {'userId': 2, 'secretAccessRoleName': 'View'},
+            {'userId': 3, 'secretAccessRoleName': 'Edit'},
+        ]
+
+        with self.assertLogs(level='WARNING') as logs:
+            self._apply(secret, 10, folders, secret_rows)
+
+        self.assertEqual(self.importer._nsf_revoked_access, [])
+        self.assertEqual(self.importer._nsf_downgraded_access,
+                         [(99, 'Executive Comp', 'priya@example.com', 'full-manager', 'viewer')])
+        self.assertTrue(any('priya@example.com' in line for line in logs.output))
+
+    def test_downgrade_warns_for_inheriting_secret(self):
+        """Inherit ON with folder row Owner/View still leaves full-manager via the folder."""
+        folder_rows = [
+            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'View'},
+        ]
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': folder_rows,
+            },
+        }
+        secret = {'id': 7, 'name': 'Inherited', 'enableInheritPermissions': True}
+
+        with self.assertLogs(level='WARNING'):
+            self._apply(secret, 10, folders, [])
+
+        self.assertEqual(self.importer._nsf_downgraded_access,
+                         [(7, 'Inherited', 'priya@example.com', 'full-manager', 'viewer')])
 
     def test_revocation_warns_when_folder_owner_omitted_from_secret(self):
         """Alice Owner on folder; secret inherit OFF omits Alice → warn, no deny share."""
