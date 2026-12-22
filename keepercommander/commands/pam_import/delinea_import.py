@@ -45,7 +45,17 @@ from ...importer.thycotic.pam import (
     SecretPolicyResolver,
     SecretServerClient,
 )
-from ...importer.thycotic.pam.constants import PRIVATE_FILE_MODE, REDACTED_SECRET_VALUE
+from ...importer.thycotic.pam.constants import (
+    DATABASE_SLUGS,
+    DISTINGUISHED_NAME_SLUGS,
+    DOMAIN_SLUGS,
+    HOST_SLUGS,
+    LOGIN_SLUGS,
+    PORT_SLUGS,
+    PRIVATE_FILE_MODE,
+    REDACTED_SECRET_VALUE,
+    URL_SLUGS,
+)
 from ...importer.thycotic.pam.parsers import normalize_folder_path, parse_positive_int
 from ...importer.thycotic.pam.secret_mapper import (
     build_resources_folder_path,
@@ -83,14 +93,17 @@ _EXACT_CREDENTIAL_KEYS = frozenset((
     'checkout_comment',
 ))
 _CREDENTIAL_SUFFIXES = ('_password', '_secret', '_token', '_api_key', '_private_key')
-_SENSITIVE_ITEM_SLUGS = frozenset((
-    'password',
-    'private-key',
-    'passphrase',
-    'secret',
-    'token',
-    'api-key',
-))
+# Notes are excluded on purpose: free-text fields often hold secrets.
+_NON_SENSITIVE_ITEM_SLUGS = (
+    HOST_SLUGS
+    | DOMAIN_SLUGS
+    | LOGIN_SLUGS
+    | PORT_SLUGS
+    | URL_SLUGS
+    | DISTINGUISHED_NAME_SLUGS
+    | DATABASE_SLUGS
+    | frozenset(('public-key',))
+)
 
 
 def _folder_matches(folder: dict, wanted: List[str]) -> bool:
@@ -230,7 +243,12 @@ class _MappingState:
 
 
 class DelineaRedactor:
-    """Schema-specific credential redactor for Delinea PAM import documents."""
+    """Schema-specific credential redactor for Delinea PAM import documents.
+
+    Secret Server items (dicts carrying a ``slug``) have their ``itemValue``
+    masked unless the slug is known to be non-sensitive. Items flagged
+    ``isPassword`` or ``isFile`` are always masked.
+    """
 
     @classmethod
     def redact(cls, import_data: dict) -> dict:
@@ -248,8 +266,7 @@ class DelineaRedactor:
         if not isinstance(value, dict):
             return
 
-        slug = str(value.get('slug') or '').strip().casefold()
-        if slug in _SENSITIVE_ITEM_SLUGS and value.get('itemValue'):
+        if 'slug' in value and value.get('itemValue') and cls._is_sensitive_item(value):
             value['itemValue'] = REDACTED_SECRET_VALUE
 
         for key, child in list(value.items()):
@@ -267,6 +284,13 @@ class DelineaRedactor:
             cls._redact_value(value)
             return value
         return REDACTED_SECRET_VALUE if value else value
+
+    @staticmethod
+    def _is_sensitive_item(item: dict) -> bool:
+        if item.get('isPassword') is True or item.get('isFile') is True:
+            return True
+        slug = str(item.get('slug') or '').strip().casefold()
+        return slug not in _NON_SENSITIVE_ITEM_SLUGS
 
     @staticmethod
     def _is_credential_key(key_lower: str) -> bool:
