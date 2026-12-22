@@ -2469,6 +2469,7 @@ class GenerateCommand(Command):
             try:
                 with open(output_file, 'w', encoding='utf-8') as f:
                     f.write(formatted_output)
+                utils.set_file_permissions(output_file)
             except Exception as e:
                 logging.warning('Error writing to file {}: {}'.format(output_file, str(e)))
             else:
