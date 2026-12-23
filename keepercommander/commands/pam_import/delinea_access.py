@@ -205,11 +205,25 @@ def run_with_classic_fallback(
     run(False)
     return False
 
+def _lookup_subfolder_names(
+    folder_name: str,
+    subfolder: Optional[str],
+) -> Tuple[str, ...]:
+    users_name = build_users_subfolder_name(folder_name).casefold()
+    resources_name = build_resources_subfolder_name(folder_name).casefold()
+    if subfolder == 'users':
+        return (users_name,)
+    if subfolder == 'resources':
+        return (resources_name,)
+    return (users_name, resources_name)
+
+
 def locate_record_uid(
     params,
     folder_name: str,
     title: str,
     folder_uid: Optional[str] = None,
+    subfolder: Optional[str] = None,
 ) -> Optional[str]:
     """Return the unique UID of the record titled *title* under *folder_name* or *folder_uid*.
 
@@ -218,6 +232,7 @@ def locate_record_uid(
         folder_name: Delinea/Keeper shared folder name.
         title: Expected record title.
         folder_uid: Optional subfolder UID (or parent folder UID) to scope lookup.
+        subfolder: Optional ``users`` or ``resources`` to search only that leaf.
 
     Returns:
         Matching record UID when exactly one match exists, else None.
@@ -225,10 +240,7 @@ def locate_record_uid(
     wanted = (title or '').strip().casefold()
     if not wanted or (not folder_name and not folder_uid):
         return None
-    names = (
-        build_users_subfolder_name(folder_name).casefold(),
-        build_resources_subfolder_name(folder_name).casefold(),
-    )
+    names = _lookup_subfolder_names(folder_name, subfolder)
     candidate_folders = (
         _scoped_folder_uids(params, folder_uid, names)
         if folder_uid
@@ -556,10 +568,20 @@ def _target_record_uids(params, target: SecretGrantTarget) -> List[str]:
         return found
 
     folder_uid = target.folder_uid or None
-    for title in (target.record_title, target.resource_title):
+    lookups = (
+        (target.record_title, 'users'),
+        (target.resource_title, 'resources'),
+    )
+    for title, subfolder in lookups:
         if not title:
             continue
-        record_uid = locate_record_uid(params, target.folder_name, title, folder_uid=folder_uid)
+        record_uid = locate_record_uid(
+            params,
+            target.folder_name,
+            title,
+            folder_uid=folder_uid,
+            subfolder=subfolder,
+        )
         if record_uid and record_uid not in found:
             found.append(record_uid)
     return found

@@ -11,6 +11,8 @@ from keepercommander.importer.thycotic.pam import (
     RotationMapper,
 )
 from keepercommander.importer.thycotic.pam.policy import SecretPolicyResolver
+from keepercommander.importer.thycotic.pam.models import SecretGrantTarget
+from keepercommander.importer.thycotic.pam.permission_mapper import PermissionMapper
 from keepercommander.importer.thycotic.pam.secret_mapper import SecretMapper
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -155,9 +157,11 @@ class TestSecretMapperParity(unittest.TestCase):
     def test_merge_resources_recomputes_rotation_flag(self):
         """M-12: merged users with rotation on must flip resource options.rotation."""
         mapper, findings = _mapper({}, {})
+        shared_acl = (('user', 1, 'viewer'),)
         off = {
             'type': 'pamMachine', 'host': 'web01', 'port': '22',
             'folder_path': 'F/F - Resources', 'title': 'web01',
+            '_source_acl': shared_acl,
             'users': [{'title': 'a', 'rotation_settings': {'enabled': 'off'}}],
             'pam_settings': {
                 'options': {'rotation': 'off'},
@@ -167,6 +171,7 @@ class TestSecretMapperParity(unittest.TestCase):
         on = {
             'type': 'pamMachine', 'host': 'web01', 'port': '22',
             'folder_path': 'F/F - Resources', 'title': 'web01',
+            '_source_acl': shared_acl,
             'users': [{'title': 'b', 'rotation_settings': {'enabled': 'on'}}],
             'pam_settings': {
                 'options': {'rotation': 'on'},
@@ -212,6 +217,134 @@ class TestSecretMapperParity(unittest.TestCase):
         self.assertNotIn('bob', [user['title'] for user in by_user['alice']['users']])
         self.assertNotEqual(by_user['alice']['title'], by_user['bob']['title'])
         self.assertTrue(all('_source_acl' not in resource for resource in merged))
+
+    def test_unmapped_resources_on_same_host_do_not_merge(self):
+        mapper, _ = _mapper({}, {})
+        first = {
+            'type': 'pamMachine', 'host': 'web01', 'port': '3389',
+            'folder_path': 'F/F - Resources', 'title': 'web01',
+            'users': [{'title': 'alice', 'password': 'alice-secret'}],
+        }
+        second = {
+            'type': 'pamMachine', 'host': 'web01', 'port': '3389',
+            'folder_path': 'F/F - Resources', 'title': 'web01',
+            'users': [{'title': 'bob', 'password': 'bob-secret'}],
+        }
+        merged = mapper.merge_resources([first, second])
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(
+            {resource['users'][0]['password'] for resource in merged},
+            {'alice-secret', 'bob-secret'},
+        )
+
+    def test_grants_follow_secret_id_after_title_split(self):
+        mapper, _ = _mapper({}, {})
+        alice = {
+            'type': 'pamMachine', 'host': 'db-prod', 'port': '1433',
+            'folder_path': 'F/F - Resources', 'title': 'db-prod',
+            '_source_acl': (('user', 1, 'viewer'),),
+            '_source_secret_id': 11,
+            'users': [{'title': 'alice', 'password': 'alice-secret'}],
+        }
+        bob = {
+            'type': 'pamMachine', 'host': 'db-prod', 'port': '1433',
+            'folder_path': 'F/F - Resources', 'title': 'db-prod',
+            '_source_acl': (('user', 2, 'viewer'),),
+            '_source_secret_id': 22,
+            'users': [],
+        }
+        grants = [
+            SecretGrantTarget(11, 'alice', 'F', resource_title='db-prod'),
+            SecretGrantTarget(22, 'orphan', 'F', resource_title='db-prod'),
+        ]
+        merged = mapper.merge_resources([alice, bob], grants)
+        alice_resource = next(
+            resource for resource in merged
+            if any(
+                user.get('password') == 'alice-secret'
+                for user in resource.get('users') or []
+            )
+        )
+        userless = next(resource for resource in merged if not resource.get('users'))
+        self.assertEqual(grants[0].resource_title, alice_resource['title'])
+        self.assertEqual(grants[1].resource_title, userless['title'])
+        self.assertNotEqual(grants[0].resource_title, grants[1].resource_title)
+        self.assertTrue(all('_source_secret_id' not in resource for resource in merged))
+
+    def test_shared_user_title_does_not_steal_grants(self):
+        mapper, _ = _mapper({}, {})
+        first = {
+            'type': 'pamMachine', 'host': 'web01', 'port': '22',
+            'folder_path': 'F/F - Resources', 'title': 'web01',
+            '_source_acl': (('user', 1, 'viewer'),),
+            '_source_secret_id': 1,
+            'users': [
+                {'title': 'app', 'password': 'app-secret'},
+                {'title': 'shared-admin', 'password': 'admin-secret'},
+            ],
+        }
+        second = {
+            'type': 'pamMachine', 'host': 'web01', 'port': '22',
+            'folder_path': 'F/F - Resources', 'title': 'web01',
+            '_source_acl': (('user', 2, 'viewer'),),
+            '_source_secret_id': 2,
+            'users': [
+                {'title': 'db', 'password': 'db-secret'},
+                {'title': 'shared-admin', 'password': 'admin-secret'},
+            ],
+        }
+        grants = [
+            SecretGrantTarget(1, 'app', 'F'),
+            SecretGrantTarget(2, 'db', 'F'),
+        ]
+        merged = mapper.merge_resources([first, second], grants)
+        by_user = {
+            next(user['title'] for user in resource['users'] if user['title'] != 'shared-admin'):
+            resource
+            for resource in merged
+        }
+        self.assertEqual(grants[0].resource_title, by_user['app']['title'])
+        self.assertEqual(grants[1].resource_title, by_user['db']['title'])
+
+    def test_matching_resource_and_record_titles_keep_resource_grant(self):
+        mapper, _ = _mapper({}, {})
+        resource = {
+            'type': 'pamMachine', 'host': 'web01', 'port': '22',
+            'folder_path': 'F/F - Resources', 'title': 'web01',
+            '_source_acl': (('user', 1, 'viewer'),),
+            '_source_secret_id': 7,
+            'users': [{'title': 'web01', 'password': 'secret'}],
+        }
+        grants = [SecretGrantTarget(7, 'web01', 'F')]
+        mapper.merge_resources([resource], grants)
+        self.assertEqual(grants[0].resource_title, 'web01')
+
+
+class TestSecretAclKey(unittest.TestCase):
+    def test_group_rows_with_zero_user_id_stay_distinct(self):
+        first = PermissionMapper.secret_acl_key([
+            {'userId': 0, 'groupId': 50, 'secretAccessRoleName': 'View'},
+        ])
+        second = PermissionMapper.secret_acl_key([
+            {'userId': 0, 'groupId': 51, 'secretAccessRoleName': 'View'},
+        ])
+        self.assertEqual(first, (('group', 50, 'viewer'),))
+        self.assertEqual(second, (('group', 51, 'viewer'),))
+        self.assertNotEqual(first, second)
+
+    def test_folder_role_is_not_used_as_secret_access(self):
+        acl = PermissionMapper.secret_acl_key([
+            {'userId': 10, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': None},
+        ])
+        self.assertEqual(acl, ())
+
+    def test_unparseable_rows_yield_empty_acl(self):
+        acl = PermissionMapper.secret_acl_key([
+            {'userId': -1, 'groupId': 0, 'secretAccessRoleName': 'View'},
+            {'secretAccessRoleName': 'View'},
+            'bad-row',
+        ])
+        self.assertEqual(acl, ())
 
 
 if __name__ == '__main__':

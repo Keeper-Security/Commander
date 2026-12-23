@@ -320,6 +320,34 @@ class TestDelineaAccessGrantsAndFallback(unittest.TestCase):
         with mock.patch.object(delinea_access, 'get_folder_record_uids', return_value=['r1']):
             self.assertEqual(delinea_access.locate_record_uid(params, 'Servers', 'root'), 'r1')
 
+    def test_secret_grants_resolve_matching_user_and_resource_titles(self):
+        params = mock.Mock(
+            folder_cache={
+                'users': types.SimpleNamespace(name='Servers - Users', parent_uid='p1'),
+                'resources': types.SimpleNamespace(name='Servers - Resources', parent_uid='p1'),
+            },
+            nested_share_folders={},
+            record_cache={
+                'user-root': {'data_unencrypted': json.dumps({'title': 'root'})},
+                'resource-root': {'data_unencrypted': json.dumps({'title': 'root'})},
+            },
+        )
+        target = SecretGrantTarget(
+            secret_id=1,
+            record_title='root',
+            folder_name='Servers',
+            resource_title='root',
+        )
+
+        def records_for_folder(_params, folder_uid):
+            return {'users': ['user-root'], 'resources': ['resource-root']}.get(folder_uid, [])
+
+        with mock.patch.object(
+            delinea_access, 'get_folder_record_uids', side_effect=records_for_folder,
+        ):
+            found = delinea_access._target_record_uids(params, target)
+        self.assertEqual(found, ['user-root', 'resource-root'])
+
     def test_grant_classic_checks_share_response_status(self):
         findings = FindingCollector()
         rejected_rs = types.SimpleNamespace(

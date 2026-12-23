@@ -47,9 +47,18 @@ from .models import (
     RotationPolicy,
 )
 from .parsers import parse_positive_int
+from .permission_mapper import PermissionMapper
 from .policy import SecretPolicyResolver
 from .rotation_mapper import RotationMapper
-from ..nsf_acl import parse_secret_inherit_permissions
+
+_SOURCE_ACL = '_source_acl'
+_SOURCE_SECRET_ID = '_source_secret_id'
+_SOURCE_SECRET_IDS = '_source_secret_ids'
+_INTERNAL_RESOURCE_KEYS = (
+    _SOURCE_ACL,
+    _SOURCE_SECRET_ID,
+    _SOURCE_SECRET_IDS,
+)
 
 _ResourceCustomizer = Callable[
     [Dict[str, Any], ChangerMapping, str, str, str],
@@ -163,20 +172,58 @@ def _resource_users(
     return [pam_user, admin_user]
 
 
+def _unmapped_acl(resource: Dict[str, Any]) -> Tuple[Any, ...]:
+    """Return a per-resource sentinel so unknown ACLs never merge."""
+    return (('unmapped', id(resource)),)
+
+
+def _normalized_acl(resource: Dict[str, Any]) -> Tuple[Any, ...]:
+    acl = resource.get(_SOURCE_ACL)
+    if isinstance(acl, tuple) and acl:
+        return acl
+    if isinstance(acl, list) and acl:
+        return tuple(acl)
+    return _unmapped_acl(resource)
+
+
 def _resource_merge_key(resource: Dict[str, Any]) -> Tuple[Any, ...]:
     host_key = (resource.get('host') or '').casefold()
     if not host_key:
         return (id(resource),)
-    acl = resource.get('_source_acl')
-    if not isinstance(acl, tuple):
-        acl = tuple(acl or ())
     return (
         resource.get('type'),
         host_key,
         str(resource.get('port') or ''),
         resource.get('folder_path'),
-        acl,
+        _normalized_acl(resource),
     )
+
+
+def _resource_secret_ids(resource: Dict[str, Any]) -> List[int]:
+    collected: List[int] = []
+    raw_ids = resource.get(_SOURCE_SECRET_IDS)
+    if isinstance(raw_ids, (list, tuple, set)):
+        collected.extend(
+            secret_id
+            for secret_id in (parse_positive_int(value) for value in raw_ids)
+            if secret_id is not None
+        )
+    secret_id = parse_positive_int(resource.get(_SOURCE_SECRET_ID))
+    if secret_id is not None and secret_id not in collected:
+        collected.append(secret_id)
+    return collected
+
+
+def _store_secret_ids(resource: Dict[str, Any], secret_ids: List[int]) -> None:
+    unique_ids = list(dict.fromkeys(secret_ids))
+    if unique_ids:
+        resource[_SOURCE_SECRET_IDS] = unique_ids
+        resource[_SOURCE_SECRET_ID] = unique_ids[0]
+
+
+def _strip_internal_keys(resource: Dict[str, Any]) -> None:
+    for key in _INTERNAL_RESOURCE_KEYS:
+        resource.pop(key, None)
 
 
 def _user_title_keys(resource: Dict[str, Any]) -> Set[str]:
@@ -227,39 +274,6 @@ def _apply_merged_rotation(resource: Dict[str, Any]) -> None:
     )
 
 
-class _CachedPermissionReader:
-    """Record permission rows on the first read and reuse them during merge."""
-
-    def __init__(
-        self,
-        original: Callable[..., Any],
-        name: str,
-        rows_by_key: Dict[Tuple[str, int], List[Any]],
-        failures: Set[Tuple[str, int]],
-    ) -> None:
-        self._original = original
-        self._name = name
-        self._rows_by_key = rows_by_key
-        self._failures = failures
-
-    def __call__(self, source_id: int) -> Any:
-        key = (self._name, int(source_id))
-        if key in self._failures:
-            raise RuntimeError('permission read failed')
-        if key in self._rows_by_key:
-            return self._rows_by_key[key]
-        try:
-            rows = self._original(source_id)
-        except Exception:
-            self._failures.add(key)
-            raise
-        self._rows_by_key[key] = list(rows or [])
-        return self._rows_by_key[key]
-
-    def __getattr__(self, item: str) -> Any:
-        return getattr(self._original, item)
-
-
 class SecretMapper:
     """Transforms Delinea secrets into Keeper ``pam project import`` records."""
 
@@ -279,9 +293,6 @@ class SecretMapper:
         self._findings = findings
         self._titles_by_id: Dict[int, str] = {}
         self._used_titles: Set[str] = set()
-        self._permission_rows: Dict[Tuple[str, int], List[Any]] = {}
-        self._permission_failures: Set[Tuple[str, int]] = set()
-        self._remember_permission_reads()
         self._resource_customizers: Dict[str, _ResourceCustomizer] = {
             RecordType.PAM_DIRECTORY.value: self._customize_directory_resource,
             RecordType.PAM_MACHINE.value: self._customize_machine_resource,
@@ -354,15 +365,22 @@ class SecretMapper:
         self._used_titles.add(candidate.casefold())
         return candidate
 
-    def _remember_permission_reads(self) -> None:
-        """Cache permission reads made while secrets are mapped, before merge."""
-        for name in ('list_folder_permissions', 'list_secret_permissions'):
-            original = getattr(self._client, name, None)
-            if original is None:
-                continue
-            setattr(self._client, name, _CachedPermissionReader(
-                original, name, self._permission_rows, self._permission_failures,
-            ))
+    def stamp_resource_acl(
+        self,
+        resource: Dict[str, Any],
+        secret: Dict[str, Any],
+        secret_rows: Optional[List[Any]],
+        folder_rows: Optional[List[Any]],
+    ) -> None:
+        """Attach the effective secret ACL used later to decide resource merges."""
+        rows = PermissionMapper.effective_secret_permission_rows(
+            secret, secret_rows, folder_rows,
+        )
+        acl = PermissionMapper.secret_acl_key(rows)
+        if acl:
+            resource[_SOURCE_ACL] = acl
+            return
+        resource.pop(_SOURCE_ACL, None)
 
     def merge_resources(
         self,
@@ -372,9 +390,11 @@ class SecretMapper:
         """Combine resources on one host only when their effective ACLs match.
 
         A secret whose grants differ stays its own resource, with its own
-        connection and its own users. Does not mutate caller-owned resource
-        dictionaries. Deduplicates nested users by casefolded title and
-        recomputes ``pam_settings.options.rotation``.
+        connection and its own users. Missing or unparseable ACLs fail closed
+        and never merge. Does not mutate caller-owned resource dictionaries.
+        Deduplicates nested users by casefolded title and recomputes
+        ``pam_settings.options.rotation``. Secret grants are pointed at the
+        merged resource by source secret ID.
 
         Args:
             resources: List of mapped resource dictionaries.
@@ -386,6 +406,8 @@ class SecretMapper:
         merged = self._merge_by_acl(resources)
         result = self._deduplicate_titles(merged)
         self._point_secret_grants(result, secret_grants)
+        for resource in result:
+            _strip_internal_keys(resource)
         return result
 
     def _merge_by_acl(
@@ -397,80 +419,28 @@ class SecretMapper:
         seen_titles: Dict[Tuple[Any, ...], Set[str]] = defaultdict(set)
         for resource in resources:
             stamped = copy.deepcopy(resource)
-            stamped['_source_acl'] = self._compute_acl(resource)
+            stamped[_SOURCE_ACL] = self._compute_acl(stamped)
+            _store_secret_ids(stamped, _resource_secret_ids(stamped))
             self._absorb_resource(merged, seen_titles, stamped)
         return merged
 
     def _compute_acl(self, resource: Dict[str, Any]) -> Tuple[Any, ...]:
-        """Compute the effective ACL for a resource based on its users' secrets."""
-        preset = resource.get('_source_acl')
-        if isinstance(preset, tuple):
+        """Return the stamped ACL, or a unique fail-closed sentinel."""
+        preset = resource.get(_SOURCE_ACL)
+        if isinstance(preset, tuple) and preset:
             return preset
-        secret_id = self._resolve_secret_id_from_users(resource)
-        if not secret_id:
-            return (('unmapped', 0, ''),)
-        return self._fetch_and_parse_permissions(secret_id)
-
-    def _resolve_secret_id_from_users(self, resource: Dict[str, Any]) -> int:
-        """Find the first secret_id from resource users in titles_by_id."""
-        secret_ids = []
-        known = {title.casefold(): sid for sid, title in self._titles_by_id.items()}
-        for user in resource.get('users') or []:
-            sid = known.get(str(user.get('title') or '').casefold()) or 0
-            if sid and sid not in secret_ids:
-                secret_ids.append(sid)
-        return secret_ids[0] if secret_ids else 0
-
-    def _fetch_and_parse_permissions(self, secret_id: int) -> Tuple[Any, ...]:
-        """Fetch and parse permissions for a secret, returning ACL tuple."""
-        try:
-            secret = self._client.get_secret(secret_id)
-        except Exception:
-            return (('secret', secret_id, ''),)
-        key = self._permission_key_for_secret(secret, secret_id)
-        if key in self._permission_failures:
-            return (('secret', secret_id, ''),)
-        if key not in self._permission_rows:
-            return (('unknown_permissions', secret_id, ''),)
-        return self._parse_permission_rows(self._permission_rows[key])
-
-    def _permission_key_for_secret(
-        self,
-        secret: Dict[str, Any],
-        secret_id: int,
-    ) -> Tuple[str, int]:
-        """Determine which permissions key to use: folder or secret."""
-        folder_id = parse_positive_int(secret.get('folderId')) if isinstance(secret, dict) else None
-        if isinstance(secret, dict) and parse_secret_inherit_permissions(secret) and folder_id:
-            return ('list_folder_permissions', folder_id)
-        return ('list_secret_permissions', secret_id)
-
-    @staticmethod
-    def _parse_permission_rows(rows: List[Any]) -> Tuple[Any, ...]:
-        """Parse permission rows into normalized ACL tuple."""
-        parsed = []
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            if row.get('userId') is not None:
-                kind, who = 'user', row.get('userId')
-            elif row.get('groupId') is not None:
-                kind, who = 'group', row.get('groupId')
-            else:
-                continue
-            role = str(row.get('secretAccessRoleName') or row.get('folderAccessRoleName') or '').casefold()
-            parsed.append((kind, who, role))
-        return tuple(sorted(parsed, key=lambda item: (item[0], str(item[1]), item[2])))
+        if isinstance(preset, list) and preset:
+            return tuple(preset)
+        return _unmapped_acl(resource)
 
     def _deduplicate_titles(
         self,
         merged: Dict[Tuple[Any, ...], Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
-        """Remove ACL markers and ensure unique titles."""
+        """Ensure unique titles while keeping source IDs for grant routing."""
         result = []
         used_resource_titles: Set[str] = set()
         for resource in merged.values():
-            resource.pop('_source_acl', None)
             _apply_merged_rotation(resource)
             title = self._get_unique_title(resource, used_resource_titles)
             used_resource_titles.add(title.casefold())
@@ -504,31 +474,22 @@ class SecretMapper:
         resources: List[Dict[str, Any]],
         secret_grants: Optional[List[Any]],
     ) -> None:
-        """Point each secret grant at the resource that now holds that user."""
+        """Point each secret grant at the resource that holds that secret."""
         if not secret_grants:
             return
-        title_by_user = {}
-        for idx, resource in enumerate(resources):
+        title_by_secret_id: Dict[int, str] = {}
+        for resource in resources:
             resource_title = str(resource.get('title') or '')
-            for user in resource.get('users') or []:
-                user_title = str(user.get('title') or '')
-                if user_title:
-                    key = (idx, user_title.casefold())
-                    title_by_user[key] = resource_title
-        for grant in secret_grants:
-            record_title = str(getattr(grant, 'record_title', '') or '')
-            resource_title = None
-            for idx in range(len(resources)):
-                key = (idx, record_title.casefold())
-                if key in title_by_user:
-                    resource_title = title_by_user[key]
-                    break
             if not resource_title:
                 continue
-            if resource_title.casefold() == record_title.casefold():
-                grant.resource_title = ''
-            else:
-                grant.resource_title = resource_title
+            for secret_id in _resource_secret_ids(resource):
+                title_by_secret_id[secret_id] = resource_title
+        for grant in secret_grants:
+            secret_id = parse_positive_int(getattr(grant, 'secret_id', None))
+            resource_title = title_by_secret_id.get(secret_id or 0)
+            if not resource_title:
+                continue
+            grant.resource_title = resource_title
 
     def _absorb_resource(
         self,
@@ -545,6 +506,10 @@ class SecretMapper:
         existing = merged[merge_key]
         self._record_admin_conflict(existing, resource)
         _append_new_users(existing, resource, seen_titles[merge_key])
+        _store_secret_ids(
+            existing,
+            _resource_secret_ids(existing) + _resource_secret_ids(resource),
+        )
 
     @staticmethod
     def get_item_value(
@@ -666,6 +631,7 @@ class SecretMapper:
         resource = self._resource_record(
             mapping, effective_host, secret_name, secret_port,
             folder_name, _resource_users(pam_user, admin_user),
+            secret_id=secret_id,
         )
         connection_mapping = self._customize_resource(
             resource, mapping, domain, secret_port, secret_name,
@@ -707,8 +673,10 @@ class SecretMapper:
         secret_port: str,
         folder_name: str,
         users: List[Dict[str, Any]],
+        *,
+        secret_id: int = 0,
     ) -> Dict[str, Any]:
-        return {
+        resource = {
             'type': mapping.record_type,
             'title': effective_host or secret_name,
             'host': effective_host,
@@ -716,6 +684,9 @@ class SecretMapper:
             'folder_path': build_resources_folder_path(folder_name),
             'users': users,
         }
+        if secret_id > 0:
+            resource[_SOURCE_SECRET_ID] = secret_id
+        return resource
 
     def _customize_resource(
         self,

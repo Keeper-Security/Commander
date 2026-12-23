@@ -82,6 +82,55 @@ class PermissionMapper:
         )
 
     @staticmethod
+    def secret_acl_key(
+        rows: Iterable[Dict[str, Any]],
+    ) -> Tuple[Tuple[str, int, str], ...]:
+        """Return a stable merge key from effective secret-access grants.
+
+        Uses the same principal IDs and ``secretAccessRoleName`` mapping as
+        ``map_secret_grants``. Folder-only roles are ignored. Invalid or
+        unparseable rows are dropped; an empty result means the ACL is unknown.
+        """
+        entries: Set[Tuple[str, int, str]] = set()
+        for row in rows or []:
+            entry = PermissionMapper._secret_acl_entry(row)
+            if entry is not None:
+                entries.add(entry)
+        return tuple(sorted(entries))
+
+    @staticmethod
+    def effective_secret_permission_rows(
+        secret: Any,
+        secret_rows: Optional[List[Dict[str, Any]]],
+        folder_rows: Optional[List[Dict[str, Any]]],
+    ) -> List[Dict[str, Any]]:
+        """Return the permission rows that govern secret access."""
+        secret_list = list(secret_rows or [])
+        folder_list = list(folder_rows or [])
+        if PermissionMapper.is_permission_override(secret, secret_list, folder_list):
+            return secret_list
+        if isinstance(secret, dict) and parse_secret_inherit_permissions(secret):
+            return folder_list
+        return secret_list
+
+    @staticmethod
+    def _secret_acl_entry(row: Any) -> Optional[Tuple[str, int, str]]:
+        if not isinstance(row, dict):
+            return None
+        user_id = parse_positive_int(row.get('userId'))
+        group_id = parse_positive_int(row.get('groupId'))
+        if user_id is not None:
+            kind, who = 'user', user_id
+        elif group_id is not None:
+            kind, who = 'group', group_id
+        else:
+            return None
+        role = RoleResolver.map_secret_to_nsf(row.get('secretAccessRoleName'))
+        if not role:
+            return None
+        return (kind, who, role)
+
+    @staticmethod
     def is_permission_override(
         secret: Any,
         secret_rows: List[Dict[str, Any]],

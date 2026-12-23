@@ -290,6 +290,9 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.assertFalse(any(finding.category == 'Host' for finding in orchestrator.findings))
 
     def test_same_host_merges_users(self):
+        self.client.folder_permission_rows = {
+            5: [{'userId': 10, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'View'}],
+        }
         _orchestrator, mapped = self._map_changer('Unix Account (SSH)', {
             1: secret(1, 'root', folderId=5, autoChangeEnabled=False,
                       items=items(machine='web01', username='root', password='a')),
@@ -493,6 +496,48 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         grants = {grant.record_title: grant.resource_title for grant in mapped.secret_grants}
         self.assertEqual(grants['alice-login'], by_user['alice-login']['title'])
         self.assertEqual(grants['bob-login'], by_user['bob-login']['title'])
+        self.assertTrue(all('_source_acl' not in resource for resource in mapped.resources))
+        self.assertTrue(all('_source_secret_id' not in resource for resource in mapped.resources))
+
+    def test_same_host_matching_inherited_acls_merge_on_import(self):
+        self.client.secrets = {
+            1: secret(1, 'alice-login', 6007, folderId=5, autoChangeEnabled=False,
+                      items=items(machine='web01', username='alice', password='alice-secret')),
+            2: secret(2, 'bob-login', 6007, folderId=5, autoChangeEnabled=False,
+                      items=items(machine='web01', username='bob', password='bob-secret')),
+        }
+        row = {'userId': 10, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'View'}
+        self.client.folder_permission_rows = {5: [row]}
+        mapped = self.orchestrator(folders=['Servers']).map(Crosswalk())
+        self.assertEqual(len(mapped.resources), 1)
+        self.assertEqual(
+            sorted(user['title'] for user in mapped.resources[0]['users']),
+            ['alice-login', 'bob-login'],
+        )
+
+    def test_same_host_group_acls_with_zero_user_id_stay_separate(self):
+        self.client.list_groups = lambda: {
+            50: {'name': 'Ops'},
+            51: {'name': 'Dba'},
+        }
+        self.client.secrets = {
+            1: secret(1, 'alice-login', 6007, folderId=5, autoChangeEnabled=False,
+                      enableInheritPermissions=False,
+                      items=items(machine='web01', username='alice', password='alice-secret')),
+            2: secret(2, 'bob-login', 6007, folderId=5, autoChangeEnabled=False,
+                      enableInheritPermissions=False,
+                      items=items(machine='web01', username='bob', password='bob-secret')),
+        }
+        self.client.secret_permission_rows = {
+            1: [{'userId': 0, 'groupId': 50, 'secretAccessRoleName': 'View'}],
+            2: [{'userId': 0, 'groupId': 51, 'secretAccessRoleName': 'View'}],
+        }
+        mapped = self.orchestrator(folders=['Servers']).map(Crosswalk())
+        self.assertEqual(len(mapped.resources), 2)
+        passwords = {
+            resource['users'][0]['password'] for resource in mapped.resources
+        }
+        self.assertEqual(passwords, {'alice-secret', 'bob-secret'})
 
     def test_skip_permissions_reads_no_permissions(self):
         mapped = self.orchestrator(skip_permissions=True).map(Crosswalk())
@@ -514,8 +559,11 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.assertIn('[DRY RUN COMPLETE] 2 resources, 2 users would be imported.', output)
         self.assertNotIn('secret-pw', output)
         self.assertNotIn('PEM', output)
-        user = by_title(self.read(DEFAULT_IMPORT_JSON), 'web01')['users'][0]
+        resource = by_title(self.read(DEFAULT_IMPORT_JSON), 'web01')
+        user = resource['users'][0]
         self.assertEqual((user['password'], user['private_pem_key']), ('***', '***'))
+        self.assertNotIn('_source_acl', resource)
+        self.assertNotIn('_source_secret_id', resource)
 
     def test_dry_run_with_output_writes_only_that_file(self):
         self.run_quiet(self.orchestrator(dry_run=True, output_file='review.json'))

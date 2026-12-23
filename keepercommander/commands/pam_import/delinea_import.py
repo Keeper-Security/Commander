@@ -340,10 +340,10 @@ class DelineaMapper:
             self._map_single_secret(secret, folder_id, folder_name, secret_mapper, state)
 
         self._map_reference_secrets(state, secret_mapper)
-        self._record_post_map_findings(state.plan.rotations)
         state.plan.resources = secret_mapper.merge_resources(
             state.plan.resources, state.plan.secret_grants,
         )
+        self._record_post_map_findings(state.plan.rotations)
         return state.plan
 
     def _ensure_folder_context(
@@ -401,6 +401,10 @@ class DelineaMapper:
             )
             return
         baseline = state.folder_rows.get(folder_id, [])
+        if mapped.resource:
+            secret_mapper.stamp_resource_acl(
+                mapped.resource, secret, secret_rows, baseline,
+            )
         if not PermissionMapper.is_permission_override(secret, secret_rows, baseline):
             return
         self.permissions.record_revoked_overrides(baseline, secret_rows, mapped.title)
@@ -408,8 +412,6 @@ class DelineaMapper:
         if not grants:
             return
         resource_title = str(mapped.resource.get('title') or '') if mapped.resource else ''
-        if resource_title.casefold() == mapped.title.casefold():
-            resource_title = ''
         state.plan.secret_grants.append(SecretGrantTarget(
             secret_id, mapped.title, folder_name, grants, resource_title
         ))
