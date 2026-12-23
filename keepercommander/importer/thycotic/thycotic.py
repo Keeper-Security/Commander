@@ -606,11 +606,12 @@ class ThycoticMixin:
         # type: (ThycoticAuth, bool, bool) -> Optional[Dict[int, Dict]]
         """Load folders and, unless skipped, their permission rows.
 
-        ``collapse_heuristics`` is the classic importer's shortcut: a folder
+        ``collapse_heuristics`` is the membership-download shortcut: a folder
         with no permission rows, or the same ACL as its parent, is treated as
-        inheriting and its rows are dropped. A single-user ACL is never
-        collapsed, because the parent ACL may be broader. NSF imports pass
-        False so a folder with an empty ACL is not marked inheriting.
+        inheriting and its rows are dropped. A one-user ACL is kept when it
+        differs from the parent ACL, because the parent ACL may be broader.
+        NSF imports pass False so a folder with an empty ACL is not marked
+        inheriting.
         """
         logging.debug('Enter get_folders')
         folders = ThycoticMixin._load_folders(auth)

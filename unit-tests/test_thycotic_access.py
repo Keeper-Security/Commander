@@ -155,6 +155,23 @@ class TestThycoticFolderAcl(TestCase):
         self.assertNotIn('permissions', folders[11])
         self.assertTrue(folders[11]['inheritPermissions'])
 
+    def test_identical_single_user_child_acl_is_collapsed(self):
+        row = {
+            'userId': 5, 'groupId': 0,
+            'folderAccessRoleId': 3, 'folderAccessRoleName': 'Owner',
+            'secretAccessRoleId': 3, 'secretAccessRoleName': 'Edit',
+        }
+        auth = FakeAuth([
+            ('/v1/folders', _folders()),
+            ('/v1/folder-permissions?filter.folderId=10', [row]),
+            ('/v1/folder-permissions?filter.folderId=11', [dict(row)]),
+        ])
+        folders = thycotic.ThycoticMixin.get_folders(auth, skip_permissions=False)
+        self.assertEqual(folders[10]['permissions'], [row])
+        self.assertFalse(folders[10]['inheritPermissions'])
+        self.assertNotIn('permissions', folders[11])
+        self.assertTrue(folders[11]['inheritPermissions'])
+
     def test_membership_maps_only_owner_and_edit(self):
         rows = [
             {
