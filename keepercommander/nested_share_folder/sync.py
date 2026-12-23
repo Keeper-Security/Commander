@@ -1416,8 +1416,12 @@ def plan_folder_access_change(params, folder_uid, actor_uid, action, state=None)
       * inherited -> grant : folderAccessAdds + recipient-encrypted folderKey
         (an update on an inherited row cannot carry a folder key for another
         user, so the child would be orphaned when the parent is revoked).
-      * denied    -> grant : folderAccessRemoves (denial), then
-        folderAccessAdds + folderKey.
+      * denied    -> grant : folderAccessUpdates, no folderKey. The server
+        refuses folderAccessAdds for an accessor that still has a row
+        ("already has access ... use update"). That is always the case on a
+        folder that does not inherit permissions, where every ancestor
+        accessor has a denied row, and an add that does succeed there leaves
+        the folder undelivered to the recipient.
       * none      -> grant : folderAccessAdds + folderKey.
       * direct    -> grant : folderAccessUpdates, no folderKey.
       * inherited -> deny  : folderAccessUpdates with deniedAccess=True, no folderKey.
@@ -1435,7 +1439,7 @@ def plan_folder_access_change(params, folder_uid, actor_uid, action, state=None)
         if state == FOLDER_ACCESS_DIRECT:
             return [{'request': FOLDER_ACCESS_UPDATE, 'include_folder_key': False, 'denied_access': False}]
         if state == FOLDER_ACCESS_DENIED:
-            return [remove, add_with_key]
+            return [{'request': FOLDER_ACCESS_UPDATE, 'include_folder_key': False, 'denied_access': False}]
         return [add_with_key]  # inherited or none
 
     if action == 'deny':

@@ -3512,26 +3512,31 @@ class TestNestedShareFolderAccessTransitions(TestCase):
         self.assertNotEqual(result.get('action_taken'), 'already_had_access')
         self.assertIn('folder_access_adds', upd.call_args.kwargs)
 
-    def test_grant_denied_removes_denial_then_adds(self):
-        rows = [_direct_viewer_row(self.uid_bytes, inherited=True, denied=True)]
-        result, upd, _ = self._grant(rows, [_access_response(folder_pb2.SUCCESS),
-                                            _access_response(folder_pb2.SUCCESS)])
-        self.assertTrue(result['success'])
-        self.assertEqual(upd.call_count, 2)
-        first, second = upd.call_args_list
-        self.assertIn('folder_access_removes', first.kwargs)
-        self.assertFalse(first.kwargs['folder_access_removes'][0].HasField('folderKey'))
-        add = second.kwargs['folder_access_adds'][0]
-        self.assertTrue(add.HasField('folderKey'))
-        self.assertFalse(add.deniedAccess)
+    def test_grant_denied_is_one_update_without_folder_key(self):
+        # A folder that does not inherit permissions gives every ancestor
+        # accessor a direct "viewer, denied" row. The server refuses an add
+        # while that row exists ("use update to change existing access").
+        for rows in ([_direct_viewer_row(self.uid_bytes, denied=True)],
+                     [_direct_viewer_row(self.uid_bytes, inherited=True, denied=True)]):
+            result, upd, enc = self._grant(rows, [_access_response(folder_pb2.SUCCESS)])
+            self.assertTrue(result['success'])
+            self.assertEqual(result['previous_access_state'], 'denied')
+            upd.assert_called_once()
+            self.assertNotIn('folder_access_adds', upd.call_args.kwargs)
+            self.assertNotIn('folder_access_removes', upd.call_args.kwargs)
+            ad = upd.call_args.kwargs['folder_access_updates'][0]
+            self.assertFalse(ad.HasField('folderKey'))
+            self.assertFalse(ad.deniedAccess)
+            self.assertEqual(ad.accessRoleType, folder_pb2.CONTENT_MANAGER)
+            enc.assert_not_called()
 
-    def test_grant_denied_skips_add_when_removal_fails(self):
+    def test_grant_denied_reports_a_refused_update(self):
         rows = [_direct_viewer_row(self.uid_bytes, denied=True)]
         failure = next(v for k, v in folder_pb2.FolderModifyStatus.items() if v != folder_pb2.SUCCESS)
         result, upd, _ = self._grant(rows, [_access_response(failure)])
         self.assertFalse(result['success'])
         upd.assert_called_once()
-        self.assertIn('folder_access_removes', upd.call_args.kwargs)
+        self.assertIn('folder_access_updates', upd.call_args.kwargs)
 
     def test_grant_direct_uses_update_without_key(self):
         from keepercommander.nested_share_folder.folder_api import grant_folder_access_v3
@@ -3624,15 +3629,17 @@ class TestNestedShareFolderAccessTransitions(TestCase):
                                 {'folder_uid': self.child_uid, 'user_uid': direct,
                                  'role': 'content-manager'}])
         self.assertTrue(all(r['success'] for r in results))
-        self.assertEqual(upd.call_count, 2)
-        pre, main = upd.call_args_list
-        self.assertEqual(len(pre.kwargs['folder_access_removes']), 1)
+        upd.assert_called_once()
+        main = upd.call_args
+        self.assertNotIn('folder_access_removes', {k for k, v in main.kwargs.items() if v})
         adds = main.kwargs['folder_access_adds']
-        self.assertEqual({utils.base64_url_encode(a.accessTypeUid) for a in adds}, {inh, den})
+        self.assertEqual({utils.base64_url_encode(a.accessTypeUid) for a in adds}, {inh})
         self.assertTrue(all(a.HasField('folderKey') for a in adds))
+        # Denied and direct rows are both changed in place, with no folder key.
         upd_rows = main.kwargs['folder_access_updates']
-        self.assertEqual([utils.base64_url_encode(a.accessTypeUid) for a in upd_rows], [direct])
-        self.assertFalse(upd_rows[0].HasField('folderKey'))
+        self.assertEqual({utils.base64_url_encode(a.accessTypeUid) for a in upd_rows}, {den, direct})
+        self.assertFalse(any(a.HasField('folderKey') for a in upd_rows))
+        self.assertFalse(any(a.deniedAccess for a in upd_rows))
 
 
 class TestPlanFolderAccessChange(TestCase):
@@ -3650,7 +3657,8 @@ class TestPlanFolderAccessChange(TestCase):
         reqs = lambda st, act: [s['request'] for s in plan(p, 'f', 'a', act, state=st)]
         self.assertEqual(reqs('inherited', 'grant'), ['folderAccessAdds'])
         self.assertEqual(reqs('none', 'grant'), ['folderAccessAdds'])
-        self.assertEqual(reqs('denied', 'grant'), ['folderAccessRemoves', 'folderAccessAdds'])
+        self.assertEqual(reqs('denied', 'grant'), ['folderAccessUpdates'])
+        self.assertFalse(plan(p, 'f', 'a', 'grant', state='denied')[0]['include_folder_key'])
         self.assertEqual(reqs('direct', 'grant'), ['folderAccessUpdates'])
         self.assertEqual(reqs('inherited', 'deny'), ['folderAccessUpdates'])
         self.assertEqual(reqs('denied', 'remove'), [])

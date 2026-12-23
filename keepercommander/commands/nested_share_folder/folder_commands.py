@@ -596,7 +596,8 @@ class NestedShareFolderShareCommand(Command):
                 else:
                     logging.info("%s share '%s' %s", kind, recipient, verb)
             else:
-                logging.warning("%s share '%s' failed", kind, recipient)
+                logging.warning("%s share '%s' failed: %s", kind, recipient,
+                                result.get('message') or result.get('status') or 'no reason given')
         except _nsf.ShareInviteSentError as e:
             logging.warning("nsf-share-folder: %s", e)
         except Exception as e:

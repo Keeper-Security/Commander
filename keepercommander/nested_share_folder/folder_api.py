@@ -663,8 +663,8 @@ def _execute_access_plan(params, folder_uid, identifier_label, uid_bytes,
                          messages=None, **fields):
     """Send *plan* steps sequentially, stopping at the first failure.
 
-    Used for the two-step re-add of a denied accessor: the add is only sent
-    once the denial removal succeeded, so no add races an existing denied row.
+    Plans are one step today; a later step is only sent once the previous
+    one succeeded.
     """
     messages = dict(_STEP_MESSAGES, **(messages or {}))
     result = None
@@ -693,7 +693,8 @@ def grant_folder_access_v3(params, folder_uid, user_uid, role='viewer',
     The request depends on the accessor's current state on this folder:
     existing direct access is updated (no new key); inherited access becomes a
     direct grant via ``folderAccessAdds`` with the recipient-encrypted folder
-    key; a denied accessor has the denial removed first, then is added.
+    key; a denied accessor's existing row is updated to the new role (the
+    server refuses an add while that row exists).
     """
     resolved = resolve_folder_identifier(params, folder_uid)
     if not resolved:
@@ -1117,9 +1118,8 @@ def manage_folder_access_batch_v3(params, access_grants=None,
     ``plan_folder_access_change``):
 
     * grant/update of inherited access -> ``folderAccessAdds`` + folder key
-    * grant/update of denied access    -> denial removed in a first request,
-      then ``folderAccessAdds`` + folder key in the main request (only for
-      denials that were removed successfully)
+    * grant/update of denied access    -> ``folderAccessUpdates`` (no key);
+      the server refuses an add while the denied row exists
     * grant/update of direct access    -> ``folderAccessUpdates`` (no key)
     * revoke of inherited access       -> ``folderAccessUpdates`` + deniedAccess
     * revoke of direct access          -> ``folderAccessRemoves``
@@ -1157,7 +1157,7 @@ def manage_folder_access_batch_v3(params, access_grants=None,
             plan = plan_folder_access_change(params, fuid, uid_b64, 'grant', state=state)
             if o['op'] == 'grant':
                 role = role or 'viewer'
-            if plan[-1]['request'] == FOLDER_ACCESS_ADD and not role:
+            if (plan[-1]['request'] == FOLDER_ACCESS_ADD or state == FOLDER_ACCESS_DENIED) and not role:
                 current = (_current_role_name(rows) or '').lower()
                 if current not in ROLE_NAME_MAP:
                     raise ValueError(
