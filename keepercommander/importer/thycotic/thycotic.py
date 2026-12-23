@@ -605,9 +605,10 @@ class ThycoticMixin:
         """Load folders and, unless skipped, their permission rows.
 
         ``collapse_heuristics`` is the classic importer's shortcut: a folder
-        with a single user row, or the same ACL as its parent, is treated as
-        inheriting and its rows are dropped. NSF imports must pass False so
-        a folder that breaks inheritance for one user keeps that grant.
+        with no permission rows, or the same ACL as its parent, is treated as
+        inheriting and its rows are dropped. A single-user ACL is never
+        collapsed, because the parent ACL may be broader. NSF imports pass
+        False so a folder with an empty ACL is not marked inheriting.
         """
         logging.debug('Enter get_folders')
         folders = ThycoticMixin._load_folders(auth)
@@ -630,12 +631,7 @@ class ThycoticMixin:
                 permissions = auth.thycotic_search(
                     select_api_endpoint(auth, 'folder_permissions', folder_id=folder_id)
                 )
-                if collapse_heuristics and isinstance(permissions, list) and len(permissions) == 1:
-                    permission = permissions[0]
-                    user_id = permission.get('userId') or 0
-                    if user_id > 0:
-                        permissions = []
-                elif not isinstance(permissions, list):
+                if not isinstance(permissions, list):
                     permissions = [] if collapse_heuristics else None
                 if isinstance(permissions, list) and len(permissions) > 0:
                     folder['permissions'] = permissions
