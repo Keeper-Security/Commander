@@ -87,22 +87,50 @@ class TestThycoticImportTarget(TestCase):
 
 
 class TestThycoticFolderAcl(TestCase):
-    def test_single_user_permission_is_discarded(self):
+    def test_single_user_permission_is_kept(self):
+        row = {
+            'userId': 5,
+            'groupId': 0,
+            'folderAccessRoleId': 1,
+            'folderAccessRoleName': 'Owner',
+            'secretAccessRoleId': 1,
+            'secretAccessRoleName': 'Owner',
+        }
         auth = FakeAuth([
             ('/v1/folders', _folders()),
-            ('/v1/folder-permissions?filter.folderId=10', [{
-                'userId': 5,
-                'groupId': 0,
-                'folderAccessRoleId': 1,
-                'folderAccessRoleName': 'Owner',
-                'secretAccessRoleId': 1,
-                'secretAccessRoleName': 'Owner',
-            }]),
+            ('/v1/folder-permissions?filter.folderId=10', [row]),
             ('/v1/folder-permissions?filter.folderId=11', []),
         ])
         folders = thycotic.ThycoticMixin.get_folders(auth, skip_permissions=False)
-        self.assertNotIn('permissions', folders[10])
-        self.assertTrue(folders[10]['inheritPermissions'])
+        self.assertEqual(folders[10]['permissions'], [row])
+        self.assertFalse(folders[10]['inheritPermissions'])
+
+    def test_single_user_child_does_not_inherit_broader_parent(self):
+        parent_rows = [
+            {
+                'userId': 5, 'groupId': 0,
+                'folderAccessRoleId': 3, 'folderAccessRoleName': 'Owner',
+                'secretAccessRoleId': 3, 'secretAccessRoleName': 'Edit',
+            },
+            {
+                'userId': 6, 'groupId': 0,
+                'folderAccessRoleId': 4, 'folderAccessRoleName': 'View',
+                'secretAccessRoleId': 4, 'secretAccessRoleName': 'View',
+            },
+        ]
+        auth = FakeAuth([
+            ('/v1/users', _users()),
+            ('/v1/folders', _folders()),
+            ('/v1/folder-permissions?filter.folderId=10', parent_rows),
+            ('/v1/folder-permissions?filter.folderId=11', [dict(parent_rows[0])]),
+            ('/v2/secrets', []),
+        ])
+        with mock.patch.object(thycotic.ThycoticMixin, 'connect_to_server', return_value=auth):
+            shared = list(thycotic.ThycoticMembershipDownload().download_membership(None, folders_only=True))
+
+        by_path = {sf.path: [perm.name for perm in sf.permissions] for sf in shared}
+        self.assertEqual(by_path['Apps\\Child'], ['owner@example.com'])
+        self.assertEqual(sorted(by_path['Apps']), ['owner@example.com', 'view@example.com'])
 
     def test_identical_child_acl_is_collapsed(self):
         parent_rows = [
@@ -124,6 +152,23 @@ class TestThycoticFolderAcl(TestCase):
         ])
         folders = thycotic.ThycoticMixin.get_folders(auth, skip_permissions=False)
         self.assertIn('permissions', folders[10])
+        self.assertNotIn('permissions', folders[11])
+        self.assertTrue(folders[11]['inheritPermissions'])
+
+    def test_identical_single_user_child_acl_is_collapsed(self):
+        row = {
+            'userId': 5, 'groupId': 0,
+            'folderAccessRoleId': 3, 'folderAccessRoleName': 'Owner',
+            'secretAccessRoleId': 3, 'secretAccessRoleName': 'Edit',
+        }
+        auth = FakeAuth([
+            ('/v1/folders', _folders()),
+            ('/v1/folder-permissions?filter.folderId=10', [row]),
+            ('/v1/folder-permissions?filter.folderId=11', [dict(row)]),
+        ])
+        folders = thycotic.ThycoticMixin.get_folders(auth, skip_permissions=False)
+        self.assertEqual(folders[10]['permissions'], [row])
+        self.assertFalse(folders[10]['inheritPermissions'])
         self.assertNotIn('permissions', folders[11])
         self.assertTrue(folders[11]['inheritPermissions'])
 
