@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import pkgutil
+import stat
 from typing import Tuple, Union, List, Optional
 
 from urllib.parse import urlparse
@@ -165,6 +166,53 @@ def _clear_os_keychain_if_present(url=None):  # type: (Optional[str]) -> None
         logging.debug('Could not clear OS keychain entries: %s', exc)
 
 
+def _open_config_file_for_write(config_filename, protect_file):  # type: (str, bool)
+    """Open a config for writing, securing file-based storage before truncating or writing it.
+
+    Use a non-truncating descriptor so an existing file can have its permissions
+    tightened first. Newly-created sensitive files start with mode 0600, which
+    remains restrictive even if the process is interrupted before fchmod.
+    """
+    if not protect_file:
+        return open(config_filename, 'w')
+
+    if os.path.islink(config_filename):
+        raise OSError(f'Refusing to write protected configuration through a symbolic link: {config_filename}')
+
+    flags = os.O_WRONLY | os.O_CREAT
+    flags |= getattr(os, 'O_CLOEXEC', 0)
+    if os.name == 'nt':
+        flags |= getattr(os, 'O_BINARY', 0)
+    else:
+        flags |= getattr(os, 'O_NOFOLLOW', 0)
+
+    fd = os.open(config_filename, flags, 0o600)
+    try:
+        file_stat = os.fstat(fd)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise OSError(f'Protected configuration is not a regular file: {config_filename}')
+
+        if os.name == 'nt':
+            if not utils.set_file_permissions(config_filename):
+                raise PermissionError(f'Could not secure configuration file: {config_filename}')
+        else:
+            if file_stat.st_uid != os.getuid():
+                raise PermissionError(f'Protected configuration is not owned by the current user: {config_filename}')
+            # fchmod applies to the already-open file, before any truncation or
+            # secret write, and avoids a path-based chmod race.
+            os.fchmod(fd, 0o600)
+            if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+                raise PermissionError(f'Could not secure configuration file: {config_filename}')
+
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        stream = os.fdopen(fd, 'w')
+    except Exception:
+        os.close(fd)
+        raise
+    return stream
+
+
 def store_config_properties(params):
     if not isinstance(params, KeeperParams):
         return
@@ -243,17 +291,16 @@ def store_config_properties(params):
 
     if params.config_filename:
         try:
-            with open(params.config_filename, 'w') as fd:
+            contains_plaintext_credentials = config_json.get(CONFIG_STORAGE_URL, 'file') == 'file'
+            with _open_config_file_for_write(
+                    params.config_filename, protect_file=contains_plaintext_credentials) as fd:
                 json.dump(config_json, fd, ensure_ascii=False, indent=2)
-            # Secrets are written to the file only with file-based storage
-            if config_json.get(CONFIG_STORAGE_URL, 'file') == 'file':
-                utils.set_file_permissions(params.config_filename)
             if explicitly_use_file and previous_keychain_url:
                 _clear_os_keychain_if_present(previous_keychain_url)
         except Exception as error:
             logging.debug(error, exc_info=True)
-            logging.error(f'Failed to write configuration to {params.config_filename}. '
-                          'Type "debug" to toggle verbose logging.', error)
+            logging.error('Failed to write configuration to %s. Type "debug" to toggle verbose logging.',
+                          params.config_filename)
 
 
 def load_config_properties(params):

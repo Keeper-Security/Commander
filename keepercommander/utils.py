@@ -103,7 +103,7 @@ def _windows_icacls_principal():     # type: () -> str
     return username
 
 
-def set_file_permissions(file_path):     # type: (str) -> None
+def set_file_permissions(file_path):     # type: (str) -> bool
     """
     Set secure file permissions (600) for configuration files containing sensitive data.
     This ensures only the owner can read and write the file.
@@ -113,13 +113,13 @@ def set_file_permissions(file_path):     # type: (str) -> None
 
         if os.path.islink(file_path):
             logging.warning(f'Skipping permission setting on symbolic link: {file_path}')
-            return
+            return False
         
         if platform.system() != 'Windows':
             file_stat = os.stat(file_path)
             if file_stat.st_uid != os.getuid():
                 logging.warning(f'Skipping permission setting on file not owned by current user: {file_path}')
-                return
+                return False
             
             os.chmod(file_path, stat.S_IRUSR | stat.S_IWUSR)
             logging.debug(f'Set secure permissions (600) for file: {file_path}')
@@ -131,7 +131,7 @@ def set_file_permissions(file_path):     # type: (str) -> None
                             (platformdirs.user_data_dir(), platformdirs.user_data_dir(roaming=True))]
                 if not all(any(os.path.normcase(p).startswith(d) for d in app_dirs) for p in (file_path, real_path)):
                     logging.warning(f'Skipping permission setting: {file_path} resolves to {real_path}')
-                    return
+                    return False
 
             principal = _windows_icacls_principal()
             # One icacls launch: strip inherited ACEs, drop explicit SYSTEM (S-1-5-18) and
@@ -143,8 +143,10 @@ def set_file_permissions(file_path):     # type: (str) -> None
                             "/grant", f"{principal}:RW"],
                            check=True, capture_output=True)
             logging.debug(f'Set secure permissions (owner RW only) for Windows file: {real_path}')
+        return True
     except Exception:
         logging.warning(f'Failed to set file permissions for {file_path}')
+        return False
 
 
 def ensure_config_permissions(file_path):     # type: (str) -> None
