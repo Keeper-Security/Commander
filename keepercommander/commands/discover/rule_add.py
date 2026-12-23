@@ -70,9 +70,9 @@ class PAMGatewayActionDiscoverRuleAddCommand(PAMGatewayActionDiscoverCommandBase
             raise Exception(f"The rule does not appear valid: {error}")
 
         statement_struct = data.get("statementStruct")
-        logging.debug(f"Rule Structure = {statement_struct}")
         if not isinstance(statement_struct, list):
             raise Exception(f"The structured rule statement is not a list.")
+        logging.debug(f"Rule structure has {len(statement_struct)} statement(s)")
         ret = []
         for item in statement_struct:
             ret.append(

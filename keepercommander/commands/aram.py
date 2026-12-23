@@ -594,6 +594,11 @@ class AuditLogSplunkExport(AuditLogBaseExport):
             self.should_cancel = True
 
 
+# RFC 5424 section 6.3.3: escape double quote, backslash and ']' in PARAM-VALUE; a syslog line must not break.
+_SYSLOG_SD_ESCAPE = str.maketrans({'\\': '\\\\', '"': '\\"', ']': '\\]', '\r': ' ', '\n': ' '})
+_SYSLOG_LINE_ESCAPE = str.maketrans({'\r': ' ', '\n': ' '})
+
+
 class AuditLogSyslogBaseExport(AuditLogBaseExport, abc.ABC):
     def __init__(self):
         super(AuditLogSyslogBaseExport, self).__init__()
@@ -617,9 +622,10 @@ class AuditLogSyslogBaseExport(AuditLogBaseExport, abc.ABC):
             evt.pop('ip_address')
         structured = 'Keeper@Commander'
         for key in evt:
-            structured += ' {0}="{1}"'.format(key, evt[key])
+            structured += ' {0}="{1}"'.format(key, str(evt[key]).translate(_SYSLOG_SD_ESCAPE))
         structured = '[' + structured + ']'
-        return message + ' ' + structured + ' ' + AuditLogBaseExport.get_event_message(evt)
+        msg = AuditLogBaseExport.get_event_message(evt).translate(_SYSLOG_LINE_ESCAPE)
+        return message + ' ' + structured + ' ' + msg
 
 
 class AuditLogSyslogFileExport(AuditLogSyslogBaseExport):

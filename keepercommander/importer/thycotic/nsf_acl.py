@@ -50,6 +50,12 @@ REVOKED_ACCESS_ACTION = (
     'user still has the folder role — remediate manually (separate folder / remove folder grant)'
 )
 
+DOWNGRADED_ACCESS_ACTION = (
+    'Secret role in Delinea is lower than the folder role, but Keeper NSF cannot reduce '
+    'folder access with a record share, so the user keeps the folder role on this record '
+    '— remediate manually (separate folder / lower folder grant)'
+)
+
 
 def thycotic_folder_role_to_nsf_role(
     folder_access_role_name: Optional[str],
@@ -353,6 +359,29 @@ def revoked_folder_emails(
     effective_folder_roles = folder_roles or {}
     effective_secret_roles = secret_roles or {}
     return sorted(email for email in effective_folder_roles if email not in effective_secret_roles)
+
+
+def downgraded_folder_roles(
+    folder_roles: Optional[Dict[str, str]],
+    secret_roles: Optional[Dict[str, str]],
+) -> List[Tuple[str, str, str]]:
+    """``(email, folder_role, secret_role)`` where the folder grants more than the secret.
+
+    Keeper NSF access is additive: a lower direct record share cannot remove
+    rights the user inherits from the folder. A principal is flagged when the
+    folder role includes any permission the secret role lacks, which also
+    covers roles that cannot be ranked (e.g. share-manager vs content-manager).
+    Principals omitted from the secret are reported by ``revoked_folder_emails``.
+    """
+    effective_folder_roles = folder_roles or {}
+    downgraded: List[Tuple[str, str, str]] = []
+    for email, secret_role in sorted((secret_roles or {}).items()):
+        folder_role = effective_folder_roles.get(email)
+        if not folder_role or not secret_role:
+            continue
+        if merge_nsf_roles(secret_role, folder_role) != _norm_role(secret_role):
+            downgraded.append((email, folder_role, secret_role))
+    return downgraded
 
 def nsf_record_shares_for_secret_acl(
     secret_roles: Optional[Dict[str, str]],

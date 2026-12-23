@@ -23,6 +23,9 @@ import logging
 from ... import api
 from ..decorators.unified import unified_api_decorator
 from ..decorators.logging import logger
+from ..util.config_reader import ConfigReader
+from ..util.str_util import split_to_list
+from ..util.verified_command import Verifycommand
 from ...commands.email_commands import (
     find_email_config_record,
     load_email_config_from_record,
@@ -33,6 +36,17 @@ from ...commands.record_edit import RecordAddCommand
 from ...email_service import EmailConfig, EmailSender
 from ...error import CommandError
 from ... import vault, vault_extensions
+
+
+def _command_denied(command):
+    """403 response unless the API key's command list allows command, otherwise None.
+
+    policy_check checks only a request's "command" field, which these routes do not use.
+    """
+    policy = ConfigReader.read_config('command_list', request.headers.get('api-key'))
+    if command in split_to_list(policy or '', ','):
+        return None
+    return jsonify({"status": "error", "error": "Not permitted to perform this function"}), 403
 
 
 def create_onboarding_blueprint():
@@ -56,6 +70,9 @@ def create_onboarding_blueprint():
             500: Server error
         """
         try:
+            denied = _command_denied('email-config')
+            if denied:
+                return denied
             params = kwargs.get('params')
             if not params:
                 return jsonify({"status": "error", "error": "Not authenticated"}), 401
@@ -159,6 +176,9 @@ def create_onboarding_blueprint():
             500: Server error
         """
         try:
+            denied = _command_denied('email-config')
+            if denied:
+                return denied
             params = kwargs.get('params')
             if not params:
                 return jsonify({"status": "error", "error": "Not authenticated"}), 401
@@ -264,6 +284,9 @@ def create_onboarding_blueprint():
             500: Connection test failed
         """
         try:
+            denied = _command_denied('email-config')
+            if denied:
+                return denied
             params = kwargs.get('params')
             if not params:
                 return jsonify({"status": "error", "error": "Not authenticated"}), 401
@@ -328,6 +351,9 @@ def create_onboarding_blueprint():
             500: Server error
         """
         try:
+            denied = _command_denied('email-config')
+            if denied:
+                return denied
             params = kwargs.get('params')
             if not params:
                 return jsonify({"status": "error", "error": "Not authenticated"}), 401
@@ -389,6 +415,9 @@ def create_onboarding_blueprint():
             500: Server error
         """
         try:
+            denied = _command_denied('record-add')
+            if denied:
+                return denied
             params = kwargs.get('params')
             if not params:
                 return jsonify({"status": "error", "error": "Not authenticated"}), 401
@@ -422,6 +451,11 @@ def create_onboarding_blueprint():
             field_params = []
             for field_type, value in fields.items():
                 field_params.append(f"{field_type}={value}")
+            if any(Verifycommand._is_record_file_attachment_arg(x) for x in field_params):
+                return jsonify({
+                    "status": "error",
+                    "error": "File attachments by local path are not permitted through Service Mode"
+                }), 400
 
             # Build kwargs for RecordAddCommand
             cmd_kwargs = {

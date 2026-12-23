@@ -28,7 +28,7 @@ class Verifycommand:
     # and are blocked unconditionally, regardless of what an API key's command_list allows.
     _LEGACY_COMMANDS = frozenset({
         'rotate', 'r',
-        'connect', 'ssh', 'ssh-agent', 'rdp', 'rsync',
+        'connect', 'ssh', 'ssh-agent', 'rdp', 'rsync', 'ksm',
         'set', 'echo',
         'mysql', 'postgresql', 'pg',
         'run-as', 'supershell', 'ss',

@@ -60,12 +60,10 @@ from ..subfolder import find_folders, try_resolve_path
 from ..utils import value_to_boolean
 from ..constants import get_relay_host, get_keeper_host_for_services
 
-# Per-record map of pending lease-expiry timers. Used by PAMTunnelStartCommand
-# to cancel any prior timer for the same record before scheduling a new one,
-# so a re-run of `pam tunnel start` in the same shell session doesn't leave
-# the original timer alive and produce duplicate "Tunnel access expired"
-# messages from the prior tunnel.
-_LEASE_EXPIRY_TIMERS_BY_RECORD: Dict[str, threading.Timer] = {}
+# Per-tube map (tube_id -> timer) of pending lease-expiry timers. Keyed by tube,
+# not record, so a second `pam tunnel start` for the same record doesn't cancel
+# the first tunnel's expiry enforcement.
+_LEASE_EXPIRY_TIMERS_BY_TUBE: Dict[str, threading.Timer] = {}
 # Maps record_uid -> threading.Event used by --foreground / --run modes to break
 # their blocking wait when the workflow lease expires. Set by the mode block,
 # read by the lease-expiry callback. Default interactive mode does NOT register
@@ -76,6 +74,47 @@ _LEASE_SHUTDOWN_EVENTS_BY_RECORD: Dict[str, threading.Event] = {}
 # block below after fg_shutdown wakes, so the process exits with the same code
 # `pam launch` uses for the same condition.
 _AI_CLOSED_EXIT_CODE_BY_RECORD: Dict[str, int] = {}
+
+
+def _schedule_lease_expiry(tube_registry, tube_id, record_uid, seconds_until_expiry):
+    """Close ``tube_id`` when the workflow lease expires.
+
+    Timers are keyed by tube so several tunnels for one record each expire on
+    their own.
+    """
+    def _close_on_lease_expiry(_tube_id=tube_id, _record_uid=record_uid):
+        try:
+            print_above_keeper_prompt(
+                f"\n{bcolors.WARNING}Tunnel access lease expired for "
+                f"{_record_uid}. Closing the tunnel; any in-flight "
+                f"forwarded connections will be terminated."
+                f"{bcolors.ENDC}"
+            )
+            try:
+                tube_registry.close_tube(
+                    _tube_id, reason=CloseConnectionReasons.AdminClosed,
+                )
+            except Exception as e:
+                logging.debug(
+                    f"[lease-expiry tunnel record={_record_uid}] "
+                    f"close_tube failed: {e}"
+                )
+            # Wake any --foreground / --run blocking wait so the
+            # process self-terminates. Default interactive mode
+            # does not register an event here.
+            shutdown_event = _LEASE_SHUTDOWN_EVENTS_BY_RECORD.get(_record_uid)
+            if shutdown_event is not None:
+                shutdown_event.set()
+        except Exception as e:
+            logging.debug(f"Lease-expiry tunnel notice failed: {e}")
+        finally:
+            _LEASE_EXPIRY_TIMERS_BY_TUBE.pop(_tube_id, None)
+
+    timer = threading.Timer(seconds_until_expiry, _close_on_lease_expiry)
+    timer.daemon = True
+    _LEASE_EXPIRY_TIMERS_BY_TUBE[tube_id] = timer
+    timer.start()
+    return timer
 
 
 def _coerce_settings_subdicts(entry, *keys):
@@ -1524,52 +1563,9 @@ class PAMTunnelStartCommand(Command):
                 seconds_until_expiry = (workflow_expires_on_ms / 1000.0) - time.time()
                 tube_id = result.get('tube_id')
                 if tube_id and seconds_until_expiry > 0:
-                    # Dedup: cancel any pending lease-expiry timer for this
-                    # record from a previous `pam tunnel start` in the same
-                    # shell session. Without this, a re-run of the command
-                    # leaves the prior timer scheduled and duplicate
-                    # "Tunnel access lease expired" messages fire.
-                    prior = _LEASE_EXPIRY_TIMERS_BY_RECORD.pop(record_uid, None)
-                    if prior is not None:
-                        try:
-                            prior.cancel()
-                        except Exception:
-                            pass
-
-                    def _close_on_lease_expiry(_tube_id=tube_id, _record_uid=record_uid):
-                        try:
-                            print_above_keeper_prompt(
-                                f"\n{bcolors.WARNING}Tunnel access lease expired for "
-                                f"{_record_uid}. Closing the tunnel; any in-flight "
-                                f"forwarded connections will be terminated."
-                                f"{bcolors.ENDC}"
-                            )
-                            try:
-                                tube_registry.close_tube(
-                                    _tube_id, reason=CloseConnectionReasons.AdminClosed,
-                                )
-                            except Exception as e:
-                                logging.debug(
-                                    f"[lease-expiry tunnel record={_record_uid}] "
-                                    f"close_tube failed: {e}"
-                                )
-                            # Wake any --foreground / --run blocking wait so the
-                            # process self-terminates. Default interactive mode
-                            # does not register an event here.
-                            shutdown_event = _LEASE_SHUTDOWN_EVENTS_BY_RECORD.get(_record_uid)
-                            if shutdown_event is not None:
-                                shutdown_event.set()
-                        except Exception as e:
-                            logging.debug(f"Lease-expiry tunnel notice failed: {e}")
-                        finally:
-                            _LEASE_EXPIRY_TIMERS_BY_RECORD.pop(_record_uid, None)
-
-                    timer = threading.Timer(
-                        seconds_until_expiry, _close_on_lease_expiry,
+                    _schedule_lease_expiry(
+                        tube_registry, tube_id, record_uid, seconds_until_expiry,
                     )
-                    timer.daemon = True
-                    _LEASE_EXPIRY_TIMERS_BY_RECORD[record_uid] = timer
-                    timer.start()
             # The helper will show endpoint table when local socket is actually listening
             connect_timeout = kwargs.get('connect_timeout', 30)
 

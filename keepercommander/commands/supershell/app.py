@@ -1586,7 +1586,7 @@ class SuperShellApp(App):
     def _get_record_output(self, record_uid: str, format_type: str = 'detail', include_dag: bool = False) -> str:
         """Get record output using Commander's get command (cached for performance)"""
         # Check cache first
-        cache_key = f"{record_uid}:{format_type}:{include_dag}"
+        cache_key = f"{record_uid}:{format_type}:{include_dag}:{self.unmask_secrets}"
         if hasattr(self, '_record_output_cache') and cache_key in self._record_output_cache:
             return self._record_output_cache[cache_key]
 
@@ -1599,7 +1599,8 @@ class SuperShellApp(App):
             try:
                 # Execute the get command
                 get_cmd = RecordGetUidCommand()
-                get_cmd.execute(self.params, uid=record_uid, format=format_type, include_dag=include_dag)
+                get_cmd.execute(self.params, uid=record_uid, format=format_type, include_dag=include_dag,
+                                unmask=self.unmask_secrets)
             finally:
                 # Always restore stdout
                 sys.stdout = old_stdout
@@ -2261,7 +2262,7 @@ class SuperShellApp(App):
         unmasked_obj = json_obj
 
         # Create masked version for display
-        display_obj = self._mask_passwords_in_json(json_obj)
+        display_obj = mask_passwords_in_json(json_obj, unmask=self.unmask_secrets)
 
         # Clear detail widget content
         detail_widget.update("")
@@ -2269,9 +2270,12 @@ class SuperShellApp(App):
         # Collect all widgets first for batch mounting
         widgets_to_mount = []
 
+        record_password = self.records.get(record_uid, {}).get('password') or ''
+
         # Helper to collect widgets (batched for performance)
         def mount_line(content: str, copy_value: str = None, is_password: bool = False):
             """Collect a clickable line for batch mounting"""
+            is_password = is_password and bool(record_password) and copy_value == record_password
             line = ClickableDetailLine(
                 content,
                 copy_value=copy_value,

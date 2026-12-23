@@ -24,7 +24,7 @@ from .batch_nsf import sync_down_after_batch
 from .import_tail import run_import_tail
 from .playground import compute_network_id as _pg_compute_network_id
 from .dry_run_log import log_severity_prefix, print_dry_run_plan
-from .service_files import skip_files_in_service_mode, refuse_sample_data_in_service_mode
+from .service_files import skip_files_in_service_mode, refuse_sample_data_in_service_mode, require_service_input_file
 from .eta import print_total_took
 from .port_forward_validation import preflight_port_forward
 from .workflow_apply import validate_workflow_principals
@@ -391,6 +391,9 @@ class PAMProjectImportCommand(Command):
 
         if project["options"]["sample_data"] is False:
             supplied = kwargs.get('data')
+            if not isinstance(supplied, dict) and project["options"]["file_name"] != "":
+                # Service Mode: only this request's FILEDATA file, refused before the disk is touched
+                require_service_input_file(params, project["options"]["file_name"], 'pam project import')
             if isinstance(supplied, dict):
                 project["data"] = supplied
             elif project["options"]["file_name"] == "":

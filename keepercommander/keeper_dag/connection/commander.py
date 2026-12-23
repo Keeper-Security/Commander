@@ -9,7 +9,7 @@ import requests
 import time
 
 try:  # pragma: no cover
-    from ... import constants, crypto, utils, rest_api
+    from ... import crypto, utils, rest_api
 except ImportError:  # pragma: no cover
     raise Exception("Please install the keepercommander module to use the Commander connection.")
 
@@ -45,7 +45,10 @@ class Connection(ConnectionBase):
                          use_write_protobuf=use_write_protobuf)
 
         self.params = params
-        self.verify_ssl = value_to_boolean(os.environ.get("VERIFY_SSL", verify_ssl))
+        # VERIFY_SSL=false (or verify_ssl=False) turns verification off; otherwise the graph is verified with
+        # the same CA bundle as Commander's own calls (KEEPER_SSL_CERT_FILE, else the system store or certifi).
+        self.verify_ssl = (utils.resolve_http_ssl_verify(params)
+                           if value_to_boolean(os.environ.get("VERIFY_SSL", verify_ssl)) else False)
         self.is_ws = is_ws
 
         # Deprecated; setting this will override the per-transaction values.
@@ -62,11 +65,26 @@ class Connection(ConnectionBase):
         return record.record_key
 
     @property
+    def hostname(self) -> str:
+        return self.get_router_host(self.params.config.get("server"))
+
+    @property
     def dag_server_url(self) -> str:
-        url = constants.get_router_url(self.params.rest_context.server_base)
-        if self.is_ws and url.startswith('http'):
-            url = 'ws' + url[len('http'):]
-        return url
+
+        # Allow override of the URL. If not set, get the hostname from the config.
+        hostname = os.environ.get("KROUTER_URL", self.hostname)
+        if hostname.startswith('ws') or hostname.startswith('http'):
+            return hostname
+
+        use_ssl = value_to_boolean(os.environ.get("USE_SSL", True))
+        if self.is_ws:
+            prot_pref = 'ws'
+        else:
+            prot_pref = 'http'
+        if use_ssl is True:
+            prot_pref += "s"
+
+        return f'{prot_pref}://{hostname}'
 
     def _server_public_key(self):
         # Commander resolves the server key per host: a self-managed deployment has its own key pair, normally under
@@ -100,7 +118,7 @@ class Connection(ConnectionBase):
         else:
             # Create a new transmission key
             self.transmission_key = utils.generate_aes_key()
-            self.logger.debug(f"transmission key is {self.transmission_key}")
+            self.logger.debug("generated a per-request transmission key")
             # self.params.rest_context.transmission_key = self.transmission_key
             server_public_key = self._server_public_key()
 

@@ -386,6 +386,7 @@ class BaseComplianceReportCommand(EnterpriseCommand):
             if not filtered_user_ids:
                 logging.warning('No enterprise users matched the provided filters (usernames=%s, teams=%s).',
                                 usernames, team_refs)
+                return
             user_filter = filtered_user_ids if filtered_user_ids else None
             kwargs['_team_filter'] = resolved_team_uids if team_refs else None
             if kwargs.get('resolve_teams') and team_refs:

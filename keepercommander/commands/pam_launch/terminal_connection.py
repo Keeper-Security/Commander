@@ -451,6 +451,10 @@ def extract_terminal_settings(
                 # Clipboard settings
                 settings['clipboard']['disableCopy'] = connection.get('disableCopy', False)
                 settings['clipboard']['disablePaste'] = connection.get('disablePaste', False)
+                # clipboardBufferSize is in bytes (256KB/1MB/10MB/50MB); bufferSize carries it unchanged
+                _clip_size = connection.get('clipboardBufferSize')
+                if isinstance(_clip_size, int) and not isinstance(_clip_size, bool) and _clip_size > 0:
+                    settings['clipboard']['bufferSize'] = _clip_size
 
                 # Terminal display settings
                 color_scheme = connection.get('colorScheme')
@@ -1329,7 +1333,8 @@ def _open_terminal_webrtc_tunnel(params: KeeperParams,
         }
 
         # Debug: Log settings to verify control_channel_label is present
-        logging.debug(f"WebRTC settings before create_tube: {json.dumps(webrtc_settings, default=str)}")
+        logged_settings = dict(webrtc_settings, turn_password='***', callback_token='***')
+        logging.debug(f"WebRTC settings before create_tube: {json.dumps(logged_settings, default=str)}")
 
         # Register the encryption key in the global conversation store
         register_conversation_key(conversation_id, symmetric_key)
@@ -1711,7 +1716,10 @@ def _open_terminal_webrtc_tunnel(params: KeeperParams,
         # if 'protocol_specific' in settings and settings['protocol_specific']:
         #     offer_data["protocolSettings"] = settings['protocol_specific']
 
-        logging.debug(f"Sending initial offer with connection parameters: {json.dumps(offer_data, indent=2)}")
+        secret_params = ('password', 'private-key', 'passphrase', 'client-key')
+        logged_offer = dict(offer_data, guacd_params={
+            k: '***' if k in secret_params else v for k, v in offer_guacd_params.items()})
+        logging.debug(f"Sending initial offer with connection parameters: {json.dumps(logged_offer, indent=2)}")
         data_bytes = string_to_bytes(json.dumps(offer_data))
         encrypted_data = tunnel_encrypt(symmetric_key, data_bytes)
 

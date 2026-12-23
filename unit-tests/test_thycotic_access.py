@@ -1528,3 +1528,49 @@ class TestLocateLogsSkippedRecords(TestCase):
         self.assertEqual(len(located), 1)
         warning.assert_not_called()
         info.assert_not_called()
+
+class TestThycoticAuthTlsVerification(TestCase):
+    @staticmethod
+    def _token_response(status_code=200, payload=None):
+        rs = mock.Mock()
+        rs.status_code = status_code
+        rs.json.return_value = payload if payload is not None else {
+            'access_token': 'tok',
+            'expires_in': 1200,
+            'refresh_token': 'ref',
+        }
+        return rs
+
+    def test_authenticate_verifies_tls(self):
+        auth = thycotic.ThycoticAuth('https://ss.example.com')
+        with mock.patch.object(thycotic.requests, 'post', return_value=self._token_response()) as post:
+            auth.authenticate('alice', 'secret')
+        post.assert_called_once()
+        self.assertIs(post.call_args.kwargs['verify'], True)
+
+    def test_authenticate_totp_retry_verifies_tls(self):
+        auth = thycotic.ThycoticAuth('https://ss.example.com')
+        totp_required = self._token_response(status_code=400, payload={'error': 'TOTP required'})
+        ok = self._token_response()
+        with mock.patch.object(thycotic.requests, 'post', side_effect=[totp_required, ok]) as post:
+            auth.authenticate('alice', 'secret', on_totp=lambda: '123456')
+        self.assertEqual(post.call_count, 2)
+        for call in post.call_args_list:
+            self.assertIs(call.kwargs['verify'], True)
+
+    def test_refresh_auth_token_verifies_tls(self):
+        auth = thycotic.ThycoticAuth('https://ss.example.com')
+        auth.refresh_token = 'ref-old'
+        with mock.patch.object(thycotic.requests, 'post', return_value=self._token_response()) as post:
+            auth.refresh_auth_token()
+        post.assert_called_once()
+        self.assertIs(post.call_args.kwargs['verify'], True)
+
+    def test_get_verifies_tls(self):
+        auth = thycotic.ThycoticAuth('https://ss.example.com')
+        ok = mock.Mock(status_code=200)
+        with mock.patch.object(thycotic.requests, 'get', return_value=ok) as get:
+            auth._get('https://ss.example.com/api/v1/secrets/1')
+        get.assert_called_once()
+        self.assertIs(get.call_args.kwargs['verify'], True)
+

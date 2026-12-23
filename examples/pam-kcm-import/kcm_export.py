@@ -28,6 +28,7 @@ Can handle the import of Connection Groups in three ways:
   Connection group B1/
 """
 
+import os
 from json import dump,dumps,load,loads
 from copy import deepcopy
 
@@ -193,6 +194,7 @@ class KCM_export:
         display('Exporting JSON template...')
         with open('pam_import.json','w') as result_file:
             dump(json_output,result_file,indent=2)
+        os.chmod('pam_import.json', 0o600)  # holds passwords
         display('Exported pam_import.json successfully','italic green')
         
         return

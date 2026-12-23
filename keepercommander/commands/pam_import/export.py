@@ -18,9 +18,10 @@ import json
 import logging
 import os
 from enum import Enum
+from functools import partial
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from .base import PAM_CONFIG_TYPES, PAM_RESOURCES_RECORD_TYPES
+from .base import PAM_CONFIG_TYPES, PAM_IMPORT_RESOURCE_TYPES
 from ..base import Command
 from ..pam.config_facades import PamConfigurationRecordFacade
 from .nsf_helpers import get_folder_record_uids
@@ -30,8 +31,11 @@ from ...display import bcolors
 from ...recordv3 import RecordV3
 from ...subfolder import find_folders as find_record_folders
 from ...keeper_dag import EdgeType
-from ..tunnel.port_forward.tunnel_helpers import get_keeper_tokens
-from ..tunnel.port_forward.TunnelGraph import TunnelDAG, get_vertex_content
+from .export_settings import options_from_graph, pam_settings_to_import, workflow_to_import
+from .update_schema import SECRET_CONNECTION_KEYS
+from ..tunnel.port_forward.TunnelGraph import get_vertex_content
+from ...keeper_dag.types import PamGraphId
+from .vault_reader import build_graph_state, make_dag_loader
 
 _RECORD_TYPE_TO_ENV = {
     "pamNetworkConfiguration": "local",
@@ -67,9 +71,30 @@ _RESOURCE_FIELD_MAP = {
     "usermatch": "user_match",
     "sslverification": "ssl_verification",
     "usessl": "use_ssl",
+    "pamcloudresourceaccountidentifier": "account_identifier",
 }
 
+_RBI_RECORD_TYPES = frozenset({"pamRemoteBrowser"})
+# Record types whose `rbiUrl` field is exported as `url` (required by import for both).
+_URL_RECORD_TYPES = frozenset({"pamRemoteBrowser", "pamCloudResource"})
+
 _USER_RECORD_TYPES = ("pamUser", "login")
+
+# (field type, label, import JSON key) of the user fields exported besides login / password.
+# private_pem_key / public_pem_key / private_key_passphrase are secrets: the export file must be treated as sensitive.
+_USER_EXTRA_FIELDS = (
+    ("secret", "privatePEMKey", "private_pem_key"),
+    ("secret", "publicKey", "public_pem_key"),
+    ("secret", "privateKeyPassphrase", "private_key_passphrase"),
+    ("text", "distinguishedName", "distinguished_name"),
+    ("text", "connectDatabase", "connect_database"),
+    ("checkbox", "managed", "managed"),
+    ("oneTimeCode", None, "otp"),
+    ("url", None, "url"),
+)
+_USER_SECRET_KEYS = frozenset({
+    "password", "private_pem_key", "public_pem_key", "private_key_passphrase", "otp",
+})
 _PAM_ROOT_FOLDER_NAME = "pam environments"
 _BOOL_EXPORT_KEYS = ("ssl_verification", "use_ssl")
 
@@ -147,6 +172,10 @@ class PAMProjectExportCommand(Command):
         project_uid = (kwargs.get("project_uid") or "").strip()
         output_file = (kwargs.get("output") or "").strip()
         self._nsf_perm_noted = False
+      
+        # PAM graph edges (vault_reader.GraphState): option flags, JIT and KeeperAI settings live there
+        self._graph_state = None
+        self._workflow_read_failed = False
 
         if not project_uid:
             logging.warning(f"{bcolors.FAIL}--project-uid is required{bcolors.ENDC}")
@@ -203,7 +232,7 @@ class PAMProjectExportCommand(Command):
         output_json = json.dumps(result, indent=2, sort_keys=True)
         if self._export_contains_password(resources_list, top_level_users):
             logging.warning(
-                f"{bcolors.WARNING}Export includes passwords; treat output as sensitive.{bcolors.ENDC}"
+                f"{bcolors.WARNING}Export includes secrets/passwords; treat output as sensitive.{bcolors.ENDC}"
             )
         if not output_file:
             return output_json
@@ -223,14 +252,24 @@ class PAMProjectExportCommand(Command):
         print(f"{bcolors.OKGREEN}PAM project exported to: {path}{bcolors.ENDC}")
 
     @staticmethod
-    def _export_contains_password(resources_list, top_level_users) -> bool:
-        if any(u.get("password") for u in top_level_users):
+    def _user_has_secret(user: dict) -> bool:
+        return any(user.get(key) for key in _USER_SECRET_KEYS)
+
+    @staticmethod
+    def _resource_has_secret(resource: dict) -> bool:
+        conn = (resource.get("pam_settings") or {}).get("connection")
+        if not isinstance(conn, dict):
+            return False
+        return any(conn.get(key) for key in SECRET_CONNECTION_KEYS)
+
+    @classmethod
+    def _export_contains_password(cls, resources_list, top_level_users) -> bool:
+        if any(cls._user_has_secret(u) for u in top_level_users):
             return True
-        for res in resources_list:
-            for user in res.get("users") or []:
-                if user.get("password"):
-                    return True
-        return False
+        return any(
+            cls._resource_has_secret(res) or any(cls._user_has_secret(user) for user in res.get("users") or [])
+            for res in resources_list
+        )
 
     def _discover_project_record_uids(self, params, facade, config_uid, dag_resource_uids):
         """Merge resourceRef + DAG + folder-tree UIDs under the project wrapper."""
@@ -262,7 +301,7 @@ class PAMProjectExportCommand(Command):
             for rec_uid, rtype in rows:
                 if not rec_uid or rec_uid == config_uid:
                     continue
-                if rtype in PAM_RESOURCES_RECORD_TYPES:
+                if rtype in PAM_IMPORT_RESOURCE_TYPES:
                     add_resource(rec_uid)
                 elif rtype in _USER_RECORD_TYPES and rec_uid not in seen_users:
                     seen_users.add(rec_uid)
@@ -368,25 +407,26 @@ class PAMProjectExportCommand(Command):
             stack.extend(self._child_folder_uids(params, fuid))
 
     def _load_dag_context(self, params, config_uid):
-        """Load allowed settings, linked resource UIDs, and ACL credentials from TunnelDAG (best-effort).
+        """Load the PAM graph once and extract allowed settings, linked resources, ACL credentials, and GraphState.
 
-        Returns (allowed_settings, resource_uids, acl_credentials). acl_credentials maps
-        resource UID -> {"admin": [user UID], "launch": [user UID]} from active ACL edges.
+        Returns (allowed_settings, resource_uids, acl_credentials) and populates ``self._graph_state``.
+        acl_credentials maps resource UID -> {"admin": [user UID], "launch": [user UID]} from active ACL edges.
         """
         allowed = dict(_DEFAULT_ALLOWED_SETTINGS)
         resource_uids: List[str] = []
         acl_credentials: Dict[str, Dict[str, List[str]]] = {}
         try:
+            record = load_pam_record(params, config_uid)
+            if record is None:
+                logging.debug("PAMProjectExportCommand: config record %s unavailable for DAG load", config_uid)
+                return allowed, resource_uids, acl_credentials
 
+            graph_id = PamGraphId.PAM.value
+            dag, raw_items = make_dag_loader(params, record)(graph_id)
+            self._graph_state = build_graph_state(graph_id, raw_items, dag, params)
 
-            encrypted_session_token, encrypted_transmission_key, transmission_key = get_keeper_tokens(params)
-            tmp_dag = TunnelDAG(
-                params, encrypted_session_token, encrypted_transmission_key,
-                config_uid, is_config=True, transmission_key=transmission_key,
-            )
-            tmp_dag.linking_dag.load()
-            acl_credentials = self._extract_acl_credentials_from_graph(tmp_dag.linking_dag)
-            vertex = tmp_dag.linking_dag.get_vertex(config_uid)
+            acl_credentials = self._extract_acl_credentials_from_graph(dag)
+            vertex = dag.get_vertex(config_uid)
             if not vertex:
                 logging.debug("PAMProjectExportCommand: no DAG vertex for config %s", config_uid)
                 return allowed, resource_uids, acl_credentials
@@ -409,7 +449,7 @@ class PAMProjectExportCommand(Command):
         except Exception as exc:
             logging.warning(
                 f"{bcolors.WARNING}Export: could not load DAG context; "
-                f"using default pam_configuration flags ({exc}){bcolors.ENDC}"
+                f"using default pam_configuration flags and skipping pam_settings.options ({exc}){bcolors.ENDC}"
             )
         return allowed, resource_uids, acl_credentials
 
@@ -643,7 +683,7 @@ class PAMProjectExportCommand(Command):
             if not res_record or not isinstance(res_record, vault.TypedRecord):
                 logging.debug("Export: skipping resource UID %s (not found or not TypedRecord)", res_uid)
                 continue
-            if res_record.record_type not in PAM_RESOURCES_RECORD_TYPES:
+            if res_record.record_type not in PAM_IMPORT_RESOURCE_TYPES:
                 logging.debug(
                     "Export: skipping record %s with type '%s' (not a PAM resource type)",
                     res_uid, res_record.record_type,
@@ -718,6 +758,79 @@ class PAMProjectExportCommand(Command):
                 resource_title or "(unknown resource)", len(uids or []),
             )
         return names
+
+    
+    @staticmethod
+    def _record_title(params, uid: str) -> str:
+        """Title of a vault record, '' when it cannot be loaded."""
+        if not uid:
+            return ""
+        try:
+            rec = load_pam_record(params, uid)
+        except Exception as exc:
+            logging.debug("Export: cannot load record %s for a reference: %s", uid, exc)
+            return ""
+        return (getattr(rec, "title", None) or "").strip() if rec else ""
+
+    def _finalize_pam_settings(self, params, res_record, import_settings):
+        """Vault-shaped settings (credentials already titles) -> the import `pam_settings` object.
+
+        Converts the key names and values to what `pam project import` reads, then adds `options`: the option flags,
+        JIT and KeeperAI settings from the PAM graph and the workflow from the Router.
+        """
+        is_rbi = res_record.record_type in _RBI_RECORD_TYPES
+        title_of = partial(self._record_title, params)
+        settings = pam_settings_to_import(import_settings, title_of, is_rbi)
+        options = options_from_graph(
+            getattr(self, "_graph_state", None), res_record.record_uid, is_rbi, title_of
+        )
+        if options.pop("_rotate_on_termination", False):
+            conn = settings.get("connection")
+            if isinstance(conn, dict) and conn.get("protocol"):
+                conn["rotate_creds_on_session_termination"] = True
+        workflow = self._workflow_for(params, res_record)
+        if workflow:
+            options["workflow"] = workflow
+        if options:
+            settings["options"] = options
+        return settings
+
+    @staticmethod
+    def _workflow_warn(resource_title: str, message: str) -> None:
+        logging.warning(
+            f"{bcolors.WARNING}Export: resource '{resource_title}': {message}{bcolors.ENDC}"
+        )
+
+    @staticmethod
+    def _resolve_user_email(params, user_id) -> Optional[str]:
+        if user_id is None:
+            return None
+        from ..workflow.helpers import RecordResolver
+        email = RecordResolver.resolve_user(params, user_id)
+        if not email or email.startswith("User ID "):
+            return None
+        return email
+
+    def _workflow_for(self, params, res_record) -> dict:
+        """Workflow of one resource from the Router ({} when none). A read failure is warned about once."""
+        # No graph = the Router is not reachable either (the graph read already warned about it)
+        if getattr(self, "_workflow_read_failed", False) or getattr(self, "_graph_state", None) is None:
+            return {}
+        try:
+            from .workflow_apply import read_workflow_config
+            config = read_workflow_config(params, res_record.record_uid, res_record.title or "")
+        except Exception as exc:
+            self._workflow_read_failed = True
+            logging.warning(
+                f"{bcolors.WARNING}Export: could not read workflow settings; workflow is not exported "
+                f"({exc}){bcolors.ENDC}"
+            )
+            return {}
+        return workflow_to_import(
+            config,
+            partial(self._workflow_warn, res_record.title),
+            user_email_of=partial(self._resolve_user_email, params),
+        )
 
     def _rewrite_pam_settings_for_import(
         self, pam_settings_dict, uid_to_user: Dict[str, dict], resource_title: str = "",
@@ -825,7 +938,8 @@ class PAMProjectExportCommand(Command):
 
     @staticmethod
     def _extract_pam_settings(res_record):
-        field = res_record.get_typed_field("pamSettings")
+        # machines / databases / directories: `pamSettings`; remote browsers: `pamRemoteBrowserSettings`
+        field = res_record.get_typed_field("pamSettings") or res_record.get_typed_field("pamRemoteBrowserSettings")
         if not field or not isinstance(field.value, list) or not field.value:
             return {}
         first = field.value[0]
@@ -841,6 +955,12 @@ class PAMProjectExportCommand(Command):
         }
         if res_record.notes:
             obj["notes"] = res_record.notes
+
+        if res_record.record_type in _URL_RECORD_TYPES:
+            url_field = res_record.get_typed_field("rbiUrl")
+            url = url_field.get_default_value() if url_field else None
+            if url is not None and str(url).strip():
+                obj["url"] = str(url).strip()
 
         host_field = res_record.get_typed_field("pamHostname")
         if host_field:
@@ -900,6 +1020,16 @@ class PAMProjectExportCommand(Command):
             for uid in conn.get("userRecords") or []:
                 if uid and uid not in user_uids:
                     user_uids.append(uid)
+            http_creds = conn.get("httpCredentialsUid")
+            http_refs = http_creds if isinstance(http_creds, list) else ([http_creds] if isinstance(http_creds, str) else [])
+            for uid in http_refs:
+                if isinstance(uid, str) and uid and uid not in user_uids:
+                    user_uids.append(uid)
+            sftp = conn.get("sftp")
+            if isinstance(sftp, dict):
+                sftp_user_uid = sftp.get("sftpUserUid")
+                if isinstance(sftp_user_uid, str) and sftp_user_uid and sftp_user_uid not in user_uids:
+                    user_uids.append(sftp_user_uid)
             for key in ("launch_credentials", "administrative_credentials"):
                 ref = conn.get(key)
                 refs = ref if isinstance(ref, list) else ([ref] if isinstance(ref, str) else [])
@@ -930,6 +1060,7 @@ class PAMProjectExportCommand(Command):
                 acl_admin_uids=admin_acl,
                 acl_launch_uids=launch_acl,
             )
+            import_settings = self._finalize_pam_settings(params, res_record, import_settings)
             resources_list.append(
                 self._load_resource_obj(res_record, import_settings, nested_users)
             )
@@ -1002,4 +1133,24 @@ class PAMProjectExportCommand(Command):
             raw = pwd_field.get_default_value()
             if raw is not None and str(raw) != "":
                 obj["password"] = str(raw)
+
+        # pamUser extras the import reads: SSH key pair + passphrase, AD / DB fields, managed flag, OTP.
+        # (type, label) in the vault -> key of the import JSON
+        for ftype, label, key in _USER_EXTRA_FIELDS:
+            if key in ("url",) and usr_record.record_type != "login":
+                continue
+            if key not in ("url", "otp") and usr_record.record_type != "pamUser":
+                continue
+            field = usr_record.get_typed_field(ftype, label)
+            if not field:
+                continue
+            raw = field.get_default_value()
+            if raw is None or raw == "":
+                continue
+            if ftype == "checkbox":
+                coerced = utils.value_to_boolean(raw)
+                if coerced is not None:
+                    obj[key] = coerced
+            else:
+                obj[key] = str(raw)
         return obj

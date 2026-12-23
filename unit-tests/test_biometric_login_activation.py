@@ -1,3 +1,4 @@
+import logging
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -187,6 +188,17 @@ def test_unsupported_platform_skips_sync(params):
         client.return_value.platform_handler = None
         sync_biometric_passkey_status(params)
     client.return_value.get_available_credentials.assert_not_called()
+
+
+def test_linux_login_sync_does_not_warn(params, caplog):
+    with patch('keepercommander.biometric.platforms.detector.platform.system', return_value='Linux'), \
+            patch('keepercommander.api.communicate_rest') as api, \
+            caplog.at_level('DEBUG'):
+        client = BiometricClient()
+        sync_biometric_passkey_status(params)
+    assert client.platform_handler is None
+    api.assert_not_called()
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 @pytest.mark.parametrize('sso', [False, True])

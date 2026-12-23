@@ -1014,12 +1014,12 @@ class CredentialProvisionCommand(Command):
         elif not utils.is_email(share_to):
             errors.append(f'delivery.share_to must be a valid email: {share_to}')
 
-            # Validate optional permissions
-            permissions = delivery.get('permissions', {})
-            if permissions:
-                for key in ('can_edit', 'can_share'):
-                    if key in permissions and not isinstance(permissions[key], bool):
-                        errors.append(f'delivery.permissions.{key} must be a boolean')
+        # Validate optional permissions
+        permissions = delivery.get('permissions', {})
+        if permissions:
+            for key in ('can_edit', 'can_share'):
+                if key in permissions and not isinstance(permissions[key], bool):
+                    errors.append(f'delivery.permissions.{key} must be a boolean')
 
         return errors
 

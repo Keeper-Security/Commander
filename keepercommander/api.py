@@ -855,13 +855,13 @@ def execute_router_json(params, endpoint,  request):
         js = json.dumps(request)
         payload = js.encode('utf-8')
         if logger.level <= logging.DEBUG:
-            logger.debug('>>> [RQ] \"%s\": %s', endpoint, js)
+            logger.debug('>>> [RQ] \"%s\": %s', endpoint, sanitize_protobuf_json(js))
 
     rs_bytes = execute_router_rest(params, endpoint, payload)
     if rs_bytes:
         response = json.loads(rs_bytes)
         if logger.level <= logging.DEBUG:
-            logger.debug('>>> [RS] \"%s\": %s', endpoint, rs_bytes.decode('utf-8'))
+            logger.debug('>>> [RS] \"%s\": %s', endpoint, sanitize_protobuf_json(rs_bytes.decode('utf-8')))
         return response
     return None
 

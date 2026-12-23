@@ -8,6 +8,8 @@ import pytest
 
 _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENTERPRISE_CONFIG = os.path.join(_TESTS_DIR, 'enterprise.json')
+# These tests wipe the test account in setUpClass, so running them takes an explicit opt-in.
+_DISPOSABLE_ACCOUNT = os.environ.get('KEEPER_TEST_DISPOSABLE_ACCOUNT') == '1'
 
 import keepercommander.commands.security_audit
 from data_config import read_config_file
@@ -18,8 +20,9 @@ from keepercommander.commands import aram, enterprise
 
 @pytest.mark.integration
 @skipUnless(
-    os.path.isfile(_ENTERPRISE_CONFIG),
-    'tests/enterprise.json not found (integration credentials; optional fixture)',
+    os.path.isfile(_ENTERPRISE_CONFIG) and _DISPOSABLE_ACCOUNT,
+    'These tests remove role memberships and other data in the test enterprise. To run them, put the '
+    'config of a disposable enterprise admin in tests/enterprise.json and set KEEPER_TEST_DISPOSABLE_ACCOUNT=1.',
 )
 class TestEnterpriseCommands(TestCase):
     params = None   # type: Optional[KeeperParams]

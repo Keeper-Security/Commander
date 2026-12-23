@@ -13,6 +13,12 @@ SENSITIVE_FIELD_NAMES: Set[str] = {
     'pincode', 'onetimecode', 'totp'
 }
 
+# Typed field types masked by `get` (see _MASKED_FIELD_TYPES in commands/record.py), plus password
+SENSITIVE_FIELD_TYPES: Set[str] = {
+    'password', 'secret', 'pincode', 'note', 'json', 'onetimecode', 'otp',
+    'paymentcard', 'bankaccount', 'keypair', 'securityquestion', 'cnappsettings',
+}
+
 
 def is_sensitive_field(field_name: str) -> bool:
     """Check if a field name indicates it contains sensitive data.
@@ -26,6 +32,8 @@ def is_sensitive_field(field_name: str) -> bool:
     if not field_name:
         return False
     name_lower = field_name.lower()
+    if name_lower in SENSITIVE_FIELD_NAMES:
+        return True
     return any(term in name_lower for term in ('secret', 'password', 'passphrase'))
 
 
@@ -45,7 +53,7 @@ def mask_passwords_in_json(obj: Any, unmask: bool = False, parent_key: str = Non
 
     if isinstance(obj, dict):
         # Check if this dict is a password field (has type: "password")
-        if obj.get('type') == 'password':
+        if str(obj.get('type') or '').lower() in SENSITIVE_FIELD_TYPES:
             masked = dict(obj)
             if 'value' in masked and isinstance(masked['value'], list) and len(masked['value']) > 0:
                 masked['value'] = ['************']
@@ -63,7 +71,7 @@ def mask_passwords_in_json(obj: Any, unmask: bool = False, parent_key: str = Non
         result = {}
         for key, value in obj.items():
             # Check if key itself indicates sensitive data
-            if is_sensitive_field(key) and isinstance(value, str) and value:
+            if is_sensitive_field(key) and value:
                 result[key] = '************'
             else:
                 result[key] = mask_passwords_in_json(value, unmask=unmask, parent_key=key)

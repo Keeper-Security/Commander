@@ -633,7 +633,7 @@ Workflow controls how privileged access to a resource is gated: how many approva
   - `escalation_after` *(duration string, optional)* — wait this long before escalating to this approver. **Requires `escalation: true`.**
 
 **Behavior notes:**
-- **Trivial workflow is a no-op.** If none of `approvals_needed > 0`, `checkout_needed`, `require_mfa`, `start_access_on_approval`, `allowed_times.allowed_days`, or `allowed_times.time_ranges` is set, the workflow block is treated as absent and no Router call is made.
+- **Trivial workflow is a no-op.** If none of `approvals_needed > 0`, `checkout_needed`, `require_mfa`, `start_access_on_approval`, `allowed_times.allowed_days`, or `allowed_times.time_ranges` is set, the workflow block is treated as absent and no Router call is made. `require_reason` / `require_ticket` alone do not count (the backend only enforces them on approval requests), so a block with only those logs a warning and is ignored.
 - **Pre-flight validation runs in `--dry-run`.** Bad durations, malformed `HH:MM`, missing timezone, escalation rule violations, and unknown team UIDs are reported during dry-run before any vault writes.
 - **Dry-run skips the Router calls.** Workflow is applied (Router create/update + approver reconcile) only on a real run.
 - **`extend` only applies workflow to newly created resources** (existing resources are not touched).
@@ -1369,6 +1369,8 @@ Workflow controls how privileged access to a resource is gated: how many approva
 				"login": "pamuser1",
 				"password": "*****",
 				"private_pem_key": "-----BEGIN RSA PRIVATE KEY-----\n-----END RSA PRIVATE KEY-----",
+				"public_pem_key": "ssh-rsa AAAAB3NzaC1yc2E... user1@host",
+				"private_key_passphrase": "*****",
 				"distinguished_name": "User1 Distinguished Name",
 				"connect_database": "user1_connect_db1",
 				"managed" : true,

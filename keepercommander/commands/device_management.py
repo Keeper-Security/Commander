@@ -984,7 +984,7 @@ class DeviceUserRenameCommand(BaseDeviceCommand):
             return
         
         device_identifier = kwargs.get('device')
-        new_name = kwargs.get('new_name')
+        new_name = DeviceInputValidator.sanitize_device_name(kwargs.get('new_name'))
         
         # Get all devices for the user
         devices_response = self._make_api_call(

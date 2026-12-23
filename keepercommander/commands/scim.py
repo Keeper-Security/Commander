@@ -51,9 +51,13 @@ scim_edit_parser = argparse.ArgumentParser(prog='scim edit', description='Edit S
 scim_edit_parser.add_argument('target', help='SCIM ID')
 scim_edit_parser.add_argument(
     '--prefix', dest='prefix', action='store',
-    help='Role Prefix. SCIM groups staring with prefix will be imported to Keeper as Roles.')
+    help='Role Prefix. SCIM groups staring with prefix will be imported to Keeper as Roles. '
+         'Pass an empty value (--prefix="") to clear it.')
 scim_edit_parser.add_argument(
     '--unique-groups', dest='unique_groups', action='store', choices=['on', 'off'], help='Unique Groups.')
+scim_edit_parser.add_argument(
+    '--regenerate-token', dest='regenerate_token', action='store_true',
+    help='Regenerate SCIM provisioning token.')
 
 scim_delete_parser = argparse.ArgumentParser(prog='scim delete', description='Delete SCIM endpoint.')
 scim_delete_parser.add_argument('target', help='SCIM ID')
@@ -245,18 +249,33 @@ class ScimEditCommand(EnterpriseCommand):
 
     def execute(self, params, target=None, **kwargs):
         scim = find_scim(params, target)
-        token = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip('=')
+        prefix = kwargs.get('prefix')
+        unique_groups = kwargs.get('unique_groups')
+        regenerate_token = bool(kwargs.get('regenerate_token'))
+
+        if prefix is None and not unique_groups and not regenerate_token:
+            logging.warning('Nothing to update. Specify --prefix, --unique-groups, or --regenerate-token.')
+            return
+
         rq = {
             'command': 'scim_update',
             'scim_id': scim['scim_id'],
-            'token': token,
         }
-        prefix = kwargs.get('prefix')
+        token = None
+        if regenerate_token:
+            token = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip('=')
+            rq['token'] = token
+        # scim_update overwrites role_prefix and unique_groups on every call,
+        # so send the stored values for any option that was not specified.
+        # --prefix="" clears the prefix: the server stores NULL when the key is omitted.
+        if prefix is None:
+            prefix = scim.get('role_prefix')
         if prefix:
             rq['prefix'] = prefix
-        unique_groups = kwargs.get('unique_groups')
         if unique_groups:
             rq['unique_groups'] = unique_groups == 'on'
+        else:
+            rq['unique_groups'] = scim.get('unique_groups') is True
 
         api.communicate(params, rq)
         api.query_enterprise(params)
@@ -266,17 +285,20 @@ class ScimEditCommand(EnterpriseCommand):
         logging.info('')
         logging.info('SCIM ID: %d', scim['scim_id'])
         logging.info('SCIM URL: %s', scim_url)
-        logging.info('Provisioning Token: %s', token)
+        if token:
+            logging.info('Provisioning Token: %s', token)
         logging.info('')
-        return {
+        result = {
             'scim_id': scim['scim_id'],
             'scim_url': scim_url,
-            'provisioning_token': token,
             'node_name': self.get_node_path(params, node_id),
             'node_id': node_id,
             'prefix': updated.get('role_prefix') or '',
             'unique_groups': updated.get('unique_groups', False),
         }
+        if token:
+            result['provisioning_token'] = token
+        return result
 
 
 class ScimDeleteCommand(EnterpriseCommand):
@@ -498,11 +520,12 @@ class ScimPushCommand(EnterpriseCommand):
         self.sync_users(scim_url, token, keeper_users, other_users, dry_run, destructive=destructive)
         self.sync_membership(scim_url, token, keeper_groups, keeper_users, other_users, dry_run, destructive=destructive)
         api.query_enterprise(params)
-        auto_approve = kwargs.get('auto_approve') or ''
-        if auto_approve != 'off':
-            team_approve = TeamApproveCommand()
-            team_approve.execute(params)
-            api.query_enterprise(params)
+        if not dry_run:
+            auto_approve = kwargs.get('auto_approve') or ''
+            if auto_approve != 'off':
+                team_approve = TeamApproveCommand()
+                team_approve.execute(params)
+                api.query_enterprise(params)
 
     @staticmethod
     def sync_groups(scim_url, token,
@@ -512,22 +535,19 @@ class ScimPushCommand(EnterpriseCommand):
                     **kwargs):  # type: (str, str, Dict[str, ScimGroup], Dict[str, ScimGroup], bool, Any) -> None
         keeper_group_copy = keeper_groups.copy()
         external_group_copy = external_groups.copy()
-        for match_round in range(3):  # 0 - external ID, 1 - name, 2 - reuse groups
+        for match_round in range(2):  # 0 - external ID, 1 - name
             if len(keeper_group_copy) == 0 or len(external_group_copy) == 0:
                 break
             if match_round == 0:
                 group_lookup = {x.external_id: x for x in keeper_group_copy.values() if x.external_id}
             elif match_round == 1:
                 group_lookup = {x.name.casefold(): x for x in keeper_group_copy.values()}
-            elif match_round == 2:
-                group_lookup = {key: value for key, value in
-                                zip(external_group_copy.keys(), keeper_group_copy.values()) if value.external_id}
             else:
                 continue
 
             for group_id in list(external_group_copy.keys()):
                 group = external_group_copy[group_id]
-                if match_round in (0, 2):
+                if match_round == 0:
                     key = group.id
                 elif match_round == 1:
                     key = group.name.casefold()

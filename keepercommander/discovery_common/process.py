@@ -992,8 +992,8 @@ class Process:
                             elif add_content.access_user is not None and add_content.access_user.user is not None:
 
                                 self.logger.debug("    for this resource, credentials were provided.")
-                                self.logger.error(f"    {add_content.access_user.user}, {add_content.access_user.dn}, "
-                                                  f"{add_content.access_user.password}")
+                                self.logger.debug('    Credentials were provided for the discovered resource; '
+                                                  'checking for a directory administrator.')
 
                                 # Check if this user is a directory users, first check the source.
                                 # If local, check the username incase the domain in part of the username.
