@@ -378,88 +378,126 @@ class SecretMapper:
 
         Args:
             resources: List of mapped resource dictionaries.
+            secret_grants: Optional list of secret grants to route to resources.
 
         Returns:
             New list of merged resource dictionaries.
         """
-        def acl_for(resource: Dict[str, Any]) -> Tuple[Any, ...]:
-            preset = resource.get('_source_acl')
-            if isinstance(preset, tuple):
-                return preset
-            secret_ids = []
-            known = {
-                title.casefold(): sid for sid, title in self._titles_by_id.items()
-            }
-            for user in resource.get('users') or []:
-                sid = known.get(str(user.get('title') or '').casefold()) or 0
-                if sid and sid not in secret_ids:
-                    secret_ids.append(sid)
-            secret_id = secret_ids[0] if secret_ids else 0
-            if not secret_id:
-                return (('unmapped', 0, ''),)
-            try:
-                secret = self._client.get_secret(secret_id)
-            except Exception:
-                return (('secret', secret_id, ''),)
-            folder_id = parse_positive_int(secret.get('folderId')) if isinstance(secret, dict) else None
-            if isinstance(secret, dict) and parse_secret_inherit_permissions(secret) and folder_id:
-                key = ('list_folder_permissions', folder_id)
-            else:
-                key = ('list_secret_permissions', secret_id)
-            if key in self._permission_failures:
-                return (('secret', secret_id, ''),)
-            if key not in self._permission_rows:
-                return (('unknown_permissions', secret_id, ''),)
-            rows = self._permission_rows[key]
-            parsed = []
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                if row.get('userId') is not None:
-                    kind, who = 'user', row.get('userId')
-                elif row.get('groupId') is not None:
-                    kind, who = 'group', row.get('groupId')
-                else:
-                    continue
-                role = str(
-                    row.get('secretAccessRoleName') or row.get('folderAccessRoleName') or ''
-                ).casefold()
-                parsed.append((kind, who, role))
-            return tuple(sorted(parsed, key=lambda item: (item[0], str(item[1]), item[2])))
+        merged = self._merge_by_acl(resources)
+        result = self._deduplicate_titles(merged)
+        self._point_secret_grants(result, secret_grants)
+        return result
 
+    def _merge_by_acl(
+        self,
+        resources: List[Dict[str, Any]],
+    ) -> Dict[Tuple[Any, ...], Dict[str, Any]]:
+        """Group resources by ACL, combining those with matching ACLs."""
         merged: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         seen_titles: Dict[Tuple[Any, ...], Set[str]] = defaultdict(set)
         for resource in resources:
             stamped = copy.deepcopy(resource)
-            stamped['_source_acl'] = acl_for(resource)
+            stamped['_source_acl'] = self._compute_acl(resource)
             self._absorb_resource(merged, seen_titles, stamped)
+        return merged
+
+    def _compute_acl(self, resource: Dict[str, Any]) -> Tuple[Any, ...]:
+        """Compute the effective ACL for a resource based on its users' secrets."""
+        preset = resource.get('_source_acl')
+        if isinstance(preset, tuple):
+            return preset
+        secret_id = self._resolve_secret_id_from_users(resource)
+        if not secret_id:
+            return (('unmapped', 0, ''),)
+        return self._fetch_and_parse_permissions(secret_id)
+
+    def _resolve_secret_id_from_users(self, resource: Dict[str, Any]) -> int:
+        """Find the first secret_id from resource users in titles_by_id."""
+        secret_ids = []
+        known = {title.casefold(): sid for sid, title in self._titles_by_id.items()}
+        for user in resource.get('users') or []:
+            sid = known.get(str(user.get('title') or '').casefold()) or 0
+            if sid and sid not in secret_ids:
+                secret_ids.append(sid)
+        return secret_ids[0] if secret_ids else 0
+
+    def _fetch_and_parse_permissions(self, secret_id: int) -> Tuple[Any, ...]:
+        """Fetch and parse permissions for a secret, returning ACL tuple."""
+        try:
+            secret = self._client.get_secret(secret_id)
+        except Exception:
+            return (('secret', secret_id, ''),)
+        key = self._permission_key_for_secret(secret, secret_id)
+        if key in self._permission_failures:
+            return (('secret', secret_id, ''),)
+        if key not in self._permission_rows:
+            return (('unknown_permissions', secret_id, ''),)
+        return self._parse_permission_rows(self._permission_rows[key])
+
+    def _permission_key_for_secret(
+        self,
+        secret: Dict[str, Any],
+        secret_id: int,
+    ) -> Tuple[str, int]:
+        """Determine which permissions key to use: folder or secret."""
+        folder_id = parse_positive_int(secret.get('folderId')) if isinstance(secret, dict) else None
+        if isinstance(secret, dict) and parse_secret_inherit_permissions(secret) and folder_id:
+            return ('list_folder_permissions', folder_id)
+        return ('list_secret_permissions', secret_id)
+
+    @staticmethod
+    def _parse_permission_rows(rows: List[Any]) -> Tuple[Any, ...]:
+        """Parse permission rows into normalized ACL tuple."""
+        parsed = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if row.get('userId') is not None:
+                kind, who = 'user', row.get('userId')
+            elif row.get('groupId') is not None:
+                kind, who = 'group', row.get('groupId')
+            else:
+                continue
+            role = str(row.get('secretAccessRoleName') or row.get('folderAccessRoleName') or '').casefold()
+            parsed.append((kind, who, role))
+        return tuple(sorted(parsed, key=lambda item: (item[0], str(item[1]), item[2])))
+
+    def _deduplicate_titles(
+        self,
+        merged: Dict[Tuple[Any, ...], Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Remove ACL markers and ensure unique titles."""
         result = []
         used_resource_titles: Set[str] = set()
         for resource in merged.values():
             resource.pop('_source_acl', None)
             _apply_merged_rotation(resource)
-            title = str(resource.get('title') or '')
-            if not title or title.casefold() in used_resource_titles:
-                user_title = next(
-                    (
-                        str(user.get('title'))
-                        for user in resource.get('users') or []
-                        if user.get('title')
-                    ),
-                    '',
-                )
-                base = f'{title} - {user_title}' if title and user_title else (title or user_title or 'resource')
-                candidate = base
-                counter = 2
-                while candidate.casefold() in used_resource_titles:
-                    candidate = f'{base} ({counter})'
-                    counter += 1
-                resource['title'] = candidate
-                title = candidate
+            title = self._get_unique_title(resource, used_resource_titles)
             used_resource_titles.add(title.casefold())
             result.append(resource)
-        self._point_secret_grants(result, secret_grants)
         return result
+
+    def _get_unique_title(
+        self,
+        resource: Dict[str, Any],
+        used_resource_titles: Set[str],
+    ) -> str:
+        """Generate unique title for resource, avoiding collisions."""
+        title = str(resource.get('title') or '')
+        if title and title.casefold() not in used_resource_titles:
+            return title
+        user_title = next(
+            (str(u.get('title')) for u in resource.get('users') or [] if u.get('title')),
+            '',
+        )
+        base = f'{title} - {user_title}' if title and user_title else (title or user_title or 'resource')
+        candidate = base
+        counter = 2
+        while candidate.casefold() in used_resource_titles:
+            candidate = f'{base} ({counter})'
+            counter += 1
+        resource['title'] = candidate
+        return candidate
 
     @staticmethod
     def _point_secret_grants(
