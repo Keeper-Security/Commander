@@ -12,7 +12,7 @@ COMMAND_CATEGORIES = {
         'shortcut', 'trash', 'transform-folder', 'password-report', 'find-ownerless',
         'rmdir', 'rndir', 'record-add', 'record-duplicate', 'mv', 'mkdir', 'record-update', 'append-notes',
         'verify-records', 'verify-shared-folders', 'delete-all', 'blank-records', 'delete-corrupted',
-        'ln'
+        'ln', 'property-file'
     },
     
     # Sharing Commands
