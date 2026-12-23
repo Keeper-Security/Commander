@@ -8,7 +8,7 @@ in this package ever needs to inline key/user/response logic.
 import logging
 import re
 from typing import Optional, Dict, Any, Tuple
-
+from cryptography.hazmat.primitives.asymmetric import ec
 from .. import utils, crypto, api
 from ..proto import folder_pb2, record_sharing_pb2
 
@@ -407,7 +407,7 @@ def get_user_public_key(params, recipient_email, require_uid=True):
 
     def _load_pk(rsa_bytes, ec_bytes):
         nonlocal use_ecc
-        if rsa_bytes:
+        if rsa_bytes and not (ec_bytes and getattr(params, 'forbid_rsa', False)):
             use_ecc = False
             return crypto.load_rsa_public_key(rsa_bytes)
         if ec_bytes:
@@ -436,6 +436,10 @@ def get_user_public_key(params, recipient_email, require_uid=True):
 
     if not recipient_uid_bytes:
         recipient_uid_bytes = resolve_user_uid_bytes(params, recipient_email)
+
+    if recipient_public_key is not None:
+        # The API fallback returns its own use_ecc, which is always False.
+        use_ecc = isinstance(recipient_public_key, ec.EllipticCurvePublicKey)
 
     if not recipient_uid_bytes and require_uid:
         try:
@@ -644,7 +648,7 @@ def load_user_public_key(params, user_email):
     if not user_keys:
         raise ValueError(f"Public key not found for user {user_email}")
 
-    if user_keys.rsa:
+    if user_keys.rsa and not (user_keys.ec and getattr(params, 'forbid_rsa', False)):
         return crypto.load_rsa_public_key(user_keys.rsa), False
     if user_keys.ec:
         return crypto.load_ec_public_key(user_keys.ec), True
