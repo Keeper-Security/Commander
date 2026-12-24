@@ -655,8 +655,17 @@ class ThycoticMixin:
                 if not isinstance(permissions, list):
                     continue
 
-                user_permissions = {x['userId']: (x['folderAccessRoleId'], x['secretAccessRoleId']) for x in permissions if (x.get('userId') or 0) > 0}
-                group_permissions = {x['groupId']: (x['folderAccessRoleId'], x['secretAccessRoleId']) for x in permissions if (x.get('groupId') or 0) > 0}
+                def _perm_role_key(row):
+                    folder_role = row.get('folderAccessRoleId')
+                    if folder_role is None:
+                        folder_role = (row.get('folderAccessRoleName') or '').strip().casefold()
+                    secret_role = row.get('secretAccessRoleId')
+                    if secret_role is None:
+                        secret_role = (row.get('secretAccessRoleName') or '').strip().casefold()
+                    return (folder_role, secret_role)
+
+                user_permissions = {x['userId']: _perm_role_key(x) for x in permissions if (x.get('userId') or 0) > 0}
+                group_permissions = {x['groupId']: _perm_role_key(x) for x in permissions if (x.get('groupId') or 0) > 0}
                 parent_folder_id = folder.get('parentFolderId') or 0
                 while parent_folder_id in folders:
                     parent_folder = folders[parent_folder_id]
@@ -671,9 +680,9 @@ class ThycoticMixin:
                         continue
                     if len(parent_permissions) != len(permissions):
                         continue
-                    parent_user_permissions = {x['userId']: (x['folderAccessRoleId'], x['secretAccessRoleId'])
+                    parent_user_permissions = {x['userId']: _perm_role_key(x)
                                                for x in parent_permissions if (x.get('userId') or 0) > 0}
-                    parent_group_permissions = {x['groupId']: (x['folderAccessRoleId'], x['secretAccessRoleId'])
+                    parent_group_permissions = {x['groupId']: _perm_role_key(x)
                                                 for x in parent_permissions if (x.get('groupId') or 0) > 0}
                     if len(user_permissions) != len(parent_user_permissions):
                         continue

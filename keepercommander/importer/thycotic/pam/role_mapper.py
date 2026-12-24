@@ -18,7 +18,7 @@ from ..nsf_acl import (
     DELINEA_FOLDER_ONLY_TO_NSF,
     DELINEA_SECRET_TO_NSF,
     NSF_ROLE_WEIGHTS,
-    _norm_role,
+    _normalize_role,
 )
 from .constants import NsfRole
 
@@ -75,7 +75,7 @@ class RoleResolver:
     @staticmethod
     def role_weight(nsf_role: Optional[str]) -> int:
         """Return explicit privilege weight for an NSF role (0 if unknown)."""
-        normalized = _norm_role(nsf_role)
+        normalized = _normalize_role(nsf_role)
         if not normalized:
             return 0
         return NSF_ROLE_WEIGHTS.get(normalized, 0)

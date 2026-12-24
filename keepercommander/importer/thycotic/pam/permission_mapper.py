@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ..nsf_acl import (
     REVOKED_ACCESS_ACTION,
+    _normalize_role,
     _permission_principal_key,
     collect_group_user_ids,
     merge_nsf_roles,
@@ -25,7 +26,7 @@ from ..nsf_acl import (
 from .constants import FindingCategory, PrincipalKind
 from .models import AccessGrant, FindingCollector, Principal
 from .parsers import parse_positive_int
-from .role_mapper import RoleResolver
+from .role_mapper import _EMPTY_DELINEA_ROLES, RoleResolver
 
 _RoleExtractor = Callable[[Dict[str, Any]], Optional[str]]
 
@@ -93,9 +94,14 @@ class PermissionMapper:
         the folder already provides the rest.
         """
         folder_roles = self._folder_roles_by_user_id(folder_grants)
+        rows_with_secret_role = [
+            row
+            for row in folder_rows or []
+            if isinstance(row, dict) and _has_secret_role(row)
+        ]
         return [
             grant
-            for grant in self.map_secret_grants(folder_rows)
+            for grant in self.map_secret_grants(rows_with_secret_role)
             if _exceeds_folder_role(
                 folder_roles.get(grant.principal.source_id), grant.role
             )
@@ -404,9 +410,17 @@ def _inherited_effective_role(row: Dict[str, Any]) -> Optional[str]:
         return None
 
 
+def _has_secret_role(row: Dict[str, Any]) -> bool:
+    """Return True when *row* carries a non-empty ``secretAccessRoleName``."""
+    raw = row.get('secretAccessRoleName')
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().casefold() not in _EMPTY_DELINEA_ROLES
+
+
 def _exceeds_folder_role(folder_role: Optional[str], secret_role: str) -> bool:
     """Return True when *secret_role* grants access beyond *folder_role*."""
-    return merge_nsf_roles(folder_role, secret_role) != folder_role
+    return merge_nsf_roles(folder_role, secret_role) != _normalize_role(folder_role)
 
 
 def _keep_highest_grant(

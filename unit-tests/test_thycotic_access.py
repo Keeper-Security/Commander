@@ -181,6 +181,29 @@ class TestThycoticFolderAcl(TestCase):
         self.assertNotIn('permissions', folders[11])
         self.assertTrue(folders[11]['inheritPermissions'])
 
+    def test_single_user_acl_without_role_ids_uses_role_names(self):
+        parent_row = {'userId': 5, 'groupId': 0, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Edit'}
+        child_same = {'userId': 5, 'groupId': 0, 'folderAccessRoleName': 'owner', 'secretAccessRoleName': 'edit'}
+        auth = FakeAuth([
+            ('/v1/folders', _folders()),
+            ('/v1/folder-permissions?filter.folderId=10', [parent_row]),
+            ('/v1/folder-permissions?filter.folderId=11', [child_same]),
+        ])
+        folders = thycotic.ThycoticMixin.get_folders(auth, skip_permissions=False)
+        self.assertEqual(folders[10]['permissions'], [parent_row])
+        self.assertNotIn('permissions', folders[11])
+        self.assertTrue(folders[11]['inheritPermissions'])
+
+        child_diff = {'userId': 5, 'groupId': 0, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'View'}
+        auth = FakeAuth([
+            ('/v1/folders', _folders()),
+            ('/v1/folder-permissions?filter.folderId=10', [parent_row]),
+            ('/v1/folder-permissions?filter.folderId=11', [child_diff]),
+        ])
+        folders = thycotic.ThycoticMixin.get_folders(auth, skip_permissions=False)
+        self.assertEqual(folders[11]['permissions'], [child_diff])
+        self.assertFalse(folders[11]['inheritPermissions'])
+
     def test_membership_maps_only_owner_and_edit(self):
         rows = [
             {
