@@ -784,6 +784,51 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
             grant_by_title['alice-login'].resource_title,
             grant_by_title['bob-login'].resource_title,
         )
+    def _map_folder_level_access(self, secret_rows, inherit, folder_rows=None, groups=None):
+        """Map one secret in a folder where Emma is View/Edit and Matteo is View/Owner."""
+        self.client.list_users = lambda: {
+            10: {'userName': 'sarah', 'emailAddress': 'sarah@example.com'},
+            11: {'userName': 'emma', 'emailAddress': 'emma@example.com'},
+            12: {'userName': 'matteo', 'emailAddress': 'matteo@example.com'},
+        }
+        self.client.list_groups = lambda: groups or {}
+        if folder_rows is None:
+            folder_rows = [
+                {'userId': 10, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+                {'userId': 11, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'Edit'},
+                {'userId': 12, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'Owner'},
+            ]
+        self.client.folder_permission_rows = {5: folder_rows}
+        self.client.secret_permission_rows = {1: folder_rows if secret_rows is None else secret_rows}
+        self.client.secrets[1]['enableInheritPermissions'] = inherit
+        mapped = self.orchestrator(folders=['Servers']).map(Crosswalk())
+        folder_roles = {g.principal.name: g.role for g in mapped.folder_grants['Servers']}
+        secret_roles = {
+            g.principal.name: g.role for target in mapped.secret_grants for g in target.grants
+        }
+        return folder_roles, secret_roles
+
+    def test_inheriting_secret_gets_folder_secret_permissions_as_record_grants(self):
+        folder_roles, secret_roles = self._map_folder_level_access(None, inherit=True)
+        self.assertEqual(
+            folder_roles, {'sarah': 'full-manager', 'emma': 'viewer', 'matteo': 'viewer'})
+        # Sarah is already covered by her folder role.
+        self.assertEqual(secret_roles, {'emma': 'content-manager', 'matteo': 'full-manager'})
+
+    def test_non_inheriting_secret_uses_only_its_own_permissions(self):
+        folder_roles, secret_roles = self._map_folder_level_access(
+            [{'userId': 11, 'secretAccessRoleName': 'View'}], inherit=False)
+        self.assertEqual(folder_roles['emma'], 'viewer')
+        self.assertEqual(folder_roles['matteo'], 'viewer')
+        self.assertEqual(secret_roles, {'emma': 'viewer'})
+
+    def test_inheriting_secret_expands_group_secret_permissions(self):
+        folder_roles, secret_roles = self._map_folder_level_access(
+            None, inherit=True,
+            folder_rows=[{'groupId': 7, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'Edit'}],
+            groups={7: {'name': 'ops', 'users': [11, 12]}})
+        self.assertEqual(folder_roles, {'ops': 'viewer'})
+        self.assertEqual(secret_roles, {'emma': 'content-manager', 'matteo': 'content-manager'})
 
     def test_skip_permissions_reads_no_permissions(self):
         mapped = self.orchestrator(skip_permissions=True).map(Crosswalk())

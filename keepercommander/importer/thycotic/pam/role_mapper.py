@@ -22,18 +22,28 @@ from ..nsf_acl import (
 )
 from .constants import NsfRole
 
-# Combined (folder_is_owner, secret_role) -> Keeper NSF folder role for PAM.
-# Never elevates beyond Delinea capabilities (e.g. Folder Owner + Secret Edit
-# maps to content-share-manager rather than full-manager).
-DELINEA_PAM_FOLDER_TO_NSF: Dict[Tuple[bool, str], str] = {
-    (True, 'owner'): NsfRole.FULL_MANAGER.value,
-    (True, 'edit'): NsfRole.CONTENT_SHARE_MANAGER.value,
-    (True, 'view'): NsfRole.SHARE_MANAGER.value,
-    (True, 'list'): NsfRole.VIEWER.value,
-    (False, 'owner'): NsfRole.CONTENT_SHARE_MANAGER.value,
-    (False, 'edit'): NsfRole.CONTENT_MANAGER.value,
-    (False, 'view'): NsfRole.VIEWER.value,
-    (False, 'list'): NsfRole.VIEWER.value,
+# Combined (folder_role, secret_role) -> Keeper NSF folder role for PAM.
+# A Keeper folder role cascades to every record and cannot be reduced per
+# record, so it never exceeds the Delinea folder role. Any extra secret access
+# is granted on each inheriting record instead (see
+# ``PermissionMapper.map_inherited_secret_grants``).
+DELINEA_PAM_FOLDER_TO_NSF: Dict[Tuple[str, str], str] = {
+    ('owner', 'owner'): NsfRole.FULL_MANAGER.value,
+    ('owner', 'edit'): NsfRole.CONTENT_SHARE_MANAGER.value,
+    ('owner', 'view'): NsfRole.SHARE_MANAGER.value,
+    ('owner', 'list'): NsfRole.VIEWER.value,
+    ('edit', 'owner'): NsfRole.CONTENT_MANAGER.value,
+    ('edit', 'edit'): NsfRole.CONTENT_MANAGER.value,
+    ('edit', 'view'): NsfRole.VIEWER.value,
+    ('edit', 'list'): NsfRole.VIEWER.value,
+    ('add secret', 'owner'): NsfRole.CONTENT_MANAGER.value,
+    ('add secret', 'edit'): NsfRole.CONTENT_MANAGER.value,
+    ('add secret', 'view'): NsfRole.VIEWER.value,
+    ('add secret', 'list'): NsfRole.VIEWER.value,
+    ('view', 'owner'): NsfRole.VIEWER.value,
+    ('view', 'edit'): NsfRole.VIEWER.value,
+    ('view', 'view'): NsfRole.VIEWER.value,
+    ('view', 'list'): NsfRole.VIEWER.value,
 }
 
 # Keeper NSF role -> classic shared folder flags (manage_users, manage_records).
@@ -92,7 +102,7 @@ class RoleResolver:
         secret_norm = (secret_role or '').strip().casefold()
         if secret_norm in _EMPTY_DELINEA_ROLES:
             return DELINEA_FOLDER_ONLY_TO_NSF.get(folder_norm)
-        return DELINEA_PAM_FOLDER_TO_NSF.get((folder_norm == 'owner', secret_norm))
+        return DELINEA_PAM_FOLDER_TO_NSF.get((folder_norm, secret_norm))
 
     @staticmethod
     def map_secret_to_nsf(secret_role: Optional[str]) -> Optional[str]:

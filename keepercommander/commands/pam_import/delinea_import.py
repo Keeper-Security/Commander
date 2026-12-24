@@ -449,10 +449,13 @@ class DelineaMapper:
             secret_mapper.stamp_resource_acl(
                 mapped.resource, secret, secret_rows, baseline,
             )
-        if not PermissionMapper.is_permission_override(secret, secret_rows, baseline):
-            return
-        self.permissions.record_revoked_overrides(baseline, secret_rows, mapped.title)
-        grants = self.permissions.map_secret_grants(secret_rows)
+        if PermissionMapper.is_permission_override(secret, secret_rows, baseline):
+            self.permissions.record_revoked_overrides(baseline, secret_rows, mapped.title)
+            grants = self.permissions.map_secret_grants(secret_rows)
+        else:
+            grants = self.permissions.map_inherited_secret_grants(
+                baseline, state.plan.folder_grants.get(folder_name, [])
+            )
         if not grants:
             return
         resource_title = str(mapped.resource.get('title') or '') if mapped.resource else ''
