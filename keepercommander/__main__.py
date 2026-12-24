@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import shlex
+import stat
 import sys
 
 from pathlib import Path
@@ -27,6 +28,36 @@ from . import cli, rest_api, utils
 from .params import KeeperParams
 from .config_storage import loader
 from .constants import resolve_server, invalid_server_message
+
+
+def is_trusted_cwd_config(file_path):    # type: (str) -> bool
+    """config.json found in the current directory is used only if it is a regular file
+    owned by the current user and not accessible by others."""
+    if os.path.islink(file_path) or not os.path.isfile(file_path):
+        logging.warning('Ignoring "%s": not a regular file', file_path)
+        return False
+    if sys.platform == 'win32':
+        utils.ensure_config_permissions(file_path)
+        return True
+
+    file_stat = os.lstat(file_path)
+    if file_stat.st_uid != os.getuid():
+        logging.warning('Ignoring "%s": file is not owned by the current user', file_path)
+        return False
+    mode = stat.S_IMODE(file_stat.st_mode)
+    if mode & 0o077:
+        answer = ''
+        if sys.stdin.isatty():
+            try:
+                answer = input(f'Configuration file "{file_path}" has insecure permissions {oct(mode)}.\n'
+                               'Restrict permissions to 600 and use this file? (y/N): ')
+            except EOFError:
+                pass
+        if answer.strip().lower() != 'y':
+            logging.warning('Ignoring "%s": insecure file permissions %s', file_path, oct(mode))
+            return False
+        os.chmod(file_path, stat.S_IRUSR | stat.S_IWUSR)
+    return True
 
 
 def get_params_from_config(config_filename=None, launched_with_shortcut=False, data_dir=None):    # type: (Optional[str], bool, Optional[str]) -> KeeperParams
@@ -42,11 +73,12 @@ def get_params_from_config(config_filename=None, launched_with_shortcut=False, d
 
     config_filename = config_filename or get_env_config()
     if not config_filename:
-        config_filename = 'config.json'
-        if launched_with_shortcut or not os.path.isfile(config_filename):
-            config_filename = os.path.join(utils.get_default_path(data_dir), config_filename)
-        else:
-            config_filename = os.path.join(os.getcwd(), config_filename)
+        # Personal data folder first; config.json in the current directory only as a fallback
+        config_filename = os.path.join(utils.get_default_path(data_dir), 'config.json')
+        if not launched_with_shortcut and not os.path.isfile(config_filename):
+            cwd_config = os.path.join(os.getcwd(), 'config.json')
+            if os.path.lexists(cwd_config) and is_trusted_cwd_config(cwd_config):
+                config_filename = cwd_config
     else:
         config_filename = os.path.expanduser(config_filename)
 
