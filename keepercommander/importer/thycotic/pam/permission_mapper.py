@@ -15,6 +15,8 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ..nsf_acl import (
+    _normalize_role,
+    _permission_principal_key,
     collect_group_user_ids,
     merge_nsf_roles,
     parse_secret_inherit_permissions,
@@ -23,7 +25,7 @@ from ..nsf_acl import (
 from .constants import FindingCategory, PrincipalKind
 from .models import AccessGrant, FindingCollector, Principal
 from .parsers import parse_positive_int
-from .role_mapper import RoleResolver
+from .role_mapper import _EMPTY_DELINEA_ROLES, RoleResolver
 
 _RoleExtractor = Callable[[Dict[str, Any]], Optional[str]]
 
@@ -80,18 +82,134 @@ class PermissionMapper:
             expand_teams=True,
         )
 
+    def map_inherited_secret_grants(
+        self,
+        folder_rows: Iterable[Dict[str, Any]],
+        folder_grants: Iterable[AccessGrant],
+    ) -> List[AccessGrant]:
+        """Map the folder's secret permissions to grants for an inheriting secret.
+
+        Only grants that exceed the principal's Keeper folder role are returned;
+        the folder already provides the rest.
+        """
+        folder_roles = self._folder_roles_by_user_id(folder_grants)
+        rows_with_secret_role = [
+            row
+            for row in folder_rows or []
+            if isinstance(row, dict) and _has_secret_role(row)
+        ]
+        return [
+            grant
+            for grant in self.map_secret_grants(rows_with_secret_role)
+            if _exceeds_folder_role(
+                folder_roles.get(grant.principal.source_id), grant.role
+            )
+        ]
+
+    def map_effective_secret_grants(
+        self,
+        rows: Iterable[Dict[str, Any]],
+        *,
+        include_folder_roles: bool = False,
+    ) -> List[AccessGrant]:
+        """Map effective secret (or inherited folder) ACL rows to record grants.
+
+        With ``include_folder_roles`` the rows are folder ACL rows inherited by
+        the secret, and each principal gets its effective access (see
+        ``_inherited_effective_role``).
+        """
+        if not include_folder_roles:
+            return self.map_secret_grants(rows)
+        return self._collect_grants(rows, _inherited_effective_role, expand_teams=True)
+
+    @staticmethod
+    def build_secret_acl_key(
+        rows: Iterable[Any],
+        *,
+        include_folder_roles: bool = False,
+    ) -> Tuple[Tuple[str, int, str], ...]:
+        """Return a stable merge key from effective secret-access grants.
+
+        Fails closed (returns ``()``) if ``rows`` is empty or if *any* row is
+        non-dict, lacks a valid positive principal ID, or has an unmapped role.
+        When ``include_folder_roles`` is True the rows are inherited folder rows
+        and each role is the principal's effective access: the Keeper folder
+        role merged with the extra record grant an inheriting secret receives.
+        """
+        entries: Set[Tuple[str, int, str]] = set()
+        for row in rows or []:
+            entry = PermissionMapper._parse_secret_acl_entry(
+                row, include_folder_roles=include_folder_roles,
+            )
+            if entry is None:
+                return ()
+            entries.add(entry)
+        return tuple(sorted(entries))
+
+    @staticmethod
+    def select_effective_secret_permission_rows(
+        secret: Any,
+        secret_rows: Optional[List[Any]],
+        folder_rows: Optional[List[Any]],
+    ) -> Tuple[List[Any], bool]:
+        """Return ``(rows, from_folder)`` for the ACL governing *secret*.
+
+        Missing ``enableInheritPermissions`` defaults to ``False`` (fail closed)
+        so an absent flag never widens a secret to its folder ACL. Non-empty
+        unparseable secret rows also fail closed instead of falling back to the
+        folder ACL.
+        """
+        secret_list = list(secret_rows or [])
+        folder_list = list(folder_rows or [])
+        if PermissionMapper.is_permission_override(secret, secret_list, folder_list):
+            return secret_list, False
+        if secret_list and not PermissionMapper.build_secret_acl_key(secret_list):
+            return secret_list, False
+        if isinstance(secret, dict) and parse_secret_inherit_permissions(
+            secret, default=False,
+        ):
+            return folder_list, True
+        return secret_list, False
+
+    @staticmethod
+    def _parse_secret_acl_entry(
+        row: Any,
+        *,
+        include_folder_roles: bool = False,
+    ) -> Optional[Tuple[str, int, str]]:
+        if not isinstance(row, dict):
+            return None
+        principal = _permission_principal_key(row)
+        if principal is None:
+            return None
+        kind, who = principal
+        role = (
+            _inherited_effective_role(row)
+            if include_folder_roles
+            else RoleResolver.map_secret_to_nsf(row.get('secretAccessRoleName'))
+        )
+        if not role:
+            return None
+        return (kind, who, role)
+
     @staticmethod
     def is_permission_override(
         secret: Any,
-        secret_rows: List[Dict[str, Any]],
-        folder_rows: List[Dict[str, Any]],
+        secret_rows: Optional[List[Any]],
+        folder_rows: Optional[List[Any]],
     ) -> bool:
         """Return True when a secret's ACL overrides its folder's ACL."""
+        secret_list = secret_rows or []
+        folder_list = folder_rows or []
         if isinstance(secret, dict) and not parse_secret_inherit_permissions(
             secret, default=False
         ):
             return True
-        return secret_acl_differs_from_folder_rows(secret_rows, folder_rows)
+        if any(not isinstance(row, dict) for row in secret_list):
+            return True
+        if any(not isinstance(row, dict) for row in folder_list):
+            return False
+        return secret_acl_differs_from_folder_rows(secret_list, folder_list)
 
     def find_revoked_principals(
         self,
@@ -293,6 +411,60 @@ class PermissionMapper:
             return [principal]
         user_ids = collect_group_user_ids(self._groups, principal.source_id)
         return [self._build_user_principal(uid) for uid in user_ids]
+
+    def _folder_roles_by_user_id(
+        self,
+        folder_grants: Iterable[AccessGrant],
+    ) -> Dict[int, str]:
+        """Expand folder grants (including teams) into per-user effective roles."""
+        roles_by_user: Dict[int, str] = {}
+        for grant in folder_grants:
+            members = self._expand_team_members(grant.principal)
+            _merge_member_roles(roles_by_user, members, grant.role)
+        return roles_by_user
+
+
+def _merge_member_roles(
+    roles_by_user: Dict[int, str],
+    members: Iterable[Principal],
+    role: str,
+) -> None:
+    """Merge *role* into *roles_by_user* for each user principal."""
+    for member in members:
+        existing = roles_by_user.get(member.source_id)
+        roles_by_user[member.source_id] = merge_nsf_roles(existing, role) or role
+
+
+def _inherited_effective_role(row: Dict[str, Any]) -> Optional[str]:
+    """Return a principal's effective Keeper access on an inheriting secret.
+
+    The Keeper folder role is capped by the Delinea folder permission, and any
+    extra secret access is granted on the record (see
+    ``PermissionMapper.map_inherited_secret_grants``). The effective access is
+    the higher of the two, so ACL keys and record grants never understate it.
+    """
+    folder_role = RoleResolver.map_folder_to_nsf(
+        row.get('folderAccessRoleName'),
+        row.get('secretAccessRoleName'),
+    )
+    secret_role = RoleResolver.map_secret_to_nsf(row.get('secretAccessRoleName'))
+    try:
+        return merge_nsf_roles(folder_role, secret_role)
+    except ValueError:
+        return None
+
+
+def _has_secret_role(row: Dict[str, Any]) -> bool:
+    """Return True when *row* carries a non-empty ``secretAccessRoleName``."""
+    raw = row.get('secretAccessRoleName')
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().casefold() not in _EMPTY_DELINEA_ROLES
+
+
+def _exceeds_folder_role(folder_role: Optional[str], secret_role: str) -> bool:
+    """Return True when *secret_role* grants access beyond *folder_role*."""
+    return merge_nsf_roles(folder_role, secret_role) != _normalize_role(folder_role)
 
 
 def _keep_highest_grant(

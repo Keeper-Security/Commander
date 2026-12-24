@@ -84,7 +84,7 @@ def thycotic_secret_role_to_nsf_role(
     return DELINEA_SECRET_TO_NSF.get(secret_access_role_name.strip().casefold())
 
 
-def _norm_role(role: Optional[str]) -> Optional[str]:
+def _normalize_role(role: Optional[str]) -> Optional[str]:
     """Return a lowercase hyphenated NSF role name, or None when blank."""
     if not role or not isinstance(role, str):
         return None
@@ -100,7 +100,7 @@ def merge_nsf_roles(
     Unknown role names raise ValueError instead of being treated as viewer.
     None means there is no grant on that side.
     """
-    current, incoming = _norm_role(current), _norm_role(incoming)
+    current, incoming = _normalize_role(current), _normalize_role(incoming)
     if not current or not incoming:
         return current or incoming
     return merge_record_access_roles(current, incoming)
@@ -385,7 +385,7 @@ def downgraded_folder_roles(
         folder_role = effective_folder_roles.get(email)
         if not folder_role or not secret_role:
             continue
-        if merge_nsf_roles(secret_role, folder_role) != _norm_role(secret_role):
+        if merge_nsf_roles(secret_role, folder_role) != _normalize_role(secret_role):
             downgraded.append((email, folder_role, secret_role))
     return downgraded
 

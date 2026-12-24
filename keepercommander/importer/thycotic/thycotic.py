@@ -609,10 +609,12 @@ class ThycoticMixin:
         # type: (ThycoticAuth, bool, bool) -> Optional[Dict[int, Dict]]
         """Load folders and, unless skipped, their permission rows.
 
-        ``collapse_heuristics`` is the classic importer's shortcut: a folder
-        with a single user row, or the same ACL as its parent, is treated as
-        inheriting and its rows are dropped. NSF imports must pass False so
-        a folder that breaks inheritance for one user keeps that grant.
+        ``collapse_heuristics`` is the membership-download shortcut: a folder
+        with no permission rows, or the same ACL as its parent, is treated as
+        inheriting and its rows are dropped. A one-user ACL is kept when it
+        differs from the parent ACL, because the parent ACL may be broader.
+        NSF imports pass False so a folder with an empty ACL is not marked
+        inheriting.
         """
         logging.debug('Enter get_folders')
         folders = ThycoticMixin._load_folders(auth)
@@ -632,24 +634,15 @@ class ThycoticMixin:
                 if not folder:
                     continue
 
-                permissions = auth.thycotic_search(
+                permissions = auth.thycotic_search_complete(
                     select_api_endpoint(auth, 'folder_permissions', folder_id=folder_id)
                 )
                 if not isinstance(permissions, list):
                     folder['_permissions_unreadable'] = True
                     folder['permissions'] = []
                     continue
-                collapsed_single_user = False
-                if collapse_heuristics and len(permissions) == 1:
-                    permission = permissions[0]
-                    user_id = permission.get('userId') or 0
-                    if user_id > 0:
-                        permissions = []
-                        collapsed_single_user = True
                 if len(permissions) > 0:
                     folder['permissions'] = permissions
-                elif collapsed_single_user:
-                    folder['inheritPermissions'] = True
                 elif folder.get('inheritPermissions') is False:
                     # Empty custom ACL must not be rewritten as inherit-from-parent.
                     folder['permissions'] = permissions
@@ -670,8 +663,17 @@ class ThycoticMixin:
                 if not isinstance(permissions, list) or not permissions:
                     continue
 
-                user_permissions = {x['userId']: (x['folderAccessRoleId'], x['secretAccessRoleId']) for x in permissions if (x.get('userId') or 0) > 0}
-                group_permissions = {x['groupId']: (x['folderAccessRoleId'], x['secretAccessRoleId']) for x in permissions if (x.get('groupId') or 0) > 0}
+                def _perm_role_key(row):
+                    folder_role = row.get('folderAccessRoleId')
+                    if folder_role is None:
+                        folder_role = (row.get('folderAccessRoleName') or '').strip().casefold()
+                    secret_role = row.get('secretAccessRoleId')
+                    if secret_role is None:
+                        secret_role = (row.get('secretAccessRoleName') or '').strip().casefold()
+                    return (folder_role, secret_role)
+
+                user_permissions = {x['userId']: _perm_role_key(x) for x in permissions if (x.get('userId') or 0) > 0}
+                group_permissions = {x['groupId']: _perm_role_key(x) for x in permissions if (x.get('groupId') or 0) > 0}
                 parent_folder_id = folder.get('parentFolderId') or 0
                 while parent_folder_id in folders:
                     parent_folder = folders[parent_folder_id]
@@ -686,9 +688,9 @@ class ThycoticMixin:
                         continue
                     if len(parent_permissions) != len(permissions):
                         continue
-                    parent_user_permissions = {x['userId']: (x['folderAccessRoleId'], x['secretAccessRoleId'])
+                    parent_user_permissions = {x['userId']: _perm_role_key(x)
                                                for x in parent_permissions if (x.get('userId') or 0) > 0}
-                    parent_group_permissions = {x['groupId']: (x['folderAccessRoleId'], x['secretAccessRoleId'])
+                    parent_group_permissions = {x['groupId']: _perm_role_key(x)
                                                 for x in parent_permissions if (x.get('groupId') or 0) > 0}
                     if len(user_permissions) != len(parent_user_permissions):
                         continue
@@ -868,7 +870,7 @@ class ThycoticMixin:
             fetch_failed = False
             if rows is None:
                 try:
-                    rows = auth.thycotic_search(
+                    rows = auth.thycotic_search_complete(
                         select_api_endpoint(auth, 'folder_permissions', folder_id=current)
                     )
                 except Exception as exc:
@@ -903,7 +905,7 @@ class ThycoticMixin:
         back to one secret-permissions request per secret.
         """
         try:
-            rows = auth.thycotic_search(select_api_endpoint(auth, 'secret_permissions'))
+            rows = auth.thycotic_search_complete(select_api_endpoint(auth, 'secret_permissions'))
         except Exception as exc:
             logging.warning('Bulk secret-permissions failed, loading them per secret: %s', exc)
             return None
@@ -955,7 +957,7 @@ class ThycoticMixin:
         if secret_permissions is not None:
             return list(secret_permissions.get(secret_id) or [])
         try:
-            rows = auth.thycotic_search(
+            rows = auth.thycotic_search_complete(
                 select_api_endpoint(auth, 'secret_permissions', secret_id=secret_id)
             )
         except Exception as exc:
@@ -2653,7 +2655,7 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         if folder_id in unreadable:
             return []
         try:
-            rows = auth.thycotic_search(
+            rows = auth.thycotic_search_complete(
                 select_api_endpoint(auth, 'folder_permissions', folder_id=folder_id)
             )
         except Exception as exc:
@@ -3139,6 +3141,17 @@ class ThycoticAuth:
             time.sleep(wait)
 
     def thycotic_search(self, endpoint):  # type: (str) -> list
+        """Return paginated rows, stopping with a warning if pagination truncates."""
+        return self._paginate_search(endpoint)[0]
+
+    def thycotic_search_complete(self, endpoint):  # type: (str) -> list
+        """Return all paginated rows, raising ``RuntimeError`` if pagination truncates."""
+        result, status = self._paginate_search(endpoint)
+        if status == 'truncated':
+            raise RuntimeError(f'Secret Server {endpoint} pagination truncated')
+        return result
+
+    def _paginate_search(self, endpoint):  # type: (str) -> tuple
         self.ensure_auth_token()
         headers = {
             'Accept': 'application/json',
@@ -3203,7 +3216,7 @@ class ThycoticAuth:
                 break
             skip = next_skip
         logging.info('Secret Server %s pagination %s, %d record(s) in %d page(s)', endpoint, status, len(result), page_num)
-        return result
+        return result, status
 
     @staticmethod
     def _json_message(rs, key='message'):  # type: (Optional[requests.Response], str) -> str

@@ -341,7 +341,7 @@ class DelineaPamClient:
         resource_key: str,
         **params: Any,
     ) -> List[Dict[str, Any]]:
-        last_error = None
+        last_error: Optional[Exception] = None
         for endpoint in self._candidate_endpoints(resource_key, **params):
             try:
                 rows = self._auth.thycotic_search(endpoint)
@@ -368,6 +368,41 @@ class DelineaPamClient:
         if entity_id is not None:
             self._record_unreadable(resource_key, entity_id)
         return []
+
+    def _search_records_strict(
+        self,
+        resource_key: str,
+        **params: Any,
+    ) -> List[Dict[str, Any]]:
+        """Fetch every row for *resource_key*, raising on errors, truncation, or bad payloads."""
+        last_error: Optional[Exception] = None
+        entity_id = parse_positive_int(params.get('folder_id') or params.get('secret_id'))
+        search = (
+            self._auth.thycotic_search_complete
+            if isinstance(self._auth, ThycoticAuth)
+            else self._auth.thycotic_search
+        )
+        for endpoint in self._candidate_endpoints(resource_key, **params):
+            try:
+                rows = search(endpoint)
+            except Exception as exc:
+                last_error = exc
+                logging.debug('Secret Server search %s failed: %s', endpoint, exc)
+                continue
+            if rows is not None:
+                if not isinstance(rows, list):
+                    if entity_id is not None:
+                        self._record_unreadable(resource_key, entity_id)
+                    raise RuntimeError(
+                        f'Secret Server search {resource_key} returned '
+                        f'{type(rows).__name__}, expected list'
+                    )
+                return list(rows)
+        if entity_id is not None:
+            self._record_unreadable(resource_key, entity_id)
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError(f'Secret Server search {resource_key} returned no response')
 
     def list_folders(self) -> Dict[int, Dict[str, Any]]:
         """Return all non-personal folders keyed by folder ID."""
@@ -398,7 +433,9 @@ class DelineaPamClient:
 
     def list_folder_permissions(self, folder_id: int) -> List[Dict[str, Any]]:
         """Return folder ACL rows from ``/v1/folder-permissions``."""
-        return self._search_records('folder_permissions', folder_id=folder_id)
+        return self._search_records_strict(
+            'folder_permissions', folder_id=folder_id,
+        )
 
     @staticmethod
     def _extract_lookup_name(row: Dict[str, Any]) -> str:
@@ -582,7 +619,9 @@ class DelineaPamClient:
 
     def list_secret_permissions(self, secret_id: int) -> List[Dict[str, Any]]:
         """Return direct ACL rows from ``/v1/secret-permissions``."""
-        return self._search_records('secret_permissions', secret_id=secret_id)
+        return self._search_records_strict(
+            'secret_permissions', secret_id=secret_id,
+        )
 
     def get_secret_policy(self, policy_id: int) -> Optional[Dict[str, Any]]:
         """Fetch and normalize a Secret Policy detail payload by ID."""

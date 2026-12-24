@@ -859,7 +859,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
 
         secret = {'id': 7, 'name': 'In root', 'enableInheritPermissions': True}
         # Secret inherits; folder_rows empty (no custom-ACL ancestor) → uses secret_rows.
-        self.auth.thycotic_search.return_value = []
+        self.auth.thycotic_search_complete.return_value = []
         secret_rows = [{'userId': 2, 'secretAccessRoleName': 'Owner'}]
         record = self._apply(secret, 1, folders, secret_rows)
         shares = {(share.recipient_email, share.role) for share in (record.nsf_record_shares or [])}
@@ -895,13 +895,13 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
 
         users.assert_not_called()
         groups.assert_not_called()
-        self.auth.thycotic_search.assert_not_called()
+        self.auth.thycotic_search_complete.assert_not_called()
         self.assertEqual(roles.call_count, 1)
         self.assertIn(10, baselines)
 
     def test_missing_bulk_permissions_falls_back_to_one_request(self):
         secret = {'id': 5, 'name': 'Loose', 'enableInheritPermissions': False}
-        self.auth.thycotic_search.return_value = [
+        self.auth.thycotic_search_complete.return_value = [
             {'userId': 2, 'secretAccessRoleName': 'View'},
         ]
         record = Record()
@@ -913,8 +913,8 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
 
         users.assert_not_called()
         groups.assert_not_called()
-        self.auth.thycotic_search.assert_called_once()
-        self.assertIn('secretId=5', self.auth.thycotic_search.call_args[0][0])
+        self.auth.thycotic_search_complete.assert_called_once()
+        self.assertIn('secretId=5', self.auth.thycotic_search_complete.call_args[0][0])
         shares = {(share.recipient_email, share.role) for share in (record.nsf_record_shares or [])}
         self.assertEqual(shares, {('priya@example.com', 'viewer')})
 
@@ -1073,7 +1073,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
                 'parentFolderId': 10,
             },
         }
-        self.auth.thycotic_search.return_value = [
+        self.auth.thycotic_search_complete.return_value = [
             {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
         ]
         secret = {'id': 99, 'name': 'Race', 'enableInheritPermissions': True}
@@ -1087,7 +1087,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
                 {}, self.auth, skipped_secrets)
 
         self.assertTrue(skipped)
-        endpoint = self.auth.thycotic_search.call_args[0][0]
+        endpoint = self.auth.thycotic_search_complete.call_args[0][0]
         self.assertIn('filter.folderId=10', endpoint)
         self.assertIn('changed after folder load', skipped_secrets[0]['Message'])
 

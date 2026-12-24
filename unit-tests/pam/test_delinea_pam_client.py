@@ -141,23 +141,27 @@ class TestFolders(_ClientCase):
     def test_failed_folder_permission_search_is_recorded_unreadable(self):
         client = self.client()
         self.auth.thycotic_search = mock.Mock(side_effect=RuntimeError('folder acl down'))
-        self.assertEqual(client.list_folder_permissions(5), [])
+        with self.assertRaisesRegex(RuntimeError, 'folder acl down'):
+            client.list_folder_permissions(5)
         self.assertIn(('folder_permissions', 5), client.unreadable_entities)
 
     def test_failed_secret_permission_search_is_recorded_unreadable(self):
         client = self.client()
         self.auth.thycotic_search = mock.Mock(side_effect=RuntimeError('secret acl down'))
-        self.assertEqual(client.list_secret_permissions(7), [])
+        with self.assertRaisesRegex(RuntimeError, 'secret acl down'):
+            client.list_secret_permissions(7)
         self.assertIn(('secret_permissions', 7), client.unreadable_entities)
 
     def test_non_list_and_none_permission_search_recorded_unreadable(self):
         client = self.client()
         self.auth.thycotic_search = mock.Mock(return_value={'error': 'denied'})
-        self.assertEqual(client.list_secret_permissions(8), [])
+        with self.assertRaisesRegex(RuntimeError, 'expected list'):
+            client.list_secret_permissions(8)
         self.assertIn(('secret_permissions', 8), client.unreadable_entities)
 
         self.auth.thycotic_search = mock.Mock(return_value=None)
-        self.assertEqual(client.list_folder_permissions(9), [])
+        with self.assertRaisesRegex(RuntimeError, 'no response'):
+            client.list_folder_permissions(9)
         self.assertIn(('folder_permissions', 9), client.unreadable_entities)
 
     def test_list_folder_secrets_dedupes_and_skips_bad_rows(self):
@@ -181,6 +185,39 @@ class TestFolders(_ClientCase):
         self.assertEqual(self.auth.search_calls, [
             '/v1/secrets/lookup?filter.folderId=5&filter.includeRestricted=true',
         ])
+
+    def test_permission_list_methods_propagate_errors_and_preserve_raw_rows(self):
+        client = self.client()
+        self.auth.thycotic_search = mock.Mock(side_effect=RuntimeError('HTTP 403'))
+        with self.assertRaisesRegex(RuntimeError, 'HTTP 403'):
+            client.list_secret_permissions(2)
+        with self.assertRaisesRegex(RuntimeError, 'HTTP 403'):
+            client.list_folder_permissions(5)
+
+        self.auth.thycotic_search = mock.Mock(return_value=None)
+        with self.assertRaisesRegex(RuntimeError, 'no response'):
+            client.list_secret_permissions(2)
+
+        raw_rows = [{'userId': 1, 'secretAccessRoleName': 'View'}, 'bad-row']
+        self.auth.thycotic_search = mock.Mock(return_value=raw_rows)
+        self.assertEqual(client.list_secret_permissions(2), raw_rows)
+
+        self.auth.thycotic_search = mock.Mock(return_value='unexpected-str')
+        with self.assertRaisesRegex(RuntimeError, 'expected list'):
+            client.list_secret_permissions(2)
+
+    def test_thycotic_search_complete_fails_on_truncated_response(self):
+        auth = ThycoticAuth('https://ss.example.com/')
+        auth.access_token = 'tok'
+        auth.expires_in = 3600
+        auth.last_login = 9999999999
+        auth.page_size = 10
+        bad_resp = mock.Mock(status_code=200)
+        bad_resp.json.return_value = {'records': 'not-a-list'}
+        with mock.patch.object(auth, '_get', return_value=bad_resp):
+            self.assertEqual(auth.thycotic_search('/v1/secret-permissions?filter.secretId=1'), [])
+            with self.assertRaisesRegex(RuntimeError, 'truncated'):
+                auth.thycotic_search_complete('/v1/secret-permissions?filter.secretId=1')
 
 
 class TestCachedEntityReads(_ClientCase):
