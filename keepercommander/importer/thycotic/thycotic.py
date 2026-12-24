@@ -52,6 +52,8 @@ from ... import record_types, vault, api
 from .nsf_acl import (
     DOWNGRADED_ACCESS_ACTION,
     REVOKED_ACCESS_SKIP_REASON,
+    UNREADABLE_ACL_SKIP_REASON,
+    collect_group_user_ids,
     downgraded_folder_roles,
     merge_nsf_roles,
     folder_roles_by_email,
@@ -62,6 +64,7 @@ from .nsf_acl import (
     revoked_folder_emails,
     secret_acl_differs_from_folder_rows,
     thycotic_folder_role_to_nsf_role,
+    thycotic_secret_role_to_nsf_role,
 )
 
 # Secret Server leaves restricted secrets out of /v1/secrets/lookup unless
@@ -632,14 +635,23 @@ class ThycoticMixin:
                 permissions = auth.thycotic_search(
                     select_api_endpoint(auth, 'folder_permissions', folder_id=folder_id)
                 )
-                if collapse_heuristics and isinstance(permissions, list) and len(permissions) == 1:
+                if not isinstance(permissions, list):
+                    folder['_permissions_unreadable'] = True
+                    folder['permissions'] = []
+                    continue
+                collapsed_single_user = False
+                if collapse_heuristics and len(permissions) == 1:
                     permission = permissions[0]
                     user_id = permission.get('userId') or 0
                     if user_id > 0:
                         permissions = []
-                elif not isinstance(permissions, list):
-                    permissions = [] if collapse_heuristics else None
-                if isinstance(permissions, list) and len(permissions) > 0:
+                        collapsed_single_user = True
+                if len(permissions) > 0:
+                    folder['permissions'] = permissions
+                elif collapsed_single_user:
+                    folder['inheritPermissions'] = True
+                elif folder.get('inheritPermissions') is False:
+                    # Empty custom ACL must not be rewritten as inherit-from-parent.
                     folder['permissions'] = permissions
                 elif collapse_heuristics:
                     folder['inheritPermissions'] = True
@@ -655,7 +667,7 @@ class ThycoticMixin:
                 if not folder:
                     continue
                 permissions = folder.get('permissions')
-                if not isinstance(permissions, list):
+                if not isinstance(permissions, list) or not permissions:
                     continue
 
                 user_permissions = {x['userId']: (x['folderAccessRoleId'], x['secretAccessRoleId']) for x in permissions if (x.get('userId') or 0) > 0}
@@ -844,12 +856,16 @@ class ThycoticMixin:
 
         cache keeps the rows each folder returned, so secrets in the same
         folder do not fetch it again. A failed fetch is not cached.
+        A folder that does not inherit stops the walk even when its ACL is
+        empty or unreadable, so parent grants are not applied.
         """
         seen = set()
         current = folder_id
         while current and current not in seen:
             seen.add(current)
+            folder = folders.get(current) if isinstance(folders, dict) else None
             rows = cache.get(current) if cache is not None else None
+            fetch_failed = False
             if rows is None:
                 try:
                     rows = auth.thycotic_search(
@@ -858,12 +874,20 @@ class ThycoticMixin:
                 except Exception as exc:
                     logging.info('folder-permissions %s: %s', current, exc)
                     rows = []
+                    fetch_failed = True
                 else:
-                    if cache is not None and isinstance(rows, list):
-                        rows = cache.put(current, rows)
+                    if isinstance(rows, list):
+                        if cache is not None:
+                            rows = cache.put(current, rows)
+                    else:
+                        logging.warning('Unexpected non-list folder-permissions for %s', current)
+                        rows = []
+                        fetch_failed = True
             if isinstance(rows, list) and rows:
                 return rows
-            folder = folders.get(current) if isinstance(folders, dict) else None
+            custom_acl = isinstance(folder, dict) and folder.get('inheritPermissions') is False
+            if custom_acl or fetch_failed:
+                return []
             parent = folder.get('parentFolderId') if isinstance(folder, dict) else 0
             if not parent or parent == current:
                 break
@@ -899,9 +923,9 @@ class ThycoticMixin:
 
         Secret Server reports inherit via ``enableInheritPermissions`` on the
         secret record (older fields also accepted). A missing flag means the
-        secret does not inherit: its own permission rows are preferred, and
-        the folder's rows are used only when the secret has none. A secret
-        that inherits prefers the folder's secret roles.
+        secret does not inherit. A secret that inherits prefers the folder's
+        secret roles. An empty or unreadable secret ACL is not replaced with
+        the broader folder ACL.
 
         secret_permissions is the result of all_secret_permission_rows. When
         given, it replaces the per-secret secret-permissions request.
@@ -916,15 +940,16 @@ class ThycoticMixin:
             if rows:
                 return rows
             return ThycoticMixin._secret_permission_rows(auth, secret_id, secret_permissions)
-        rows = ThycoticMixin._secret_permission_rows(auth, secret_id, secret_permissions)
-        if rows:
-            return rows
-        return ThycoticMixin.folder_permission_rows(auth, folders, folder_id, folder_cache)
+        return ThycoticMixin._secret_permission_rows(auth, secret_id, secret_permissions)
 
     @staticmethod
-    def _secret_permission_rows(auth, secret_id, secret_permissions=None):
-        # type: (ThycoticAuth, Any, Optional[Dict[Any, list]]) -> list
-        """Secret-permission rows for one secret, from the bulk result when available."""
+    def _secret_permission_rows(auth, secret_id, secret_permissions=None, unreadable_ids=None):
+        # type: (ThycoticAuth, Any, Optional[Dict[Any, list]], Optional[Set[Any]]) -> list
+        """Secret-permission rows for one secret, from the bulk result when available.
+
+        When *unreadable_ids* is provided, failed or non-list responses record
+        *secret_id* in that set instead of masquerading as an empty ACL.
+        """
         if not secret_id:
             return []
         if secret_permissions is not None:
@@ -935,8 +960,15 @@ class ThycoticMixin:
             )
         except Exception as exc:
             logging.warning('secret-permissions %s: %s', secret_id, exc)
+            if unreadable_ids is not None:
+                unreadable_ids.add(secret_id)
             return []
-        return rows if isinstance(rows, list) else []
+        if not isinstance(rows, list):
+            logging.warning('Unexpected non-list secret-permissions for %s', secret_id)
+            if unreadable_ids is not None:
+                unreadable_ids.add(secret_id)
+            return []
+        return rows
 
     @staticmethod
     def _load_secret_permissions(auth, folders, folder_cache, secret_permissions, secret):
@@ -1043,9 +1075,9 @@ class ThycoticMixin:
 
         A secret that inherits uses its folder's secret roles. A missing
         inherit flag does not inherit. Any other secret uses
-        GET /v1/secret-permissions, and falls back to the folder secret roles
-        when that list is empty. apply-membership grants the resulting shares
-        onto the Keeper record. Folder membership is not changed.
+        GET /v1/secret-permissions. An empty or unreadable secret ACL is not
+        replaced with the folder secret roles. apply-membership grants the
+        resulting shares onto the Keeper record. Folder membership is not changed.
 
         Secret permissions come from one bulk search when the server allows
         it, otherwise one request per secret. Secret reads run on a small
@@ -1888,6 +1920,10 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         # type: (ThycoticImporter, str, ...) -> Iterable[Union[Record, SharedFolder]]
         self._nsf_revoked_access = []
         self._nsf_downgraded_access = []
+        self._nsf_unreadable_folders = set()
+        self._nsf_unreadable_secrets = set()
+        self._nsf_changed_folder_skips = set()
+        self._nsf_folder_permission_cache = {}
         try:
             yield from self._do_import_body(filename, **kwargs)
         finally:
@@ -2139,7 +2175,7 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                     skip_ssh_key = False
 
             secret_id = secret['id']
-            if use_nsf and secret_id and self._skip_nsf_secret_if_folder_access_revoked(
+            if use_nsf and secret_id is not None and self._skip_nsf_secret_if_folder_access_revoked(
                     record, secret, secret_id, folder_id, folders,
                     users_by_id, groups_by_id, secret_permissions,
                     folder_baselines, auth, skipped_secrets, **kwargs):
@@ -2520,16 +2556,16 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         groups_by_id = groups_by_id or {}
 
         for folder in folders.values():
-            if folder.get('inheritPermissions', True) or 'permissions' not in folder:
+            if folder.get('inheritPermissions', True):
                 continue
-            permissions = folder.get('permissions', [])
-            if not isinstance(permissions, list) or not permissions:
-                continue
+            permissions = folder.get('permissions')
+            if not isinstance(permissions, list):
+                permissions = []
 
             shared_folder = SharedFolder()
             shared_folder.uid = None
             shared_folder.path = folder['folderPath']
-            shared_folder.break_inheritance = folder.get('inheritPermissions') is False
+            shared_folder.break_inheritance = True
             # The same user or team can appear on more than one row. Keep a
             # role that covers every row, so a later View cannot replace Owner.
             chosen = {}  # type: Dict[Tuple[str, str], Permission]
@@ -2554,8 +2590,20 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                     current.role, perm.role) or current.role
 
             shared_folder.permissions = list(chosen.values())
-            if shared_folder.permissions:
-                yield shared_folder
+            yield shared_folder
+
+    @staticmethod
+    def _find_effective_folder(folders, folder_id):
+        # type: (Dict[int, Dict], Optional[int]) -> Optional[Dict]
+        """Nearest folder (self or ancestor) with ``inheritPermissions is False``."""
+        seen = set()
+        while folder_id and folder_id in folders and folder_id not in seen:
+            seen.add(folder_id)
+            folder = folders[folder_id]
+            if folder.get('inheritPermissions') is False:
+                return folder
+            folder_id = folder.get('parentFolderId')
+        return None
 
     @staticmethod
     def _effective_folder_rows(folders, folder_id):
@@ -2565,17 +2613,11 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         Folders that inherit in Delinea get no grants of their own and inherit
         the Keeper grants of that ancestor.
         """
-        seen = set()
-        while folder_id and folder_id in folders and folder_id not in seen:
-            seen.add(folder_id)
-            folder = folders[folder_id]
-            permissions = folder.get('permissions')
-            # Stop at the custom-ACL folder even when its permission list is empty;
-            # do not walk past it to a parent (empty means no folder grants here).
-            if folder.get('inheritPermissions') is False and isinstance(permissions, list):
-                return permissions
-            folder_id = folder.get('parentFolderId')
-        return []
+        folder = ThycoticImporter._find_effective_folder(folders, folder_id)
+        if folder is None:
+            return []
+        permissions = folder.get('permissions')
+        return permissions if isinstance(permissions, list) else []
 
     def _resolve_nsf_team_uid(self, team_name, params):
         # type: (str, Any) -> Optional[str]
@@ -2597,21 +2639,85 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         name = (group.get('name') or '').strip()
         return bool(self._resolve_nsf_team_uid(name, params))
 
+    def _allow_nsf_team(self, params, group):
+        # type: (Any, Dict) -> bool
+        """Group filter adapter: ``folder_roles_by_email`` calls ``filter(group)``."""
+        return self._nsf_team_granted(group, params)
+
     def _folder_permission_rows_for_folder(self, auth, folder_id):
         # type: (ThycoticAuth, int) -> List[Dict]
         cache = self.__dict__.setdefault('_nsf_folder_permission_cache', {})
         if folder_id in cache:
             return cache[folder_id]
+        unreadable = self.__dict__.setdefault('_nsf_unreadable_folders', set())
+        if folder_id in unreadable:
+            return []
         try:
             rows = auth.thycotic_search(
                 select_api_endpoint(auth, 'folder_permissions', folder_id=folder_id)
             )
-            rows = rows if isinstance(rows, list) else []
         except Exception as exc:
             logging.warning('Failed to fetch folder permissions for folder %s: %s', folder_id, exc)
+            unreadable.add(folder_id)
             return []
+        if not isinstance(rows, list):
+            logging.warning('Unexpected non-list folder permissions for folder %s', folder_id)
+            unreadable.add(folder_id)
+            return []
+        unreadable.discard(folder_id)
         cache[folder_id] = rows
         return rows
+
+    def _has_unreadable_folder_permissions(self, folders, folder_id):
+        # type: (Dict[int, Dict], Optional[int]) -> bool
+        """True when *folder_id* or its effective custom-ACL folder could not be read."""
+        if not folder_id or folder_id not in folders:
+            return False
+        effective_folder = self._find_effective_folder(folders, folder_id)
+        unreadable = self.__dict__.get('_nsf_unreadable_folders') or set()
+        if effective_folder is not None and effective_folder.get('_permissions_unreadable'):
+            return True
+        effective_id = effective_folder.get('id') if effective_folder is not None else folder_id
+        return effective_id in unreadable or folder_id in unreadable
+
+    def _find_missing_empty_granted_groups(
+        self, baseline_rows, secret_rows, groups_lookup, params
+    ):
+        # type: (List[Dict], List[Dict], Dict[int, Dict], Any) -> List[Tuple[str, str]]
+        """Empty Delinea folder groups mapped to Keeper teams omitted from *secret_rows*."""
+        from .pam.parsers import parse_positive_int
+
+        secret_group_ids = set()
+        for row in secret_rows or []:
+            if not isinstance(row, dict):
+                continue
+            if not thycotic_secret_role_to_nsf_role(row.get('secretAccessRoleName')):
+                continue
+            group_id = parse_positive_int(row.get('groupId'))
+            if group_id is not None:
+                secret_group_ids.add(group_id)
+        missing = []
+        seen = set()
+        for row in baseline_rows or []:
+            if not isinstance(row, dict):
+                continue
+            folder_role = thycotic_folder_role_to_nsf_role(row.get('folderAccessRoleName'))
+            if not folder_role:
+                continue
+            group_id = parse_positive_int(row.get('groupId'))
+            if group_id is None or group_id in seen or group_id in secret_group_ids:
+                continue
+            group = groups_lookup.get(group_id)
+            if not group:
+                continue
+            if collect_group_user_ids(groups_lookup, group_id):
+                continue
+            if not self._nsf_team_granted(group, params):
+                continue
+            seen.add(group_id)
+            label = (group.get('name') or '').strip() or f'group:{group_id}'
+            missing.append((label, folder_role))
+        return missing
 
     def _skip_nsf_secret_if_folder_access_revoked(
         self, record, secret, secret_id, folder_id, folders,
@@ -2631,9 +2737,21 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             email for sid, _title, email, _role in self._nsf_revoked_access
             if sid == secret_id
         ]
-        reason = REVOKED_ACCESS_SKIP_REASON
+        unreadable_secrets = self.__dict__.get('_nsf_unreadable_secrets') or set()
+        changed_folder_skips = self.__dict__.get('_nsf_changed_folder_skips') or set()
         if revoked_emails:
-            reason = f'{reason} Removed: {", ".join(revoked_emails)}'
+            reason = f'{REVOKED_ACCESS_SKIP_REASON} Removed: {", ".join(revoked_emails)}'
+        elif secret_id in changed_folder_skips:
+            reason = (
+                'Folder permissions changed after folder load; secret was not migrated '
+                'to avoid granting mismatched folder access.'
+            )
+        elif secret_id in unreadable_secrets:
+            reason = f'Secret permissions could not be read. {UNREADABLE_ACL_SKIP_REASON}'
+        elif self._has_unreadable_folder_permissions(folders, folder_id):
+            reason = f'Folder permissions could not be read. {UNREADABLE_ACL_SKIP_REASON}'
+        else:
+            reason = UNREADABLE_ACL_SKIP_REASON
         logging.warning(
             'Skipping secret id=%s title=%r: %s',
             secret_id, record.title, reason)
@@ -2675,18 +2793,47 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             if 'enableInheritPermissions' in secret
             else secret.get('inheritPermissions')
         )
-        secret_inherits = parse_secret_inherit_permissions(secret)
-
-        secret_rows = ThycoticMixin._secret_permission_rows(auth, secret_id, secret_permissions)
+        secret_inherits = parse_secret_inherit_permissions(secret, default=False)
+        unreadable_secrets = self.__dict__.setdefault('_nsf_unreadable_secrets', set())
+        secret_rows = ThycoticMixin._secret_permission_rows(
+            auth, secret_id, secret_permissions, unreadable_ids=unreadable_secrets
+        )
         nsf_acl_log(
             'secret id=%s title=%r enableInheritPermissions/raw=%r parsed_inherit=%s secret_rows=%d',
             secret_id, title, inherit_raw, secret_inherits, len(secret_rows))
 
         in_folder = bool(folder_id) and folder_id in folders
-        baseline_rows = self._effective_folder_rows(folders, folder_id) if in_folder else []
+        effective_folder = self._find_effective_folder(folders, folder_id) if in_folder else None
+        target_folder_id = effective_folder.get('id') if effective_folder is not None else folder_id
+        baseline_rows = (
+            effective_folder['permissions']
+            if effective_folder is not None and isinstance(effective_folder.get('permissions'), list)
+            else []
+        )
         folder_rows = baseline_rows
+        if in_folder and self._has_unreadable_folder_permissions(folders, folder_id):
+            logging.warning(
+                'Skipping secret id=%s title=%r: folder %s permissions could not be read',
+                secret_id, title, target_folder_id)
+            return True
+        if in_folder and secret_id in unreadable_secrets:
+            logging.warning(
+                'Skipping secret id=%s title=%r: secret permissions could not be read',
+                secret_id, title)
+            return True
         if in_folder and not folder_rows:
-            folder_rows = self._folder_permission_rows_for_folder(auth, folder_id)
+            folder_rows = self._folder_permission_rows_for_folder(auth, target_folder_id)
+            if self._has_unreadable_folder_permissions(folders, folder_id):
+                logging.warning(
+                    'Skipping secret id=%s title=%r: folder %s permissions could not be read',
+                    secret_id, title, target_folder_id)
+                return True
+            if effective_folder is not None and not baseline_rows and folder_rows:
+                self.__dict__.setdefault('_nsf_changed_folder_skips', set()).add(secret_id)
+                logging.warning(
+                    'Skipping secret id=%s title=%r: folder %s permissions changed after folder load',
+                    secret_id, title, target_folder_id)
+                return True
 
         if secret_inherits and secret_rows and folder_rows \
                 and secret_acl_differs_from_folder_rows(secret_rows, folder_rows):
@@ -2695,15 +2842,14 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                 'secret id=%s: secret-permissions differ from folder-permissions — treating as inherit OFF',
                 secret_id)
 
-        def _team_allowed(group):
-            return self._nsf_team_granted(group, params)
+        team_allowed = functools.partial(self._allow_nsf_team, params)
 
         check_revocations = False
         if secret_inherits and folder_rows:
             record_rows = folder_rows
             # Same team filter as folder grants: unresolved Keeper teams must not
             # expand into per-user record shares when the secret only inherits.
-            record_group_filter = _team_allowed
+            record_group_filter = team_allowed
             source = 'folder secret roles (inherit ON)'
         else:
             record_rows = secret_rows
@@ -2713,11 +2859,22 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             source = 'secret-permissions (inherit OFF)' if in_folder else 'secret-permissions (no folder)'
         nsf_acl_log('secret id=%s: record roles from %s', secret_id, source)
 
+        if check_revocations:
+            missing_groups = self._find_missing_empty_granted_groups(
+                baseline_rows, record_rows, groups_lookup, params
+            )
+            if missing_groups:
+                self._track_nsf_acl_warnings(
+                    '_nsf_revoked_access', record, secret_id, missing_groups,
+                    'NSF ACL: secret id=%s title=%r: %s has folder role %s but was removed from '
+                    'the secret ACL')
+                return True
+
         folder_baseline = folder_baselines.get(folder_id)
         if folder_baseline is None:
             folder_baseline = folder_baselines[folder_id] = folder_roles_by_email(
                 baseline_rows, users_lookup, groups_lookup,
-                group_filter=_team_allowed,
+                group_filter=team_allowed,
                 old_domain=old_domain, new_domain=new_domain)
 
         return self._attach_secret_nsf_permissions(

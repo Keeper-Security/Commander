@@ -6,8 +6,8 @@ from unittest.mock import MagicMock, patch
 
 from keepercommander.importer.importer import Record
 from keepercommander.importer.thycotic.nsf_acl import (
-    REVOKED_ACCESS_ACTION,
     REVOKED_ACCESS_SKIP_REASON,
+    UNREADABLE_ACL_SKIP_REASON,
     downgraded_folder_roles,
     merge_nsf_roles,
     thycotic_secret_role_to_nsf_role,
@@ -403,6 +403,16 @@ class TestRecordRolesAndShares(unittest.TestCase):
         }
         self.assertEqual(ThycoticImporter._effective_folder_rows(folders, 5), [])
 
+    def test_effective_folder_rows_stops_when_custom_acl_key_is_missing(self):
+        """NSF get_folders used to omit empty permission lists; that must not inherit the parent."""
+        from keepercommander.importer.thycotic.thycotic import ThycoticImporter
+        parent_rows = [{'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'}]
+        folders = {
+            2: {'id': 2, 'inheritPermissions': False, 'parentFolderId': 1, 'permissions': parent_rows},
+            5: {'id': 5, 'inheritPermissions': False, 'parentFolderId': 2},
+        }
+        self.assertEqual(ThycoticImporter._effective_folder_rows(folders, 5), [])
+
     def test_import_user_excluded_before_diff(self):
         record_roles = {'sarah@example.com': 'full-manager', 'priya@example.com': 'viewer'}
         filtered = {email: role for email, role in record_roles.items() if email != 'sarah@example.com'}
@@ -618,6 +628,100 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         self.assertTrue(any('priya@example.com' in line for line in logs.output))
         self.assertNotIn(REVOKED_ACCESS_SKIP_REASON, ' '.join(logs.output))
 
+    def test_empty_inherit_off_acl_skips_every_folder_user(self):
+        """Inherit OFF with no secret rows would otherwise keep folder access."""
+        parent_rows = [
+            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+            {'userId': 3, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
+        ]
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': parent_rows,
+            },
+        }
+        secret = {'id': 99, 'name': 'Executive Comp', 'enableInheritPermissions': False}
+
+        with self.assertLogs(level='WARNING'):
+            record = self._apply(secret, 10, folders, [])
+
+        self.assertTrue(record._nsf_skip)
+        self.assertEqual(
+            sorted(email for _sid, _title, email, _role in self.importer._nsf_revoked_access),
+            ['david@example.com', 'priya@example.com'])
+
+    def test_unreadable_inherit_off_acl_skips_the_secret(self):
+        """A failed secret-permissions fetch skips with an unreadable reason (not revoked)."""
+        parent_rows = [
+            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+        ]
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': parent_rows,
+            },
+        }
+        secret = {'id': 99, 'name': 'Executive Comp', 'enableInheritPermissions': False}
+        self.auth.thycotic_search.side_effect = RuntimeError('secret-permissions down')
+        record = Record()
+        record.title = 'Executive Comp'
+        skipped_secrets = []
+
+        with self.assertLogs(level='WARNING'):
+            skipped = self.importer._skip_nsf_secret_if_folder_access_revoked(
+                record, secret, 99, 10, folders, USERS, GROUPS, None, {}, self.auth,
+                skipped_secrets)
+
+        self.assertTrue(skipped)
+        self.assertEqual(self.importer._nsf_revoked_access, [])
+        self.assertIn(99, self.importer._nsf_unreadable_secrets)
+        self.assertIn(UNREADABLE_ACL_SKIP_REASON, skipped_secrets[0]['Message'])
+        self.assertNotIn(REVOKED_ACCESS_SKIP_REASON, skipped_secrets[0]['Message'])
+
+    def test_inherit_on_with_empty_secret_rows_is_not_skipped(self):
+        folder_rows = [
+            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+        ]
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': folder_rows,
+            },
+        }
+        secret = {'id': 7, 'name': 'Inherited', 'enableInheritPermissions': True}
+
+        record = self._apply(secret, 10, folders, [])
+
+        self.assertFalse(record._nsf_skip)
+        self.assertEqual(self.importer._nsf_revoked_access, [])
+
+    def test_skip_helper_records_skipped_secret(self):
+        parent_rows = [
+            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+            {'userId': 3, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
+        ]
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': parent_rows,
+            },
+        }
+        secret = {'id': 99, 'name': 'Executive Comp', 'enableInheritPermissions': False}
+        secret_rows = [{'userId': 3, 'secretAccessRoleName': 'Edit'}]
+        record = Record()
+        record.title = 'Executive Comp'
+        skipped_secrets = []
+
+        skipped = self.importer._skip_nsf_secret_if_folder_access_revoked(
+            record, secret, 99, 10, folders, USERS, GROUPS, {99: secret_rows},
+            {}, self.auth, skipped_secrets)
+
+        self.assertTrue(skipped)
+        self.assertEqual(skipped_secrets[0]['ID'], 99)
+        self.assertEqual(skipped_secrets[0]['Status'], 'Skipped')
+        self.assertIn(REVOKED_ACCESS_SKIP_REASON, skipped_secrets[0]['Message'])
+        self.assertIn('priya@example.com', skipped_secrets[0]['Message'])
+
     def test_secret_override_with_all_folder_users_is_not_skipped(self):
         """Inherit OFF that keeps folder users and adds Dave still migrates."""
         parent_rows = [
@@ -755,6 +859,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
 
         secret = {'id': 7, 'name': 'In root', 'enableInheritPermissions': True}
         # Secret inherits; folder_rows empty (no custom-ACL ancestor) → uses secret_rows.
+        self.auth.thycotic_search.return_value = []
         secret_rows = [{'userId': 2, 'secretAccessRoleName': 'Owner'}]
         record = self._apply(secret, 1, folders, secret_rows)
         shares = {(share.recipient_email, share.role) for share in (record.nsf_record_shares or [])}
@@ -836,25 +941,289 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
             ('priya@example.com', 'full-manager'),
         })
 
+    def test_empty_custom_acl_folder_is_yielded_with_broken_inheritance(self):
+        folders = {
+            2: {
+                'id': 2, 'folderPath': 'Parent', 'inheritPermissions': False,
+                'permissions': [
+                    {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+                ],
+            },
+            5: {
+                'id': 5, 'folderPath': 'Parent\\Child', 'inheritPermissions': False,
+                'parentFolderId': 2, 'permissions': [],
+            },
+        }
+        yielded = list(self.importer._yield_nsf_shared_folders(
+            self.auth, folders, USERS, GROUPS))
+        by_path = {folder.path: folder for folder in yielded}
+        self.assertIn('Parent\\Child', by_path)
+        self.assertTrue(by_path['Parent\\Child'].break_inheritance)
+        self.assertEqual(by_path['Parent\\Child'].permissions, [])
+
+    def test_get_folders_marks_non_list_permissions_unreadable(self):
+        raw_folders = [
+            {'id': 2, 'folderName': 'Finance', 'inheritPermissions': False, 'parentFolderId': None},
+        ]
+
+        def search(endpoint):
+            if endpoint.startswith('/v1/folders'):
+                return raw_folders
+            if endpoint.startswith('/v1/folder-permissions'):
+                return None
+            raise AssertionError(endpoint)
+
+        self.auth.thycotic_search.side_effect = search
+        folders = self.importer.get_folders(self.auth, skip_permissions=False, collapse_heuristics=False)
+        self.assertEqual(folders[2]['permissions'], [])
+        self.assertTrue(folders[2].get('_permissions_unreadable'))
+
+    def test_unreadable_folder_acl_skips_secret_in_nsf_import(self):
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': [], '_permissions_unreadable': True,
+            },
+        }
+        secret = {'id': 99, 'name': 'Executive Comp', 'enableInheritPermissions': False}
+        record = Record()
+        record.title = 'Executive Comp'
+        skipped_secrets = []
+
+        with self.assertLogs(level='WARNING'):
+            skipped = self.importer._skip_nsf_secret_if_folder_access_revoked(
+                record, secret, 99, 10, folders, USERS, GROUPS, {99: []},
+                {}, self.auth, skipped_secrets)
+
+        self.assertTrue(skipped)
+        self.assertIn('Folder permissions could not be read', skipped_secrets[0]['Message'])
+
+    def test_failed_folder_retry_skips_secret_with_empty_baseline(self):
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': [],
+            },
+        }
+        secret = {'id': 99, 'name': 'Executive Comp', 'enableInheritPermissions': False}
+        self.auth.thycotic_search.side_effect = RuntimeError('folder acl down')
+        record = Record()
+        record.title = 'Executive Comp'
+        skipped_secrets = []
+
+        with self.assertLogs(level='WARNING'):
+            skipped = self.importer._skip_nsf_secret_if_folder_access_revoked(
+                record, secret, 99, 10, folders, USERS, GROUPS, {99: []},
+                {}, self.auth, skipped_secrets)
+
+        self.assertTrue(skipped)
+        self.assertIn('Folder permissions could not be read', skipped_secrets[0]['Message'])
+
+    def test_missing_inherit_flag_with_empty_secret_acl_is_skipped(self):
+        parent_rows = [
+            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+        ]
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': parent_rows,
+            },
+        }
+        secret = {'id': 99, 'name': 'No flag'}
+
+        with self.assertLogs(level='WARNING'):
+            record = self._apply(secret, 10, folders, [])
+
+        self.assertTrue(record._nsf_skip)
+        self.assertEqual(self.importer._nsf_revoked_access[0][2], 'priya@example.com')
+
+    def test_inheriting_child_under_unreadable_custom_folder_is_skipped(self):
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': [], '_permissions_unreadable': True,
+            },
+            11: {
+                'id': 11, 'folderPath': 'Finance\\Sub', 'inheritPermissions': True,
+                'parentFolderId': 10,
+            },
+        }
+        secret = {'id': 99, 'name': 'In child', 'enableInheritPermissions': True}
+        record = Record()
+        record.title = 'In child'
+        skipped_secrets = []
+
+        with self.assertLogs(level='WARNING'):
+            skipped = self.importer._skip_nsf_secret_if_folder_access_revoked(
+                record, secret, 99, 11, folders, USERS, GROUPS, {99: []},
+                {}, self.auth, skipped_secrets)
+
+        self.assertTrue(skipped)
+        self.auth.thycotic_search.assert_not_called()
+        self.assertIn(UNREADABLE_ACL_SKIP_REASON, skipped_secrets[0]['Message'])
+
+    def test_effective_folder_empty_returning_rows_on_retry_skips_secret(self):
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': [],
+            },
+            11: {
+                'id': 11, 'folderPath': 'Finance\\Sub', 'inheritPermissions': True,
+                'parentFolderId': 10,
+            },
+        }
+        self.auth.thycotic_search.return_value = [
+            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+        ]
+        secret = {'id': 99, 'name': 'Race', 'enableInheritPermissions': True}
+        record = Record()
+        record.title = 'Race'
+        skipped_secrets = []
+
+        with self.assertLogs(level='WARNING'):
+            skipped = self.importer._skip_nsf_secret_if_folder_access_revoked(
+                record, secret, 99, 11, folders, USERS, GROUPS, {99: []},
+                {}, self.auth, skipped_secrets)
+
+        self.assertTrue(skipped)
+        endpoint = self.auth.thycotic_search.call_args[0][0]
+        self.assertIn('filter.folderId=10', endpoint)
+        self.assertIn('changed after folder load', skipped_secrets[0]['Message'])
+
+    def test_get_folders_collapse_heuristics_true_marks_non_list_unreadable(self):
+        raw_folders = [
+            {'id': 2, 'folderName': 'Finance', 'inheritPermissions': False, 'parentFolderId': None},
+        ]
+
+        def search(endpoint):
+            if endpoint.startswith('/v1/folders'):
+                return raw_folders
+            if endpoint.startswith('/v1/folder-permissions'):
+                return None
+            raise AssertionError(endpoint)
+
+        self.auth.thycotic_search.side_effect = search
+        folders = self.importer.get_folders(self.auth, skip_permissions=False, collapse_heuristics=True)
+        self.assertFalse(folders[2]['inheritPermissions'])
+        self.assertEqual(folders[2]['permissions'], [])
+        self.assertTrue(folders[2].get('_permissions_unreadable'))
+
+    def test_unreadable_inherit_on_secret_acl_is_skipped_in_nsf_import(self):
+        parent_rows = [
+            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+        ]
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': parent_rows,
+            },
+        }
+        secret = {'id': 99, 'name': 'Maybe override', 'enableInheritPermissions': True}
+        self.auth.thycotic_search.side_effect = RuntimeError('secret-permissions down')
+        record = Record()
+        record.title = 'Maybe override'
+        skipped_secrets = []
+
+        with self.assertLogs(level='WARNING'):
+            skipped = self.importer._skip_nsf_secret_if_folder_access_revoked(
+                record, secret, 99, 10, folders, USERS, GROUPS, None, {}, self.auth,
+                skipped_secrets)
+
+        self.assertTrue(skipped)
+        self.assertIn(UNREADABLE_ACL_SKIP_REASON, skipped_secrets[0]['Message'])
+
+    def test_empty_granted_folder_group_omitted_from_secret_skips_secret(self):
+        parent_rows = [
+            {'groupId': 20, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'View'},
+        ]
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': parent_rows,
+            },
+        }
+        groups = {20: {'name': 'EmptyTeam', 'users': [], 'groups': []}}
+        secret = {'id': 99, 'name': 'Restricted', 'enableInheritPermissions': False}
+        self.importer._nsf_team_granted = lambda group, _params: True
+
+        with self.assertLogs(level='WARNING'):
+            record = self._apply(secret, 10, folders, [], groups=groups)
+
+        self.assertTrue(record._nsf_skip)
+        self.assertEqual(self.importer._nsf_revoked_access[0][2], 'EmptyTeam')
+
+    def test_missing_empty_granted_groups_skips_unknown_group_and_parses_string_id(self):
+        baseline_rows = [
+            {'groupId': '999', 'folderAccessRoleName': 'View'},
+            {'groupId': '20', 'folderAccessRoleName': 'View'},
+        ]
+        groups = {20: {'name': 'EmptyTeam', 'users': [], 'groups': []}}
+        missing = self.importer._find_missing_empty_granted_groups(
+            baseline_rows, [], groups, params=None
+        )
+        self.assertEqual(missing, [('EmptyTeam', 'viewer')])
+        matched = self.importer._find_missing_empty_granted_groups(
+            baseline_rows, [{'groupId': '20', 'secretAccessRoleName': 'View'}],
+            groups, params=None
+        )
+        self.assertEqual(matched, [])
+
 
 class TestPamRevokedOverride(unittest.TestCase):
-    def test_record_revoked_override_finding(self):
+    def test_find_revoked_principals_returns_omitted_user(self):
         from keepercommander.importer.thycotic.pam.models import FindingCollector
         from keepercommander.importer.thycotic.pam.permission_mapper import PermissionMapper
 
-        findings = FindingCollector()
-        mapper = PermissionMapper(USERS, GROUPS, findings)
+        mapper = PermissionMapper(USERS, GROUPS, FindingCollector())
         folder_rows = [
             {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
             {'userId': 3, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
         ]
         secret_rows = [{'userId': 3, 'secretAccessRoleName': 'Edit'}]
-        mapper.record_revoked_overrides(folder_rows, secret_rows, 'Executive Comp')
-        items = list(findings)
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0].category, 'Secret permission')
-        self.assertIn('priya@example.com', items[0].item)
-        self.assertEqual(items[0].action, REVOKED_ACCESS_ACTION)
+        revoked = mapper.find_revoked_principals(folder_rows, secret_rows)
+        self.assertEqual([principal.email for principal in revoked], ['priya@example.com'])
+
+    def test_secret_listing_group_members_is_not_a_revocation(self):
+        from keepercommander.importer.thycotic.pam.models import FindingCollector
+        from keepercommander.importer.thycotic.pam.permission_mapper import PermissionMapper
+
+        mapper = PermissionMapper(USERS, GROUPS, FindingCollector())
+        folder_rows = [
+            {'groupId': 10, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
+        ]
+        secret_rows = [
+            {'userId': 3, 'secretAccessRoleName': 'Edit'},
+            {'userId': 4, 'secretAccessRoleName': 'Edit'},
+        ]
+        self.assertEqual(mapper.find_revoked_principals(folder_rows, secret_rows), [])
+
+    def test_missing_and_empty_folder_groups_stay_revoked(self):
+        from keepercommander.importer.thycotic.pam.models import FindingCollector
+        from keepercommander.importer.thycotic.pam.permission_mapper import PermissionMapper
+
+        groups = {20: {'name': 'EmptyTeam', 'users': [], 'groups': []}}
+        mapper = PermissionMapper(USERS, groups, FindingCollector())
+        folder_rows = [
+            {'groupId': 99, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'View'},
+            {'groupId': 20, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'View'},
+        ]
+        revoked = mapper.find_revoked_principals(folder_rows, [])
+        self.assertEqual({principal.source_id for principal in revoked}, {20, 99})
+
+    def test_unmapped_secret_role_does_not_prevent_revocation(self):
+        from keepercommander.importer.thycotic.pam.models import FindingCollector
+        from keepercommander.importer.thycotic.pam.permission_mapper import PermissionMapper
+
+        mapper = PermissionMapper(USERS, GROUPS, FindingCollector())
+        folder_rows = [
+            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+        ]
+        secret_rows = [
+            {'userId': 2, 'secretAccessRoleName': 'CustomNoAccess'},
+        ]
+        revoked = mapper.find_revoked_principals(folder_rows, secret_rows)
+        self.assertEqual([principal.source_id for principal in revoked], [2])
 
 
 class TestMergeNsfRoles(unittest.TestCase):

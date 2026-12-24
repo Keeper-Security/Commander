@@ -45,14 +45,14 @@ DELINEA_SECRET_TO_NSF: Dict[str, str] = {
     'list': 'viewer',
 }
 
-REVOKED_ACCESS_ACTION = (
-    'Removed from this secret in Delinea, but Keeper NSF cannot deny access while the '
-    'user still has the folder role — remediate manually (separate folder / remove folder grant)'
+REVOKED_ACCESS_SKIP_REASON = (
+    'Folder user(s) were removed from this secret in Delinea. Keeper shared folders '
+    'grant folder access to every record in the folder, so this secret was not migrated.'
 )
 
-REVOKED_ACCESS_SKIP_REASON = (
-    'Folder user(s) were removed from this secret in Delinea. Keeper Nested Share Folders '
-    'grant folder access to every record in the folder, so this secret was not migrated.'
+UNREADABLE_ACL_SKIP_REASON = (
+    'Permissions could not be read in Delinea. Keeper shared folders grant folder '
+    'access to every record in the folder, so this secret was not migrated.'
 )
 
 DOWNGRADED_ACCESS_ACTION = (
@@ -330,9 +330,9 @@ def parse_secret_inherit_permissions(
     ``/v1/secrets/{id}`` and ``/v2/secrets/{id}``. Older field names are
     still checked. When none of those keys are present, return *default*.
 
-    NSF keeps the Delinea default (inherit) and then compares the ACLs.
-    The classic importer passes ``default=False`` so a missing flag does
-    not replace a narrower secret ACL with the folder ACL.
+    Classic, NSF, and PAM importers pass ``default=False`` so a missing flag
+    does not widen access to the folder ACL or treat an empty/unreadable secret
+    ACL as inheriting.
     """
     for key in (
         'enableInheritPermissions',

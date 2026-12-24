@@ -138,6 +138,28 @@ class TestFolders(_ClientCase):
         self.load_folders.return_value = None
         self.assertEqual(client.list_folders(), {})
 
+    def test_failed_folder_permission_search_is_recorded_unreadable(self):
+        client = self.client()
+        self.auth.thycotic_search = mock.Mock(side_effect=RuntimeError('folder acl down'))
+        self.assertEqual(client.list_folder_permissions(5), [])
+        self.assertIn(('folder_permissions', 5), client.unreadable_entities)
+
+    def test_failed_secret_permission_search_is_recorded_unreadable(self):
+        client = self.client()
+        self.auth.thycotic_search = mock.Mock(side_effect=RuntimeError('secret acl down'))
+        self.assertEqual(client.list_secret_permissions(7), [])
+        self.assertIn(('secret_permissions', 7), client.unreadable_entities)
+
+    def test_non_list_and_none_permission_search_recorded_unreadable(self):
+        client = self.client()
+        self.auth.thycotic_search = mock.Mock(return_value={'error': 'denied'})
+        self.assertEqual(client.list_secret_permissions(8), [])
+        self.assertIn(('secret_permissions', 8), client.unreadable_entities)
+
+        self.auth.thycotic_search = mock.Mock(return_value=None)
+        self.assertEqual(client.list_folder_permissions(9), [])
+        self.assertIn(('folder_permissions', 9), client.unreadable_entities)
+
     def test_list_folder_secrets_dedupes_and_skips_bad_rows(self):
         client = self.client(lookups={5: [
             {'id': 1, 'value': 'a'},
