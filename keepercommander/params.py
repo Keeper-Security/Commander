@@ -248,6 +248,7 @@ class KeeperParams:
         self.enterprise_id = 0
         self.msp_tree_key = None
         self.batch_mode = False
+        self.legacy_warning_acknowledged = set()   # type: set[str]
         self.__rest_context = RestApiContext(server=server)
         self.pending_share_requests = set()
         self.notification_cache = {}   # type: dict
@@ -358,6 +359,7 @@ class KeeperParams:
         self.record_type_cache = {}
         self.breach_watch = None
         self.breach_watch_records = {}
+        self.legacy_warning_acknowledged.clear()
         self.breach_watch_security_data = {}
         self.security_score_data.clear()
         self.sso_login_info = None

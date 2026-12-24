@@ -128,6 +128,12 @@ COMMAND_CATEGORIES = {
     }
 }
 
+# Legacy commands that act on remote systems (password rotation, remote sessions, file sync).
+# Users are warned and asked to confirm once per login session.
+DESTRUCTIVE_LEGACY_COMMANDS = frozenset({
+    'rotate', 'connect', 'ssh', 'ssh-agent', 'rdp', 'rsync', 'mysql', 'postgresql',
+})
+
 def get_command_category(command):
     """Get the category for a given command"""
     for category, commands in COMMAND_CATEGORIES.items():

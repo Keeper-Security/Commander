@@ -38,11 +38,11 @@ from .commands import (
     register_commands, register_enterprise_commands, register_msp_commands,
     aliases, commands, command_info, enterprise_commands, msp_commands
 )
-from .commands.base import CliCommand, GroupCommand, ParseError, raise_parse_exception, suppress_exit
+from .commands.base import CliCommand, GroupCommand, ParseError, raise_parse_exception, suppress_exit, user_choice
 from .commands.utils import LoginCommand
 from .commands import msp
 from .constants import OS_WHICH_CMD, KEEPER_PUBLIC_HOSTS, resolve_server, invalid_server_message
-from .command_categories import COMMAND_CATEGORIES
+from .command_categories import COMMAND_CATEGORIES, DESTRUCTIVE_LEGACY_COMMANDS
 from .error import CommandError, Error
 from .params import KeeperParams
 from .subfolder import BaseFolderNode
@@ -393,6 +393,44 @@ def server_command(params, args):   # type: (KeeperParams, str) -> None
                         params.config_filename, e)
 
 
+LEGACY_WARNING_TEXT = (
+    "'{cmd}' is a legacy command that can make changes on remote systems "
+    "(rotate passwords, open sessions, sync files). Legacy commands are deprecated "
+    "and potentially destructive. Use with caution. "
+    "KeeperPAM ('pam') commands are the supported replacement."
+)
+
+
+def confirm_legacy_command(params, cmd):    # type: (KeeperParams, str) -> bool
+    """Warn once per command per login session before a destructive legacy command runs.
+
+    Interactive shell: red warning plus y/N confirmation. Batch or non-TTY: plain warning, then continue.
+    Returns True if the command may proceed.
+    """
+    if cmd not in DESTRUCTIVE_LEGACY_COMMANDS or cmd in params.legacy_warning_acknowledged:
+        return True
+    if params.service_mode:
+        # Already blocked by Service Mode command verification; defensive only.
+        return False
+
+    interactive = not params.batch_mode and os.isatty(0) and os.isatty(1)
+    text = LEGACY_WARNING_TEXT.format(cmd=cmd)
+    logging.warning(f'{Fore.RED}{text}{Fore.RESET}' if interactive else text)
+    if not interactive:
+        params.legacy_warning_acknowledged.add(cmd)
+        return True
+
+    try:
+        answer = user_choice('Do you want to continue?', 'yn', default='n')
+    except (KeyboardInterrupt, EOFError):
+        answer = 'n'
+    if answer.lower() == 'y':
+        params.legacy_warning_acknowledged.add(cmd)
+        return True
+    logging.info('Canceled')
+    return False
+
+
 def do_command(params, command_line):
     # Block control characters to prevent newline-injection at the shell boundary.
     if isinstance(command_line, str) and any(ch in command_line for ch in _DISALLOWED_COMMAND_CHARS):
@@ -585,6 +623,9 @@ def do_command(params, command_line):
                         if not is_msp(params):
                             logging.error(not_msp_admin_error_msg)
                             return
+
+                if not confirm_legacy_command(params, cmd):
+                    return
 
                 params.event_queue.clear()
                 result = command.execute_args(params, args, command=orig_cmd)
