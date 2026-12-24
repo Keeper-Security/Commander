@@ -192,7 +192,7 @@ READ_TIMEOUT = 1.5
 KRELAY_URL = 'KRELAY_SERVER'
 GATEWAY_TIMEOUT = int(os.getenv('GATEWAY_TIMEOUT')) if os.getenv('GATEWAY_TIMEOUT') else 30000
 # VERIFY_SSL applies to WebSocket SSL only; HTTP uses params.ssl_verify.
-VERIFY_SSL = bool(os.environ.get("VERIFY_SSL", "TRUE") == "TRUE")
+VERIFY_SSL = os.environ.get("VERIFY_SSL", "TRUE").upper() == "TRUE"
 
 
 def ephemeral_gateway_timeout_ms(is_ephemeral, default=GATEWAY_TIMEOUT):
@@ -1254,7 +1254,7 @@ async def handle_websocket_responses(params, tube_registry, timeout=60, gateway_
     # Set up SSL context
     ssl_context = None
     if ws_endpoint.startswith('wss://'):
-        ssl_context = ssl.create_default_context()
+        ssl_context = utils.create_ssl_context(params.ssl_verify)
         if not VERIFY_SSL:
             ssl_context.check_hostname = False
             ssl_context.verify_mode = ssl.CERT_NONE

@@ -17,6 +17,7 @@ import math
 import os
 import platform
 import re
+import ssl
 import stat
 import subprocess
 import time
@@ -567,65 +568,64 @@ def _legacy_ssl_verify_disabled():
     return os.environ.get('VERIFY_SSL', 'TRUE').upper() == 'FALSE'
 
 
-def get_ssl_cert_file():
-    """Resolve KEEPER_SSL_CERT_FILE to a CA bundle path, or False to disable verification."""
+def _find_system_ca_bundle():   # type: () -> Optional[str]
+    system = platform.system()
+    if system == 'Darwin':
+        candidates = (
+            '/opt/homebrew/etc/ca-certificates/cert.pem',
+            '/usr/local/etc/ssl/cert.pem',
+            '/etc/ssl/cert.pem',
+        )
+    elif system == 'Linux':
+        candidates = (
+            '/etc/ssl/certs/ca-certificates.crt',
+            '/etc/pki/tls/certs/ca-bundle.crt',
+            '/etc/ssl/ca-bundle.pem',
+            '/etc/ssl/cert.pem',
+        )
+    else:
+        candidates = ()
+    return next((x for x in candidates if os.path.exists(x)), None)
+
+
+def get_ssl_cert_file():   # type: () -> Optional[str]
+    """Resolve KEEPER_SSL_CERT_FILE to a CA bundle path.
+
+    "certifi" is the bundled certifi store, "system" the operating system bundle file, anything else a file path.
+    Returns None when KEEPER_SSL_CERT_FILE is not set or cannot be used: the library's default trust store applies.
+    Never disables verification: that is VERIFY_SSL, "certificate_check" and "server --insecure"."""
     global _cached_ssl_cert_file
     if _cached_ssl_cert_file is not _SSL_CERT_UNSET:
         return _cached_ssl_cert_file
 
-    import certifi
-
+    cert_file = None
     user_cert_file = os.getenv('KEEPER_SSL_CERT_FILE')
     if user_cert_file:
         choice = user_cert_file.lower()
         if choice == 'certifi':
-            _cached_ssl_cert_file = certifi.where()
-            return _cached_ssl_cert_file
-        if choice in ('none', 'false'):
-            _cached_ssl_cert_file = False
-            return _cached_ssl_cert_file
-        if choice != 'system':
-            if os.path.exists(user_cert_file):
-                _cached_ssl_cert_file = user_cert_file
-                return _cached_ssl_cert_file
-            print(
-                f"Warning: KEEPER_SSL_CERT_FILE points to a non-existent file: "
-                f"{user_cert_file}; falling back to the bundled certifi store.",
-                file=sys.stderr,
-            )
-            _cached_ssl_cert_file = certifi.where()
-            return _cached_ssl_cert_file
-
-    try:
-        system = platform.system()
-        if system == 'Darwin':
-            candidates = (
-                '/opt/homebrew/etc/ca-certificates/cert.pem',
-                '/usr/local/etc/ssl/cert.pem',
-                '/etc/ssl/cert.pem',
-            )
-        elif system == 'Linux':
-            candidates = (
-                '/etc/ssl/certs/ca-certificates.crt',
-                '/etc/pki/tls/certs/ca-bundle.crt',
-                '/etc/ssl/ca-bundle.pem',
-                '/etc/ssl/cert.pem',
-            )
+            import certifi
+            cert_file = certifi.where()
+        elif choice == 'system':
+            cert_file = _find_system_ca_bundle()
+            if not cert_file:
+                print('Warning: KEEPER_SSL_CERT_FILE=system: no system CA bundle file found; '
+                      'using the default trust store.', file=sys.stderr)
+        elif choice in ('none', 'false'):
+            print(f'Warning: KEEPER_SSL_CERT_FILE={user_cert_file} does not disable TLS certificate verification; '
+                  f'set it to a CA bundle file.', file=sys.stderr)
+        elif os.path.exists(user_cert_file):
+            cert_file = user_cert_file
         else:
-            candidates = ()
-        for ca_path in candidates:
-            if os.path.exists(ca_path):
-                _cached_ssl_cert_file = ca_path
-                return _cached_ssl_cert_file
-    except Exception:
-        pass
+            print(f'Warning: KEEPER_SSL_CERT_FILE points to a non-existent file: {user_cert_file}; '
+                  f'using the default trust store.', file=sys.stderr)
 
-    _cached_ssl_cert_file = certifi.where()
-    return _cached_ssl_cert_file
+    _cached_ssl_cert_file = cert_file
+    return cert_file
 
 
-def resolve_ssl_verify(*, certificate_check_enabled=True):
-    """Return the ``requests`` ``verify`` value (False or a CA bundle path)."""
+def resolve_ssl_verify(*, certificate_check_enabled=True):   # type: (bool) -> Union[bool, str, None]
+    """Return the ``requests`` ``verify`` value: False (verification disabled), a CA bundle path, or None
+    (verification on with the default trust store)."""
     if _legacy_ssl_verify_disabled():
         return False
     if not certificate_check_enabled:
@@ -633,11 +633,28 @@ def resolve_ssl_verify(*, certificate_check_enabled=True):
     return get_ssl_cert_file()
 
 
-def resolve_http_ssl_verify(params=None):
-    """Resolve HTTP SSL verification for Commander or standalone DAG clients."""
-    if params is not None:
-        return params.ssl_verify
-    return resolve_ssl_verify()
+def resolve_external_ssl_verify():   # type: () -> Optional[str]
+    """``requests`` ``verify`` value for servers that are not Keeper's (LastPass, GitHub).
+
+    Verification is always on: "server --insecure", "certificate_check": false and VERIFY_SSL=false
+    apply to Keeper servers only. Use KEEPER_SSL_CERT_FILE to supply a CA bundle (e.g. one that
+    includes a TLS-inspecting proxy's root)."""
+    return get_ssl_cert_file()
+
+
+def create_ssl_context(verify=None):   # type: (Union[bool, str, None]) -> ssl.SSLContext
+    """Verifying SSL context for TLS connections not made with ``requests`` (WebSockets).
+
+    ``verify`` is a ``requests`` ``verify`` value: a CA bundle path is loaded; otherwise the OpenSSL default
+    trust store is used, plus certifi when that store has no CA certificates (e.g. python.org macOS builds).
+    The context always verifies; the caller turns verification off if it needs to."""
+    if isinstance(verify, str):
+        return ssl.create_default_context(cafile=verify)
+    context = ssl.create_default_context()
+    if not context.cert_store_stats().get('x509_ca'):
+        import certifi
+        context.load_verify_locations(cafile=certifi.where())
+    return context
 
 
 def is_windows_11():

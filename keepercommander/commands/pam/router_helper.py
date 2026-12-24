@@ -761,7 +761,7 @@ class _AccessElevationSocket:
             self.headers['Cookie'] = cookie_header
         self._ssl_context = None
         if self.url.startswith('wss://'):
-            self._ssl_context = ssl.create_default_context()
+            self._ssl_context = utils.create_ssl_context(params.ssl_verify)
             if params.ssl_verify is False:
                 self._ssl_context.check_hostname = False
                 self._ssl_context.verify_mode = ssl.CERT_NONE

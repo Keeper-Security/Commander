@@ -53,7 +53,7 @@ class PAMDebugKRouterCommand(Command):
             rs.raise_for_status()
         except requests.exceptions.SSLError as err:
             print(f"{bcolors.FAIL}SSL verification failed: {err}{bcolors.ENDC}")
-            print('  Set VERIFY_SSL=FALSE or KEEPER_SSL_CERT_FILE=none to bypass SSL verification.')
+            print('  Set KEEPER_SSL_CERT_FILE to a CA bundle file that includes the certificate issuer.')
             return
         except requests.exceptions.ConnectionError as err:
             print(f"{bcolors.FAIL}Cannot reach krouter at {url}: {err}{bcolors.ENDC}")

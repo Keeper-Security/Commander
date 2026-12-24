@@ -277,9 +277,6 @@ def main(from_package=False):
     ssl_cert_file = utils.get_ssl_cert_file()
     if ssl_cert_file:
         os.environ['SSL_CERT_FILE'] = ssl_cert_file
-    else:
-        logging.warning("Warning: SSL certificate verification has been disabled. This is not recommended for production use.")
-        os.environ.pop('SSL_CERT_FILE', None)
 
     errno = 0
 
