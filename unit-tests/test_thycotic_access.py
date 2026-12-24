@@ -164,6 +164,25 @@ class TestThycoticFolderAcl(TestCase):
         self.assertNotIn('permissions', folders[11])
         self.assertTrue(folders[11]['inheritPermissions'])
 
+    def test_nsf_keeps_empty_custom_folder_acl(self):
+        auth = FakeAuth([
+            ('/v1/folders', _folders()),
+            ('/v1/folder-permissions?filter.folderId=10', [{
+                'userId': 5, 'groupId': 0,
+                'folderAccessRoleId': 1, 'folderAccessRoleName': 'Owner',
+                'secretAccessRoleId': 1, 'secretAccessRoleName': 'Owner',
+            }]),
+            ('/v1/folder-permissions?filter.folderId=11', []),
+        ])
+        folders = thycotic.ThycoticMixin.get_folders(
+            auth, skip_permissions=False, collapse_heuristics=False)
+        self.assertEqual(folders[11]['permissions'], [])
+        self.assertFalse(folders[11]['inheritPermissions'])
+
+        classic = thycotic.ThycoticMixin.get_folders(auth, skip_permissions=False)
+        self.assertEqual(classic[11]['permissions'], [])
+        self.assertFalse(classic[11]['inheritPermissions'])
+
     def test_identical_single_user_child_acl_is_collapsed(self):
         row = {
             'userId': 5, 'groupId': 0,
@@ -203,7 +222,6 @@ class TestThycoticFolderAcl(TestCase):
         folders = thycotic.ThycoticMixin.get_folders(auth, skip_permissions=False)
         self.assertEqual(folders[11]['permissions'], [child_diff])
         self.assertFalse(folders[11]['inheritPermissions'])
-
     def test_membership_maps_only_owner_and_edit(self):
         rows = [
             {
@@ -373,7 +391,7 @@ class TestThycoticSecretRecordPermissions(TestCase):
         self.assertIn('/v1/secret-permissions', calls)
         self.assertNotIn('/v1/secret-permissions?filter.secretId=100', calls)
 
-    def test_absent_inherit_flag_falls_back_to_folder_roles(self):
+    def test_absent_inherit_flag_does_not_fall_back_to_folder_roles(self):
         calls = []
         secret = self._secret(True)
         del secret['inheritsPermissions']
@@ -407,10 +425,7 @@ class TestThycoticSecretRecordPermissions(TestCase):
             downloaded = list(thycotic.ThycoticMembershipDownload().download_membership(
                 None, include_record_shares=True))
         records = [item for item in downloaded if getattr(item, 'shares', None)]
-        self.assertEqual(self._shares(records[0]), {
-            'owner@example.com': (True, False),
-            'view@example.com': (False, False),
-        })
+        self.assertEqual(records, [])
         self.assertIn('/v1/secret-permissions', calls)
 
     def test_missing_inherit_flag_still_pulls_secret_permissions(self):
@@ -579,14 +594,31 @@ class TestExternalCallFailures(TestCase):
             records = list(thycotic.ThycoticMixin.iter_secret_shares(auth, _folder_map()))
         self.assertEqual(records, [])
 
-    def test_failed_secret_permissions_falls_back_to_folder(self):
+    def test_failed_secret_permissions_does_not_fall_back_to_folder(self):
         secret = {'id': 100, 'name': 'prod-db', 'folderId': 10, 'inheritsPermissions': False}
         auth = _secret_auth([secret], folder_permissions={
             10: [{'userId': 6, 'secretAccessRoleName': 'View'}],
         }, failing_endpoints=('/v1/secret-permissions',))
         with self.assertLogs(level='WARNING'):
             rows = thycotic.ThycoticMixin.permission_rows_for_secret(auth, _folder_map(), secret)
-        self.assertEqual(rows, [{'userId': 6, 'secretAccessRoleName': 'View'}])
+        self.assertEqual(rows, [])
+
+    def test_empty_secret_permissions_does_not_fall_back_to_folder(self):
+        secret = {'id': 100, 'name': 'prod-db', 'folderId': 10, 'inheritsPermissions': False}
+        auth = _secret_auth([secret], secret_permissions={100: []}, folder_permissions={
+            10: [{'userId': 6, 'secretAccessRoleName': 'View'}],
+        })
+        rows = thycotic.ThycoticMixin.permission_rows_for_secret(auth, _folder_map(), secret)
+        self.assertEqual(rows, [])
+
+    def test_iter_secret_shares_skips_non_inheriting_secret_when_permissions_fail(self):
+        secret = {'id': 100, 'name': 'prod-db', 'folderId': 10, 'inheritsPermissions': False}
+        auth = _secret_auth([secret], folder_permissions={
+            10: [{'userId': 6, 'secretAccessRoleName': 'View'}],
+        }, failing_endpoints=('/v1/secret-permissions',))
+        with self.assertLogs(level='WARNING'):
+            records = list(thycotic.ThycoticMixin.iter_secret_shares(auth, _folder_map()))
+        self.assertEqual(records, [])
 
     def test_folder_permissions_are_fetched_once_per_folder(self):
         auth = _secret_auth([], folder_permissions={10: [{'userId': 5, 'secretAccessRoleName': 'Edit'}]})
@@ -609,6 +641,18 @@ class TestExternalCallFailures(TestCase):
         rows = thycotic.ThycoticMixin.folder_permission_rows(auth, folders, 10, cache)
         self.assertEqual(rows, [{'userId': 5, 'secretAccessRoleName': 'Edit'}])
         self.assertIn(10, cache)
+
+    def test_folder_permission_rows_stops_on_non_list_response(self):
+        auth = mock.Mock()
+        auth.thycotic_search_complete.return_value = None
+        folders = {
+            1: {'id': 1, 'parentFolderId': 0},
+            10: {'id': 10, 'parentFolderId': 1},
+        }
+        with self.assertLogs(level='WARNING'):
+            rows = thycotic.ThycoticMixin.folder_permission_rows(auth, folders, 10)
+        self.assertEqual(rows, [])
+        self.assertEqual(auth.thycotic_search_complete.call_count, 1)
 
     def test_failed_user_detail_fetch_skips_user(self):
         auth = mock.Mock()
@@ -785,9 +829,30 @@ class TestPermissionEdgeCases(TestCase):
         self.assertEqual(auth.thycotic_search_complete.call_count, 2)
 
     def test_folder_walk_uses_nearest_parent_with_rows(self):
+        folders = _folder_map()
+        folders[11]['inheritPermissions'] = True
+        folders[10]['inheritPermissions'] = True
         auth = _secret_auth([], folder_permissions={1: [{'userId': 5, 'secretAccessRoleName': 'Owner'}]})
-        rows = thycotic.ThycoticMixin.folder_permission_rows(auth, _folder_map(), 11)
+        rows = thycotic.ThycoticMixin.folder_permission_rows(auth, folders, 11)
         self.assertEqual(rows, [{'userId': 5, 'secretAccessRoleName': 'Owner'}])
+
+    def test_empty_custom_folder_acl_does_not_walk_to_parent(self):
+        auth = _secret_auth([], folder_permissions={
+            10: [{'userId': 5, 'secretAccessRoleName': 'Owner'}],
+            11: [],
+        })
+        rows = thycotic.ThycoticMixin.folder_permission_rows(auth, _folder_map(), 11)
+        self.assertEqual(rows, [])
+
+    def test_failed_custom_folder_acl_does_not_walk_to_parent(self):
+        auth = _secret_auth(
+            [],
+            folder_permissions={10: [{'userId': 5, 'secretAccessRoleName': 'Owner'}]},
+            failing_endpoints=('/v1/folder-permissions?filter.folderId=11',),
+        )
+        with self.assertLogs(level='INFO'):
+            rows = thycotic.ThycoticMixin.folder_permission_rows(auth, _folder_map(), 11)
+        self.assertEqual(rows, [])
 
     def test_secret_without_folder_or_id_gives_no_rows(self):
         auth = _secret_auth([])

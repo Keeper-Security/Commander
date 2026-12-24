@@ -15,7 +15,6 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ..nsf_acl import (
-    REVOKED_ACCESS_ACTION,
     _normalize_role,
     _permission_principal_key,
     collect_group_user_ids,
@@ -203,7 +202,7 @@ class PermissionMapper:
         secret_list = secret_rows or []
         folder_list = folder_rows or []
         if isinstance(secret, dict) and not parse_secret_inherit_permissions(
-            secret
+            secret, default=False
         ):
             return True
         if any(not isinstance(row, dict) for row in secret_list):
@@ -217,35 +216,80 @@ class PermissionMapper:
         folder_rows: List[Dict[str, Any]],
         secret_rows: List[Dict[str, Any]],
     ) -> List[Principal]:
-        """Return folder principals removed from a non-inheriting secret ACL."""
-        secret_keys = {
-            (principal.kind, principal.source_id)
-            for principal in self._iter_principals(secret_rows)
-        }
+        """Return folder principals omitted from a non-inheriting secret ACL.
+
+        Known folder groups are expanded to member users so a secret that
+        lists every member is not treated as a revocation of the team.
+        Missing or empty folder groups remain revoked (fail-closed) when
+        omitted from the secret ACL, and secret rows without a mapped role
+        do not count as retaining access.
+        """
+        secret_user_ids, secret_team_ids = self._collect_mapped_secret_principal_ids(
+            secret_rows
+        )
         revoked: List[Principal] = []
         seen: Set[Tuple[PrincipalKind, int]] = set()
         for principal in self._iter_principals(folder_rows):
-            key = (principal.kind, principal.source_id)
-            if key in secret_keys or key in seen:
+            if principal.kind is PrincipalKind.USER:
+                self._append_revoked_user(
+                    principal.source_id, secret_user_ids, seen, revoked
+                )
                 continue
-            seen.add(key)
-            revoked.append(principal)
+            if principal.source_id in secret_team_ids:
+                continue
+            member_ids = collect_group_user_ids(
+                self._groups, principal.source_id
+            )
+            if not member_ids:
+                key = (principal.kind, principal.source_id)
+                if key not in seen:
+                    seen.add(key)
+                    revoked.append(principal)
+                continue
+            for member_id in sorted(member_ids):
+                self._append_revoked_user(
+                    member_id, secret_user_ids, seen, revoked
+                )
         return revoked
 
-    def record_revoked_overrides(
+    def _collect_mapped_secret_principal_ids(
         self,
-        folder_rows: List[Dict[str, Any]],
-        secret_rows: List[Dict[str, Any]],
-        secret_label: str,
-    ) -> None:
-        """Record findings for folder principals omitted from an override ACL."""
-        for principal in self.find_revoked_principals(folder_rows, secret_rows):
-            label = f'{secret_label}/{principal.name or principal.source_id}'
-            self._findings.add(
-                FindingCategory.SECRET_PERMISSION.value,
-                label,
-                REVOKED_ACCESS_ACTION,
+        rows: Iterable[Dict[str, Any]],
+    ) -> Tuple[Set[int], Set[int]]:
+        """User and group ids from secret rows that carry a mapped NSF role."""
+        user_ids: Set[int] = set()
+        team_ids: Set[int] = set()
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            if not RoleResolver.map_secret_to_nsf(
+                row.get('secretAccessRoleName')
+            ):
+                continue
+            principal = self.parse_principal(row)
+            if principal is None:
+                continue
+            if principal.kind is PrincipalKind.USER:
+                user_ids.add(principal.source_id)
+                continue
+            team_ids.add(principal.source_id)
+            user_ids.update(
+                collect_group_user_ids(self._groups, principal.source_id)
             )
+        return user_ids, team_ids
+
+    def _append_revoked_user(
+        self,
+        user_id: int,
+        secret_user_ids: Set[int],
+        seen: Set[Tuple[PrincipalKind, int]],
+        revoked: List[Principal],
+    ) -> None:
+        key = (PrincipalKind.USER, user_id)
+        if user_id in secret_user_ids or key in seen:
+            return
+        seen.add(key)
+        revoked.append(self._build_user_principal(user_id))
 
     @staticmethod
     def build_folder_permission_entry(

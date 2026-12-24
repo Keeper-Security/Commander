@@ -41,12 +41,18 @@ from ...importer.thycotic.pam import (
     RotationMapper,
     RotationPolicy,
     ScheduleType,
+    MappedSecret,
     SecretGrantTarget,
     SecretMapper,
     SecretPolicyResolver,
     SecretServerClient,
 )
 from ...importer.thycotic.pam.constants import PRIVATE_FILE_MODE, REDACTED_SECRET_VALUE
+from ...importer.thycotic.nsf_acl import (
+    REVOKED_ACCESS_SKIP_REASON,
+    UNREADABLE_ACL_SKIP_REASON,
+    parse_secret_inherit_permissions,
+)
 from ...importer.thycotic.pam.parsers import normalize_folder_path, parse_positive_int
 from ...importer.thycotic.pam.secret_mapper import (
     build_resources_folder_path,
@@ -351,14 +357,19 @@ class DelineaMapper:
         self.findings = findings
         self.permissions = PermissionMapper({}, {}, findings)
         self.matcher: Optional[UserTeamMatcher] = None
+        self._unreadable_folder_permission_ids: Set[int] = set()
+        self._unreadable_secret_permission_ids: Set[int] = set()
+        self._secret_permissions_cache: Dict[int, Tuple[List[dict], bool]] = {}
         self._last_folder_rows: Dict[int, List[dict]] = {}
         self._inherited_secrets: List[_InheritedSecretRef] = []
 
     def map(self, crosswalk: Crosswalk) -> DelineaImportPlan:
         """Read Secret Server and map resources, users, and permissions without vault writes."""
+        self._unreadable_folder_permission_ids.clear()
+        self._unreadable_secret_permission_ids.clear()
+        self._secret_permissions_cache.clear()
         self._last_folder_rows = {}
         self._inherited_secrets = []
-
         folders = self.client.list_folders() or {}
         selected = self._selected_folders(folders)
         self.permissions = PermissionMapper(
@@ -485,43 +496,41 @@ class DelineaMapper:
             )
             return
         state.mapped_ids.add(secret_id)
-        if not self.options.skip_permissions:
-            state.admin_acl_checked.add((secret_id, folder_name))
-        state.plan.rotations.append(mapped.rotation)
-        state.references.update(mapped.reference_secret_ids)
-        baseline = state.folder_rows.get(folder_id, [])
-        if mapped.resource:
-            state.plan.resources.append(mapped.resource)
-            admin_id = mapped.rotation.admin_secret_id
-            users = mapped.resource.get('users') or []
-            if len(users) > 1 and admin_id and admin_id != secret_id:
-                admin_title = str(users[1].get('title') or '')
-                if not self.options.skip_permissions:
-                    self._record_admin_secret_grants(
-                        admin_id, admin_title, folder_id, folder_name, baseline, state,
-                    )
-                state.mapped_ids.add(admin_id)
-        if mapped.login_record:
-            state.plan.users.append(mapped.login_record)
         if self.options.skip_permissions:
+            self._keep_mapped_secret(state, mapped)
             return
-        try:
-            secret_rows = self.client.list_secret_permissions(secret_id)
-        except Exception as exc:
+        baseline = state.folder_rows.get(folder_id, [])
+        secret_rows, secret_acl_unreadable = self._read_secret_permission_rows(
+            secret_id, label=mapped.title, secret=secret
+        )
+        if secret_acl_unreadable:
+            if not parse_secret_inherit_permissions(secret, default=False):
+                return
+            # Explicit inherit-ON secrets follow their folder ACL after checking
+            # refs/admin; unreadable secret permissions still leave implicit
+            # overrides undetectable (NSF skips fail-closed instead).
             # No ACL is stamped, so the resource never merges (fail closed).
-            self.findings.add(
-                FindingCategory.SECRET_PERMISSION.value,
-                str(secret_id),
-                f'Could not be read; record-level grants skipped (fail closed): {exc}',
-            )
+            if self._skip_secret_with_restricted_references(mapped, state):
+                return
+            self._strip_skipped_admin_credentials(mapped, state)
+            state.admin_acl_checked.add((secret_id, folder_name))
+            self._keep_mapped_secret(state, mapped)
+            self._record_kept_admin_grants(mapped, folder_id, folder_name, baseline, state)
             return
+        if self._skip_secret_with_revoked_folder_access(secret, secret_rows, baseline, mapped):
+            return
+        if self._skip_secret_with_restricted_references(mapped, state):
+            return
+        self._strip_skipped_admin_credentials(mapped, state)
+        state.admin_acl_checked.add((secret_id, folder_name))
+        self._keep_mapped_secret(state, mapped)
         if mapped.resource:
             secret_mapper.stamp_resource_acl(
                 mapped.resource, secret, secret_rows, baseline,
             )
+            self._record_kept_admin_grants(mapped, folder_id, folder_name, baseline, state)
         resource_title = str(mapped.resource.get('title') or '') if mapped.resource else ''
         if PermissionMapper.is_permission_override(secret, secret_rows, baseline):
-            self.permissions.record_revoked_overrides(baseline, secret_rows, mapped.title)
             grants = self.permissions.map_secret_grants(secret_rows)
         else:
             effective_folder_grants = self._folder_grants_for_inheritance(
@@ -540,6 +549,245 @@ class DelineaMapper:
             secret_id, mapped.title, folder_name, grants, resource_title
         ))
 
+    def _record_kept_admin_grants(
+        self,
+        mapped: MappedSecret,
+        folder_id: int,
+        folder_name: str,
+        baseline: List[dict],
+        state: _MappingState,
+    ) -> None:
+        if not mapped.resource:
+            return
+        admin_id = mapped.rotation.admin_secret_id
+        users = mapped.resource.get('users') or []
+        if len(users) > 1 and admin_id and admin_id != mapped.secret_id:
+            admin_title = str(users[1].get('title') or '')
+            self._record_admin_secret_grants(
+                admin_id, admin_title, folder_id, folder_name, baseline, state,
+            )
+
+    def _keep_mapped_secret(self, state: _MappingState, mapped: MappedSecret) -> None:
+        """Append a mapped secret to the import plan."""
+        if state is None or mapped is None:
+            raise ValueError('state and mapped secret are required')
+        state.plan.rotations.append(mapped.rotation)
+        state.references.update(mapped.reference_secret_ids)
+        if mapped.resource:
+            state.plan.resources.append(mapped.resource)
+            admin_id = mapped.rotation.admin_secret_id
+            if len(mapped.resource.get('users') or []) > 1 and admin_id and admin_id != mapped.secret_id:
+                state.mapped_ids.add(admin_id)
+        if mapped.login_record:
+            state.plan.users.append(mapped.login_record)
+
+    def _evaluate_secret_acl_skip(
+        self,
+        secret: dict,
+        secret_rows: list,
+        baseline: list,
+    ) -> Optional[str]:
+        """Return a skip-reason string if *secret* cannot be imported safely, else None."""
+        if not isinstance(secret, dict):
+            raise ValueError('secret must be a dict')
+        secret_rows = secret_rows or []
+        baseline = baseline or []
+        folder_id = parse_positive_int(secret.get('folderId'))
+        if (
+            self._has_unreadable_folder_permissions(folder_id)
+            and not parse_secret_inherit_permissions(secret, default=False)
+        ):
+            return f'Folder permissions could not be read. {UNREADABLE_ACL_SKIP_REASON}'
+        if not PermissionMapper.is_permission_override(secret, secret_rows, baseline):
+            return None
+        revoked = self.permissions.find_revoked_principals(baseline, secret_rows)
+        if not revoked:
+            return None
+        removed = ', '.join(
+            principal.name or str(principal.source_id) for principal in revoked
+        )
+        return f'{REVOKED_ACCESS_SKIP_REASON} Removed: {removed}'
+
+    def _skip_secret_with_revoked_folder_access(
+        self,
+        secret: dict,
+        secret_rows: list,
+        baseline: list,
+        mapped: MappedSecret,
+    ) -> bool:
+        """Skip a secret whose folder users would keep access Keeper cannot deny."""
+        if not isinstance(secret, dict) or mapped is None:
+            raise ValueError('secret and mapped secret are required')
+        reason = self._evaluate_secret_acl_skip(secret, secret_rows, baseline)
+        if not reason:
+            return False
+        self.findings.add(
+            FindingCategory.SECRET_PERMISSION.value,
+            mapped.title,
+            reason,
+        )
+        return True
+
+    def _has_unreadable_entity(self, resource_key: str, entity_id: Optional[int]) -> bool:
+        """True when *client.unreadable_entities* recorded ``(resource_key, entity_id)``."""
+        if not resource_key or entity_id is None:
+            return False
+        unreadable = getattr(self.client, 'unreadable_entities', ()) or ()
+        return (resource_key, entity_id) in unreadable
+
+    def _has_unreadable_folder_permissions(self, folder_id: Optional[int]) -> bool:
+        """True when this folder's ACL could not be read."""
+        if folder_id is None:
+            return False
+        return (
+            folder_id in self._unreadable_folder_permission_ids
+            or self._has_unreadable_entity('folder_permissions', folder_id)
+        )
+
+    def _cache_unreadable_secret_acl(
+        self,
+        secret_id: int,
+        label: str,
+        detail: str,
+        *,
+        skipped: bool,
+    ) -> Tuple[List[dict], bool]:
+        suffix = f' Secret was skipped. {UNREADABLE_ACL_SKIP_REASON}' if skipped else ''
+        self.findings.add(
+            FindingCategory.SECRET_PERMISSION.value,
+            label,
+            f'{detail}{suffix}',
+        )
+        self._unreadable_secret_permission_ids.add(secret_id)
+        result = ([], True)  # type: Tuple[List[dict], bool]
+        self._secret_permissions_cache[secret_id] = result
+        return result
+
+    def _read_secret_permission_rows(
+        self,
+        secret_id: int,
+        *,
+        label: Optional[str] = None,
+        secret: Optional[dict] = None,
+    ) -> Tuple[List[dict], bool]:
+        """Fetch and cache ``(rows, unreadable)`` for *secret_id*.
+
+        Detects raised exceptions, non-list responses, and ``DelineaPamClient``'s
+        swallowed failures recorded in ``unreadable_entities``.
+        """
+        if isinstance(secret_id, bool) or not isinstance(secret_id, int) or secret_id <= 0:
+            raise ValueError('secret_id must be a positive integer')
+        cached = self._secret_permissions_cache.get(secret_id)
+        if cached is not None:
+            return cached
+        finding_label = label or str(secret_id)
+        skipped = (
+            isinstance(secret, dict)
+            and not parse_secret_inherit_permissions(secret, default=False)
+        )
+        try:
+            rows = self.client.list_secret_permissions(secret_id)
+        except Exception as exc:
+            return self._cache_unreadable_secret_acl(
+                secret_id, finding_label, f'Could not be read: {exc}', skipped=skipped
+            )
+        if (
+            secret_id in self._unreadable_secret_permission_ids
+            or self._has_unreadable_entity('secret_permissions', secret_id)
+        ):
+            return self._cache_unreadable_secret_acl(
+                secret_id, finding_label, 'Could not be read', skipped=skipped
+            )
+        if not isinstance(rows, list):
+            return self._cache_unreadable_secret_acl(
+                secret_id,
+                finding_label,
+                'Could not be read (unexpected response)',
+                skipped=skipped,
+            )
+        result = (rows, False)
+        self._secret_permissions_cache[secret_id] = result
+        return result
+
+    def _get_secret_acl_skip_reason(self, secret: dict, state: _MappingState) -> Optional[str]:
+        """Return a skip-reason string if *secret* cannot be imported safely, else None."""
+        if state is None:
+            raise ValueError('state is required')
+        if not isinstance(secret, dict) or self.options.skip_permissions:
+            return None
+        secret_id = parse_positive_int(secret.get('id'))
+        folder_id = parse_positive_int(secret.get('folderId'))
+        if secret_id is None:
+            return None
+        inherits = parse_secret_inherit_permissions(secret, default=False)
+        secret_rows, secret_acl_unreadable = self._read_secret_permission_rows(
+            secret_id, label=str(secret.get('name') or secret_id), secret=secret
+        )
+        if secret_acl_unreadable:
+            return None if inherits else UNREADABLE_ACL_SKIP_REASON
+        baseline = []
+        if folder_id is not None:
+            if folder_id not in state.folder_rows:
+                state.folder_rows[folder_id] = self._folder_permission_rows(folder_id)
+            baseline = state.folder_rows.get(folder_id, [])
+        return self._evaluate_secret_acl_skip(secret, secret_rows, baseline)
+
+    def _skip_secret_with_restricted_references(
+        self,
+        mapped: MappedSecret,
+        state: _MappingState,
+    ) -> bool:
+        """Skip a kept secret whose connect-as credential cannot be safely imported."""
+        if mapped is None or state is None:
+            raise ValueError('mapped secret and state are required')
+        for ref_id in sorted(mapped.reference_secret_ids or []):
+            secret = self._fetch_secret_or_record_finding(ref_id)
+            if secret is None:
+                self.findings.add(
+                    FindingCategory.SECRET_PERMISSION.value,
+                    f'{mapped.title}/connect-as {ref_id}',
+                    f'{UNREADABLE_ACL_SKIP_REASON} Connect-as secret {ref_id} could not be read.',
+                )
+                return True
+            skip_reason = self._get_secret_acl_skip_reason(secret, state)
+            if not skip_reason:
+                continue
+            self.findings.add(
+                FindingCategory.SECRET_PERMISSION.value,
+                f'{mapped.title}/connect-as {ref_id}',
+                f'{skip_reason} Connect-as secret {ref_id} was skipped.',
+            )
+            return True
+        return False
+
+    def _strip_skipped_admin_credentials(self, mapped: MappedSecret, state: _MappingState) -> None:
+        """Remove a nested admin user when that admin secret cannot be safely imported."""
+        if mapped is None or mapped.resource is None or mapped.rotation is None:
+            return
+        admin_id = mapped.rotation.admin_secret_id
+        if not admin_id or admin_id == mapped.secret_id:
+            return
+        users = list(mapped.resource.get('users') or [])
+        if len(users) <= 1:
+            return
+        admin_secret = self._fetch_secret_or_record_finding(admin_id)
+        if admin_secret is None:
+            skip_reason = f'{UNREADABLE_ACL_SKIP_REASON} Admin secret {admin_id} could not be read and was not nested.'
+        else:
+            acl_skip_reason = self._get_secret_acl_skip_reason(admin_secret, state)
+            if not acl_skip_reason:
+                return
+            skip_reason = f'{acl_skip_reason} Admin secret {admin_id} was not nested.'
+        mapped.resource['users'] = users[:1]
+        connection = ((mapped.resource.get('pam_settings') or {}).get('connection') or {})
+        if connection:
+            connection.pop('administrative_credentials', None)
+        self.findings.add(
+            FindingCategory.SECRET_PERMISSION.value,
+            f'{mapped.title}/admin {admin_id}',
+            skip_reason,
+        )
+
     def _record_admin_secret_grants(
         self,
         admin_id: int,
@@ -557,14 +805,10 @@ class DelineaMapper:
         admin_secret = self.client.get_secret(admin_id)
         if not isinstance(admin_secret, dict):
             return
-        try:
-            admin_secret_rows = self.client.list_secret_permissions(admin_id)
-        except Exception as exc:
-            self.findings.add(
-                FindingCategory.SECRET_PERMISSION.value,
-                str(admin_id),
-                f'Could not be read: {exc}',
-            )
+        admin_secret_rows, admin_acl_unreadable = self._read_secret_permission_rows(
+            admin_id, label=admin_title or str(admin_id), secret=admin_secret
+        )
+        if admin_acl_unreadable:
             return
         admin_folder_id = parse_positive_int(admin_secret.get('folderId'))
         if admin_folder_id is None:
@@ -592,7 +836,6 @@ class DelineaMapper:
             )
             if admin_key and admin_key == target_key:
                 return
-        self.permissions.record_revoked_overrides(target_baseline, effective_rows, admin_title)
         grants = self.permissions.map_effective_secret_grants(
             effective_rows, include_folder_roles=from_folder,
         )
@@ -685,6 +928,15 @@ class DelineaMapper:
             secret = self._fetch_secret_or_record_finding(ref_id)
             if secret is None:
                 continue
+            skip_reason = self._get_secret_acl_skip_reason(secret, state)
+            if skip_reason:
+                self.findings.add(
+                    FindingCategory.SECRET_PERMISSION.value,
+                    str(secret.get('name') or ref_id),
+                    skip_reason,
+                )
+                state.mapped_ids.add(ref_id)
+                continue
             state.plan.users.append(secret_mapper.map_reference_user(secret))
             state.mapped_ids.add(ref_id)
 
@@ -697,10 +949,20 @@ class DelineaMapper:
                 'More than one Delinea site; Keeper uses one gateway per PAM configuration',
             )
         for key, entity_id in self.client.unreadable_entities:
+            if key == 'secret_permissions' and entity_id in self._unreadable_secret_permission_ids:
+                continue
+            if key == 'folder_permissions' and entity_id in self._unreadable_folder_permission_ids:
+                continue
+            if key in ('folder_permissions', 'secret_permissions'):
+                message = 'Could not be read; dependent secrets may have been skipped'
+            elif key == 'secrets_lookup':
+                message = 'Could not be read; folder secret listing may be incomplete'
+            else:
+                message = 'Could not be read; related settings were imported with defaults'
             self.findings.add(
                 FindingCategory.SECRET_SERVER_READ.value,
                 f'{key} {entity_id}',
-                'Could not be read; related settings were imported with defaults',
+                message,
             )
 
     def _secret_ids(self, selected: Set[int]) -> List[int]:
@@ -720,6 +982,13 @@ class DelineaMapper:
         secret = self._fetch_secret_or_record_finding(secret_id)
         if secret is None:
             return None
+        if parse_positive_int(secret.get('id')) is None:
+            self.findings.add(
+                FindingCategory.SECRET.value,
+                str(secret_id),
+                'Missing or invalid id; skipped',
+            )
+            return None
         folder_id = parse_positive_int(secret.get('folderId'))
         if folder_id is None:
             self.findings.add(
@@ -737,14 +1006,24 @@ class DelineaMapper:
         if self.options.skip_permissions:
             return []
         try:
-            return self.client.list_folder_permissions(folder_id) or []
+            rows = self.client.list_folder_permissions(folder_id)
         except Exception as exc:
             self.findings.add(
                 FindingCategory.FOLDER_PERMISSIONS.value,
                 str(folder_id),
                 f'Could not be read: {exc}',
             )
+            self._unreadable_folder_permission_ids.add(folder_id)
             return []
+        if not isinstance(rows, list):
+            self.findings.add(
+                FindingCategory.FOLDER_PERMISSIONS.value,
+                str(folder_id),
+                'Could not be read (unexpected response)',
+            )
+            self._unreadable_folder_permission_ids.add(folder_id)
+            return []
+        return rows
 
     def _selected_folders(self, folders: Dict[int, dict]) -> Set[int]:
         """IDs of the folders chosen by ``--folders`` (all when the filter is empty)."""

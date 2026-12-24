@@ -351,9 +351,22 @@ class DelineaPamClient:
                 logging.debug('Secret Server search %s failed: %s', endpoint, exc)
                 continue
             if rows is not None:
-                return [row for row in rows if isinstance(row, dict)]
-        if last_error is not None:
-            logging.debug('Secret Server search %s exhausted candidates: %s', resource_key, last_error)
+                if isinstance(rows, list):
+                    return [row for row in rows if isinstance(row, dict)]
+                last_error = TypeError(
+                    f'Secret Server search {resource_key} returned non-list payload: '
+                    f'{type(rows).__name__}'
+                )
+                logging.debug('%s', last_error)
+                continue
+        if last_error is None:
+            last_error = ValueError(
+                f'Secret Server search {resource_key} returned no payload'
+            )
+        logging.debug('Secret Server search %s exhausted candidates: %s', resource_key, last_error)
+        entity_id = parse_positive_int(params.get('folder_id') or params.get('secret_id'))
+        if entity_id is not None:
+            self._record_unreadable(resource_key, entity_id)
         return []
 
     def _search_records_strict(
@@ -363,6 +376,7 @@ class DelineaPamClient:
     ) -> List[Dict[str, Any]]:
         """Fetch every row for *resource_key*, raising on errors, truncation, or bad payloads."""
         last_error: Optional[Exception] = None
+        entity_id = parse_positive_int(params.get('folder_id') or params.get('secret_id'))
         search = (
             self._auth.thycotic_search_complete
             if isinstance(self._auth, ThycoticAuth)
@@ -377,11 +391,15 @@ class DelineaPamClient:
                 continue
             if rows is not None:
                 if not isinstance(rows, list):
+                    if entity_id is not None:
+                        self._record_unreadable(resource_key, entity_id)
                     raise RuntimeError(
                         f'Secret Server search {resource_key} returned '
                         f'{type(rows).__name__}, expected list'
                     )
                 return list(rows)
+        if entity_id is not None:
+            self._record_unreadable(resource_key, entity_id)
         if last_error is not None:
             raise last_error
         raise RuntimeError(f'Secret Server search {resource_key} returned no response')
