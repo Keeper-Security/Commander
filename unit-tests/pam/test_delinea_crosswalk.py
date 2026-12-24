@@ -330,6 +330,7 @@ class TestDelineaAccessGrantsAndFallback(unittest.TestCase):
             record_cache={
                 'user-root': {'data_unencrypted': json.dumps({'title': 'root'})},
                 'resource-root': {'data_unencrypted': json.dumps({'title': 'root'})},
+                'parent-root': {'data_unencrypted': json.dumps({'title': 'root'})},
             },
         )
         target = SecretGrantTarget(
@@ -337,16 +338,56 @@ class TestDelineaAccessGrantsAndFallback(unittest.TestCase):
             record_title='root',
             folder_name='Servers',
             resource_title='root',
+            folder_uid='p1',
         )
 
         def records_for_folder(_params, folder_uid):
-            return {'users': ['user-root'], 'resources': ['resource-root']}.get(folder_uid, [])
+            return {
+                'p1': ['parent-root'],
+                'users': ['user-root'],
+                'resources': ['resource-root'],
+            }.get(folder_uid, [])
 
         with mock.patch.object(
             delinea_access, 'get_folder_record_uids', side_effect=records_for_folder,
         ):
             found = delinea_access._target_record_uids(params, target)
-        self.assertEqual(found, ['user-root', 'resource-root'])
+            self.assertEqual(found, ['user-root', 'resource-root'])
+
+            # Pre-populated record_uid still resolves missing resource_uid.
+            partial_target = SecretGrantTarget(
+                secret_id=1,
+                record_title='root',
+                folder_name='Servers',
+                resource_title='root',
+                folder_uid='p1',
+                record_uid='user-root',
+            )
+            self.assertEqual(
+                delinea_access._target_record_uids(params, partial_target),
+                ['user-root', 'resource-root'],
+            )
+
+            # Missing resource emits a finding even when record_uid is already set.
+            findings = FindingCollector()
+            missing_resource = SecretGrantTarget(
+                secret_id=1,
+                record_title='root',
+                folder_name='Servers',
+                resource_title='missing-res',
+                folder_uid='p1',
+                record_uid='user-root',
+            )
+            self.assertEqual(
+                delinea_access._target_record_uids(params, missing_resource, findings=findings),
+                ['user-root'],
+            )
+            self.assertEqual(len(findings), 1)
+            self.assertIn('missing-res', list(findings)[0].item)
+
+    def test_locate_record_uid_rejects_invalid_subfolder(self):
+        with self.assertRaises(ValueError):
+            delinea_access.locate_record_uid(mock.Mock(), 'Servers', 'root', subfolder='resouces')
 
     def test_grant_classic_checks_share_response_status(self):
         findings = FindingCollector()

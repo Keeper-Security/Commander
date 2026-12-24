@@ -629,7 +629,7 @@ class ThycoticMixin:
                 if not folder:
                     continue
 
-                permissions = auth.thycotic_search(
+                permissions = auth.thycotic_search_complete(
                     select_api_endpoint(auth, 'folder_permissions', folder_id=folder_id)
                 )
                 if collapse_heuristics and isinstance(permissions, list) and len(permissions) == 1:
@@ -852,7 +852,7 @@ class ThycoticMixin:
             rows = cache.get(current) if cache is not None else None
             if rows is None:
                 try:
-                    rows = auth.thycotic_search(
+                    rows = auth.thycotic_search_complete(
                         select_api_endpoint(auth, 'folder_permissions', folder_id=current)
                     )
                 except Exception as exc:
@@ -879,7 +879,7 @@ class ThycoticMixin:
         back to one secret-permissions request per secret.
         """
         try:
-            rows = auth.thycotic_search(select_api_endpoint(auth, 'secret_permissions'))
+            rows = auth.thycotic_search_complete(select_api_endpoint(auth, 'secret_permissions'))
         except Exception as exc:
             logging.warning('Bulk secret-permissions failed, loading them per secret: %s', exc)
             return None
@@ -930,7 +930,7 @@ class ThycoticMixin:
         if secret_permissions is not None:
             return list(secret_permissions.get(secret_id) or [])
         try:
-            rows = auth.thycotic_search(
+            rows = auth.thycotic_search_complete(
                 select_api_endpoint(auth, 'secret_permissions', secret_id=secret_id)
             )
         except Exception as exc:
@@ -2602,7 +2602,7 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         if folder_id in cache:
             return cache[folder_id]
         try:
-            rows = auth.thycotic_search(
+            rows = auth.thycotic_search_complete(
                 select_api_endpoint(auth, 'folder_permissions', folder_id=folder_id)
             )
             rows = rows if isinstance(rows, list) else []
@@ -2935,6 +2935,17 @@ class ThycoticAuth:
             time.sleep(wait)
 
     def thycotic_search(self, endpoint):  # type: (str) -> list
+        """Return paginated rows, stopping with a warning if pagination truncates."""
+        return self._paginate_search(endpoint)[0]
+
+    def thycotic_search_complete(self, endpoint):  # type: (str) -> list
+        """Return all paginated rows, raising ``RuntimeError`` if pagination truncates."""
+        result, status = self._paginate_search(endpoint)
+        if status == 'truncated':
+            raise RuntimeError(f'Secret Server {endpoint} pagination truncated')
+        return result
+
+    def _paginate_search(self, endpoint):  # type: (str) -> tuple
         self.ensure_auth_token()
         headers = {
             'Accept': 'application/json',
@@ -2999,7 +3010,7 @@ class ThycoticAuth:
                 break
             skip = next_skip
         logging.info('Secret Server %s pagination %s, %d record(s) in %d page(s)', endpoint, status, len(result), page_num)
-        return result
+        return result, status
 
     @staticmethod
     def _json_message(rs, key='message'):  # type: (Optional[requests.Response], str) -> str

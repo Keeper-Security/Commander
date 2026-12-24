@@ -54,11 +54,6 @@ from .rotation_mapper import RotationMapper
 _SOURCE_ACL = '_source_acl'
 _SOURCE_SECRET_ID = '_source_secret_id'
 _SOURCE_SECRET_IDS = '_source_secret_ids'
-_INTERNAL_RESOURCE_KEYS = (
-    _SOURCE_ACL,
-    _SOURCE_SECRET_ID,
-    _SOURCE_SECRET_IDS,
-)
 
 _ResourceCustomizer = Callable[
     [Dict[str, Any], ChangerMapping, str, str, str],
@@ -172,30 +167,33 @@ def _resource_users(
     return [pam_user, admin_user]
 
 
-def _unmapped_acl(resource: Dict[str, Any]) -> Tuple[Any, ...]:
-    """Return a per-resource sentinel so unknown ACLs never merge."""
-    return (('unmapped', id(resource)),)
+def _normalize_acl(
+    resource: Dict[str, Any],
+    index: int,
+) -> Tuple[Any, ...]:
+    """Return a canonical ACL tuple, or a unique fail-closed sentinel."""
+    preset = resource.get(_SOURCE_ACL)
+    if isinstance(preset, (tuple, list)) and preset:
+        try:
+            return tuple(sorted(set(preset)))
+        except TypeError:
+            pass
+    return (('unmapped', index),)
 
 
-def _normalized_acl(resource: Dict[str, Any]) -> Tuple[Any, ...]:
-    acl = resource.get(_SOURCE_ACL)
-    if isinstance(acl, tuple) and acl:
-        return acl
-    if isinstance(acl, list) and acl:
-        return tuple(acl)
-    return _unmapped_acl(resource)
-
-
-def _resource_merge_key(resource: Dict[str, Any]) -> Tuple[Any, ...]:
-    host_key = (resource.get('host') or '').casefold()
+def _resource_merge_key(
+    resource: Dict[str, Any],
+    index: int,
+) -> Tuple[Any, ...]:
+    host_key = (resource.get('host') or '').strip().casefold()
     if not host_key:
-        return (id(resource),)
+        return (index,)
     return (
         resource.get('type'),
         host_key,
         str(resource.get('port') or ''),
         resource.get('folder_path'),
-        _normalized_acl(resource),
+        resource[_SOURCE_ACL],
     )
 
 
@@ -218,12 +216,6 @@ def _store_secret_ids(resource: Dict[str, Any], secret_ids: List[int]) -> None:
     unique_ids = list(dict.fromkeys(secret_ids))
     if unique_ids:
         resource[_SOURCE_SECRET_IDS] = unique_ids
-        resource[_SOURCE_SECRET_ID] = unique_ids[0]
-
-
-def _strip_internal_keys(resource: Dict[str, Any]) -> None:
-    for key in _INTERNAL_RESOURCE_KEYS:
-        resource.pop(key, None)
 
 
 def _user_title_keys(resource: Dict[str, Any]) -> Set[str]:
@@ -244,7 +236,7 @@ def _append_user_if_new(
         return
     if title_key:
         seen_titles.add(title_key)
-    existing_users.append(copy.deepcopy(user))
+    existing_users.append(user)
 
 
 def _append_new_users(
@@ -373,10 +365,12 @@ class SecretMapper:
         folder_rows: Optional[List[Any]],
     ) -> None:
         """Attach the effective secret ACL used later to decide resource merges."""
-        rows = PermissionMapper.effective_secret_permission_rows(
+        rows, from_folder = PermissionMapper.select_effective_secret_permission_rows(
             secret, secret_rows, folder_rows,
         )
-        acl = PermissionMapper.secret_acl_key(rows)
+        acl = PermissionMapper.build_secret_acl_key(
+            rows, include_folder_roles=from_folder,
+        )
         if acl:
             resource[_SOURCE_ACL] = acl
             return
@@ -393,12 +387,13 @@ class SecretMapper:
         connection and its own users. Missing or unparseable ACLs fail closed
         and never merge. Does not mutate caller-owned resource dictionaries.
         Deduplicates nested users by casefolded title and recomputes
-        ``pam_settings.options.rotation``. Secret grants are pointed at the
-        merged resource by source secret ID.
+        ``pam_settings.options.rotation``. When ``secret_grants`` is provided,
+        each grant's ``resource_title`` is updated in place by source secret ID
+        (or cleared with a finding when unmatched or ambiguous).
 
         Args:
             resources: List of mapped resource dictionaries.
-            secret_grants: Optional list of secret grants to route to resources.
+            secret_grants: Optional list of secret grants updated in place.
 
         Returns:
             New list of merged resource dictionaries.
@@ -407,7 +402,8 @@ class SecretMapper:
         result = self._deduplicate_titles(merged)
         self._point_secret_grants(result, secret_grants)
         for resource in result:
-            _strip_internal_keys(resource)
+            for key in (_SOURCE_ACL, _SOURCE_SECRET_ID, _SOURCE_SECRET_IDS):
+                resource.pop(key, None)
         return result
 
     def _merge_by_acl(
@@ -417,33 +413,26 @@ class SecretMapper:
         """Group resources by ACL, combining those with matching ACLs."""
         merged: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         seen_titles: Dict[Tuple[Any, ...], Set[str]] = defaultdict(set)
-        for resource in resources:
-            stamped = copy.deepcopy(resource)
-            stamped[_SOURCE_ACL] = self._compute_acl(stamped)
-            _store_secret_ids(stamped, _resource_secret_ids(stamped))
-            self._absorb_resource(merged, seen_titles, stamped)
+        for index, resource in enumerate(resources):
+            cloned = copy.deepcopy(resource)
+            cloned[_SOURCE_ACL] = _normalize_acl(cloned, index)
+            _store_secret_ids(cloned, _resource_secret_ids(cloned))
+            self._absorb_resource(merged, seen_titles, cloned, index)
         return merged
-
-    def _compute_acl(self, resource: Dict[str, Any]) -> Tuple[Any, ...]:
-        """Return the stamped ACL, or a unique fail-closed sentinel."""
-        preset = resource.get(_SOURCE_ACL)
-        if isinstance(preset, tuple) and preset:
-            return preset
-        if isinstance(preset, list) and preset:
-            return tuple(preset)
-        return _unmapped_acl(resource)
 
     def _deduplicate_titles(
         self,
         merged: Dict[Tuple[Any, ...], Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
-        """Ensure unique titles while keeping source IDs for grant routing."""
+        """Ensure unique titles per folder while keeping source IDs for grant routing."""
         result = []
-        used_resource_titles: Set[str] = set()
+        used_titles_by_folder: Dict[str, Set[str]] = defaultdict(set)
         for resource in merged.values():
             _apply_merged_rotation(resource)
+            folder_key = str(resource.get('folder_path') or '').strip().casefold()
+            used_resource_titles = used_titles_by_folder[folder_key]
             title = self._get_unique_title(resource, used_resource_titles)
-            used_resource_titles.add(title.casefold())
+            used_resource_titles.add(title.strip().casefold())
             result.append(resource)
         return result
 
@@ -452,56 +441,76 @@ class SecretMapper:
         resource: Dict[str, Any],
         used_resource_titles: Set[str],
     ) -> str:
-        """Generate unique title for resource, avoiding collisions."""
-        title = str(resource.get('title') or '')
+        """Generate unique title for resource within its folder scope."""
+        title = str(resource.get('title') or '').strip()
         if title and title.casefold() not in used_resource_titles:
             return title
         user_title = next(
-            (str(u.get('title')) for u in resource.get('users') or [] if u.get('title')),
+            (str(u.get('title')).strip() for u in resource.get('users') or [] if u.get('title')),
             '',
         )
         base = f'{title} - {user_title}' if title and user_title else (title or user_title or 'resource')
         candidate = base
         counter = 2
-        while candidate.casefold() in used_resource_titles:
+        while candidate.strip().casefold() in used_resource_titles:
             candidate = f'{base} ({counter})'
             counter += 1
         resource['title'] = candidate
         return candidate
 
-    @staticmethod
     def _point_secret_grants(
+        self,
         resources: List[Dict[str, Any]],
         secret_grants: Optional[List[Any]],
     ) -> None:
-        """Point each secret grant at the resource that holds that secret."""
+        """Point each secret grant at the unique resource that holds that secret."""
         if not secret_grants:
             return
         title_by_secret_id: Dict[int, str] = {}
+        ambiguous_secret_ids: Set[int] = set()
         for resource in resources:
             resource_title = str(resource.get('title') or '')
             if not resource_title:
                 continue
             for secret_id in _resource_secret_ids(resource):
+                if secret_id in ambiguous_secret_ids:
+                    continue
+                existing_title = title_by_secret_id.get(secret_id)
+                if existing_title is not None:
+                    ambiguous_secret_ids.add(secret_id)
+                    title_by_secret_id.pop(secret_id, None)
+                    self._findings.add(
+                        FindingCategory.SECRET_PERMISSION.value,
+                        f'secret {secret_id}',
+                        'Matched multiple resources after merge; resource grant cleared',
+                    )
+                    continue
                 title_by_secret_id[secret_id] = resource_title
         for grant in secret_grants:
             secret_id = parse_positive_int(getattr(grant, 'secret_id', None))
             resource_title = title_by_secret_id.get(secret_id or 0)
-            if not resource_title:
-                continue
-            grant.resource_title = resource_title
+            if resource_title:
+                grant.resource_title = resource_title
+            elif getattr(grant, 'resource_title', ''):
+                grant.resource_title = ''
+                label = str(getattr(grant, 'record_title', '') or secret_id or 'unknown')
+                self._findings.add(
+                    FindingCategory.SECRET_PERMISSION.value,
+                    label,
+                    'Could not match grant to a unique merged resource; resource grant cleared',
+                )
 
     def _absorb_resource(
         self,
         merged: Dict[Tuple[Any, ...], Dict[str, Any]],
         seen_titles: Dict[Tuple[Any, ...], Set[str]],
         resource: Dict[str, Any],
+        index: int,
     ) -> None:
-        merge_key = _resource_merge_key(resource)
+        merge_key = _resource_merge_key(resource, index)
         if merge_key not in merged:
-            cloned = copy.deepcopy(resource)
-            merged[merge_key] = cloned
-            seen_titles[merge_key].update(_user_title_keys(cloned))
+            merged[merge_key] = resource
+            seen_titles[merge_key].update(_user_title_keys(resource))
             return
         existing = merged[merge_key]
         self._record_admin_conflict(existing, resource)

@@ -306,26 +306,126 @@ class TestSecretMapperParity(unittest.TestCase):
         self.assertEqual(grants[0].resource_title, by_user['app']['title'])
         self.assertEqual(grants[1].resource_title, by_user['db']['title'])
 
-    def test_matching_resource_and_record_titles_keep_resource_grant(self):
+    def test_matching_resource_and_record_titles_route_split_grants(self):
         mapper, _ = _mapper({}, {})
-        resource = {
+        first = {
             'type': 'pamMachine', 'host': 'web01', 'port': '22',
             'folder_path': 'F/F - Resources', 'title': 'web01',
             '_source_acl': (('user', 1, 'viewer'),),
             '_source_secret_id': 7,
-            'users': [{'title': 'web01', 'password': 'secret'}],
+            'users': [{'title': 'web01', 'password': 'secret-1'}],
         }
-        grants = [SecretGrantTarget(7, 'web01', 'F')]
-        mapper.merge_resources([resource], grants)
-        self.assertEqual(grants[0].resource_title, 'web01')
+        second = {
+            'type': 'pamMachine', 'host': 'web01', 'port': '22',
+            'folder_path': 'F/F - Resources', 'title': 'web01',
+            '_source_acl': (('user', 2, 'viewer'),),
+            '_source_secret_id': 8,
+            'users': [{'title': 'web01 #8', 'password': 'secret-2'}],
+        }
+        grants = [
+            SecretGrantTarget(7, 'web01', 'F'),
+            SecretGrantTarget(8, 'web01 #8', 'F'),
+        ]
+        merged = mapper.merge_resources([first, second], grants)
+        by_secret = {
+            resource['users'][0]['title']: resource['title'] for resource in merged
+        }
+        self.assertEqual(grants[0].resource_title, by_secret['web01'])
+        self.assertEqual(grants[1].resource_title, by_secret['web01 #8'])
+        self.assertNotEqual(grants[0].resource_title, grants[1].resource_title)
+
+    def test_unsorted_list_acl_merges_with_sorted_tuple_acl(self):
+        mapper, _ = _mapper({}, {})
+        first = {
+            'type': 'pamMachine', 'host': 'web01', 'port': '22',
+            'folder_path': 'F/F - Resources', 'title': 'web01',
+            '_source_acl': [('user', 2, 'viewer'), ('user', 1, 'viewer'), ('user', 2, 'viewer')],
+            '_source_secret_id': 1,
+            'users': [{'title': 'alice', 'password': 'p1'}],
+        }
+        second = {
+            'type': 'pamMachine', 'host': 'web01', 'port': '22',
+            'folder_path': 'F/F - Resources', 'title': 'web01',
+            '_source_acl': (('user', 1, 'viewer'), ('user', 2, 'viewer')),
+            '_source_secret_id': 2,
+            'users': [{'title': 'bob', 'password': 'p2'}],
+        }
+        merged = mapper.merge_resources([first, second])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual([user['title'] for user in merged[0]['users']], ['alice', 'bob'])
+
+    def test_unmatched_and_duplicate_secret_ids_clear_stale_resource_grants(self):
+        mapper, findings = _mapper({}, {})
+        alice = {
+            'type': 'pamMachine', 'host': 'web01', 'port': '22',
+            'folder_path': 'F/F - Resources', 'title': 'web01',
+            '_source_acl': (('user', 1, 'viewer'),),
+            'users': [{'title': 'alice', 'password': 'p1'}],
+        }
+        bob = {
+            'type': 'pamMachine', 'host': 'web01', 'port': '22',
+            'folder_path': 'F/F - Resources', 'title': 'web01',
+            '_source_acl': (('user', 2, 'viewer'),),
+            'users': [{'title': 'bob', 'password': 'p2'}],
+        }
+        stale = SecretGrantTarget(11, 'bob', 'F', resource_title='web01')
+        zero_id = SecretGrantTarget(0, 'anon', 'F', resource_title='web01')
+        mapper.merge_resources([alice, bob], [stale, zero_id])
+        self.assertEqual(stale.resource_title, '')
+        self.assertEqual(zero_id.resource_title, '')
+        self.assertTrue(any(f.item == 'bob' for f in findings))
+
+        dup_mapper, dup_findings = _mapper({}, {})
+        dup_a = dict(alice, _source_secret_id=99)
+        dup_b = dict(bob, _source_secret_id=99)
+        dup_grant = SecretGrantTarget(99, 'dup', 'F', resource_title='web01')
+        dup_mapper.merge_resources([dup_a, dup_b], [dup_grant])
+        self.assertEqual(dup_grant.resource_title, '')
+        self.assertTrue(any('secret 99' == f.item for f in dup_findings))
+
+        cross_mapper, cross_findings = _mapper({}, {})
+        cross_a = dict(alice, _source_secret_id=100, folder_path='A/A - Resources')
+        cross_b = dict(bob, _source_secret_id=100, folder_path='B/B - Resources')
+        cross_grant = SecretGrantTarget(100, 'cross', 'A', resource_title='web01')
+        cross_mapper.merge_resources([cross_a, cross_b], [cross_grant])
+        self.assertEqual(cross_grant.resource_title, '')
+        self.assertTrue(any('secret 100' == f.item for f in cross_findings))
+
+    def test_title_deduplication_is_scoped_by_folder_and_trimmed(self):
+        mapper, _ = _mapper({}, {})
+        folder_a = {
+            'type': 'pamMachine', 'host': 'web01', 'port': '22',
+            'folder_path': 'FolderA/FolderA - Resources', 'title': 'web01',
+            '_source_acl': (('user', 1, 'viewer'),),
+            'users': [{'title': 'alice', 'password': 'p1'}],
+        }
+        folder_b = {
+            'type': 'pamMachine', 'host': 'web01', 'port': '22',
+            'folder_path': 'FolderB/FolderB - Resources', 'title': 'web01',
+            '_source_acl': (('user', 2, 'viewer'),),
+            'users': [{'title': 'bob', 'password': 'p2'}],
+        }
+        same_folder_spaced = {
+            'type': 'pamMachine', 'host': 'web01', 'port': '22',
+            'folder_path': 'FolderA/FolderA - Resources', 'title': '  web01  ',
+            '_source_acl': (('user', 3, 'viewer'),),
+            'users': [{'title': 'carol', 'password': 'p3'}],
+        }
+        merged = mapper.merge_resources([folder_a, folder_b, same_folder_spaced])
+        result = [(r['folder_path'], r['title']) for r in merged]
+        self.assertEqual(result, [
+            ('FolderA/FolderA - Resources', 'web01'),
+            ('FolderB/FolderB - Resources', 'web01'),
+            ('FolderA/FolderA - Resources', 'web01 - carol'),
+        ])
 
 
 class TestSecretAclKey(unittest.TestCase):
     def test_group_rows_with_zero_user_id_stay_distinct(self):
-        first = PermissionMapper.secret_acl_key([
+        first = PermissionMapper.build_secret_acl_key([
             {'userId': 0, 'groupId': 50, 'secretAccessRoleName': 'View'},
         ])
-        second = PermissionMapper.secret_acl_key([
+        second = PermissionMapper.build_secret_acl_key([
             {'userId': 0, 'groupId': 51, 'secretAccessRoleName': 'View'},
         ])
         self.assertEqual(first, (('group', 50, 'viewer'),))
@@ -333,18 +433,101 @@ class TestSecretAclKey(unittest.TestCase):
         self.assertNotEqual(first, second)
 
     def test_folder_role_is_not_used_as_secret_access(self):
-        acl = PermissionMapper.secret_acl_key([
+        acl = PermissionMapper.build_secret_acl_key([
             {'userId': 10, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': None},
         ])
         self.assertEqual(acl, ())
 
+    def test_folder_only_grant_included_when_folder_roles_enabled(self):
+        folder_rows = [
+            {'userId': 10, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'View'},
+            {'userId': 20, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': None},
+        ]
+        override_rows = [{'userId': 10, 'secretAccessRoleName': 'View'}]
+        folder_key = PermissionMapper.build_secret_acl_key(
+            folder_rows, include_folder_roles=True,
+        )
+        override_key = PermissionMapper.build_secret_acl_key(override_rows)
+        self.assertEqual(
+            folder_key,
+            (('user', 10, 'viewer'), ('user', 20, 'full-manager')),
+        )
+        self.assertNotEqual(folder_key, override_key)
+
+    def test_partial_invalid_or_unknown_rows_fail_closed(self):
+        cases = [
+            [
+                {'userId': 10, 'secretAccessRoleName': 'View'},
+                {'userId': 11, 'secretAccessRoleName': 'CustomView'},
+            ],
+            [
+                {'userId': 10, 'secretAccessRoleName': 'View'},
+                {'groupId': -5, 'secretAccessRoleName': 'Owner'},
+            ],
+            [
+                {'userId': 10, 'secretAccessRoleName': 'View'},
+                'bad-row',
+            ],
+        ]
+        for rows in cases:
+            with self.subTest(rows=rows):
+                self.assertEqual(PermissionMapper.build_secret_acl_key(rows), ())
+
     def test_unparseable_rows_yield_empty_acl(self):
-        acl = PermissionMapper.secret_acl_key([
+        acl = PermissionMapper.build_secret_acl_key([
             {'userId': -1, 'groupId': 0, 'secretAccessRoleName': 'View'},
             {'secretAccessRoleName': 'View'},
             'bad-row',
         ])
         self.assertEqual(acl, ())
+
+    def test_effective_rows_fail_closed_on_missing_flag_or_unparseable_secret_rows(self):
+        folder_rows = [
+            {'userId': 10, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'View'},
+            {'userId': 20, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': None},
+        ]
+        self.assertEqual(
+            PermissionMapper.select_effective_secret_permission_rows(
+                {'id': 1}, [], folder_rows,
+            ),
+            ([], False),
+        )
+        bad_secret_rows = [{'userId': 0, 'groupId': 0, 'secretAccessRoleName': 'View'}]
+        self.assertEqual(
+            PermissionMapper.select_effective_secret_permission_rows(
+                {'id': 2, 'enableInheritPermissions': True}, bad_secret_rows, folder_rows,
+            ),
+            (bad_secret_rows, False),
+        )
+        matching_secret_rows = [{'userId': 10, 'secretAccessRoleName': 'View'}]
+        self.assertEqual(
+            PermissionMapper.select_effective_secret_permission_rows(
+                {'id': 3, 'enableInheritPermissions': True}, matching_secret_rows, folder_rows,
+            ),
+            (folder_rows, True),
+        )
+        self.assertEqual(
+            PermissionMapper.select_effective_secret_permission_rows(
+                {'id': 4, 'enableInheritPermissions': True}, [], folder_rows,
+            ),
+            (folder_rows, True),
+        )
+        self.assertFalse(
+            PermissionMapper.is_permission_override(
+                {'id': 5, 'enableInheritPermissions': True}, None, [],
+            )
+        )
+        self.assertFalse(
+            PermissionMapper.is_permission_override(
+                {'id': 6, 'enableInheritPermissions': True}, [], ['bad-row'],
+            )
+        )
+        self.assertEqual(
+            PermissionMapper.build_secret_acl_key(
+                ['bad-row'], include_folder_roles=True,
+            ),
+            (),
+        )
 
 
 if __name__ == '__main__':

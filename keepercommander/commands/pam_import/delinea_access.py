@@ -32,7 +32,8 @@ from ...importer.thycotic.pam.secret_mapper import (
 )
 from ...nested_share_folder.common import resolve_team_identifier
 from ...nested_share_folder.permissions import resolve_role_name
-from ...nested_share_folder.record_api import (
+# Looked up via globals() in _NSF_GRANT_BATCHES so tests can patch delinea_access.batch_*.
+from ...nested_share_folder.record_api import (  # noqa: F401
     batch_create_record_shares_v3,
     batch_upsert_record_accesses_v3,
 )
@@ -205,19 +206,6 @@ def run_with_classic_fallback(
     run(False)
     return False
 
-def _lookup_subfolder_names(
-    folder_name: str,
-    subfolder: Optional[str],
-) -> Tuple[str, ...]:
-    users_name = build_users_subfolder_name(folder_name).casefold()
-    resources_name = build_resources_subfolder_name(folder_name).casefold()
-    if subfolder == 'users':
-        return (users_name,)
-    if subfolder == 'resources':
-        return (resources_name,)
-    return (users_name, resources_name)
-
-
 def locate_record_uid(
     params,
     folder_name: str,
@@ -237,10 +225,20 @@ def locate_record_uid(
     Returns:
         Matching record UID when exactly one match exists, else None.
     """
+    if subfolder not in (None, 'users', 'resources'):
+        raise ValueError(
+            f"subfolder must be 'users', 'resources', or None; got {subfolder!r}"
+        )
     wanted = (title or '').strip().casefold()
     if not wanted or (not folder_name and not folder_uid):
         return None
-    names = _lookup_subfolder_names(folder_name, subfolder)
+    users_name = build_users_subfolder_name(folder_name).casefold()
+    resources_name = build_resources_subfolder_name(folder_name).casefold()
+    names: Tuple[str, ...] = (
+        (users_name,) if subfolder == 'users'
+        else (resources_name,) if subfolder == 'resources'
+        else (users_name, resources_name)
+    )
     candidate_folders = (
         _scoped_folder_uids(params, folder_uid, names)
         if folder_uid
@@ -276,14 +274,14 @@ def _scoped_folder_uids(
     folder_uid: str,
     names: Tuple[str, ...],
 ) -> List[str]:
-    """Return *folder_uid* plus any matching Users/Resources subfolders under it."""
-    seen = {folder_uid}
-    scoped = [folder_uid]
+    """Return matching Users/Resources child subfolders under *folder_uid*, else *folder_uid*."""
+    seen: Set[str] = set()
+    children: List[str] = []
     for uid, name, parent_uid in _iter_cached_folders(params):
         if parent_uid == folder_uid and name.casefold() in names and uid not in seen:
             seen.add(uid)
-            scoped.append(uid)
-    return scoped
+            children.append(uid)
+    return children or [folder_uid]
 
 
 def _resolve_principal_identity(
@@ -444,13 +442,14 @@ def _queue_target_grants(
     nsf_user_batch: List[Tuple[Dict[str, Any], str]],
     nsf_team_batch: List[Tuple[Dict[str, Any], str]],
 ) -> int:
-    record_uids = _target_record_uids(params, target)
+    record_uids = _target_record_uids(params, target, findings=findings)
     if not record_uids:
-        findings.add(
-            _SECRET_PERMISSION_CATEGORY,
-            target.record_title,
-            'Imported record was not found or title was ambiguous',
-        )
+        if not target.record_title and not target.resource_title:
+            findings.add(
+                _SECRET_PERMISSION_CATEGORY,
+                str(target.secret_id or 'unknown'),
+                'Imported record was not found or title was ambiguous',
+            )
         return 0
     return sum(
         _queue_one_grant(
@@ -559,29 +558,35 @@ def _execute_nsf_share_batch(
     return applied
 
 
-def _target_record_uids(params, target: SecretGrantTarget) -> List[str]:
-    """Return target user/login and resource record UIDs, preferring resolved UIDs."""
-    found = list(dict.fromkeys(
-        uid for uid in (target.record_uid, target.resource_uid) if uid
-    ))
-    if found:
-        return found
-
+def _target_record_uids(
+    params,
+    target: SecretGrantTarget,
+    findings: Optional[FindingCollector] = None,
+) -> List[str]:
+    """Return target user/login and resource record UIDs, resolving each independently."""
+    found: List[str] = []
     folder_uid = target.folder_uid or None
-    lookups = (
-        (target.record_title, 'users'),
-        (target.resource_title, 'resources'),
+    slots = (
+        (target.record_uid, target.record_title, 'users', 'user'),
+        (target.resource_uid, target.resource_title, 'resources', 'resource'),
     )
-    for title, subfolder in lookups:
-        if not title:
-            continue
-        record_uid = locate_record_uid(
-            params,
-            target.folder_name,
-            title,
-            folder_uid=folder_uid,
-            subfolder=subfolder,
-        )
+    for known_uid, title, subfolder, kind_label in slots:
+        record_uid = known_uid
+        if not record_uid and title:
+            record_uid = locate_record_uid(
+                params,
+                target.folder_name,
+                title,
+                folder_uid=folder_uid,
+                subfolder=subfolder,
+            ) or ''
+            if not record_uid and findings is not None:
+                label = target.record_title if subfolder == 'users' else f'{target.record_title or title} ({kind_label}: {title})'
+                findings.add(
+                    _SECRET_PERMISSION_CATEGORY,
+                    label,
+                    f'Imported {kind_label} record was not found or title was ambiguous',
+                )
         if record_uid and record_uid not in found:
             found.append(record_uid)
     return found

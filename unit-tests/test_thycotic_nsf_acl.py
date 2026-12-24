@@ -738,13 +738,13 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
 
         users.assert_not_called()
         groups.assert_not_called()
-        self.auth.thycotic_search.assert_not_called()
+        self.auth.thycotic_search_complete.assert_not_called()
         self.assertEqual(roles.call_count, 1)
         self.assertIn(10, baselines)
 
     def test_missing_bulk_permissions_falls_back_to_one_request(self):
         secret = {'id': 5, 'name': 'Loose', 'enableInheritPermissions': False}
-        self.auth.thycotic_search.return_value = [
+        self.auth.thycotic_search_complete.return_value = [
             {'userId': 2, 'secretAccessRoleName': 'View'},
         ]
         record = Record()
@@ -756,8 +756,8 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
 
         users.assert_not_called()
         groups.assert_not_called()
-        self.auth.thycotic_search.assert_called_once()
-        self.assertIn('secretId=5', self.auth.thycotic_search.call_args[0][0])
+        self.auth.thycotic_search_complete.assert_called_once()
+        self.assertIn('secretId=5', self.auth.thycotic_search_complete.call_args[0][0])
         shares = {(share.recipient_email, share.role) for share in (record.nsf_record_shares or [])}
         self.assertEqual(shares, {('priya@example.com', 'viewer')})
 
