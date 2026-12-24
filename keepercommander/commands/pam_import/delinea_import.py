@@ -254,6 +254,21 @@ def _select_preferred_user_record(
 
 
 @dataclass
+class _InheritedSecretRef:
+    """Metadata needed to refresh inheriting secret grants after team provisioning.
+
+    ``resource_title`` is re-pointed by ``SecretMapper.merge_resources`` so it
+    names the merged resource that holds the secret.
+    """
+
+    secret_id: int
+    record_title: str
+    folder_name: str
+    folder_id: int
+    resource_title: str
+
+
+@dataclass
 class _MappingState:
     """Internal mutable accumulator used during ``DelineaMapper.map``."""
 
@@ -336,9 +351,14 @@ class DelineaMapper:
         self.findings = findings
         self.permissions = PermissionMapper({}, {}, findings)
         self.matcher: Optional[UserTeamMatcher] = None
+        self._last_folder_rows: Dict[int, List[dict]] = {}
+        self._inherited_secrets: List[_InheritedSecretRef] = []
 
     def map(self, crosswalk: Crosswalk) -> DelineaImportPlan:
         """Read Secret Server and map resources, users, and permissions without vault writes."""
+        self._last_folder_rows = {}
+        self._inherited_secrets = []
+
         folders = self.client.list_folders() or {}
         selected = self._selected_folders(folders)
         self.permissions = PermissionMapper(
@@ -374,12 +394,61 @@ class DelineaMapper:
             self._map_single_secret(secret, folder_id, folder_name, secret_mapper, state)
 
         self._map_reference_secrets(state, secret_mapper)
+        # Inherited refs are re-pointed too so a later refresh targets the
+        # merged resource title.
         state.plan.resources = secret_mapper.merge_resources(
-            state.plan.resources, state.plan.secret_grants,
+            state.plan.resources,
+            [*state.plan.secret_grants, *self._inherited_secrets],
         )
         self._promote_shared_nested_users(state.plan)
         self._record_post_map_findings(state.plan.rotations)
+        self._last_folder_rows = dict(state.folder_rows)
         return state.plan
+
+    def _folder_grants_for_inheritance(
+        self,
+        folder_grants: List[AccessGrant],
+        *,
+        allow_unmatched_teams: bool = False,
+    ) -> List[AccessGrant]:
+        """Exclude unmatched team folder grants so they do not suppress member record grants."""
+        if self.matcher is None or allow_unmatched_teams:
+            return folder_grants
+        return [
+            grant
+            for grant in folder_grants
+            if grant.principal.kind is not PrincipalKind.TEAM
+            or bool(self.keeper_name(grant.principal))
+        ]
+
+    def refresh_inherited_secret_grants(self, mapped: DelineaImportPlan) -> None:
+        """Recompute inheriting secret grants using the post-provisioning matcher."""
+        if not self._inherited_secrets:
+            return
+        inherited_ids = {ref.secret_id for ref in self._inherited_secrets}
+        overrides = [
+            target for target in mapped.secret_grants
+            if target.secret_id not in inherited_ids
+        ]
+        recomputed: List[SecretGrantTarget] = []
+        for ref in self._inherited_secrets:
+            baseline = self._last_folder_rows.get(ref.folder_id, [])
+            effective_folder_grants = self._folder_grants_for_inheritance(
+                mapped.folder_grants.get(ref.folder_name, []),
+                allow_unmatched_teams=False,
+            )
+            grants = self.permissions.map_inherited_secret_grants(
+                baseline, effective_folder_grants
+            )
+            if grants:
+                recomputed.append(SecretGrantTarget(
+                    ref.secret_id,
+                    ref.record_title,
+                    ref.folder_name,
+                    grants,
+                    ref.resource_title,
+                ))
+        mapped.secret_grants = overrides + recomputed
 
     def _ensure_folder_context(
         self,
@@ -439,23 +508,34 @@ class DelineaMapper:
         try:
             secret_rows = self.client.list_secret_permissions(secret_id)
         except Exception as exc:
+            # No ACL is stamped, so the resource never merges (fail closed).
             self.findings.add(
                 FindingCategory.SECRET_PERMISSION.value,
                 str(secret_id),
-                f'Could not be read: {exc}',
+                f'Could not be read; record-level grants skipped (fail closed): {exc}',
             )
             return
         if mapped.resource:
             secret_mapper.stamp_resource_acl(
                 mapped.resource, secret, secret_rows, baseline,
             )
-        if not PermissionMapper.is_permission_override(secret, secret_rows, baseline):
-            return
-        self.permissions.record_revoked_overrides(baseline, secret_rows, mapped.title)
-        grants = self.permissions.map_secret_grants(secret_rows)
+        resource_title = str(mapped.resource.get('title') or '') if mapped.resource else ''
+        if PermissionMapper.is_permission_override(secret, secret_rows, baseline):
+            self.permissions.record_revoked_overrides(baseline, secret_rows, mapped.title)
+            grants = self.permissions.map_secret_grants(secret_rows)
+        else:
+            effective_folder_grants = self._folder_grants_for_inheritance(
+                state.plan.folder_grants.get(folder_name, []),
+                allow_unmatched_teams=self.options.add_teams,
+            )
+            grants = self.permissions.map_inherited_secret_grants(
+                baseline, effective_folder_grants
+            )
+            self._inherited_secrets.append(_InheritedSecretRef(
+                secret_id, mapped.title, folder_name, folder_id, resource_title
+            ))
         if not grants:
             return
-        resource_title = str(mapped.resource.get('title') or '') if mapped.resource else ''
         state.plan.secret_grants.append(SecretGrantTarget(
             secret_id, mapped.title, folder_name, grants, resource_title
         ))
@@ -859,7 +939,7 @@ class DelineaOutputWriter:
         users = mapped.all_users()
         print(
             f'\nDelinea import ({mode}): {len(mapped.resources)} resources, {len(users)} users, '
-            f'{len(mapped.folder_grants)} folders, {len(mapped.secret_grants)} secrets with own permissions'
+            f'{len(mapped.folder_grants)} folders, {len(mapped.secret_grants)} secrets with record-level permissions'
         )
         if mapped.rotations:
             rotation = RotationMapper.summarize_policies(mapped.rotations)
@@ -919,6 +999,8 @@ class DelineaImportOrchestrator:
             self._drop_secret_cache()
             return
         self._provision_directory()
+        if self.options.add_teams and not self.options.skip_permissions:
+            self._mapper.refresh_inherited_secret_grants(mapped)
         self._import_and_report(mapped, use_nsf)
 
     def _load_crosswalk(self) -> Crosswalk:

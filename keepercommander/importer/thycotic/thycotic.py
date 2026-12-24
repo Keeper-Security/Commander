@@ -606,10 +606,12 @@ class ThycoticMixin:
         # type: (ThycoticAuth, bool, bool) -> Optional[Dict[int, Dict]]
         """Load folders and, unless skipped, their permission rows.
 
-        ``collapse_heuristics`` is the classic importer's shortcut: a folder
-        with a single user row, or the same ACL as its parent, is treated as
-        inheriting and its rows are dropped. NSF imports must pass False so
-        a folder that breaks inheritance for one user keeps that grant.
+        ``collapse_heuristics`` is the membership-download shortcut: a folder
+        with no permission rows, or the same ACL as its parent, is treated as
+        inheriting and its rows are dropped. A one-user ACL is kept when it
+        differs from the parent ACL, because the parent ACL may be broader.
+        NSF imports pass False so a folder with an empty ACL is not marked
+        inheriting.
         """
         logging.debug('Enter get_folders')
         folders = ThycoticMixin._load_folders(auth)
@@ -632,12 +634,7 @@ class ThycoticMixin:
                 permissions = auth.thycotic_search_complete(
                     select_api_endpoint(auth, 'folder_permissions', folder_id=folder_id)
                 )
-                if collapse_heuristics and isinstance(permissions, list) and len(permissions) == 1:
-                    permission = permissions[0]
-                    user_id = permission.get('userId') or 0
-                    if user_id > 0:
-                        permissions = []
-                elif not isinstance(permissions, list):
+                if not isinstance(permissions, list):
                     permissions = [] if collapse_heuristics else None
                 if isinstance(permissions, list) and len(permissions) > 0:
                     folder['permissions'] = permissions
@@ -658,8 +655,17 @@ class ThycoticMixin:
                 if not isinstance(permissions, list):
                     continue
 
-                user_permissions = {x['userId']: (x['folderAccessRoleId'], x['secretAccessRoleId']) for x in permissions if (x.get('userId') or 0) > 0}
-                group_permissions = {x['groupId']: (x['folderAccessRoleId'], x['secretAccessRoleId']) for x in permissions if (x.get('groupId') or 0) > 0}
+                def _perm_role_key(row):
+                    folder_role = row.get('folderAccessRoleId')
+                    if folder_role is None:
+                        folder_role = (row.get('folderAccessRoleName') or '').strip().casefold()
+                    secret_role = row.get('secretAccessRoleId')
+                    if secret_role is None:
+                        secret_role = (row.get('secretAccessRoleName') or '').strip().casefold()
+                    return (folder_role, secret_role)
+
+                user_permissions = {x['userId']: _perm_role_key(x) for x in permissions if (x.get('userId') or 0) > 0}
+                group_permissions = {x['groupId']: _perm_role_key(x) for x in permissions if (x.get('groupId') or 0) > 0}
                 parent_folder_id = folder.get('parentFolderId') or 0
                 while parent_folder_id in folders:
                     parent_folder = folders[parent_folder_id]
@@ -674,9 +680,9 @@ class ThycoticMixin:
                         continue
                     if len(parent_permissions) != len(permissions):
                         continue
-                    parent_user_permissions = {x['userId']: (x['folderAccessRoleId'], x['secretAccessRoleId'])
+                    parent_user_permissions = {x['userId']: _perm_role_key(x)
                                                for x in parent_permissions if (x.get('userId') or 0) > 0}
-                    parent_group_permissions = {x['groupId']: (x['folderAccessRoleId'], x['secretAccessRoleId'])
+                    parent_group_permissions = {x['groupId']: _perm_role_key(x)
                                                 for x in parent_permissions if (x.get('groupId') or 0) > 0}
                     if len(user_permissions) != len(parent_user_permissions):
                         continue
