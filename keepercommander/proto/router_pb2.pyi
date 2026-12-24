@@ -108,6 +108,62 @@ class RouterControllerMessage(_message.Message):
     timeout: int
     def __init__(self, messageType: _Optional[_Union[_pam_pb2.ControllerMessageType, str]] = ..., messageUid: _Optional[bytes] = ..., controllerUid: _Optional[bytes] = ..., streamResponse: _Optional[bool] = ..., payload: _Optional[bytes] = ..., timeout: _Optional[int] = ...) -> None: ...
 
+class RouterShareConnectionRequest(_message.Message):
+    __slots__ = ("conversationId", "sessionPublicKey", "recipientEmail")
+    CONVERSATIONID_FIELD_NUMBER: _ClassVar[int]
+    SESSIONPUBLICKEY_FIELD_NUMBER: _ClassVar[int]
+    RECIPIENTEMAIL_FIELD_NUMBER: _ClassVar[int]
+    conversationId: bytes
+    sessionPublicKey: bytes
+    recipientEmail: str
+    def __init__(self, conversationId: _Optional[bytes] = ..., sessionPublicKey: _Optional[bytes] = ..., recipientEmail: _Optional[str] = ...) -> None: ...
+
+class RouterJoinableConnection(_message.Message):
+    __slots__ = ("connectionUid", "type", "recordUid", "userName", "startedOn", "sessionPublicKey")
+    CONNECTIONUID_FIELD_NUMBER: _ClassVar[int]
+    TYPE_FIELD_NUMBER: _ClassVar[int]
+    RECORDUID_FIELD_NUMBER: _ClassVar[int]
+    USERNAME_FIELD_NUMBER: _ClassVar[int]
+    STARTEDON_FIELD_NUMBER: _ClassVar[int]
+    SESSIONPUBLICKEY_FIELD_NUMBER: _ClassVar[int]
+    connectionUid: bytes
+    type: _pam_pb2.WebRtcConnectionType
+    recordUid: bytes
+    userName: str
+    startedOn: int
+    sessionPublicKey: bytes
+    def __init__(self, connectionUid: _Optional[bytes] = ..., type: _Optional[_Union[_pam_pb2.WebRtcConnectionType, str]] = ..., recordUid: _Optional[bytes] = ..., userName: _Optional[str] = ..., startedOn: _Optional[int] = ..., sessionPublicKey: _Optional[bytes] = ...) -> None: ...
+
+class RouterJoinableConnections(_message.Message):
+    __slots__ = ("connections",)
+    CONNECTIONS_FIELD_NUMBER: _ClassVar[int]
+    connections: _containers.RepeatedCompositeFieldContainer[RouterJoinableConnection]
+    def __init__(self, connections: _Optional[_Iterable[_Union[RouterJoinableConnection, _Mapping]]] = ...) -> None: ...
+
+class RouterControllerMessages(_message.Message):
+    __slots__ = ("messages",)
+    MESSAGES_FIELD_NUMBER: _ClassVar[int]
+    messages: _containers.RepeatedCompositeFieldContainer[RouterControllerMessage]
+    def __init__(self, messages: _Optional[_Iterable[_Union[RouterControllerMessage, _Mapping]]] = ...) -> None: ...
+
+class RouterControllerMessageResult(_message.Message):
+    __slots__ = ("messageUid", "responseCode", "errorMessage", "payload")
+    MESSAGEUID_FIELD_NUMBER: _ClassVar[int]
+    RESPONSECODE_FIELD_NUMBER: _ClassVar[int]
+    ERRORMESSAGE_FIELD_NUMBER: _ClassVar[int]
+    PAYLOAD_FIELD_NUMBER: _ClassVar[int]
+    messageUid: bytes
+    responseCode: RouterResponseCode
+    errorMessage: str
+    payload: bytes
+    def __init__(self, messageUid: _Optional[bytes] = ..., responseCode: _Optional[_Union[RouterResponseCode, str]] = ..., errorMessage: _Optional[str] = ..., payload: _Optional[bytes] = ...) -> None: ...
+
+class RouterControllerMessagesResponse(_message.Message):
+    __slots__ = ("results",)
+    RESULTS_FIELD_NUMBER: _ClassVar[int]
+    results: _containers.RepeatedCompositeFieldContainer[RouterControllerMessageResult]
+    def __init__(self, results: _Optional[_Iterable[_Union[RouterControllerMessageResult, _Mapping]]] = ...) -> None: ...
+
 class RouterUserAuth(_message.Message):
     __slots__ = ("transmissionKey", "sessionToken", "userId", "enterpriseUserId", "deviceName", "deviceToken", "clientVersionId", "needUsername", "username", "mspEnterpriseId", "isPedmAdmin", "mcEnterpriseId", "deviceId", "allowConsumerAuth")
     TRANSMISSIONKEY_FIELD_NUMBER: _ClassVar[int]
@@ -225,7 +281,7 @@ class RouterRotationInfo(_message.Message):
     def __init__(self, status: _Optional[_Union[RouterRotationStatus, str]] = ..., configurationUid: _Optional[bytes] = ..., resourceUid: _Optional[bytes] = ..., nodeId: _Optional[int] = ..., controllerUid: _Optional[bytes] = ..., controllerName: _Optional[str] = ..., scriptName: _Optional[str] = ..., pwdComplexity: _Optional[str] = ..., disabled: _Optional[bool] = ..., scripts: _Optional[_Iterable[bytes]] = ...) -> None: ...
 
 class RouterRecordRotationRequest(_message.Message):
-    __slots__ = ("recordUid", "revision", "configurationUid", "resourceUid", "schedule", "enterpriseUserId", "pwdComplexity", "disabled", "remoteAddress", "clientVersionId", "noop", "saasConfiguration", "updateServices", "serviceResources", "serviceNames")
+    __slots__ = ("recordUid", "revision", "configurationUid", "resourceUid", "schedule", "enterpriseUserId", "pwdComplexity", "disabled", "remoteAddress", "clientVersionId", "noop", "saasConfiguration", "updateServices", "serviceResources", "serviceNames", "pamProfile")
     RECORDUID_FIELD_NUMBER: _ClassVar[int]
     REVISION_FIELD_NUMBER: _ClassVar[int]
     CONFIGURATIONUID_FIELD_NUMBER: _ClassVar[int]
@@ -241,6 +297,7 @@ class RouterRecordRotationRequest(_message.Message):
     UPDATESERVICES_FIELD_NUMBER: _ClassVar[int]
     SERVICERESOURCES_FIELD_NUMBER: _ClassVar[int]
     SERVICENAMES_FIELD_NUMBER: _ClassVar[int]
+    PAMPROFILE_FIELD_NUMBER: _ClassVar[int]
     recordUid: bytes
     revision: int
     configurationUid: bytes
@@ -256,7 +313,8 @@ class RouterRecordRotationRequest(_message.Message):
     updateServices: bool
     serviceResources: _pam_pb2.UidList
     serviceNames: _containers.RepeatedCompositeFieldContainer[_pam_pb2.PAMServiceNames]
-    def __init__(self, recordUid: _Optional[bytes] = ..., revision: _Optional[int] = ..., configurationUid: _Optional[bytes] = ..., resourceUid: _Optional[bytes] = ..., schedule: _Optional[str] = ..., enterpriseUserId: _Optional[int] = ..., pwdComplexity: _Optional[bytes] = ..., disabled: _Optional[bool] = ..., remoteAddress: _Optional[str] = ..., clientVersionId: _Optional[int] = ..., noop: _Optional[bool] = ..., saasConfiguration: _Optional[bytes] = ..., updateServices: _Optional[bool] = ..., serviceResources: _Optional[_Union[_pam_pb2.UidList, _Mapping]] = ..., serviceNames: _Optional[_Iterable[_Union[_pam_pb2.PAMServiceNames, _Mapping]]] = ...) -> None: ...
+    pamProfile: bool
+    def __init__(self, recordUid: _Optional[bytes] = ..., revision: _Optional[int] = ..., configurationUid: _Optional[bytes] = ..., resourceUid: _Optional[bytes] = ..., schedule: _Optional[str] = ..., enterpriseUserId: _Optional[int] = ..., pwdComplexity: _Optional[bytes] = ..., disabled: _Optional[bool] = ..., remoteAddress: _Optional[str] = ..., clientVersionId: _Optional[int] = ..., noop: _Optional[bool] = ..., saasConfiguration: _Optional[bytes] = ..., updateServices: _Optional[bool] = ..., serviceResources: _Optional[_Union[_pam_pb2.UidList, _Mapping]] = ..., serviceNames: _Optional[_Iterable[_Union[_pam_pb2.PAMServiceNames, _Mapping]]] = ..., pamProfile: _Optional[bool] = ...) -> None: ...
 
 class RouterRecordAddRequest(_message.Message):
     __slots__ = ("enterpriseUserId", "request")
@@ -297,6 +355,38 @@ class UserRecordAccessResponses(_message.Message):
     RESPONSES_FIELD_NUMBER: _ClassVar[int]
     responses: _containers.RepeatedCompositeFieldContainer[UserRecordAccessResponse]
     def __init__(self, responses: _Optional[_Iterable[_Union[UserRecordAccessResponse, _Mapping]]] = ...) -> None: ...
+
+class UserJoinableConnectionCandidate(_message.Message):
+    __slots__ = ("connectionUid", "recordUid", "ownerEnterpriseUserId")
+    CONNECTIONUID_FIELD_NUMBER: _ClassVar[int]
+    RECORDUID_FIELD_NUMBER: _ClassVar[int]
+    OWNERENTERPRISEUSERID_FIELD_NUMBER: _ClassVar[int]
+    connectionUid: bytes
+    recordUid: bytes
+    ownerEnterpriseUserId: int
+    def __init__(self, connectionUid: _Optional[bytes] = ..., recordUid: _Optional[bytes] = ..., ownerEnterpriseUserId: _Optional[int] = ...) -> None: ...
+
+class UserJoinableConnectionsRequest(_message.Message):
+    __slots__ = ("userId", "candidates")
+    USERID_FIELD_NUMBER: _ClassVar[int]
+    CANDIDATES_FIELD_NUMBER: _ClassVar[int]
+    userId: int
+    candidates: _containers.RepeatedCompositeFieldContainer[UserJoinableConnectionCandidate]
+    def __init__(self, userId: _Optional[int] = ..., candidates: _Optional[_Iterable[_Union[UserJoinableConnectionCandidate, _Mapping]]] = ...) -> None: ...
+
+class UserJoinableConnectionResult(_message.Message):
+    __slots__ = ("connectionUid", "canJoin")
+    CONNECTIONUID_FIELD_NUMBER: _ClassVar[int]
+    CANJOIN_FIELD_NUMBER: _ClassVar[int]
+    connectionUid: bytes
+    canJoin: bool
+    def __init__(self, connectionUid: _Optional[bytes] = ..., canJoin: _Optional[bool] = ...) -> None: ...
+
+class UserJoinableConnectionsResponse(_message.Message):
+    __slots__ = ("results",)
+    RESULTS_FIELD_NUMBER: _ClassVar[int]
+    results: _containers.RepeatedCompositeFieldContainer[UserJoinableConnectionResult]
+    def __init__(self, results: _Optional[_Iterable[_Union[UserJoinableConnectionResult, _Mapping]]] = ...) -> None: ...
 
 class UserSharedFolderAccessRequest(_message.Message):
     __slots__ = ("userId", "sharedFolderUid")
