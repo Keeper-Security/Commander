@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ..nsf_acl import (
     REVOKED_ACCESS_ACTION,
+    _permission_principal_key,
     collect_group_user_ids,
     merge_nsf_roles,
     parse_secret_inherit_permissions,
@@ -81,18 +82,114 @@ class PermissionMapper:
             expand_teams=True,
         )
 
+    def map_effective_secret_grants(
+        self,
+        rows: Iterable[Dict[str, Any]],
+        *,
+        include_folder_roles: bool = False,
+    ) -> List[AccessGrant]:
+        """Map effective secret (or inherited folder) ACL rows to record grants."""
+        if not include_folder_roles:
+            return self.map_secret_grants(rows)
+        return self._collect_grants(
+            rows,
+            lambda row: RoleResolver.map_folder_to_nsf(
+                row.get('folderAccessRoleName'),
+                row.get('secretAccessRoleName'),
+            ),
+            expand_teams=True,
+        )
+
+    @staticmethod
+    def build_secret_acl_key(
+        rows: Iterable[Any],
+        *,
+        include_folder_roles: bool = False,
+    ) -> Tuple[Tuple[str, int, str], ...]:
+        """Return a stable merge key from effective secret-access grants.
+
+        Fails closed (returns ``()``) if ``rows`` is empty or if *any* row is
+        non-dict, lacks a valid positive principal ID, or has an unmapped role.
+        When ``include_folder_roles`` is True, folder-only rows are mapped via
+        ``RoleResolver.map_folder_to_nsf`` so folder-level access is included.
+        """
+        entries: Set[Tuple[str, int, str]] = set()
+        for row in rows or []:
+            entry = PermissionMapper._parse_secret_acl_entry(
+                row, include_folder_roles=include_folder_roles,
+            )
+            if entry is None:
+                return ()
+            entries.add(entry)
+        return tuple(sorted(entries))
+
+    @staticmethod
+    def select_effective_secret_permission_rows(
+        secret: Any,
+        secret_rows: Optional[List[Any]],
+        folder_rows: Optional[List[Any]],
+    ) -> Tuple[List[Any], bool]:
+        """Return ``(rows, from_folder)`` for the ACL governing *secret*.
+
+        Missing ``enableInheritPermissions`` defaults to ``False`` (fail closed)
+        so an absent flag never widens a secret to its folder ACL. Non-empty
+        unparseable secret rows also fail closed instead of falling back to the
+        folder ACL.
+        """
+        secret_list = list(secret_rows or [])
+        folder_list = list(folder_rows or [])
+        if PermissionMapper.is_permission_override(secret, secret_list, folder_list):
+            return secret_list, False
+        if secret_list and not PermissionMapper.build_secret_acl_key(secret_list):
+            return secret_list, False
+        if isinstance(secret, dict) and parse_secret_inherit_permissions(
+            secret, default=False,
+        ):
+            return folder_list, True
+        return secret_list, False
+
+    @staticmethod
+    def _parse_secret_acl_entry(
+        row: Any,
+        *,
+        include_folder_roles: bool = False,
+    ) -> Optional[Tuple[str, int, str]]:
+        if not isinstance(row, dict):
+            return None
+        principal = _permission_principal_key(row)
+        if principal is None:
+            return None
+        kind, who = principal
+        role = (
+            RoleResolver.map_folder_to_nsf(
+                row.get('folderAccessRoleName'),
+                row.get('secretAccessRoleName'),
+            )
+            if include_folder_roles
+            else RoleResolver.map_secret_to_nsf(row.get('secretAccessRoleName'))
+        )
+        if not role:
+            return None
+        return (kind, who, role)
+
     @staticmethod
     def is_permission_override(
         secret: Any,
-        secret_rows: List[Dict[str, Any]],
-        folder_rows: List[Dict[str, Any]],
+        secret_rows: Optional[List[Any]],
+        folder_rows: Optional[List[Any]],
     ) -> bool:
         """Return True when a secret's ACL overrides its folder's ACL."""
+        secret_list = secret_rows or []
+        folder_list = folder_rows or []
         if isinstance(secret, dict) and not parse_secret_inherit_permissions(
             secret
         ):
             return True
-        return secret_acl_differs_from_folder_rows(secret_rows, folder_rows)
+        if any(not isinstance(row, dict) for row in secret_list):
+            return True
+        if any(not isinstance(row, dict) for row in folder_list):
+            return False
+        return secret_acl_differs_from_folder_rows(secret_list, folder_list)
 
     def find_revoked_principals(
         self,
