@@ -50,6 +50,11 @@ REVOKED_ACCESS_ACTION = (
     'user still has the folder role — remediate manually (separate folder / remove folder grant)'
 )
 
+REVOKED_ACCESS_SKIP_REASON = (
+    'Folder user(s) were removed from this secret in Delinea. Keeper Nested Share Folders '
+    'grant folder access to every record in the folder, so this secret was not migrated.'
+)
+
 DOWNGRADED_ACCESS_ACTION = (
     'Secret role in Delinea is lower than the folder role, but Keeper NSF cannot reduce '
     'folder access with a record share, so the user keeps the folder role on this record '
@@ -354,7 +359,8 @@ def revoked_folder_emails(
     """Emails on the folder ACL omitted from a non-inheriting secret ACL.
 
     Keeper NSF has no deny/no-access record share, so folder cascade would keep
-    these principals on the record. Callers must warn; they cannot revoke via share.
+    these principals on the record. NSF import skips the secret instead of
+    migrating it with extra folder access.
     """
     effective_folder_roles = folder_roles or {}
     effective_secret_roles = secret_roles or {}
