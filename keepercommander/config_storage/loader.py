@@ -259,7 +259,8 @@ def store_config_properties(params):
 
     if params.config_filename:
         try:
-            with open(params.config_filename, 'w') as fd:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
+            with os.fdopen(os.open(params.config_filename, flags, 0o600), 'w') as fd:
                 json.dump(config_json, fd, ensure_ascii=False, indent=2)
             # Secrets are written to the file only with file-based storage
             if config_json.get(CONFIG_STORAGE_URL, 'file') == 'file':
