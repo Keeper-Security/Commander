@@ -227,6 +227,17 @@ def _notify_gateway_connection_close(params, router_token, terminated=True):
         logging.debug(f"Failed to notify gateway about connection_close: {notify_err}")
 
 
+def _profile_protocol(params, record_uid):
+    try:
+        encrypted_session_token, encrypted_transmission_key, transmission_key = get_keeper_tokens(params)
+        tdag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, record_uid,
+                         transmission_key=transmission_key)
+        return (tdag.get_profile_protocol(record_uid) or '').strip() or None
+    except Exception as e:
+        logging.debug('PAM profile protocol lookup failed for %s: %s', record_uid, e)
+        return None
+
+
 def detect_protocol(params: KeeperParams, record_uid: str) -> Optional[str]:
     """
     Detect the connection protocol from a PAM record.
@@ -258,16 +269,16 @@ def detect_protocol(params: KeeperParams, record_uid: str) -> Optional[str]:
     _protocol_values = {p.value.lower(): p.value for p in ConnectionProtocol}
 
     pam_settings = record.get_typed_field('pamSettings')
-    if not pam_settings:
-        return None
-
-    settings_value = pam_settings.get_default_value(dict)
-    if not settings_value:
-        return None
-
-    connection = settings_value.get('connection') or {}
+    settings_value = pam_settings.get_default_value(dict) if pam_settings else None
+    connection = (settings_value or {}).get('connection') or {}
     if not isinstance(connection, dict):
         return None
+    if not settings_value:
+        # a record linked to a PAM profile has no pamSettings; the protocol is in the profile meta
+        profile_protocol = _profile_protocol(params, record_uid)
+        if not profile_protocol:
+            return None
+        return _protocol_values.get(profile_protocol.lower(), profile_protocol.lower())
 
     # 1) Try connection.protocol (same for all record types)
     protocol_field = (connection.get('protocol') or '').strip()

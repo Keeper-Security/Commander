@@ -29,6 +29,7 @@ class RefType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     RFT_TEAM_INFO: _ClassVar[RefType]
     RFT_ROLE: _ClassVar[RefType]
     RFT_SCHEDULE: _ClassVar[RefType]
+    RFT_PAM_PROFILE: _ClassVar[RefType]
 
 class GraphSyncDataType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -63,6 +64,7 @@ RFT_USER_INFO: RefType
 RFT_TEAM_INFO: RefType
 RFT_ROLE: RefType
 RFT_SCHEDULE: RefType
+RFT_PAM_PROFILE: RefType
 GSE_DATA: GraphSyncDataType
 GSE_KEY: GraphSyncDataType
 GSE_LINK: GraphSyncDataType

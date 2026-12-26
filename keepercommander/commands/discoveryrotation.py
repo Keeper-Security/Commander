@@ -28,6 +28,7 @@ from .base import (Command, GroupCommand, user_choice, dump_report_data, report_
 from .ksm import KSMCommand
 from .pam import gateway_helper, router_helper
 from .pam.recording_commands import PAMGetRecordingsForUsersCommand, PAMDownloadRecordingsCommand
+from .pam.pam_profile import PAMProfileCommand
 from .pam.config_facades import PamConfigurationRecordFacade
 from .pam.vault_target import (
     format_pam_folder_display, resolve_pam_folder_uid, is_nested_share_folder,
@@ -351,6 +352,7 @@ class PAMControllerCommand(GroupCommand):
         self.register_command('cnapp', PAMCnappCommand(), 'Manage CNAPP integrations', 'cn')
         self.register_command('recording', PAMRecordingCommand(), 'Manage PAM Session Recordings', 'rec')
         self.register_command('cloud', PAMCloudCommand(), 'Manage PAM cloud resource access', 'cl')
+        self.register_command('profile', PAMProfileCommand(), 'Manage PAM profile links', 'pf')
 
 
 class PAMGatewayCommand(GroupCommand):
@@ -561,6 +563,9 @@ class PAMCreateRecordRotationCommand(Command):
                               help='Used for bulk rotation setup. The folder UID or name (including Nested Share '
                                    'Folders) that holds records to be configured')
     parser.add_argument('--force', '-f', dest='force', action='store_true', help='Do not ask for confirmation')
+    parser.add_argument('--pam-profile', dest='pam_profile', action='store_true',
+                        help='Configure the PAM User record as a PAM user profile. Use it on the first configuration '
+                             'of a record that is not configured for PAM yet; a configured record cannot become a profile')
     parser.add_argument('--config', '-c', required=False, dest='config', action='store',
                         help='UID or path of the configuration record.')
     parser.add_argument('--gateway', '-g', required=False, dest='gateway', action='store',
@@ -1383,7 +1388,9 @@ class PAMCreateRecordRotationCommand(Command):
                             f'Now moving it to {target_resource_uid} and it will no longer be rotated on {old_resource_uid}.'
                             f'{bcolors.ENDC}')
                         _dag.link_user_to_resource(target_record.record_uid, old_resource_uid, belongs_to=False)
-                    _dag.link_user_to_resource(target_record.record_uid, target_resource_uid, belongs_to=True)
+                    # a profile vertex must be created by set_record_rotation with pamProfile, which writes this link
+                    if not kwargs.get('pam_profile'):
+                        _dag.link_user_to_resource(target_record.record_uid, target_resource_uid, belongs_to=True)
 
             # 1. PAM Configuration UID
             record_config_uid = _dag.record.record_uid
@@ -1666,6 +1673,14 @@ class PAMCreateRecordRotationCommand(Command):
         # Note: --folder, -fd FOLDER_NAME sets up General rotation
         # use --schedule-only, -so to preserve individual setups (General, IAM, NOOP)
         # use --iam-aad-config, -iac IAM_AAD_CONFIG_UID to convert to IAM User
+        if kwargs.get('pam_profile'):
+            if kwargs.get('iam_aad_config_uid') or kwargs.get('rotation_profile') not in (None, 'general'):
+                raise CommandError('pam rotation edit',
+                                   '--pam-profile supports the general rotation profile of a PAM User with --resource')
+            not_users = [x.record_uid for x in pam_records if x.record_type != 'pamUser']
+            if not_users:
+                raise CommandError('pam rotation edit',
+                                   f'--pam-profile applies to PAM User records only: {", ".join(not_users)}')
         for _record in pam_records:
             tmp_dag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, _record.record_uid,
                                 transmission_key=transmission_key)
@@ -1755,6 +1770,8 @@ class PAMCreateRecordRotationCommand(Command):
 
             for rq in r_requests:
                 record_uid = utils.base64_url_encode(rq.recordUid)
+                if kwargs.get('pam_profile'):
+                    rq.pamProfile = True
                 try:
                     router_set_record_rotation_information(params, rq, transmission_key, encrypted_transmission_key,
                                                            encrypted_session_token)
