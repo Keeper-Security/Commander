@@ -877,6 +877,10 @@ class RecordEditMixin:
 
     def upload_attachments(self, params, record, files, stop_on_error):
         # type: (KeeperParams, Union[vault.PasswordRecord, vault.TypedRecord], List[ParsedFieldValue], bool) -> None
+        if getattr(params, 'service_mode', False) and files:
+            # Last line of defence behind the Service Mode argument checks: never read a host file here.
+            self.on_warning('File attachments by local path are not permitted through Service Mode')
+            return
         tasks = []
         for file_attachment in files:
             if file_attachment.value.startswith('@'):

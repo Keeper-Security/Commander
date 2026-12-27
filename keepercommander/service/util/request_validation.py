@@ -12,13 +12,15 @@
 from typing import Optional, Tuple, Dict, Any
 from flask import request, jsonify
 from werkzeug.exceptions import BadRequest
-from html import escape
+import html
 import tempfile
 import os
 import json
+import re
 import shlex
 import shutil
 from ..decorators.logging import logger, sanitize_command_fields
+from .verified_command import Verifycommand
 
 
 class RequestValidator:
@@ -48,7 +50,7 @@ class RequestValidator:
             return None, (jsonify({"status": "error", "error": "Command must be a string"}), 400)
             
         # Escape HTML to prevent XSS
-        escaped_command = escape(command)
+        escaped_command = html.escape(command)
         logger.debug(f"Command validated and escaped: {sanitize_command_fields(escaped_command)}")
         return escaped_command, None
 
@@ -63,8 +65,8 @@ class RequestValidator:
             return None
 
         try:
-            from .verified_command import Verifycommand
-            command_tokens = Verifycommand.tokenize_service_command(command)
+            # The caller passes the HTML-escaped command; check the text the executor runs.
+            command_tokens = Verifycommand.tokenize_service_command(html.unescape(command))
         except ValueError:
             # Command syntax validation will report malformed commands later.
             return None
@@ -110,7 +112,6 @@ class RequestValidator:
         Returns:
             Tuple of (processed_command, temp_file_paths)
         """
-        import re
         temp_files = []
         processed_command = command
         
