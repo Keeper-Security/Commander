@@ -1721,4 +1721,3 @@ class TestThycoticAuthTlsVerification(TestCase):
             auth._get('https://ss.example.com/api/v1/secrets/1')
         get.assert_called_once()
         self.assertIs(get.call_args.kwargs['verify'], True)
-
