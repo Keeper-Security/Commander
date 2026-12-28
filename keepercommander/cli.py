@@ -77,6 +77,13 @@ aliases['q'] = 'quit'
 # server_command independently blocks destination/key changes.
 SHELL_ONLY_COMMANDS = frozenset({'clear', 'history', 'quit'})
 
+# Commands handled inline by do_command that are not in any command registry.
+INLINE_COMMANDS = frozenset({'debug', 'cls', 'ksm'})
+
+# Commands registered only when an optional dependency (textual) is installed,
+# but still advertised in the startup help.
+OPTIONAL_COMMANDS = frozenset({'supershell', 'ss'})
+
 
 def get_shell_only_command_names():
     """Return shell/session commands and their registered aliases."""

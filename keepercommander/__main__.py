@@ -202,6 +202,25 @@ def _is_known_command(token):
     )
 
 
+def _shadows_command_name(token):
+    """True if ``token`` names a Commander command, alias, shell built-in or login email.
+
+    Used to stop a same-named file in the cwd (e.g. a downloaded attachment
+    called ``sync-down``) from being run as a batch script in place of the
+    command. Matches case-insensitively because macOS and Windows filesystems
+    are case-insensitive by default.
+    """
+    from .commands.base import command_info
+    # `keeper user@example.com` is the login shortcut handled in cli.do_command.
+    return utils.is_email(token) or any(
+        _is_known_command(name)
+        or name in cli.INLINE_COMMANDS
+        or name in cli.OPTIONAL_COMMANDS
+        or name in command_info
+        for name in {token, token.lower()}
+    )
+
+
 def _extract_shell_log_file(parser, argv):
     """Extract startup ``--file`` / ``--file=PATH`` when launching the shell.
 
@@ -510,7 +529,7 @@ def main(from_package=False):
                 # set the file sentinel for this session so any subsequent login
                 # uses file-based storage, without forcing a re-login now.
                 params.config[loader.CONFIG_STORAGE_URL] = 'file'
-        elif opts.command and os.path.isfile(opts.command):
+        elif opts.command and not _shadows_command_name(opts.command) and os.path.isfile(opts.command):
             with open(opts.command, 'r') as f:
                 lines = f.readlines()
                 params.commands.extend([x.strip() for x in lines])
@@ -518,6 +537,11 @@ def main(from_package=False):
             params.batch_mode = True
         else:
             if opts.command:
+                if os.path.isfile(opts.command):
+                    # A command name always wins over a same-named file in the cwd.
+                    logging.warning('File "%s" was not run as a batch file because the name is reserved '
+                                    'for a Commander command. Use "./%s" to run the file.',
+                                    opts.command, opts.command)
                 # Use the filtered original argument order to preserve proper flag/value pairing
                 options = ' '.join([shlex.quote(x) for x in original_args_after_command]) if original_args_after_command else ''
                 # Inject --new-login / --config-file into login if main parser captured them
