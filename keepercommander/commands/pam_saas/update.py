@@ -4,7 +4,7 @@ import logging
 import traceback
 from ..discover import PAMGatewayActionDiscoverCommandBase, GatewayContext, MultiConfigurationException, multi_conf_msg
 from ...display import bcolors
-from ... import api, vault, vault_extensions, attachment, record_management
+from ... import api, utils, vault, vault_extensions, attachment, record_management
 from . import (get_plugins_map, make_script_signature, safe_temp_file, sanitize_file_name, SaasCatalog,
                get_field_input, get_record_field_value, set_record_field_value)
 from tempfile import TemporaryDirectory
@@ -66,7 +66,7 @@ class PAMActionSaasUpdateCommand(PAMGatewayActionDiscoverCommandBase):
             raise ValueError("Plugin does not have a usable file name; refusing to download the script.")
 
         print("  * downloading updated plugin script")
-        res = requests.get(plugin.file, verify=params.ssl_verify)
+        res = requests.get(plugin.file, verify=utils.resolve_external_ssl_verify())
         if res.ok is False:
             raise ValueError("Could download updated script from GitHub")
         plugin_code_bytes = res.content

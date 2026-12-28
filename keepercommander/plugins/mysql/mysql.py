@@ -12,20 +12,28 @@
 
 import pymysql
 import logging
+import ssl
 
 """Commander Plugin for MySQL Database Server
-   Dependencies: 
+   Dependencies:
        pip3 install pymysql
+
+   Optional record fields:
+       cmdr:tls_verify   required (default) | none. The connection uses TLS if the server
+                         supports it; servers without TLS are still connected in plaintext.
+                         "required" verifies the server certificate and hostname.
+                         "none" skips verification, e.g. for self-signed or private-CA certificates.
 """
 
 
 class Rotator:
-    def __init__(self, host, login, password, port=3306, user_host='%', **kwargs):
+    def __init__(self, host, login, password, port=3306, user_host='%', tls_verify=None, **kwargs):
         self.host = host
         self.login = login
         self.password = password
         self.port = port
         self.user_host = user_host
+        self.tls_verify = (tls_verify or 'required').strip().lower()
 
     def rotate_start_msg(self):
         """Display msg before starting rotation"""
@@ -46,9 +54,16 @@ class Rotator:
         else:
             old_password = self.password
 
+        connect_kwargs = dict(host=self.host, port=self.port, user=self.login, password=old_password)
+        # PyMySQL negotiates TLS only if the server advertises it
+        ctx = ssl.create_default_context()
+        if self.tls_verify == 'none':
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        connect_kwargs['ssl'] = ctx
+
         try:
-            with pymysql.connect(host=self.host, port=self.port, user=self.login,
-                                 password=old_password).cursor() as cursor:
+            with pymysql.connect(**connect_kwargs).cursor() as cursor:
                 is_old_version = True
                 affected = cursor.execute('select @@version')
                 if affected == 1:

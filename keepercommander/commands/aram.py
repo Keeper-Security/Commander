@@ -115,6 +115,8 @@ node_id_help = 'Filter: Node ID(s). Overrides existing setting in config record 
 audit_log_parser.add_argument('--node-id', dest='node_id', action='append', type=int, help=node_id_help)
 days_help = 'Filter: max event age in days. Overrides existing "last_event_time" value in config record'
 audit_log_parser.add_argument('--days', dest='days', type=int, action='store', help=days_help)
+allow_http_help = 'Splunk: allow plain HTTP connection to HEC endpoint. Stored in config record as "allow_http" field.'
+audit_log_parser.add_argument('--allow-http', dest='allow_http', action='store_true', help=allow_http_help)
 audit_log_parser.error = raise_parse_exception
 audit_log_parser.exit = suppress_exit
 
@@ -515,6 +517,10 @@ class AuditLogSplunkExport(AuditLogBaseExport):
     def get_properties(self, record, props):
         try:
             logging.captureWarnings(True)
+            allow_http_arg = props.get('allow_http') is True
+            allow_http = allow_http_arg or \
+                (AuditLogBaseExport.get_record_custom(record, 'allow_http') or '').strip().lower() == 'true'
+
             url = AuditLogBaseExport.get_record_url(record)
             if not url:
                 print('Enter HTTP Event Collector (HEC) endpoint in format [host:port].\nExample: splunk.company.com:8088')
@@ -522,7 +528,10 @@ class AuditLogSplunkExport(AuditLogBaseExport):
                     address = input('...' + 'Splunk HEC endpoint: '.rjust(32))
                     if not address:
                         return
-                    for test_url in ['https://{0}/services/collector'.format(address), 'http://{0}/services/collector'.format(address)]:
+                    test_urls = ['https://{0}/services/collector'.format(address)]
+                    if allow_http:
+                        test_urls.append('http://{0}/services/collector'.format(address))
+                    for test_url in test_urls:
                         try:
                             print('Testing \'{0}\' ...'.format(test_url), file=sys.stderr, end='', flush=True)
                             rs = requests.post(test_url, json='')
@@ -538,9 +547,17 @@ class AuditLogSplunkExport(AuditLogBaseExport):
                             break
                         else:
                             print('Failed.')
+                    if not url and not allow_http:
+                        print('HTTPS endpoint not reachable. Use --allow-http to permit plain HTTP.')
                 AuditLogBaseExport.set_record_url(record, url)
                 self.store_record = True
+            elif url.lower().startswith('http://') and not allow_http:
+                raise CommandError('audit-log', f'Splunk HEC URL "{url}" uses plain HTTP. Use --allow-http to permit it.')
             props['hec_url'] = url
+
+            if allow_http_arg and AuditLogBaseExport.get_record_custom(record, 'allow_http') != 'true':
+                AuditLogBaseExport.set_record_custom(record, 'allow_http', 'true')
+                self.store_record = True
 
             token = AuditLogBaseExport.get_record_password(record)
             if not token:
@@ -1021,7 +1038,8 @@ class AuditLogCommand(EnterpriseCommand):
         node_ids = kwargs.get('node_id')
         days = kwargs.get('days')
         props = {
-            'enterprise_name': params.enterprise['enterprise_name']
+            'enterprise_name': params.enterprise['enterprise_name'],
+            'allow_http': kwargs.get('allow_http') is True,
         }
         log_export.store_record = False
         log_export.get_properties(record, props)

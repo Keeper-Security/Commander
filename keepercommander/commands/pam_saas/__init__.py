@@ -9,7 +9,7 @@ from ...display import bcolors
 from ... import vault
 from ...discovery_common.record_link import RecordLink
 from ...subfolder import find_parent_top_folder
-from ...utils import value_to_boolean
+from ...utils import value_to_boolean, resolve_external_ssl_verify
 import logging
 import hmac
 import hashlib
@@ -292,7 +292,7 @@ def get_plugins_map(params: KeeperParams, gateway_context: GatewayContext) -> Op
 
     # Get the latest release of the catalog.json
     api_url = f"https://api.github.com/repos/{CATALOG_REPO}/releases/latest"
-    res = requests.get(api_url, verify=params.ssl_verify)
+    res = requests.get(api_url, verify=resolve_external_ssl_verify())
     if not res.ok:
         print("")
         print(f"{bcolors.FAIL}Could not get plugin catalog from GitHub.{bcolors.ENDC}")
@@ -306,7 +306,7 @@ def get_plugins_map(params: KeeperParams, gateway_context: GatewayContext) -> Op
     logging.debug(f"download {asset['name']} from {download_url}")
 
     # Download the latest the catalog.yml
-    res = requests.get(download_url, verify=params.ssl_verify)
+    res = requests.get(download_url, verify=resolve_external_ssl_verify())
     if not res.ok:
         print("")
         print(f"{bcolors.FAIL}Could not download the plugin catalog from GitHub.{bcolors.ENDC}")

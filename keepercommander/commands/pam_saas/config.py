@@ -483,7 +483,7 @@ class PAMActionSaasConfigCommand(PAMGatewayActionDiscoverCommandBase):
                 # For catalog plugins, we need to download the Python file from GitHub.
                 plugin_code_bytes = None
                 if plugin.type == "catalog" and plugin.file:
-                    res = requests.get(plugin.file, verify=params.ssl_verify)
+                    res = requests.get(plugin.file, verify=utils.resolve_external_ssl_verify())
                     if not res.ok:
                         print("")
                         print(f"{bcolors.FAIL}Could download the script from GitHub.{bcolors.ENDC}")

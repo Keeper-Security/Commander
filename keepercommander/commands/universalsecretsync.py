@@ -31,6 +31,43 @@ from ..error import CommandError
 from ..proto import pam_pb2
 
 
+def get_skipped_records(sync_result):
+    """Records the gateway skipped, as reported in a sync result or a universal_sync_complete edge.
+
+    The edge content carries the gateway result as a JSON string under "data" (the Vault reads it the same way).
+    Property File records whose variables cannot be synced are reported here, e.g. with reason_code
+    "gateway_kdnrm_uss_invalid_property_file_json".
+    """
+    if not isinstance(sync_result, dict):
+        return []
+    skipped = sync_result.get('skipped_records')
+    if skipped is None and sync_result.get('data'):
+        data = sync_result.get('data')
+        if isinstance(data, (str, bytes)):
+            try:
+                data = json.loads(data)
+            except ValueError:
+                data = None
+        skipped = data.get('skipped_records') if isinstance(data, dict) else None
+    if not isinstance(skipped, list):
+        return []
+    return [{
+        'record_uid': x.get('record_uid') or '',
+        'record_title': x.get('record_title') or '',
+        'reason': x.get('reason') or '',
+        'reason_code': x.get('reason_code') or '',
+    } for x in skipped if isinstance(x, dict)]
+
+
+def format_skipped_record(skipped):   # type: (dict) -> str
+    name = skipped.get('record_title') or skipped.get('record_uid') or 'Unknown record'
+    if skipped.get('record_title') and skipped.get('record_uid'):
+        name = f'{skipped["record_title"]} ({skipped["record_uid"]})'
+    reason = skipped.get('reason') or 'no reason given'
+    code = skipped.get('reason_code')
+    return f'{name}: {reason}' + (f' [{code}]' if code else '')
+
+
 class PAMUniversalSyncConfigCommand(GroupCommand):
 
     def __init__(self):
@@ -521,6 +558,7 @@ class PAMUniversalSyncConfigListCommand(Command):
                     folder_result['success'] = sync_data.get('success')
                     folder_result['not_accessible'] = sync_data.get('notAccessible', False)
                     folder_result['error_message'] = sync_data.get('errorMessage')
+                    folder_result['skipped_records'] = get_skipped_records(sync_data)
                 result['folders'].append(folder_result)
 
             return json.dumps(result, indent=2)
@@ -582,6 +620,13 @@ class PAMUniversalSyncConfigListCommand(Command):
                             table.append(['    Error', 'Folder not accessible to the gateway'])
                         elif sync_data.get('errorMessage'):
                             table.append(['    Error', sync_data.get('errorMessage')])
+
+                    # Records the gateway could not sync (shown in the Vault's folder sync header)
+                    skipped_records = get_skipped_records(sync_data)
+                    if skipped_records:
+                        table.append(['    Skipped', f'{bcolors.WARNING}{len(skipped_records)}{bcolors.ENDC}'])
+                        for skipped in skipped_records:
+                            table.append(['', format_skipped_record(skipped)])
             else:
                 table.append(['Folders', 'None'])
 
@@ -1212,6 +1257,12 @@ class PAMUniversalSyncRunCommand(Command):
         else:
             # Gateways older than KDNRM 1.4.42 do not report unchanged secrets
             print('UNCHANGED: not reported (requires Gateway KDNRM 1.4.42 or later)')
+
+        skipped_records = get_skipped_records(data)
+        if skipped_records:
+            print(f'{bcolors.WARNING}SKIPPED: {len(skipped_records)}{bcolors.ENDC}')
+            for skipped in skipped_records:
+                print(f'{bcolors.WARNING}  {format_skipped_record(skipped)}{bcolors.ENDC}')
 
         failures = [r for region in (data.get('results_by_region') or {}).values()
                     for r in region.get('results') or [] if not r.get('success', True)]

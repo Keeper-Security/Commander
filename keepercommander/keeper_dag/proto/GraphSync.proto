@@ -24,6 +24,8 @@ enum RefType {
   RFT_USER_INFO = 16;
   RFT_TEAM_INFO = 17;
   RFT_ROLE = 18;
+  RFT_SCHEDULE = 19;
+  RFT_PAM_PROFILE = 22;
 }
 
 message GraphSyncRef {
