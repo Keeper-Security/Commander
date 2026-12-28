@@ -183,6 +183,20 @@ def _classify_proxy_target(record_uid, record_type, protocol, is_keeper_proxy, l
     return is_keeperdb_proxy, is_keeperrdp_proxy, is_keeperssh_proxy, None
 
 
+def _linked_profile_protocol(params, record_uid):
+    # A record linked to a PAM profile has no pamSettings; returns the profile protocol ('' when unset), or None when not linked
+    try:
+        encrypted_session_token, encrypted_transmission_key, transmission_key = get_keeper_tokens(params)
+        tdag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, record_uid,
+                         transmission_key=transmission_key)
+        if not tdag.get_profile_uid(record_uid):
+            return None
+        return (tdag.get_profile_protocol(record_uid) or '').strip().lower()
+    except Exception as e:
+        logging.debug('PAM profile lookup failed for %s: %s', record_uid, e)
+        return None
+
+
 def _detect_proxy_backend(record_type, protocol, pam_settings_value):
     """Auto-detect which Keeper Proxy backend (if any) actually applies to
     this record, purely from its type/protocol/allowKeeper*Proxy flags —
@@ -1097,7 +1111,8 @@ class PAMTunnelStartCommand(Command):
 
         # Validate PAM settings
         pam_settings = record.get_typed_field('pamSettings')
-        if not pam_settings:
+        profile_protocol = _linked_profile_protocol(params, record_uid) if not pam_settings else None
+        if not pam_settings and profile_protocol is None:
             print(f"{bcolors.FAIL}PAM Settings not configured for record {record_uid}'.{bcolors.ENDC}")
             print(f"{bcolors.WARNING}This is done by running {bcolors.OKBLUE}'pam tunnel edit {record_uid} "
                   f"--enable-tunneling --config [ConfigUID]'"
@@ -1118,7 +1133,7 @@ class PAMTunnelStartCommand(Command):
         # much a proxy tunnel as one started with --proxy/--credential, and
         # must show the same post-start proxy-ready banner.
         record_type = record.record_type
-        protocol = self._resolve_connection_protocol(pam_settings_value)
+        protocol = self._resolve_connection_protocol(pam_settings_value) or profile_protocol or ''
         is_keeperdb_proxy, is_keeperrdp_proxy, is_keeperssh_proxy = _detect_proxy_backend(
             record_type, protocol, pam_settings_value)
         db_type_for_banner = self._resolve_database_type(record, pam_settings_value) if is_keeperdb_proxy else None
@@ -3185,6 +3200,9 @@ class PAMConnectionEditCommand(Command):
     parser.add_argument('--rotate-on-termination', required=False, dest='rotate_on_termination',
                         choices=['on', 'off'],
                         help='Rotate launch credentials when the PAM session ends (DAG resource meta)')
+    parser.add_argument('--pam-profile', required=False, dest='pam_profile', action='store_true',
+                        help='Configure the record as a PAM resource profile. Use it on the first configuration of a '
+                             'record that is not configured for PAM yet; a configured record cannot become a profile')
     parser.add_argument('--silent', '-s', required=False, dest='silent', action='store_true',
 					help='Silent mode - don\'t print PAM User, PAM Config etc.')
 
@@ -3656,7 +3674,24 @@ class PAMConnectionEditCommand(Command):
 
             tdag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, config_uid,
                              transmission_key=transmission_key)
-            if config_uid and existing_config_uid != config_uid:
+            new_profile = bool(kwargs.get('pam_profile')) and not tdag.is_pam_profile(record_uid)
+            if new_profile and existing_config_uid:
+                raise CommandError('pam connection edit',
+                    f'{bcolors.FAIL}Record "{record_uid}" is already configured for PAM. '
+                    f'A configured record cannot become a PAM profile.{bcolors.ENDC}')
+            if new_profile and not config_uid:
+                raise CommandError('pam connection edit',
+                    f'{bcolors.FAIL}--pam-profile requires --configuration on the first configuration.{bcolors.ENDC}')
+            if new_profile or tdag.is_pam_profile(record_uid):
+                tdag.pam_profile_uid = record_uid
+                tdag.pam_profile_protocol = _get_effective_protocol() or None
+            if new_profile:
+                tdag.configure_pam_profile(record_uid)
+                tdag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, config_uid,
+                                 transmission_key=transmission_key)
+                tdag.pam_profile_uid = record_uid
+                tdag.pam_profile_protocol = _get_effective_protocol() or None
+            elif config_uid and existing_config_uid != config_uid:
                 if existing_config_uid:
                     old_dag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key,
                                         existing_config_uid, transmission_key=transmission_key)

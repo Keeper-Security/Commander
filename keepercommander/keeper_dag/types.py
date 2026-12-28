@@ -59,6 +59,8 @@ class RefType(BaseEnum):
     TEAM_INFO = "team_info"
     # 18
     ROLE = "role"
+    # 22
+    PAM_PROFILE = "pam_profile"
 
     def __str__(self):
         return self.value
