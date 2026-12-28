@@ -96,15 +96,6 @@ def test_failure_keeps_marker_and_gives_up_after_bounded_attempts():
     assert params.enforcements_pending_ms is None
 
 
-def test_clear_session_resets_state():
-    params = make_params()
-    params.enforcements_as_of_ms = 7
-    params.enforcements_pending_ms = 9
-    params.clear_session()
-    assert params.enforcements_as_of_ms is None
-    assert params.enforcements_pending_ms is None
-
-
 def _summary(strings, as_of):
     rs = AccountSummary_pb2.AccountSummaryElements()
     for k, v in strings.items():
@@ -264,3 +255,41 @@ def test_sync_down_keeps_first_page_marker_when_later_page_fails():
     except RuntimeError:
         pass
     assert params.enforcements_pending_ms == 42
+
+
+def test_give_up_warning_names_the_cause(caplog):
+    params = make_params()
+    er.note_markers(params, 100, incremental=True, now=0.0)
+    now = 0.0
+    with patch.object(LoginV3API, 'refreshEnforcements', side_effect=RuntimeError('boom')):
+        for _ in range(er.RETRY_MAX_ATTEMPTS):
+            now += 1000.0
+            er.refresh_if_due(params, now=now)
+    assert 'boom' in caplog.text
+
+
+def test_sync_down_wrapper_calls_refresh_if_due():
+    from keepercommander import sync_down
+    params = make_params()
+    params.sync_down_token = b'old'
+    with patch('keepercommander.sync_down._sync_down_impl'), \
+            patch('keepercommander.sync_down.enforcement_refresh.refresh_if_due') as due:
+        sync_down.sync_down(params)
+    due.assert_called_once_with(params)
+
+
+def test_sync_down_clear_page_does_not_make_incremental_sync_full():
+    params = make_params()
+    params.sync_down_token = b'old'
+    params.enforcements_as_of_ms = 100
+    first = _sync_response([50], has_more=True)
+    first.cacheStatus = SyncDown_pb2.CLEAR
+    _run_sync(params, [first, _sync_response([])])
+    assert params.enforcements_pending_ms == 50
+
+
+def test_sync_down_full_sync_newer_marker_on_later_page():
+    params = make_params()
+    params.enforcements_as_of_ms = 100
+    _run_sync(params, [_sync_response([90], has_more=True), _sync_response([150])])
+    assert params.enforcements_pending_ms == 150

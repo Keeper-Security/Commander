@@ -134,8 +134,8 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
             drive_data = response.keeperDriveData
             # Record per page: params.sync_down_token advances page by page, so a
             # failure on a later page must not lose markers from an earlier one.
-            markers = drive_data.enforcementChangeMarkers
-            enforcement_refresh.note_markers(params, enforcement_refresh.newest_marker_ms(markers), incremental)
+            newest_ms = enforcement_refresh.newest_marker_ms(drive_data.enforcementChangeMarkers)
+            enforcement_refresh.note_markers(params, newest_ms, incremental)
 
         if len(response.notificationSync) > 0:
             notification_center.process_notification_sync(params, response.notificationSync)

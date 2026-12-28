@@ -119,7 +119,8 @@ def refresh_if_due(params, now=None):    # type: (KeeperParams, Optional[float])
     attempt = params.enforcements_refresh_attempts + 1
     if attempt >= RETRY_MAX_ATTEMPTS:
         logging.warning('Enforcements could not be refreshed after %d attempts (%s). '
-                        'They update again at the next login.', attempt, error or 'no usable response')
+                        'They update again at the next login.',
+                        attempt, error or 'no usable response')
         params.enforcements_pending_ms = None
         params.enforcements_refresh_due = None
         params.enforcements_refresh_attempts = 0
