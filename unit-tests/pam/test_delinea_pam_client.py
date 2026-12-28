@@ -354,6 +354,13 @@ class TestApiVersionCompatibility(_ClientCase):
                         'valueType': 'Bool',
                         'valueBool': True,
                     },
+                    {
+                        'secretPolicyItemId': 6,
+                        'name': 'EnableSshCommandRestrictions',
+                        'policyApplyType': 'Enforced',
+                        'valueType': 'Bool',
+                        'valueBool': True,
+                    },
                 ],
             }
         def _read(path):
@@ -391,6 +398,11 @@ class TestApiVersionCompatibility(_ClientCase):
         self.assertEqual(policy['rpcItems']['privilegedSecretId']['value'], 88)
         self.assertEqual(policy['securityItems']
                          ['isSessionRecordingEnabled']['value'], True)
+        self.assertEqual(policy['securityItems']
+                         ['enableSshCommandRestrictions']['value'], True)
+        self.assertEqual(policy['securityItems']
+                         ['enableSshCommandRestrictions']['policyApplyType'],
+                         'Enforced')
 
         rows = client.list_secrets_by_template(6007, 5)
         self.assertEqual(rows, [{'id': 99, 'name': 'web01'}])
