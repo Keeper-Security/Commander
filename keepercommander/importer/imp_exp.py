@@ -1326,6 +1326,9 @@ def _import(params, file_format, filename, **kwargs):
 
             if import_record.fields:
                 for field in import_record.fields:
+                    if field.type == 'keyValuePairs':
+                        # property file groups are imported as written (see property_file.parse_blocks)
+                        continue
                     if field.type in record_types.RecordFields:
                         rf = record_types.RecordFields[field.type]
                         if rf.type in record_types.FieldTypes:

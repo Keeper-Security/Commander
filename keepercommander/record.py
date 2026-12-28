@@ -225,6 +225,15 @@ class Record:
         """Return typed fields (for v3 records) - returns empty for legacy Record"""
         return []
 
+    @staticmethod
+    def _display_property_file_variables(value, unmask=False):
+        from . import property_file
+        values = value if isinstance(value, list) else [value]
+        blocks = property_file.parse_blocks(values)
+        print('{0:>20s}:'.format('Variables'))
+        for line in property_file.display_lines(blocks, unmask=unmask):
+            print(line)
+
     def display(self, unmask=False):
         print('')
         print('{0:>20s}: {1:<20s}'.format('UID', self.record_uid))
@@ -250,6 +259,10 @@ class Record:
                 # Skip fileRef fields - they're shown in Attachments section
                 # Check for both 'fileRef' and 'fileRef:' (with trailing colon when no label)
                 if field_name.rstrip(':') in ('fileRef', 'addressRef', 'cardRef'):
+                    continue
+                # Property file variable groups: one block per group, values masked like the Vault
+                if field_name.split(':', 1)[0] == 'keyValuePairs':
+                    Record._display_property_file_variables(c['value'], unmask)
                     continue
                 # Special handling for passkey fields - display nicely instead of raw JSON
                 if field_name.rstrip(':').lower() == 'passkey':
