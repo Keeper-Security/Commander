@@ -301,6 +301,8 @@ parser.add_argument('--data-dir', dest='data_dir', action='store', help='Directo
 parser.add_argument('--new-login', dest='new_login', action='store_true', help='Force full login flow (bypass persistent login)')
 parser.add_argument('--config-file', dest='config_file', action='store_true',
                     help='Store credentials in config.json instead of the OS-native keychain')
+parser.add_argument('--batch-file', dest='batch_file', action='store', metavar='PATH',
+                    help='Run Commander commands from a file (one per line); stops on the first error')
 parser.add_argument('command', nargs='?', type=str, action='store', help='Command')
 parser.add_argument('options', nargs='*', action='store', help='Options')
 parser.error = usage
@@ -371,7 +373,7 @@ def main(from_package=False):
                 # Boolean flags: skip only the flag itself (no value follows).
                 value_main_parser_args = ['--config', '--server', '--user', '--password',
                                           '--launched-with-shortcut', '--proxy',
-                                          '--data-dir', '-ks', '-ku', '-kp', '-lwsc']
+                                          '--data-dir', '--batch-file', '-ks', '-ku', '-kp', '-lwsc']
                 bool_main_parser_args = ['--version', '--debug', '--silent', '--batch-mode',
                                          '--unmask-all', '--fail-on-throttle',
                                          '--new-login', '--config-file', '--skip-scan']
@@ -461,6 +463,17 @@ def main(from_package=False):
         print(f'Keeper Commander, version {__version__}')
         return
 
+    if opts.batch_file:
+        if opts.command:
+            logging.error('Error: --batch-file cannot be combined with a command')
+            sys.exit(1)
+        try:
+            with open(opts.batch_file, 'r') as f:
+                params.commands.extend(x.strip() for x in f)
+        except OSError as e:
+            logging.error('Error: cannot read batch file "%s": %s', opts.batch_file, e.strerror)
+            sys.exit(1)
+
     # 'keeper -h' with no command → show brief help and exit.
     # 'keeper <command> -h' keeps -h in original_args_after_command for the command.
     if not opts.command and _wants_help(flags):
@@ -480,7 +493,7 @@ def main(from_package=False):
     if opts.command == '?':
         usage('')
 
-    if not opts.command and from_package:
+    if not opts.command and from_package and not opts.batch_file:
         opts.command = 'shell'
 
     # If no command provided, show helpful welcome message
@@ -530,6 +543,8 @@ def main(from_package=False):
                 # uses file-based storage, without forcing a re-login now.
                 params.config[loader.CONFIG_STORAGE_URL] = 'file'
         elif opts.command and not _shadows_command_name(opts.command) and os.path.isfile(opts.command):
+            logging.warning('Deprecated: running commands from a file without --batch-file will be removed '
+                            'in a future release. Use: keeper --batch-file %s', shlex.quote(opts.command))
             with open(opts.command, 'r') as f:
                 lines = f.readlines()
                 params.commands.extend([x.strip() for x in lines])
@@ -540,8 +555,8 @@ def main(from_package=False):
                 if os.path.isfile(opts.command):
                     # A command name always wins over a same-named file in the cwd.
                     logging.warning('File "%s" was not run as a batch file because the name is reserved '
-                                    'for a Commander command. Use "./%s" to run the file.',
-                                    opts.command, opts.command)
+                                    'for a Commander command. Use "keeper --batch-file %s" to run the file.',
+                                    opts.command, shlex.quote(opts.command))
                 # Use the filtered original argument order to preserve proper flag/value pairing
                 options = ' '.join([shlex.quote(x) for x in original_args_after_command]) if original_args_after_command else ''
                 # Inject --new-login / --config-file into login if main parser captured them

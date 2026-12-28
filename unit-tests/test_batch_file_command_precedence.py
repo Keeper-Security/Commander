@@ -69,7 +69,7 @@ class TestBatchFilePrecedence(TestCase):
         with mock.patch('keepercommander.__main__.logging.warning') as warning:
             self._run(['keeper', 'sync-down'])
         warning.assert_called_once()
-        self.assertIn('./%s', warning.call_args[0][0])
+        self.assertIn('--batch-file', warning.call_args[0][0])
         self.assertIn('sync-down', warning.call_args[0])
 
     def test_no_warning_without_a_same_named_file(self):
