@@ -1183,7 +1183,8 @@ class LoginV3API:
         if as_of_ms is not None and held is not None and as_of_ms < held:
             logging.debug('Ignoring stale enforcements: asOfMs %s < held %s', as_of_ms, held)
             return False, as_of_ms
-        enforcements = decamelize(json.loads(MessageToJson(rs.Enforcements, preserving_proto_field_name=False)))
+        as_json = MessageToJson(rs.Enforcements, preserving_proto_field_name=False)
+        enforcements = decamelize(json.loads(as_json))
         LoginV3API.applyEnforcements(params, enforcements, as_of_ms)
         return True, as_of_ms
 

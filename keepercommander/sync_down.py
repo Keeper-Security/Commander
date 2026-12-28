@@ -100,7 +100,6 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
     # Only the first request tells an incremental sync from a full one. A CLEAR
     # page in the middle of a full sync does not change that.
     incremental = bool(token)
-    newest_marker_ms = None
     while not done:
         if token:
             request.continuationToken = token
@@ -132,9 +131,11 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
         # Read markers before the Keeper Drive gate below: they are sent whether or
         # not Keeper Drive is enabled for the user.
         if response.HasField('keeperDriveData'):
-            page_ms = enforcement_refresh.newest_marker_ms(response.keeperDriveData.enforcementChangeMarkers)
-            if page_ms is not None and (newest_marker_ms is None or page_ms > newest_marker_ms):
-                newest_marker_ms = page_ms
+            drive_data = response.keeperDriveData
+            # Record per page: params.sync_down_token advances page by page, so a
+            # failure on a later page must not lose markers from an earlier one.
+            markers = drive_data.enforcementChangeMarkers
+            enforcement_refresh.note_markers(params, enforcement_refresh.newest_marker_ms(markers), incremental)
 
         if len(response.notificationSync) > 0:
             notification_center.process_notification_sync(params, response.notificationSync)
@@ -703,8 +704,6 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
         params.sync_down_token = response.continuationToken
 
     params.revision = revision
-
-    enforcement_refresh.note_markers(params, newest_marker_ms, incremental)
 
     for sf in params.shared_folder_cache.values():
         owner = sf.get('owner_username')

@@ -92,14 +92,20 @@ def refresh_if_due(params, now=None):    # type: (KeeperParams, Optional[float])
     now = time.monotonic() if now is None else now
     if params.enforcements_refresh_due is not None and now < params.enforcements_refresh_due:
         return False
+    if not params.session_token:
+        # communicate_rest clears the token when the session expires. Keep the
+        # marker and try again after the next login.
+        return False
 
     from .loginv3 import LoginV3API
 
     as_of_ms = None
     applied = False
+    error = None
     try:
         applied, as_of_ms = LoginV3API.refreshEnforcements(params)
     except Exception as e:
+        error = e
         logging.debug('Enforcement refresh failed: %s', e)
 
     # as_of_ms is None when the server did not report a time. The refresh then
@@ -112,8 +118,8 @@ def refresh_if_due(params, now=None):    # type: (KeeperParams, Optional[float])
 
     attempt = params.enforcements_refresh_attempts + 1
     if attempt >= RETRY_MAX_ATTEMPTS:
-        logging.warning('Enforcements could not be refreshed after %d attempts. '
-                        'They update again at the next login.', attempt)
+        logging.warning('Enforcements could not be refreshed after %d attempts (%s). '
+                        'They update again at the next login.', attempt, error or 'no usable response')
         params.enforcements_pending_ms = None
         params.enforcements_refresh_due = None
         params.enforcements_refresh_attempts = 0

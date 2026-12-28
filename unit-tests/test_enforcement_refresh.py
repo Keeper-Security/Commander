@@ -14,6 +14,8 @@ def marker(ms, role_id=1, deleted=False):
 def make_params():
     params = KeeperParams()
     er.reset(params)
+    params.session_token = 'token'
+    params.account_uid_bytes = b'0123456789abcdef'
     return params
 
 
@@ -145,3 +147,120 @@ def test_marker_field_round_trip():
     drive.enforcementChangeMarkers.add(roleId=0, changedAtMs=5, deleted=True)
     parsed = SyncDown_pb2.KeeperDriveData.FromString(drive.SerializeToString())
     assert er.newest_marker_ms(parsed.enforcementChangeMarkers) == 5
+
+
+def test_new_params_start_with_empty_state_without_reset():
+    params = KeeperParams()
+    assert params.enforcements_as_of_ms is None
+    assert params.enforcements_pending_ms is None
+    assert params.enforcements_refresh_due is None
+    assert params.enforcements_refresh_attempts == 0
+
+
+def test_clear_session_resets_all_fields():
+    params = KeeperParams()
+    params.enforcements_as_of_ms = 7
+    params.enforcements_pending_ms = 9
+    params.enforcements_refresh_due = 3.0
+    params.enforcements_refresh_attempts = 2
+    params.clear_session()
+    assert params.enforcements_as_of_ms is None
+    assert params.enforcements_pending_ms is None
+    assert params.enforcements_refresh_due is None
+    assert params.enforcements_refresh_attempts == 0
+
+
+def test_failed_attempt_sets_later_due_time():
+    params = make_params()
+    params.session_token = 'token'
+    er.note_markers(params, 100, incremental=True, now=0.0)
+    with patch.object(LoginV3API, 'refreshEnforcements', side_effect=RuntimeError('x')) as fetch:
+        er.refresh_if_due(params, now=1000.0)
+        assert params.enforcements_refresh_due > 1000.0
+        er.refresh_if_due(params, now=1000.0)
+        assert fetch.call_count == 1
+
+
+def test_no_fetch_without_session_token_and_marker_kept():
+    params = make_params()
+    params.session_token = None
+    er.note_markers(params, 100, incremental=True, now=0.0)
+    with patch.object(LoginV3API, 'refreshEnforcements') as fetch:
+        assert not er.refresh_if_due(params, now=1000.0)
+        fetch.assert_not_called()
+    assert params.enforcements_pending_ms == 100
+
+
+def test_unknown_as_of_counts_as_complete():
+    params = make_params()
+    params.session_token = 'token'
+    er.note_markers(params, 100, incremental=True, now=0.0)
+    with patch.object(LoginV3API, 'refreshEnforcements', return_value=(True, None)):
+        assert er.refresh_if_due(params, now=1000.0)
+    assert params.enforcements_pending_ms is None
+
+
+def test_stale_response_keeps_marker_pending():
+    params = make_params()
+    params.session_token = 'token'
+    er.note_markers(params, 100, incremental=True, now=0.0)
+    with patch.object(LoginV3API, 'refreshEnforcements', return_value=(False, 40)):
+        assert not er.refresh_if_due(params, now=1000.0)
+    assert params.enforcements_pending_ms == 100
+    assert params.enforcements_refresh_attempts == 1
+
+
+def test_apply_enforcements_drops_zero_as_of_and_strips_key():
+    params = make_params()
+    LoginV3API.applyEnforcements(params, {'strings': [], 'as_of_ms': '5'}, None)
+    assert params.enforcements == {'strings': []}
+    assert params.enforcements_as_of_ms is None
+
+
+def _sync_response(markers, has_more=False):
+    rs = SyncDown_pb2.SyncDownResponse()
+    rs.continuationToken = b'next'
+    rs.hasMore = has_more
+    for ms in markers:
+        rs.keeperDriveData.enforcementChangeMarkers.add(roleId=1, changedAtMs=ms)
+    return rs
+
+
+def _run_sync(params, responses):
+    from keepercommander import sync_down
+    with patch('keepercommander.sync_down.api.communicate_rest', side_effect=responses), \
+            patch('keepercommander.sync_down._sync_record_types'), \
+            patch('keepercommander.sync_down.convert_keys.change_key_types'), \
+            patch('keepercommander.sync_down.enforcement_refresh.refresh_if_due'):
+        sync_down._sync_down_impl(params)
+
+
+def test_sync_down_incremental_records_marker():
+    params = make_params()
+    params.sync_down_token = b'old'
+    _run_sync(params, [_sync_response([42])])
+    assert params.enforcements_pending_ms == 42
+
+
+def test_sync_down_full_sync_skips_marker_not_newer_than_held():
+    params = make_params()
+    params.enforcements_as_of_ms = 100
+    _run_sync(params, [_sync_response([100])])
+    assert params.enforcements_pending_ms is None
+
+
+def test_sync_down_full_sync_records_newer_marker():
+    params = make_params()
+    params.enforcements_as_of_ms = 100
+    _run_sync(params, [_sync_response([101])])
+    assert params.enforcements_pending_ms == 101
+
+
+def test_sync_down_keeps_first_page_marker_when_later_page_fails():
+    params = make_params()
+    params.sync_down_token = b'old'
+    try:
+        _run_sync(params, [_sync_response([42], has_more=True), RuntimeError('page 2')])
+    except RuntimeError:
+        pass
+    assert params.enforcements_pending_ms == 42
