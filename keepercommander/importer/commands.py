@@ -21,7 +21,7 @@ from typing import Optional, List, Dict, Tuple
 
 from . import imp_exp
 from .. import api, record_types
-from .importer import (SharedFolder, Team, Permission, Record, PathDelimiter, normalize_folder_path,
+from .importer import (SharedFolder, NestedSharedFolder, Team, Permission, Record, PathDelimiter, normalize_folder_path,
                        path_components, replace_email_domain, BaseDownloadMembership,
                        BaseDownloadRecordType, RecordType)
 from .pam_membership import (membership_safe_name, apply_pam_project_prefix,
@@ -113,6 +113,9 @@ import_parser.add_argument('-s', '--shared', dest='shared', action='store_true',
 import_parser.add_argument('--nsf', dest='use_nsf', action='store_true',
                            help='import folders and records into Nested Share Folders '
                                 '(json, csv, keepass, cyberark, cyberark_portal, …)')
+import_parser.add_argument('--no-nsf', dest='no_nsf', action='store_true',
+                           help='import folders listed in "nested_shared_folders" as personal folders '
+                                'instead of Nested Share Folders')
 import_parser.add_argument('--folder-depth', dest='folder_depth', action='store', type=_positive_int_arg,
                            help=f'NSF only: maximum resulting folder depth '
                                 f'(default {MAX_NESTED_SHARE_FOLDER_DEPTH}); folders beyond this depth '
@@ -221,7 +224,8 @@ download_membership_parser.exit = suppress_exit
 
 
 apply_membership_parser = argparse.ArgumentParser(prog='apply-membership', description='Loads shared folder membership from JSON file')
-apply_membership_parser.add_argument('--full-sync', dest='full_sync', action='store_true', help='Update and remove membership also.')
+apply_membership_parser.add_argument('--full-sync', dest='full_sync', action='store_true',
+                                     help='Update and remove membership also. Nested Share Folder access is only added, never removed.')
 apply_membership_parser.add_argument('--unsafe', dest='unsafe', action='store_true', help='Combined with --full-sync. Will remove yourself from folders where you have no permission.')
 apply_membership_parser.add_argument('--pam-project', dest='pam_project', action='store',
                                     help='Map bare CyberArk safe paths under PAM Environments/{project}/ '
@@ -569,6 +573,7 @@ class DownloadMembershipCommand(Command):
                 override_records = False
 
         added_folders = []  # type: List[SharedFolder]
+        added_nested_folders = []  # type: List[NestedSharedFolder]
         added_teams = []    # type: List[Team]
         added_records = []  # type: List[Record]
 
@@ -612,6 +617,16 @@ class DownloadMembershipCommand(Command):
                         obj.path = path.replace('\0', PathDelimiter)
                     if obj.path:
                         added_folders.append(obj)
+            elif isinstance(obj, NestedSharedFolder):
+                obj.path = (obj.path or '').strip()
+                if import_into and obj.path:
+                    obj.path = f'{import_into}{PathDelimiter}{obj.path}'
+                if old_domain and new_domain:
+                    for p in obj.permissions or []:
+                        if not p.uid:
+                            p.name = replace_email_domain(p.name, old_domain, new_domain)
+                if obj.path:
+                    added_nested_folders.append(obj)
             elif isinstance(obj, Team):
                 if old_domain and new_domain and obj.members:
                     obj.members = [replace_email_domain(x, old_domain, new_domain) for x in obj.members]
@@ -632,6 +647,7 @@ class DownloadMembershipCommand(Command):
         added_folders = _apply_shared_subfolder_policy(added_folders, sub_folder_action)
 
         shared_folders = {}  # type: Dict[str, SharedFolder]
+        nested_folders = {}  # type: Dict[str, NestedSharedFolder]
         teams = {}           # type: Dict[str, Team]
         existing_records = []  # type: List[Record]
 
@@ -642,6 +658,9 @@ class DownloadMembershipCommand(Command):
                     if isinstance(obj, SharedFolder):
                         if obj.uid:
                             shared_folders[obj.uid] = obj
+                    elif isinstance(obj, NestedSharedFolder):
+                        if obj.uid:
+                            nested_folders[obj.uid] = obj
                     elif isinstance(obj, Team):
                         if obj.uid:
                             teams[obj.uid] = obj
@@ -650,10 +669,13 @@ class DownloadMembershipCommand(Command):
             except:
                 pass
 
-        if added_folders or added_teams or added_records:
+        if added_folders or added_nested_folders or added_teams or added_records:
             for sf in added_folders:
                 if sf.uid and sf.uid in shared_folders:
                     del shared_folders[sf.uid]
+            for nsf in added_nested_folders:
+                if nsf.uid and nsf.uid in nested_folders:
+                    del nested_folders[nsf.uid]
             for t in added_teams:
                 if t.uid and t.uid in teams:
                     del teams[t.uid]
@@ -662,15 +684,19 @@ class DownloadMembershipCommand(Command):
 
             memberships = []
             memberships.extend(shared_folders.values())
+            memberships.extend(nested_folders.values())
             memberships.extend(teams.values())
             memberships.extend(existing_records)
             memberships.extend(added_folders)
+            memberships.extend(added_nested_folders)
             memberships.extend(added_teams)
             memberships.extend(added_records)
             json_exporter = KeeperJsonExporter()
             json_exporter.do_export(file_name, memberships)
             if len(added_folders) > 0:
                 logging.info('%d shared folder memberships added.', len(added_folders))
+            if len(added_nested_folders) > 0:
+                logging.info('%d nested shared folder memberships added.', len(added_nested_folders))
             if len(added_teams) > 0:
                 logging.info('%d team memberships added.', len(added_teams))
             if len(added_records) > 0:
@@ -1005,6 +1031,7 @@ class ApplyMembershipCommand(Command):
             return
 
         shared_folders = []  # type: List[SharedFolder]
+        nested_folders = []  # type: List[NestedSharedFolder]
         teams = []     # type: List[Team]
         secret_records = []  # type: List[Record]
 
@@ -1012,6 +1039,8 @@ class ApplyMembershipCommand(Command):
         for obj in json_importer.do_import(file_name, users_only=True):
             if isinstance(obj, SharedFolder):
                 shared_folders.append(obj)
+            if isinstance(obj, NestedSharedFolder):
+                nested_folders.append(obj)
             if isinstance(obj, Team):
                 teams.append(obj)
             if isinstance(obj, Record) and obj.shares:
@@ -1049,6 +1078,16 @@ class ApplyMembershipCommand(Command):
 
         if len(teams) > 0:
             imp_exp.import_teams(params, teams, full_sync)
+
+        if nested_folders:
+            if full_sync:
+                logging.warning('--full-sync does not remove Nested Share Folder access; '
+                                'only the access listed in the file is granted.')
+            api.sync_down(params)
+            from .nsf_import import apply_nsf_folder_permissions, resolve_existing_nsf_folders
+            resolved = resolve_existing_nsf_folders(params, nested_folders)
+            if resolved:
+                apply_nsf_folder_permissions(params, resolved)
 
         if len(secret_records) > 0:
             imp_exp.apply_secret_share_records(params, secret_records)

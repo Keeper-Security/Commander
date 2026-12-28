@@ -98,6 +98,117 @@ def resolve_nsf_folder(params, identifier):  # type: (KeeperParams, Optional[str
     return None
 
 
+def _path_key(comps):  # type: (Iterable[str]) -> Tuple[str, ...]
+    return tuple(c.casefold() for c in comps if c)
+
+
+def nsf_folder_uid_lookup(params, nested_folders):
+    # type: (KeeperParams, List[Any]) -> Dict[Tuple[str, ...], str]
+    """Map each exported NSF path to its folder UID when that UID still exists in this vault."""
+    lookup = {}  # type: Dict[Tuple[str, ...], str]
+    for fol in nested_folders or []:
+        uid = getattr(fol, 'uid', None)
+        key = _path_key(path_components(fol.path or ''))
+        if not uid or not key:
+            continue
+        if is_nsf_folder(params, uid):
+            lookup[key] = uid
+        else:
+            logging.debug('Nested Share Folder UID %s for "%s" is not in this vault; matching by path',
+                          uid, fol.path)
+    return lookup
+
+
+def split_nsf_records(records, nested_folders, classic_folders, domain_is_classic=True):
+    # type: (List[Any], List[Any], List[Any], bool) -> Tuple[List[Any], List[Any]]
+    """Split records into ``(classic, nsf)`` by the folders declared in ``nested_shared_folders``.
+
+    A record folder is NSF when its path sits under a declared NSF path. A declared classic
+    shared folder wins when it is the closer match, so a classic folder under an NSF path stays
+    classic. A record folder with a ``domain`` names a classic shared folder unless
+    *domain_is_classic* is False (``--shared`` puts every path into ``domain``).
+    A record keeps only the folders of the same kind as its first folder.
+    """
+    nsf_keys = {_path_key(path_components(f.path or '')) for f in nested_folders or []}
+    classic_keys = {_path_key(path_components(f.path or '')) for f in classic_folders or []}
+    nsf_keys.discard(())
+    classic_keys.discard(())
+
+    def _is_nsf(fol):
+        if fol.domain and domain_is_classic:
+            return False
+        comps = []
+        if fol.domain:
+            comps.extend(path_components(fol.domain))
+        if fol.path:
+            comps.extend(path_components(fol.path))
+        key = _path_key(comps)
+        for n in range(len(key), 0, -1):
+            if key[:n] in classic_keys:
+                return False
+            if key[:n] in nsf_keys:
+                return True
+        return False
+
+    classic = []
+    nsf = []
+    for rec in records or []:
+        if not rec.folders:
+            classic.append(rec)
+            continue
+        kinds = [_is_nsf(fol) for fol in rec.folders]
+        keep = [fol for fol, kind in zip(rec.folders, kinds) if kind == kinds[0]]
+        if len(keep) < len(rec.folders):
+            logging.warning('Record "%s" is in both Nested Share Folders and other folders; '
+                            'only the %s folders are used',
+                            getattr(rec, 'title', None) or getattr(rec, 'uid', None) or '',
+                            'Nested Share' if kinds[0] else 'personal and shared')
+            rec.folders = keep
+        (nsf if kinds[0] else classic).append(rec)
+    return classic, nsf
+
+
+def resolve_existing_nsf_folders(params, nested_folders):
+    # type: (KeeperParams, List[Any]) -> List[Any]
+    """Point each nested folder at a Nested Share Folder that already exists. Nothing is created.
+
+    The exported UID is used when it is still a Nested Share Folder in this vault, so a folder
+    renamed or moved after the membership file was written still gets its permissions. Otherwise
+    the folder is found by path. Folders that are not found are left out.
+    """
+    resolved = []
+    for fol in nested_folders or []:
+        uid = getattr(fol, 'uid', None)
+        if uid and is_nsf_folder(params, uid):
+            current_name = ((getattr(params, 'nested_share_folders', None) or {}).get(uid) or {}).get('name')
+            comps = [c for c in path_components(fol.path or '') if c]
+            if current_name and comps and current_name.casefold() != comps[-1].casefold():
+                logging.info('Nested Share Folder "%s" matched by UID %s (now named "%s")',
+                             fol.path, uid, current_name)
+            resolved.append(fol)
+            continue
+        if uid:
+            logging.debug('Nested Share Folder UID %s for "%s" is not in this vault; matching by path',
+                          uid, fol.path)
+            fol.uid = None
+        parent = ''
+        found = ''
+        for comp in path_components(fol.path or ''):
+            if not comp:
+                continue
+            found = find_nsf_child(params, comp, parent) or ''
+            if not found:
+                break
+            parent = found
+        if found:
+            fol.uid = found
+            resolved.append(fol)
+        else:
+            logging.warning('Nested Share Folder "%s" was not found; its permissions were not applied',
+                            fol.path)
+    return resolved
+
+
 def flatten_record_folder_paths(records):  # type: (List[ImportRecord]) -> None
     """Collapse domain + path into a single NSF path on each record folder."""
     for record in records:
@@ -333,9 +444,13 @@ def _folder_comp_lists(folders, records, folder_depth=None):
     return targets
 
 
-def prepare_nsf_folders(params, folders, records, base_parent_uid='', folder_depth=None):
-    # type: (KeeperParams, List[ImportSharedFolder], List[ImportRecord], str, Optional[int]) -> Tuple[int, List[Tuple[str, str, str]]]
+def prepare_nsf_folders(params, folders, records, base_parent_uid='', folder_depth=None, known_folder_uids=None):
+    # type: (KeeperParams, List[ImportSharedFolder], List[ImportRecord], str, Optional[int], Optional[Dict[Tuple[str, ...], str]]) -> Tuple[int, List[Tuple[str, str, str]]]
     """Create NSF folder trees for import shared folders and record folders.
+
+    *known_folder_uids* maps a casefolded path (from ``nested_shared_folders``) to an
+    existing folder UID. Those folders are reused before any name match, so a folder
+    renamed or moved after export is not created again.
 
     Builds the full tree first, then creates missing folders **by depth** in
     batches of up to 100 (``vault/folders/v3/add``), with throttle retries.
@@ -382,6 +497,14 @@ def prepare_nsf_folders(params, folders, records, base_parent_uid='', folder_dep
                 continue
             parent_uid = uid_by_path.get(parent_tuple, base_parent_uid or '')
             name = path_tuple[-1]
+            known_uid = (known_folder_uids or {}).get(_path_key(path_tuple))
+            if known_uid:
+                current_name = ((getattr(params, 'nested_share_folders', None) or {}).get(known_uid) or {}).get('name')
+                if current_name and current_name.casefold() != name.casefold():
+                    logging.info('Nested Share Folder "%s" matched by UID %s (now named "%s")',
+                                 PathDelimiter.join(path_tuple), known_uid, current_name)
+                uid_by_path[path_tuple] = known_uid
+                continue
             existing = find_nsf_child(params, name, parent_uid)
             if existing:
                 uid_by_path[path_tuple] = existing
@@ -563,11 +686,15 @@ def apply_nsf_folder_permissions(
     for fol in nsf_folders:
         if fol.uid in failed_inheritance_uids:
             continue
+        def _folder_flag(attr, default):
+            value = getattr(fol, attr, None)
+            return value if value is not None else default
+
         folder_role = classic_perms_to_nsf_role(
-            fol.manage_users if fol.manage_users is not None else manage_users,
-            fol.manage_records if fol.manage_records is not None else manage_records,
-            fol.can_edit if fol.can_edit is not None else can_edit,
-            fol.can_share if fol.can_share is not None else can_share,
+            _folder_flag('manage_users', manage_users),
+            _folder_flag('manage_records', manage_records),
+            _folder_flag('can_edit', can_edit),
+            _folder_flag('can_share', can_share),
         )
 
         for perm in fol.permissions or []:
@@ -604,7 +731,11 @@ def apply_nsf_folder_permissions(
             else:
                 uid_str = str(raw_uid).strip()
 
-            recipient, as_team = _classify_team_uid(name, uid_str)
+            try:
+                recipient, as_team = _classify_team_uid(name, uid_str)
+            except ValueError as exc:
+                logging.warning('NSF permission on "%s" skipped: %s', fol.path or fol.uid, exc)
+                continue
             if not recipient:
                 continue
 
