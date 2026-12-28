@@ -15,7 +15,7 @@ from typing import Any, List, Dict, Optional
 
 import google
 
-from . import api, utils, crypto, convert_keys, notification_center
+from . import api, utils, crypto, convert_keys, notification_center, enforcement_refresh
 from .nested_share_folder import sync as nested_share_folder_sync
 from .display import bcolors, Spinner
 from .params import KeeperParams, RecordOwner
@@ -42,6 +42,8 @@ def sync_down(params, record_types=False):   # type: (KeeperParams, bool) -> Non
     finally:
         if spinner:
             spinner.stop()
+    # Outside the spinner and not blocking: fetches only once the due time has passed.
+    enforcement_refresh.refresh_if_due(params)
 
 
 def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) -> None
@@ -95,6 +97,10 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
     revision = params.revision
     full_sync = False
     done = False
+    # Only the first request tells an incremental sync from a full one. A CLEAR
+    # page in the middle of a full sync does not change that.
+    incremental = bool(token)
+    newest_marker_ms = None
     while not done:
         if token:
             request.continuationToken = token
@@ -122,6 +128,13 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
             notification_center.clear_cache(params)
             if nsf_enabled:
                 nested_share_folder_sync.clear_caches(params)
+
+        # Read markers before the Keeper Drive gate below: they are sent whether or
+        # not Keeper Drive is enabled for the user.
+        if response.HasField('keeperDriveData'):
+            page_ms = enforcement_refresh.newest_marker_ms(response.keeperDriveData.enforcementChangeMarkers)
+            if page_ms is not None and (newest_marker_ms is None or page_ms > newest_marker_ms):
+                newest_marker_ms = page_ms
 
         if len(response.notificationSync) > 0:
             notification_center.process_notification_sync(params, response.notificationSync)
@@ -690,6 +703,8 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
         params.sync_down_token = response.continuationToken
 
     params.revision = revision
+
+    enforcement_refresh.note_markers(params, newest_marker_ms, incremental)
 
     for sf in params.shared_folder_cache.values():
         owner = sf.get('owner_username')

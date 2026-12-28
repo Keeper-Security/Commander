@@ -1,4 +1,4 @@
-import APIRequest_pb2 as _APIRequest_pb2
+from . import APIRequest_pb2 as _APIRequest_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import message as _message
@@ -8,12 +8,14 @@ from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 DESCRIPTOR: _descriptor.FileDescriptor
 
 class AccountSummaryRequest(_message.Message):
-    __slots__ = ("summaryVersion", "includeRecentActivity")
+    __slots__ = ("summaryVersion", "includeRecentActivity", "enforcementsOnly")
     SUMMARYVERSION_FIELD_NUMBER: _ClassVar[int]
     INCLUDERECENTACTIVITY_FIELD_NUMBER: _ClassVar[int]
+    ENFORCEMENTSONLY_FIELD_NUMBER: _ClassVar[int]
     summaryVersion: int
     includeRecentActivity: bool
-    def __init__(self, summaryVersion: _Optional[int] = ..., includeRecentActivity: _Optional[bool] = ...) -> None: ...
+    enforcementsOnly: bool
+    def __init__(self, summaryVersion: _Optional[int] = ..., includeRecentActivity: _Optional[bool] = ..., enforcementsOnly: _Optional[bool] = ...) -> None: ...
 
 class AccountSummaryElements(_message.Message):
     __slots__ = ("clientKey", "settings", "keysInfo", "syncLogs", "isEnterpriseAdmin", "license", "group", "Enforcements", "Images", "personalLicense", "fixSharedFolderRecords", "usernames", "devices", "isShareAdmin", "accountRecovery", "accountRecoveryPrompt", "minMasterPasswordLengthNoPrompt", "forbidKeyType2", "forbidKeyType1", "disallowedFeatures", "lockAlertsSiemsConfigs")
@@ -340,16 +342,18 @@ class Result(_message.Message):
     def __init__(self, resultCode: _Optional[str] = ..., message: _Optional[str] = ..., result: _Optional[str] = ...) -> None: ...
 
 class Enforcements(_message.Message):
-    __slots__ = ("strings", "booleans", "longs", "jsons")
+    __slots__ = ("strings", "booleans", "longs", "jsons", "asOfMs")
     STRINGS_FIELD_NUMBER: _ClassVar[int]
     BOOLEANS_FIELD_NUMBER: _ClassVar[int]
     LONGS_FIELD_NUMBER: _ClassVar[int]
     JSONS_FIELD_NUMBER: _ClassVar[int]
+    ASOFMS_FIELD_NUMBER: _ClassVar[int]
     strings: _containers.RepeatedCompositeFieldContainer[KeyValue]
     booleans: _containers.RepeatedCompositeFieldContainer[KeyValueBoolean]
     longs: _containers.RepeatedCompositeFieldContainer[KeyValueLong]
     jsons: _containers.RepeatedCompositeFieldContainer[KeyValue]
-    def __init__(self, strings: _Optional[_Iterable[_Union[KeyValue, _Mapping]]] = ..., booleans: _Optional[_Iterable[_Union[KeyValueBoolean, _Mapping]]] = ..., longs: _Optional[_Iterable[_Union[KeyValueLong, _Mapping]]] = ..., jsons: _Optional[_Iterable[_Union[KeyValue, _Mapping]]] = ...) -> None: ...
+    asOfMs: int
+    def __init__(self, strings: _Optional[_Iterable[_Union[KeyValue, _Mapping]]] = ..., booleans: _Optional[_Iterable[_Union[KeyValueBoolean, _Mapping]]] = ..., longs: _Optional[_Iterable[_Union[KeyValueLong, _Mapping]]] = ..., jsons: _Optional[_Iterable[_Union[KeyValue, _Mapping]]] = ..., asOfMs: _Optional[int] = ...) -> None: ...
 
 class MissingAccountShareKey(_message.Message):
     __slots__ = ("role_id", "publicKey")
