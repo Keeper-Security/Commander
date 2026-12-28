@@ -16,6 +16,7 @@ import logging
 import os
 import platform
 import requests
+import shlex
 import signal
 import socket
 import struct
@@ -1388,7 +1389,7 @@ class PAMTunnelStartCommand(Command):
                 tunnel_parts.extend(['--pid-file', pid_file])
             if no_trickle_ice:
                 tunnel_parts.append('--no-trickle-ice')
-            bg_cmd.append(' '.join(tunnel_parts))
+            bg_cmd.append(' '.join(shlex.quote(p) for p in tunnel_parts))
 
             print(f"{bcolors.OKBLUE}Starting tunnel in background...{bcolors.ENDC}")
             try:
