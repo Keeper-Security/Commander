@@ -674,7 +674,6 @@ class DockerSetupBase:
         from ...config_storage.loader import CONFIG_STORAGE_URL, _is_os_keychain_url
         config_storage = params.config.get(CONFIG_STORAGE_URL, '') if isinstance(params.config, dict) else ''
         if _is_os_keychain_url(config_storage):
-            print(file=sys.stderr)
             raise CommandError(
                 command_name,
                 f'{bcolors.FAIL}{bcolors.BOLD}Error:{bcolors.ENDC} '

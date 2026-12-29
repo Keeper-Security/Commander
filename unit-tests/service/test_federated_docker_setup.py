@@ -150,7 +150,7 @@ class TestFederatedSetup(unittest.TestCase):
                 )
 
         self.assertNotIn('OIDC JWT', stdout.getvalue())
-        self.assertEqual(stderr.getvalue(), '\n')
+        self.assertEqual(stderr.getvalue(), '')
 
     def test_service_docker_setup_defaults_jwt_path_and_skips_ksm_checks_for_oidc(self):
         from keepercommander.service.commands.service_docker_setup import (
@@ -234,7 +234,7 @@ class TestFederatedSetup(unittest.TestCase):
             with self.assertRaises(CommandError):
                 DockerSetupBase._require_file_based_config(params, 'slack-app-setup')
 
-        self.assertEqual(stderr.getvalue(), '\n')
+        self.assertEqual(stderr.getvalue(), '')
 
     def test_integration_setup_skips_ksm_checks_for_oidc(self):
         from keepercommander.service.commands.integrations.slack_app_setup import (

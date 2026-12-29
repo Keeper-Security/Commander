@@ -66,12 +66,14 @@ class SailPointAppSetupCommand(IntegrationSetupCommand):
     def get_banned_commands(self) -> tuple:
         return tuple(SAILPOINT_BANNED_COMMANDS)
 
-    def get_integration_service_name(self):
+    def get_integration_service_name(self) -> None:
         """SailPoint runs in Commander Service Mode; there is no SailPoint container."""
         return None
 
-    def _build_docker_compose_builder(self, setup_result, service_config,
-                                      record_uid: str, config=None):
+    def _build_docker_compose_builder(
+        self, setup_result: SetupResult, service_config: ServiceConfig,
+        record_uid: str, config=None,
+    ) -> DockerComposeBuilder:
         """Build the Commander-only service used by Compose and Kubernetes."""
         cfg = asdict(service_config)
         cfg['commands'] = self.sanitize_service_commands(cfg.get('commands') or '')

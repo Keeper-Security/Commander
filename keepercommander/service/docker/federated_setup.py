@@ -22,7 +22,6 @@ import re
 import shlex
 import shutil
 import stat
-import sys
 import tempfile
 import time
 import urllib.parse
@@ -64,7 +63,6 @@ FEDERATED_ADMIN_ACCOUNT_ERROR = (
 def require_federated_client_account(params, command_name: str) -> None:
     """Reject known administrator accounts before starting OIDC provisioning."""
     if getattr(params, 'is_enterprise_admin', False) is True:
-        print(file=sys.stderr)
         raise CommandError(command_name, FEDERATED_ADMIN_ACCOUNT_ERROR)
 
 

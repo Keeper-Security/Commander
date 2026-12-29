@@ -9,12 +9,11 @@
 # Contact: ops@keepersecurity.com
 #
 
-"""Identify Service Mode's own config records and folders so they can be hidden from commands."""
+"""Identify Service Mode-owned records and folders so commands cannot access them."""
 
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 from collections import UserDict
 from collections.abc import MutableMapping
@@ -44,98 +43,7 @@ _GUARDED_FOLDER_CACHE_ATTRS = (
 # Commander's own session (config.json) and Service Mode's own runtime (service_config.json)
 # config files -- always attached under these exact, hardcoded names, never user-choosable.
 _RESERVED_ATTACHMENT_NAMES = frozenset({'config.json', 'service_config.json'})
-_SERVICE_MODE_APP_TITLE_PREFIX = 'commander service mode'
-
-
-def _application_record_title(data) -> Optional[str]:
-    """Return the title only for a KSM application record payload."""
-    if not isinstance(data, dict) or data.get('type') != 'app':
-        return None
-    title = data.get('title')
-    return title if isinstance(title, str) else None
-
-
-def _record_data_dict(record_cache_entry):
-    if not isinstance(record_cache_entry, dict):
-        return None
-    data = record_cache_entry.get('data_unencrypted')
-    if isinstance(data, bytes):
-        try:
-            data = data.decode('utf-8')
-        except UnicodeDecodeError:
-            return None
-    if isinstance(data, str):
-        try:
-            data = json.loads(data)
-        except (TypeError, ValueError):
-            return None
-    return data if isinstance(data, dict) else None
-
-
-def get_protected_service_mode_ksm_app_uids(params) -> Dict[str, str]:
-    """Return UIDs/titles of setup-owned KSM apps protected from Service Mode.
-
-    New Compose files pin the app UID, which also covers customized app names.
-    The title-prefix fallback protects the standard Service Mode app names in
-    older deployments whose Compose files predate the UID marker.
-    """
-    # Keep the marker with the Docker setup configuration; import lazily to
-    # avoid pulling Docker setup modules into the command utility at import time.
-    from ..docker.models import DockerSetupConstants
-
-    app_uid_env = DockerSetupConstants.SERVICE_MODE_KSM_APP_UID_ENV
-    protected: Dict[str, str] = {}
-    pinned_uid = (os.environ.get(app_uid_env) or '').strip()
-
-    if pinned_uid:
-        from ..commands.integrations.approvals_setup import is_valid_keeper_uid
-        from ..decorators.logging import logger
-
-        if is_valid_keeper_uid(pinned_uid):
-            protected[pinned_uid] = '<Service Mode KSM application>'
-        else:
-            logger.warning(
-                'protected_records: %s is set but is not a valid record UID; '
-                'falling back to app-title matching',
-                app_uid_env,
-            )
-
-    if params is None:
-        return protected
-
-    caches = []
-    record_cache = getattr(params, 'record_cache', None)
-    if isinstance(record_cache, dict):
-        caches.append(record_cache)
-
-    nested_data = getattr(params, 'nested_share_record_data', None)
-    if isinstance(nested_data, dict):
-        caches.append({
-            uid: value.get('data_json')
-            for uid, value in nested_data.items()
-            if isinstance(value, dict)
-        })
-
-    seen = set()
-    for cache in caches:
-        for uid, entry in cache.items():
-            if uid in seen:
-                continue
-            seen.add(uid)
-            if cache is record_cache:
-                if not isinstance(entry, dict) or entry.get('version') != 5:
-                    continue
-                data = _record_data_dict(entry)
-            else:
-                data = entry if isinstance(entry, dict) else None
-            title = _application_record_title(data)
-            if title and (
-                uid == pinned_uid
-                or title.casefold().startswith(_SERVICE_MODE_APP_TITLE_PREFIX)
-            ):
-                protected[uid] = title
-
-    return protected
+_SERVICE_MODE_APP_TITLE_PREFIX = 'commander service mode - '
 
 
 def _attachment_file_uids(record) -> list:
@@ -192,12 +100,20 @@ def get_protected_record_title_set() -> FrozenSet[str]:
 
 
 def get_protected_record_uids(params) -> Dict[str, str]:
-    """Resolve current UIDs of Service Mode's own config records ({uid: title}), matching by title plus each integration's pinned UID env var (_PINNED_RECORD_UID_ENVS); not cached, since a stale result on this security check is worse than the cost of a full-vault scan."""
+    """Resolve protected UIDs from environment markers and vault titles.
+
+    This scan is intentionally uncached because stale protection is unsafe.
+    """
     from ..commands.integrations.approvals_setup import is_valid_keeper_uid
     from ..decorators.logging import logger
+    from ..docker.models import DockerSetupConstants
 
+    pinned_uid_envs = {
+        **_PINNED_RECORD_UID_ENVS,
+        DockerSetupConstants.SERVICE_MODE_KSM_APP_UID_ENV: '<Service Mode KSM application>',
+    }
     found: Dict[str, str] = {}
-    for env_name, label in _PINNED_RECORD_UID_ENVS.items():
+    for env_name, label in pinned_uid_envs.items():
         uid = (os.environ.get(env_name) or '').strip()
         if not uid:
             continue
@@ -211,6 +127,7 @@ def get_protected_record_uids(params) -> Dict[str, str]:
 
     from ... import vault
     from ...commands.pam_import.record_loader import (
+        iter_accessible_record_uids,
         load_pam_record,
     )
 
@@ -220,17 +137,7 @@ def get_protected_record_uids(params) -> Dict[str, str]:
     reserved_file_uids: Set[str] = set()
     pending_attachments: Dict[str, list] = {}
     record_cache = getattr(params, 'record_cache', None)
-    record_uids = list(record_cache) if isinstance(record_cache, dict) else []
-    seen_record_uids = set(record_uids)
-    for attr in ('nested_share_records', 'nested_share_record_data'):
-        cache = getattr(params, attr, None)
-        if isinstance(cache, dict):
-            for uid in cache:
-                if uid not in seen_record_uids:
-                    seen_record_uids.add(uid)
-                    record_uids.append(uid)
-
-    for uid in record_uids:
+    for uid in iter_accessible_record_uids(params):
         try:
             if isinstance(record_cache, dict) and uid in record_cache:
                 record = vault.KeeperRecord.load(params, uid)
@@ -249,6 +156,14 @@ def get_protected_record_uids(params) -> Dict[str, str]:
 
         if (record.title or '').lower() in protected_titles:
             found[uid] = record.title
+        elif (
+            isinstance(record, vault.ApplicationRecord)
+            and (
+                uid in found
+                or (record.title or '').casefold().startswith(_SERVICE_MODE_APP_TITLE_PREFIX)
+            )
+        ):
+            found[uid] = record.title or '<Service Mode KSM application>'
         elif _has_reserved_legacy_attachment(record):
             found[uid] = '<record with a reserved config attachment>'
 
