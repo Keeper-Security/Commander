@@ -21,7 +21,10 @@ import unittest
 import uuid
 from unittest import TestCase, mock
 
+from keepercommander.service.docker.models import DockerSetupConstants
 from keepercommander.service.docker.compose_builder import DockerComposeBuilder
+
+SERVICE_MODE_KSM_APP_UID_ENV = DockerSetupConstants.SERVICE_MODE_KSM_APP_UID_ENV
 
 
 def _base_config(**overrides):
@@ -44,7 +47,9 @@ def _base_config(**overrides):
 
 
 def _build(config, commander_service_name='commander', commander_container_name='keeper-service'):
-    setup_result = mock.Mock(record_uid='rec-uid-123', b64_config='b64==')
+    setup_result = mock.Mock(
+        record_uid='rec-uid-123', app_uid='app-uid-123', b64_config='b64=='
+    )
     builder = DockerComposeBuilder(
         setup_result, config,
         commander_service_name=commander_service_name,
@@ -65,6 +70,25 @@ class TestNgrokCloudflareRegression(TestCase):
         command = _command_for(_base_config())
         for flag in ('-ng', '-cf', '-ts', '-cd', '-cfd', '-tst'):
             self.assertNotIn(flag, command)
+
+    def test_commander_environment_pins_setup_ksm_app_uid(self):
+        result = _build(_base_config())
+        self.assertEqual(
+            result['services']['commander']['environment'][SERVICE_MODE_KSM_APP_UID_ENV],
+            'app-uid-123',
+        )
+
+    def test_setup_ksm_app_uid_marker_cannot_be_overridden_by_caller(self):
+        builder = DockerComposeBuilder(
+            mock.Mock(record_uid='rec-uid-123', app_uid='app-uid-123', b64_config='b64=='),
+            _base_config(),
+            commander_environment={SERVICE_MODE_KSM_APP_UID_ENV: 'attacker-chosen-uid'},
+        )
+        result = builder.build_dict()
+        self.assertEqual(
+            result['services']['commander']['environment'][SERVICE_MODE_KSM_APP_UID_ENV],
+            'app-uid-123',
+        )
 
     def test_ngrok_enabled_produces_ng_and_cd_flags_unchanged(self):
         result = _build(_base_config(
@@ -464,6 +488,7 @@ exit 0
         class _FakeSetupResult:
             b64_config = 'ZmFrZS1rc20tY29uZmln'
             record_uid = 'smoke-test-record-uid'
+            app_uid = None
 
         compose = DockerComposeBuilder(_FakeSetupResult(), config).build_dict()
         compose = copy.deepcopy(compose)

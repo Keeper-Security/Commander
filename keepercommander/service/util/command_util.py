@@ -346,7 +346,11 @@ class CommandExecutor:
 
             # Only SailPoint's own record is exempt from handle_command's guard; every other
             # protected record (and the folder cache, which has no exemption) stays hidden throughout.
-            handle_command_uids = {uid: title for uid, title in protected_uids.items() if uid != sailpoint_uid}
+            handle_command_uids = {
+                uid: title
+                for uid, title in protected_uids.items()
+                if uid != sailpoint_uid
+            }
 
             with hide_from_folder_cache(params, protected_folder_uids), \
                     hide_from_record_cache(params, handle_command_uids):
@@ -358,7 +362,9 @@ class CommandExecutor:
                         response = CommandExecutor.encrypt_response(response)
                         return response, status_code
 
-                with hide_from_record_cache(params, protected_uids):
+                with hide_from_record_cache(
+                    params, protected_uids
+                ):
                     return_value, printed_output, log_output = CommandExecutor.capture_output_and_logs(params, command)
             response = return_value if return_value else printed_output
 

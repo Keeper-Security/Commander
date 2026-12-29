@@ -66,6 +66,28 @@ class SailPointAppSetupCommand(IntegrationSetupCommand):
     def get_banned_commands(self) -> tuple:
         return tuple(SAILPOINT_BANNED_COMMANDS)
 
+    def get_integration_service_name(self) -> None:
+        """SailPoint runs in Commander Service Mode; there is no SailPoint container."""
+        return None
+
+    def _build_docker_compose_builder(
+        self, setup_result: SetupResult, service_config: ServiceConfig,
+        record_uid: str, config=None,
+    ) -> DockerComposeBuilder:
+        """Build the Commander-only service used by Compose and Kubernetes."""
+        cfg = asdict(service_config)
+        cfg['commands'] = self.sanitize_service_commands(cfg.get('commands') or '')
+        return DockerComposeBuilder(
+            setup_result,
+            cfg,
+            commander_service_name=self.get_commander_service_name(),
+            commander_container_name=self.get_commander_container_name(),
+            commander_environment={
+                DOCKER_RECORD_ENV: setup_result.record_uid,
+                self.get_record_env_key(): record_uid,
+            },
+        )
+
     def collect_integration_config(self, params, transfer_target_default: str = ''):
         print(f"\n{bcolors.BOLD}SHARE ENTITLEMENTS:{bcolors.ENDC}")
         print(f"  Control which share entitlements SailPoint may manage via Service Mode")
@@ -192,17 +214,8 @@ class SailPointAppSetupCommand(IntegrationSetupCommand):
 
         try:
             self._write_ksm_secret_files(setup_result)
-            cfg = asdict(service_config)
-            cfg['commands'] = self.sanitize_service_commands(cfg.get('commands') or '')
-            builder = DockerComposeBuilder(
-                setup_result,
-                cfg,
-                commander_service_name=self.get_commander_service_name(),
-                commander_container_name=self.get_commander_container_name(),
-                commander_environment={
-                    DOCKER_RECORD_ENV: setup_result.record_uid,
-                    self.get_record_env_key(): record_uid,
-                },
+            builder = self._build_docker_compose_builder(
+                setup_result, service_config, record_uid, config
             )
             self._write_private_file(compose_file, builder.build())
             DockerSetupPrinter.print_success(

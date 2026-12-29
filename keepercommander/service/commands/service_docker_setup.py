@@ -69,11 +69,8 @@ class ServiceDockerSetupCommand(Command, DockerSetupBase):
     def execute(self, params, **kwargs):
         """Main execution flow for standalone command"""
         command_name = self.get_parser().prog
-        self._require_file_based_config(params, command_name)
-        config_path = self._require_commander_config_file(
-            command_name,
-            kwargs.get('config_path'),
-            params,
+        config_path = self.resolve_commander_config_path(
+            kwargs.get('config_path'), params
         )
         login_mode, federated_options = self.collect_login_options(
             login_flow=kwargs.get('login_flow'),
@@ -86,6 +83,7 @@ class ServiceDockerSetupCommand(Command, DockerSetupBase):
             kubernetes_namespace=kwargs.get('kubernetes_namespace'),
             kubernetes_service_account=kwargs.get('kubernetes_service_account'),
             command_name=command_name,
+            params=params,
             default_oidc_token_file=os.path.join(
                 os.path.dirname(config_path),
                 DockerSetupConstants.OIDC_MOUNTED_TOKEN_DIRECTORY,
@@ -93,6 +91,11 @@ class ServiceDockerSetupCommand(Command, DockerSetupBase):
             ),
             keeper_server=params.server,
         )
+        if login_mode is DockerLoginMode.KSM:
+            self._require_file_based_config(params, command_name)
+            config_path = self._require_commander_config_file(
+                command_name, config_path, params
+            )
 
         DockerSetupPrinter.print_header("Docker Setup")
 

@@ -22,6 +22,8 @@ from typing import List, Optional
 
 class DockerSetupConstants:
     """Defaults for docker setup."""
+    SERVICE_MODE_KSM_APP_UID_ENV = 'SERVICE_MODE_KSM_APP_UID'
+
     DEFAULT_FOLDER_NAME = 'Commander Service Mode - Docker'
     DEFAULT_APP_NAME = 'Commander Service Mode - KSM App'
     DEFAULT_RECORD_NAME = 'Commander Service Mode Docker Config'

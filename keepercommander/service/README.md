@@ -535,6 +535,13 @@ vault data key and grants full-vault access, so protect the Docker record and
 KSM bootstrap credentials accordingly. Integration sidecars continue to use
 their existing KSM configuration.
 
+**Upgrade note:** Newly generated Compose files pin the Service Mode KSM app UID
+so Service Mode can protect custom-named apps from its own commands. Existing
+deployments with a custom app name and an older Compose file do not have this
+marker. Re-run the same setup command with the original `--app-name`, then
+deploy the regenerated Compose file to enable UID-based protection. Standard
+Service Mode app names continue to be recognized by title.
+
 Service Mode honors `KEEPER_CONFIG_FILE` as a config-path override when loading
 its parameters. OIDC startup points it into a private, read-only temporary
 directory and removes that directory on exit.

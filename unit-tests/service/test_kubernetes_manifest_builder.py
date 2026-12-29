@@ -14,6 +14,9 @@ from keepercommander.service.commands.service_docker_setup import (
     ServiceDockerSetupCommand,
 )
 from keepercommander.service.commands.create_service import CreateService
+from keepercommander.service.commands.integrations.sailpoint_app_setup import (
+    SailPointAppSetupCommand,
+)
 from keepercommander.service.docker.federated_setup import FederatedSetupOptions
 from keepercommander.service.docker.compose_builder import DockerComposeBuilder
 from keepercommander.service.docker.kubernetes_builder import (
@@ -530,6 +533,40 @@ class TestKubernetesManifestBuilder(unittest.TestCase):
             self.assertIn('name: commander-slack', manifest)
             self.assertIn('name: slack-app', manifest)
             self.assertEqual(result['secret_file_paths'], {})
+
+    def test_sailpoint_manifest_contains_only_commander_service(self):
+        command = SailPointAppSetupCommand()
+        setup_result = self._setup_result()
+        service_config = ServiceConfig(**self._config())
+        compose_services = command._build_docker_compose_builder(
+            setup_result, service_config, 'sailpoint-record-uid'
+        ).build_dict()['services']
+
+        self.assertEqual(set(compose_services), {'commander-sailpoint'})
+        commander_environment = compose_services['commander-sailpoint']['environment']
+        self.assertEqual(commander_environment['COMMANDER_RECORD'], 'record-uid')
+        self.assertEqual(commander_environment['SAILPOINT_RECORD'], 'sailpoint-record-uid')
+
+        builder = KubernetesManifestBuilder(
+            setup_result,
+            self._config(),
+            namespace='keeper-oidc',
+            service_account='oidc-rotation-test',
+            audience='https://keepersecurity.com',
+            compose_services=compose_services,
+            commander_service_name=command.get_commander_service_name(),
+            integration_service_name=command.get_integration_service_name(),
+        )
+        resources = list(yaml.safe_load_all(builder.build()))
+        deployments = [
+            resource['metadata']['name']
+            for resource in resources if resource['kind'] == 'Deployment'
+        ]
+        self.assertEqual(deployments, ['commander-sailpoint'])
+        self.assertFalse(any(
+            resource['metadata']['name'] == 'sailpoint-app'
+            for resource in resources
+        ))
 
     def test_deployment_steps_include_integration_status_commands(self):
         output = StringIO()

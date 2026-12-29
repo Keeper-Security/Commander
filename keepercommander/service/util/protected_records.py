@@ -9,7 +9,7 @@
 # Contact: ops@keepersecurity.com
 #
 
-"""Identify Service Mode's own config records and folders so they can be hidden from commands."""
+"""Identify Service Mode-owned records and folders so commands cannot access them."""
 
 from __future__ import annotations
 
@@ -43,6 +43,7 @@ _GUARDED_FOLDER_CACHE_ATTRS = (
 # Commander's own session (config.json) and Service Mode's own runtime (service_config.json)
 # config files -- always attached under these exact, hardcoded names, never user-choosable.
 _RESERVED_ATTACHMENT_NAMES = frozenset({'config.json', 'service_config.json'})
+_SERVICE_MODE_APP_TITLE_PREFIX = 'commander service mode - '
 
 
 def _attachment_file_uids(record) -> list:
@@ -99,12 +100,20 @@ def get_protected_record_title_set() -> FrozenSet[str]:
 
 
 def get_protected_record_uids(params) -> Dict[str, str]:
-    """Resolve current UIDs of Service Mode's own config records ({uid: title}), matching by title plus each integration's pinned UID env var (_PINNED_RECORD_UID_ENVS); not cached, since a stale result on this security check is worse than the cost of a full-vault scan."""
+    """Resolve protected UIDs from environment markers and vault titles.
+
+    This scan is intentionally uncached because stale protection is unsafe.
+    """
     from ..commands.integrations.approvals_setup import is_valid_keeper_uid
     from ..decorators.logging import logger
+    from ..docker.models import DockerSetupConstants
 
+    pinned_uid_envs = {
+        **_PINNED_RECORD_UID_ENVS,
+        DockerSetupConstants.SERVICE_MODE_KSM_APP_UID_ENV: '<Service Mode KSM application>',
+    }
     found: Dict[str, str] = {}
-    for env_name, label in _PINNED_RECORD_UID_ENVS.items():
+    for env_name, label in pinned_uid_envs.items():
         uid = (os.environ.get(env_name) or '').strip()
         if not uid:
             continue
@@ -118,6 +127,7 @@ def get_protected_record_uids(params) -> Dict[str, str]:
 
     from ... import vault
     from ...commands.pam_import.record_loader import (
+        iter_accessible_record_uids,
         load_pam_record,
     )
 
@@ -127,17 +137,7 @@ def get_protected_record_uids(params) -> Dict[str, str]:
     reserved_file_uids: Set[str] = set()
     pending_attachments: Dict[str, list] = {}
     record_cache = getattr(params, 'record_cache', None)
-    record_uids = list(record_cache) if isinstance(record_cache, dict) else []
-    seen_record_uids = set(record_uids)
-    for attr in ('nested_share_records', 'nested_share_record_data'):
-        cache = getattr(params, attr, None)
-        if isinstance(cache, dict):
-            for uid in cache:
-                if uid not in seen_record_uids:
-                    seen_record_uids.add(uid)
-                    record_uids.append(uid)
-
-    for uid in record_uids:
+    for uid in iter_accessible_record_uids(params):
         try:
             if isinstance(record_cache, dict) and uid in record_cache:
                 record = vault.KeeperRecord.load(params, uid)
@@ -156,6 +156,14 @@ def get_protected_record_uids(params) -> Dict[str, str]:
 
         if (record.title or '').lower() in protected_titles:
             found[uid] = record.title
+        elif (
+            isinstance(record, vault.ApplicationRecord)
+            and (
+                uid in found
+                or (record.title or '').casefold().startswith(_SERVICE_MODE_APP_TITLE_PREFIX)
+            )
+        ):
+            found[uid] = record.title or '<Service Mode KSM application>'
         elif _has_reserved_legacy_attachment(record):
             found[uid] = '<record with a reserved config attachment>'
 

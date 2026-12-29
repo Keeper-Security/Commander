@@ -3,6 +3,7 @@ import os
 from unittest import TestCase, mock
 
 from keepercommander import params as params_module, vault
+from keepercommander.commands.pam_import.record_loader import iter_accessible_record_uids
 from keepercommander.subfolder import RootFolderNode, SharedFolderNode
 from keepercommander.utils import generate_uid
 from keepercommander.service.util.protected_records import (
@@ -15,6 +16,9 @@ from keepercommander.service.util.protected_records import (
     hide_from_record_cache,
     resolve_sync_down_exempt_uid,
 )
+from keepercommander.service.docker.models import DockerSetupConstants
+
+SERVICE_MODE_KSM_APP_UID_ENV = DockerSetupConstants.SERVICE_MODE_KSM_APP_UID_ENV
 
 PROTECTED_TITLE = 'Commander Service Mode Config'
 PROTECTED_DOCKER_TITLE = 'Commander Service Mode Docker Config'
@@ -33,10 +37,120 @@ def _record_cache_entry(uid, title, version=2):
     }
 
 
+def _app_record_cache_entry(uid, title):
+    return {
+        'record_uid': uid,
+        'version': 5,
+        'revision': 1,
+        'client_modified_time': 0,
+        'shared': False,
+        'record_key_unencrypted': b'0' * 32,
+        'data_unencrypted': json.dumps({'type': 'app', 'title': title}).encode('utf-8'),
+    }
+
+
 def _params_with_records(entries):
     p = params_module.KeeperParams()
     p.record_cache = {uid: _record_cache_entry(uid, title) for uid, title in entries.items()}
     return p
+
+
+class TestProtectedServiceModeKSMApps(TestCase):
+    def test_pins_custom_app_name_by_uid_marker(self):
+        uid = generate_uid()
+        p = params_module.KeeperParams()
+        p.record_cache = {uid: _app_record_cache_entry(uid, 'Custom Integration App')}
+
+        with mock.patch.dict(os.environ, {SERVICE_MODE_KSM_APP_UID_ENV: uid}, clear=True):
+            result = get_protected_record_uids(p)
+
+        self.assertEqual(result, {uid: 'Custom Integration App'})
+
+    def test_legacy_service_mode_app_name_is_protected_without_uid_marker(self):
+        uid = generate_uid()
+        p = params_module.KeeperParams()
+        p.record_cache = {
+            uid: _app_record_cache_entry(uid, 'Commander Service Mode - Terraform KSM App')
+        }
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            result = get_protected_record_uids(p)
+
+        self.assertEqual(result, {uid: 'Commander Service Mode - Terraform KSM App'})
+
+    def test_unrelated_ksm_app_is_not_protected(self):
+        uid = generate_uid()
+        p = params_module.KeeperParams()
+        p.record_cache = {uid: _app_record_cache_entry(uid, 'My Independent KSM App')}
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            result = get_protected_record_uids(p)
+
+        self.assertEqual(result, {})
+
+    def test_similarly_named_user_app_is_not_protected(self):
+        uid = generate_uid()
+        p = params_module.KeeperParams()
+        p.record_cache = {
+            uid: _app_record_cache_entry(uid, 'Commander Service Mode Custom App')
+        }
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            result = get_protected_record_uids(p)
+
+        self.assertEqual(result, {})
+
+    def test_uid_marker_protects_app_before_it_is_in_cache(self):
+        uid = generate_uid()
+        p = params_module.KeeperParams()
+        p.record_cache = {}
+
+        with mock.patch.dict(os.environ, {SERVICE_MODE_KSM_APP_UID_ENV: uid}, clear=True):
+            result = get_protected_record_uids(p)
+
+        self.assertEqual(result, {uid: '<Service Mode KSM application>'})
+
+    def test_legacy_service_mode_app_is_protected_in_nested_share_cache(self):
+        uid = generate_uid()
+        p = params_module.KeeperParams()
+        p.record_cache = {}
+        p.nested_share_records = {uid: {'version': 5}}
+        p.nested_share_record_data = {
+            uid: {'data_json': {'type': 'app', 'title': 'Commander Service Mode - App'}}
+        }
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            result = get_protected_record_uids(p)
+
+        self.assertEqual(result, {uid: 'Commander Service Mode - App'})
+
+    def test_protects_folders_containing_pinned_apps(self):
+        uid = generate_uid()
+        folder_uid = generate_uid()
+        p = params_module.KeeperParams()
+        p.record_cache = {uid: _app_record_cache_entry(uid, 'Custom Integration App')}
+        p.subfolder_record_cache = {folder_uid: {uid}}
+
+        with mock.patch.dict(os.environ, {SERVICE_MODE_KSM_APP_UID_ENV: uid}, clear=True):
+            protected_uids = get_protected_record_uids(p)
+
+        self.assertEqual(get_protected_folder_uids(p, protected_uids), {folder_uid})
+
+    def test_accessible_uids_include_unprotected_records_inside_record_cache_guard(self):
+        p = params_module.KeeperParams()
+        p.record_cache = {'PROTECTED': {}, 'CLASSIC': {}}
+        p.nested_share_records = {'PROTECTED': {}, 'NSF': {}}
+        p.nested_share_record_data = {
+            'PROTECTED': {},
+            'NSF_DATA': {},
+            'CLASSIC': {},
+        }
+
+        with hide_from_record_cache(p, {'PROTECTED': 'Protected record'}):
+            self.assertEqual(
+                set(iter_accessible_record_uids(p)),
+                {'CLASSIC', 'NSF', 'NSF_DATA'},
+            )
 
 
 class TestGetProtectedRecordTitleSet(TestCase):

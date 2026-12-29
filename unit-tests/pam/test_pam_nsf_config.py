@@ -58,6 +58,42 @@ class TestPamVaultTarget(unittest.TestCase):
         self.assertEqual(record.title, 'Fresh')
         self.assertEqual(record.fields[0].value, ['after'])
 
+    def test_load_pam_record_supports_nsf_application_records(self):
+        params = _make_params()
+        record_uid = 'nsf_application_uid'
+        params.record_cache = {}
+        params.nested_share_records = {record_uid: {'version': 5}}
+        params.nested_share_record_data = {
+            record_uid: {'data_json': {'type': 'app', 'title': 'Nested App'}}
+        }
+
+        record = load_pam_record(params, record_uid)
+
+        self.assertIsInstance(record, vault.ApplicationRecord)
+        self.assertEqual(record.title, 'Nested App')
+
+    def test_load_pam_record_does_not_treat_v3_app_type_as_application_record(self):
+        params = _make_params()
+        record_uid = 'nsf_typed_app_uid'
+        params.record_cache = {}
+        params.nested_share_records = {record_uid: {'version': 3}}
+        params.nested_share_record_data = {
+            record_uid: {
+                'data_json': {
+                    'type': 'app',
+                    'title': 'Custom typed record',
+                    'fields': [],
+                    'custom': [],
+                }
+            }
+        }
+
+        record = load_pam_record(params, record_uid)
+
+        self.assertIsInstance(record, vault.TypedRecord)
+        self.assertNotIsInstance(record, vault.ApplicationRecord)
+        self.assertEqual(record.title, 'Custom typed record')
+
     @mock.patch('keepercommander.commands.pam.vault_target.api.sync_down')
     @mock.patch('keepercommander.commands.pam.vault_target.move_record_v3')
     @mock.patch('keepercommander.commands.pam.vault_target.FolderMoveCommand')
