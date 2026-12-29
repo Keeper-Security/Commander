@@ -181,3 +181,33 @@ class TestApproverPreflight(Quiet):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestReasonOrTicketOnlyWorkflow(Quiet):
+    def load(self, data):
+        with self.assertLogs(level='WARNING') as cm:
+            logging.getLogger().warning('sentinel')
+            opts = PamWorkflowOptions.load(data)
+        return opts, [m for m in cm.output if 'sentinel' not in m]
+
+    def test_reason_only_warns_and_is_ignored(self):
+        opts, warnings = self.load({'require_reason': True})
+        self.assertIsNone(opts)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('approvals_needed > 0', warnings[0])
+
+    def test_ticket_only_warns_and_is_ignored(self):
+        opts, warnings = self.load({'require_ticket': True})
+        self.assertIsNone(opts)
+        self.assertEqual(len(warnings), 1)
+
+    def test_a_plain_trivial_block_does_not_warn(self):
+        opts, warnings = self.load({'approvals_needed': 0})
+        self.assertIsNone(opts)
+        self.assertEqual(warnings, [])
+
+    def test_with_approvals_it_is_kept_without_warning(self):
+        opts, warnings = self.load({'approvals_needed': 1, 'require_reason': True, 'require_ticket': True,
+                                  'approvers': [{'principal': {'type': 'user', 'email': 'a@example.com'}}]})
+        self.assertTrue(opts.require_reason and opts.require_ticket)
+        self.assertEqual(warnings, [])

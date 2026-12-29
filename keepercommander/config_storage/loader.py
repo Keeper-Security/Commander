@@ -55,6 +55,15 @@ def _is_os_keychain_url(url):  # type: (Optional[str]) -> bool
     return urlparse(url).scheme == _OS_KEYCHAIN_SCHEME
 
 
+_INSECURE_KEYRING_MARKERS = ('fail', 'null', 'plaintext', 'keyrings.alt', 'file')
+
+
+def _is_insecure_keyring_backend(backend):
+    """True for backends that do not provide OS-native encrypted storage (plaintext/file/null/fail)."""
+    ident = '{}.{}'.format(backend.__class__.__module__, backend.__class__.__name__).lower()
+    return any(marker in ident for marker in _INSECURE_KEYRING_MARKERS)
+
+
 def is_os_keychain_available():  # type: () -> bool
     """Return True if a real OS-native keychain is available and usable.
 
@@ -69,7 +78,14 @@ def is_os_keychain_available():  # type: () -> bool
     try:
         import keyring
         backend = keyring.get_keyring()
-        if 'fail' in backend.__class__.__module__.lower():
+        candidates = [backend]
+        # ChainerBackend delegates to several backends; every viable one must be OS-native
+        if backend.__class__.__name__ == 'ChainerBackend':
+            try:
+                candidates = [b for b in backend.backends if b.priority > 0]
+            except Exception:
+                candidates = [backend]
+        if not candidates or any(_is_insecure_keyring_backend(b) for b in candidates):
             logging.debug(
                 'OS keychain not available (backend module: %s). '
                 'Falling back to file-based config storage.',
@@ -243,7 +259,8 @@ def store_config_properties(params):
 
     if params.config_filename:
         try:
-            with open(params.config_filename, 'w') as fd:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
+            with os.fdopen(os.open(params.config_filename, flags, 0o600), 'w') as fd:
                 json.dump(config_json, fd, ensure_ascii=False, indent=2)
             # Secrets are written to the file only with file-based storage
             if config_json.get(CONFIG_STORAGE_URL, 'file') == 'file':

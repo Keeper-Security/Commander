@@ -14,6 +14,7 @@ from keeper_secrets_manager_core.utils import url_safe_str_to_bytes
 
 
 META_PATH = 'meta'
+PROFILE_LINK_PATH = 'profile'
 
 
 def get_vertex_content(vertex, path=META_PATH):
@@ -131,6 +132,10 @@ def build_meta_version_upgrade(content=None):
 
 
 class TunnelDAG:
+    # set by commands that configure a PAM profile; configure_resource then marks the record as a profile
+    pam_profile_uid = None
+    pam_profile_protocol = None
+
     def __init__(self, params, encrypted_session_token, encrypted_transmission_key, record_uid: str,
                  is_config=False, transmission_key=None):
         config_uid = None
@@ -160,6 +165,56 @@ class TunnelDAG:
             import logging
             logging.debug(f"Error loading config: {e}")
         self._defer_saves = False
+
+    def get_profile_uid(self, record_uid):
+        # a record linked to a PAM profile has a LINK edge with path "profile" to the profile vertex
+        vertex = self.linking_dag.get_vertex(record_uid) if self.linking_dag.has_graph else None
+        if vertex is None:
+            return None
+        for edge in vertex.edges:
+            if edge and edge.edge_type == EdgeType.LINK and edge.path == PROFILE_LINK_PATH and edge.active:
+                return edge.head_uid
+        return None
+
+    def settings_owner_uid(self, record_uid):
+        # a linked record has no PAM settings of its own and reads the meta of its profile
+        return self.get_profile_uid(record_uid) or record_uid
+
+    def get_profile_protocol(self, record_uid):
+        profile_uid = self.get_profile_uid(record_uid)
+        if not profile_uid:
+            return None
+        content = self._local_resource_meta(profile_uid)
+        return content.get('protocol') if isinstance(content, dict) else None
+
+    def is_pam_profile(self, record_uid):
+        vertex = self.linking_dag.get_vertex(record_uid) if self.linking_dag.has_graph else None
+        return vertex is not None and vertex.vertex_type == RefType.PAM_PROFILE
+
+    def _profile_meta(self, resource_uid, meta):
+        # a profile keeps its protocol in the plaintext meta, so users of linked records can launch without profile access
+        if resource_uid == self.pam_profile_uid and self.pam_profile_protocol:
+            return {**meta, 'protocol': self.pam_profile_protocol}
+        return meta
+
+    def _mark_pam_profile(self, rq, resource_uid):
+        if resource_uid == self.pam_profile_uid:
+            rq.pamProfile = True
+        return rq
+
+    def configure_pam_profile(self, resource_uid):
+        # KRouter fixes the vertex type on the first write, so the profile is created by configure_resource
+        # with pamProfile, which also links it to the PAM configuration; a legacy DAG write here would create a plain record
+        from ...pam.router_helper import router_configure_resource
+        meta = self._profile_meta(resource_uid, build_configure_resource_meta(None))
+        rq = pam_pb2.PAMResourceConfig(
+            recordUid=url_safe_str_to_bytes(resource_uid),
+            networkUid=url_safe_str_to_bytes(self.record.record_uid),
+            meta=json.dumps(meta).encode(),
+            pamProfile=True,
+        )
+        router_configure_resource(self.params, rq)
+        self._sync_local_resource_meta(resource_uid, meta)
 
     def _persist_graph(self):
         if not getattr(self, '_defer_saves', False):
@@ -886,8 +941,9 @@ class TunnelDAG:
                     recordUid=url_safe_str_to_bytes(resource_uid),
                     networkUid=url_safe_str_to_bytes(self.record.record_uid),
                     connectUsers=pam_pb2.UidList(uids=uids),
-                    meta=json.dumps(upgraded_meta).encode(),
+                    meta=json.dumps(self._profile_meta(resource_uid, upgraded_meta)).encode(),
                 )
+                self._mark_pam_profile(rq, resource_uid)
                 if admin_uid is not None:
                     rq.adminUid = url_safe_str_to_bytes(admin_uid)
                 router_configure_resource(self.params, rq)
@@ -952,8 +1008,9 @@ class TunnelDAG:
                 rq = pam_pb2.PAMResourceConfig(
                     recordUid=url_safe_str_to_bytes(resource_uid),
                     networkUid=url_safe_str_to_bytes(self.record.record_uid),
-                    meta=json.dumps(upgraded).encode(),
+                    meta=json.dumps(self._profile_meta(resource_uid, upgraded)).encode(),
                 )
+                self._mark_pam_profile(rq, resource_uid)
                 router_configure_resource(self.params, rq)
                 logging.debug(
                     f"upgrade_resource_meta_to_v1: applied to {resource_uid} via configure_resource"
@@ -975,7 +1032,7 @@ class TunnelDAG:
         self._persist_graph()
 
     def check_if_resource_allowed(self, resource_uid, setting):
-        content = self._local_resource_meta(resource_uid)
+        content = self._local_resource_meta(self.settings_owner_uid(resource_uid))
         return _get_allowed_settings(content).get(setting, False)
 
     def get_resource_setting(self, resource_uid: str, settings_name: str, setting: str) -> str:
@@ -984,7 +1041,7 @@ class TunnelDAG:
         # ex. rotation: user -> machine -> pam_config -> Gobal Default settings
         # Note: Different clients (even different client versions)
         # may have different view on these defaults (Commander, Web Vault, etc.)
-        content = self._local_resource_meta(resource_uid)
+        content = self._local_resource_meta(self.settings_owner_uid(resource_uid))
         res = ''
         if content and isinstance(content, dict):
             if settings_name in content and isinstance(content[settings_name], dict):
@@ -1255,8 +1312,10 @@ class TunnelDAG:
                         rq = pam_pb2.PAMResourceConfig(
                             recordUid=url_safe_str_to_bytes(resource_uid),
                             networkUid=url_safe_str_to_bytes(self.record.record_uid),
-                            meta=json.dumps(self._router_resource_meta(lb_meta, allowed_settings_name)).encode(),
+                            meta=json.dumps(self._profile_meta(
+                                resource_uid, self._router_resource_meta(lb_meta, allowed_settings_name))).encode(),
                         )
+                        self._mark_pam_profile(rq, resource_uid)
                         if 'no_update_services' in explicit_meta:
                             rq.updateServices = not explicit_meta['no_update_services']
                         router_configure_resource(self.params, rq)

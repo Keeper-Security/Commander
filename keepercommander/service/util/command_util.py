@@ -301,6 +301,10 @@ class CommandExecutor:
             # This request's own FILEDATA directory - the only paths Service
             # Mode will treat as safe, not the whole shared OS temp root.
             request_temp_dir = os.path.dirname(temp_files[0]) if temp_files else None
+            # The pam project commands re-check their input file against it (pam_import/service_files.py): defence in
+            # depth behind the --filename restriction below. Reset in the finally clause.
+            if params:
+                params.service_request_temp_dir = request_temp_dir
 
             # Apply every Service Mode restriction to the same tokens the
             # CLI's Command.execute_args parser will receive.
@@ -438,3 +442,6 @@ class CommandExecutor:
             # Log unexpected errors and return a proper error response
             logger.error(f"Unexpected error during command execution: {sanitize_debug_data(str(e))}")
             return {"status": "error", "error": f"Unexpected error: {str(e)}"}, 500
+        finally:
+            if params is not None:
+                params.service_request_temp_dir = None

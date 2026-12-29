@@ -250,7 +250,8 @@ class TestApplyMembershipCommandPam(unittest.TestCase):
             def fake_import_user_permissions(params, shared_folders, full_sync=False, unsafe=False):
                 captured["folders"] = list(shared_folders)
 
-            with mock.patch.object(commands.imp_exp, "import_user_permissions", side_effect=fake_import_user_permissions):
+            with mock.patch.object(commands.api, "sync_down"), \
+                 mock.patch.object(commands.imp_exp, "import_user_permissions", side_effect=fake_import_user_permissions):
                 commands.ApplyMembershipCommand().execute(
                     mock.Mock(),
                     name=path,
@@ -284,7 +285,8 @@ class TestApplyMembershipCommandPam(unittest.TestCase):
             def fake_import_user_permissions(params, shared_folders, full_sync=False, unsafe=False):
                 captured["folders"] = list(shared_folders)
 
-            with mock.patch.object(commands.imp_exp, "import_user_permissions", side_effect=fake_import_user_permissions):
+            with mock.patch.object(commands.api, "sync_down"), \
+                 mock.patch.object(commands.imp_exp, "import_user_permissions", side_effect=fake_import_user_permissions):
                 commands.ApplyMembershipCommand().execute(
                     mock.Mock(),
                     name=path,

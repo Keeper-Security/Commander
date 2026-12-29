@@ -12,7 +12,7 @@ COMMAND_CATEGORIES = {
         'shortcut', 'trash', 'transform-folder', 'password-report', 'find-ownerless',
         'rmdir', 'rndir', 'record-add', 'record-duplicate', 'mv', 'mkdir', 'record-update', 'append-notes',
         'verify-records', 'verify-shared-folders', 'delete-all', 'blank-records', 'delete-corrupted',
-        'ln'
+        'ln', 'property-file'
     },
     
     # Sharing Commands
@@ -127,6 +127,12 @@ COMMAND_CATEGORIES = {
         'mysql', 'postgresql'
     }
 }
+
+# Legacy commands that act on remote systems (password rotation, remote sessions, file sync).
+# Users are warned and asked to confirm once per login session.
+DESTRUCTIVE_LEGACY_COMMANDS = frozenset({
+    'rotate', 'connect', 'ssh', 'ssh-agent', 'rdp', 'rsync', 'mysql', 'postgresql',
+})
 
 def get_command_category(command):
     """Get the category for a given command"""

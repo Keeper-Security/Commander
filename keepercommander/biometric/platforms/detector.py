@@ -43,6 +43,10 @@ class BiometricDetector:
 
         return handlers
 
+    def is_platform_supported(self) -> bool:
+        """Check whether a handler exists for the current system, without probing hardware"""
+        return platform.system() in self._platform_handlers
+
     def detect_platform_capabilities(self) -> Tuple[bool, str]:
         """Detect biometric capabilities for current platform"""
         current_platform = platform.system()

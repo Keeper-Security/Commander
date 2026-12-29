@@ -965,6 +965,9 @@ class PamWorkflowOptions:
             and not obj.time_ranges
         )
         if is_trivial:
+            if obj.require_reason or obj.require_ticket:
+                logging.warning('workflow: require_reason/require_ticket only apply when approvals_needed > 0; '
+                                'workflow ignored')
             return None  # nothing to persist; caller treats as delete/no-op
 
         # V4 warning: approvals_needed > 0 with no approvers

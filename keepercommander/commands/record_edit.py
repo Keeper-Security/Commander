@@ -26,12 +26,14 @@ from urllib.parse import urlunparse
 from .base import Command, RecordMixin, FolderMixin
 from .helpers.timeout import parse_timeout
 from .. import api, utils, vault, record_types, generator, crypto, attachment, record_facades, record_management
+from .. import property_file
 from ..breachwatch import BreachWatch
 from ..commands import recordv3
 from ..enforcement import PasswordComplexityEnforcer, RecordTypeEnforcer
 from ..error import CommandError
 from ..params import KeeperParams, LAST_RECORD_UID
-from ..subfolder import try_resolve_path, find_folders, get_folder_path
+from ..subfolder import try_resolve_path, find_folders, get_folder_path, \
+    SharedFolderFolderNode, SharedFolderNode
 from ..proto import APIRequest_pb2
 from ..recordv3 import RecordV3
 
@@ -183,6 +185,11 @@ paymentCard       Payment Card           object         {"cardNumber": "", "card
 bankAccount       Bank Account           object         {"accountType": "", "routingNumber": "", "accountNumber": ""}
                                                         Checking: 123456789 987654321
 keyPair           Key Pair               object         {"publicKey": "", "privateKey": ""}
+keyValuePairs     Property file          array of       [{"id": "", "name": "", "pairs": [{"key": "", "value": "", "notes": ""}]}]
+                  variable groups        groups         keyValuePairs=$JSON:'[{"name": "prod", "pairs": [{"key": "PORT", "value": "443"}]}]'
+                  (propertyFile only)                   keyValuePairs=$JSON:'{"PORT": "443"}'  (one unnamed group)
+                                                        Replaces every group; a group without "id" gets a new id.
+                                                        Use the "property-file" command to edit single groups/variables.
 
 oneTimeCode       TOTP URL               string         otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP&issuer=Keeper
 note              Masked multiline text  string
@@ -708,6 +715,9 @@ class RecordEditMixin:
                 continue
             field_type = parsed_field.type or 'text'
             field_label = parsed_field.label or ''
+            if field_type == property_file.FIELD_TYPE:
+                self.assign_property_file_variables(record, parsed_field)
+                continue
             skip_validation = not parsed_field.value or parsed_field.value.startswith('$JSON')
             if field_type not in record_types.RecordFields:
                 if not skip_validation:
@@ -874,6 +884,38 @@ class RecordEditMixin:
                     if 0 <= index < len(record.custom):
                         record.custom.pop(index)
 
+        self.ensure_property_file_field(record)
+
+    def ensure_property_file_field(self, record):   # type: (vault.TypedRecord) -> None
+        """A property file always holds its keyValuePairs field with at least one group (Vault behaviour)."""
+        property_file.ensure_field(record)
+
+    def assign_property_file_variables(self, record, parsed_field):
+        # type: (vault.TypedRecord, ParsedFieldValue) -> None
+        """keyValuePairs=$JSON:<groups or variables> replaces the record's variable groups; an empty value clears them."""
+        if not property_file.is_property_file(record):
+            self.on_error(f'Field "{property_file.FIELD_TYPE}" holds property file variables and is only supported '
+                          f'on "{property_file.PROPERTY_FILE_RECORD_TYPE}" records.')
+            return
+        if parsed_field.label:
+            self.on_warning(f'Field "{property_file.FIELD_TYPE}" does not take a label: a property file has a single '
+                            f'variables field. Label "{parsed_field.label}" is ignored.')
+        field = property_file.ensure_field(record, create_default_block=False)
+        if not parsed_field.value:
+            property_file.set_field_blocks(field, [])
+            return
+        if parsed_field.value.startswith('$JSON:'):
+            try:
+                # parsed here rather than by is_json_value so numbers keep their source text, as in the Vault
+                blocks = property_file.blocks_from_json_value(property_file.loads_json_text(parsed_field.value[6:]))
+            except property_file.PropertyFileError as e:
+                self.on_error(f'Field "{property_file.FIELD_TYPE}": {e}')
+                return
+            property_file.set_field_blocks(field, blocks)
+        else:
+            self.on_error(f'Field "{property_file.FIELD_TYPE}": use {property_file.FIELD_TYPE}=$JSON:<groups or variables>, '
+                          'or the "property-file" command to edit groups and variables.')
+
     def upload_attachments(self, params, record, files, stop_on_error):
         # type: (KeeperParams, Union[vault.PasswordRecord, vault.TypedRecord], List[ParsedFieldValue], bool) -> None
         tasks = []
@@ -966,6 +1008,54 @@ class RecordAddCommand(Command, RecordEditMixin):
     def get_parser(self):
         return record_add_parser
 
+    @staticmethod
+    def _check_shared_folder_add_permission(params, folder_uid):
+        """Reject record creation in a shared folder unless the user can manage records."""
+        folder = params.folder_cache.get(folder_uid) if folder_uid else None
+        if isinstance(folder, SharedFolderNode):
+            shared_folder_uid = folder.uid
+        elif isinstance(folder, SharedFolderFolderNode):
+            shared_folder_uid = folder.shared_folder_uid
+        else:
+            return
+
+        shared_folder = params.shared_folder_cache.get(shared_folder_uid)
+        # This is a client-side guard for a server path that may accept an
+        # unauthorized add, so fail closed when the shared-folder ACL is missing.
+        if not shared_folder:
+            raise CommandError(
+                'record-add',
+                'You do not have the required privilege to perform this operation.')
+
+        account_uid = utils.base64_url_encode(params.account_uid_bytes) \
+            if getattr(params, 'account_uid_bytes', None) else None
+        owner_uid = shared_folder.get('owner_account_uid')
+        owner_name = shared_folder.get('owner_username')
+        if owner_uid and account_uid and owner_uid == account_uid:
+            return
+        if owner_name and params.user and owner_name.casefold() == params.user.casefold():
+            return
+
+        user_has_permission = any(
+            (user.get('account_uid') and user.get('account_uid') == account_uid
+             or user.get('username') and params.user
+             and user['username'].casefold() == params.user.casefold())
+            and user.get('manage_records') is True
+            for user in shared_folder.get('users', []))
+        if user_has_permission:
+            return
+
+        team_has_permission = any(
+            team.get('manage_records') is True
+            and team.get('team_uid') in (getattr(params, 'team_cache', {}) or {})
+            for team in shared_folder.get('teams', []))
+        if team_has_permission:
+            return
+
+        raise CommandError(
+            'record-add',
+            'You do not have the required privilege to perform this operation.')
+
     def execute(self, params, **kwargs):
         if kwargs.get('syntax_help') is True:
             print(record_fields_description)
@@ -1022,6 +1112,7 @@ class RecordAddCommand(Command, RecordEditMixin):
         folder_uid = FolderMixin.resolve_folder(params, folder_name)
         if folder_name and not folder_uid:
             raise CommandError('record-add', f'Folder "{folder_name}" cannot be found')
+        self._check_shared_folder_add_permission(params, folder_uid)
 
         self.warnings.clear()
         title = kwargs.get('title')

@@ -36,10 +36,15 @@ class BiometricClient:
 
     def _initialize_platform_handler(self):
         """Initialize platform-specific handler"""
+        if not self.detector.is_platform_supported():
+            # Expected on Linux and other unsupported systems; operations that
+            # need the handler raise "Platform handler not available" on use.
+            logging.debug("Biometric authentication not supported on this platform")
+            return
         try:
             self.platform_handler = self.detector.get_platform_handler()
         except Exception as e:
-            logging.warning("Failed to initialize platform handler: %s", str(e))
+            logging.debug("Failed to initialize platform handler: %s", str(e))
 
     def generate_registration_options(self, params, **kwargs) -> Dict[str, Any]:
         """Generate registration options from Keeper API"""
