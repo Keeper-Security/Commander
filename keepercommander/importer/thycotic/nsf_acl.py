@@ -45,6 +45,11 @@ DELINEA_SECRET_TO_NSF: Dict[str, str] = {
     'list': 'viewer',
 }
 
+REVOKED_ACCESS_ACTION = (
+    'Removed from this secret in Delinea, but Keeper NSF cannot deny access while the '
+    'user still has the folder role — remediate manually (separate folder / remove folder grant)'
+)
+
 REVOKED_ACCESS_SKIP_REASON = (
     'Folder user(s) were removed from this secret in Delinea. Keeper shared folders '
     'grant folder access to every record in the folder, so this secret was not migrated.'
@@ -59,6 +64,11 @@ DOWNGRADED_ACCESS_ACTION = (
     'Secret role in Delinea is lower than the folder role, but Keeper NSF cannot reduce '
     'folder access with a record share, so the user keeps the folder role on this record '
     '— remediate manually (separate folder / lower folder grant)'
+)
+
+ISOLATED_ACCESS_ACTION = (
+    'Secret ACL removes or lowers folder access; Keeper NSF cannot deny access on one '
+    'record, so the secret was moved to a Restricted shared folder with the secret ACL only'
 )
 
 
@@ -359,12 +369,26 @@ def revoked_folder_emails(
     """Emails on the folder ACL omitted from a non-inheriting secret ACL.
 
     Keeper NSF has no deny/no-access record share, so folder cascade would keep
-    these principals on the record. NSF import skips the secret instead of
-    migrating it with extra folder access.
+    these principals on the record. Callers isolate those secrets.
     """
     effective_folder_roles = folder_roles or {}
     effective_secret_roles = secret_roles or {}
     return sorted(email for email in effective_folder_roles if email not in effective_secret_roles)
+
+
+def narrowed_folder_emails(
+    folder_roles: Optional[Dict[str, str]],
+    secret_roles: Optional[Dict[str, str]],
+) -> List[str]:
+    """Emails with folder role removed or lowered by secret ACL.
+
+    Union of revoked_folder_emails() (folder role missing from secret)
+    and emails from downgraded_folder_roles() (folder role higher than secret role).
+    """
+    revoked = revoked_folder_emails(folder_roles, secret_roles)
+    downgraded_tuples = downgraded_folder_roles(folder_roles, secret_roles)
+    downgraded_emails = [email for email, _, _ in downgraded_tuples]
+    return sorted(set(revoked) | set(downgraded_emails))
 
 
 def downgraded_folder_roles(
