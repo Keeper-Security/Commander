@@ -7,7 +7,6 @@ from unittest.mock import MagicMock, patch
 from keepercommander.importer.importer import Record
 from keepercommander.importer.thycotic.nsf_acl import (
     ISOLATED_ACCESS_ACTION,
-    REVOKED_ACCESS_SKIP_REASON,
     UNREADABLE_ACL_SKIP_REASON,
     downgraded_folder_roles,
     merge_nsf_roles,
@@ -636,8 +635,8 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
             ('david@example.com', 'content-manager'),
         })
 
-    def test_downgrade_warns_for_inheriting_secret(self):
-        """Inherit ON with folder row Owner/View still leaves full-manager via the folder."""
+    def test_downgrade_isolates_inheriting_secret(self):
+        """Inherit ON with folder row Owner/View cannot leave full-manager on the record."""
         folder_rows = [
             {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'View'},
         ]
@@ -650,10 +649,30 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         secret = {'id': 7, 'name': 'Inherited', 'enableInheritPermissions': True}
 
         with self.assertLogs(level='WARNING'):
-            self._apply(secret, 10, folders, [])
+            record = self._apply(secret, 10, folders, [])
 
-        self.assertEqual(self.importer._nsf_downgraded_access,
-                         [(7, 'Inherited', 'priya@example.com', 'full-manager', 'viewer')])
+        self.assertFalse(record._nsf_skip)
+        self.assertEqual(record.folders[0].path, 'Finance - Restricted')
+        grants = {(perm.name, perm.role) for perm in self.last_shared_folders[0].permissions}
+        self.assertEqual(grants, {('priya@example.com', 'viewer')})
+
+    def test_inherit_on_folder_only_rows_stay_in_original_folder(self):
+        """Inherit ON folder-only rows keep folderAccessRoleName grants."""
+        folder_rows = [
+            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': None},
+        ]
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': folder_rows,
+            },
+        }
+        secret = {'id': 7, 'name': 'Inherited', 'enableInheritPermissions': True}
+
+        record = self._apply(secret, 10, folders, [])
+
+        self.assertFalse(record._nsf_skip)
+        self.assertEqual(self.last_shared_folders, [])
 
     def test_revocation_isolates_secret_to_restricted_folder(self):
         """Folder owner omitted from secret → Restricted folder with secret ACL only."""
@@ -758,7 +777,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         self.assertEqual(record.folders[0].path, 'Finance - Restricted')
         self.assertEqual(self.importer._nsf_pending_restricted[0].permissions, [])
 
-    def test_inherit_on_with_empty_secret_rows_is_not_skipped(self):
+    def test_inherit_on_absent_from_bulk_secret_permissions_stays_in_folder(self):
         folder_rows = [
             {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
         ]
@@ -770,10 +789,68 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         }
         secret = {'id': 7, 'name': 'Inherited', 'enableInheritPermissions': True}
 
-        record = self._apply(secret, 10, folders, [])
+        # Complete bulk map contains rows only for another secret, not secret 7.
+        record = self._apply(
+            secret, 10, folders, [],
+            secret_permissions={99: [{'userId': 2, 'secretAccessRoleName': 'View'}]},
+        )
 
         self.assertFalse(record._nsf_skip)
-        self.assertEqual(self.importer._nsf_revoked_access, [])
+        self.assertEqual(self.last_shared_folders, [])
+        self.assertFalse(getattr(record, 'folders', None))
+
+    def test_inherit_on_isolation_keeps_folder_only_principal(self):
+        folder_rows = [
+            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': None},
+            {'userId': 3, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'View'},
+        ]
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': folder_rows,
+            },
+        }
+        secret = {'id': 7, 'name': 'Inherited', 'enableInheritPermissions': True}
+
+        with self.assertLogs(level='WARNING'):
+            record = self._apply(secret, 10, folders, [])
+
+        self.assertFalse(record._nsf_skip)
+        self.assertEqual(record.folders[0].path, 'Finance - Restricted')
+        grants = {(perm.name, perm.role) for perm in self.last_shared_folders[0].permissions}
+        self.assertEqual(grants, {
+            ('priya@example.com', 'full-manager'),
+            ('david@example.com', 'viewer'),
+        })
+
+    def test_restricted_folder_avoids_colliding_with_existing_delinea_and_keeper_folders(self):
+        parent_rows = [
+            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+            {'userId': 3, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
+        ]
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': parent_rows,
+            },
+            11: {
+                'id': 11, 'folderPath': 'Finance - Restricted', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': parent_rows,
+            },
+        }
+        params = MagicMock()
+        params.user = ''
+        params.nested_share_folders = {
+            'uid-existing': {'name': 'Finance - Restricted #2', 'parent_uid': ''},
+        }
+        secret = {'id': 40, 'name': 'Narrow', 'enableInheritPermissions': False}
+        secret_rows = [{'userId': 3, 'secretAccessRoleName': 'Edit'}]
+
+        with self.assertLogs(level='WARNING'):
+            record = self._apply(secret, 10, folders, secret_rows, params=params)
+
+        self.assertEqual(record.folders[0].path, 'Finance - Restricted #3')
+        self.assertEqual(self.last_shared_folders[0].path, 'Finance - Restricted #3')
 
     def test_same_acl_secrets_share_one_restricted_folder(self):
 
@@ -875,7 +952,6 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         self.assertFalse(record._nsf_skip)
         shares = {(share.recipient_email, share.role) for share in (record.nsf_record_shares or [])}
         self.assertIn(('clint@example.com', 'viewer'), shares)
-        self.assertEqual(self.importer._nsf_revoked_access, [])
 
     def test_permission_read_failure_isolates_with_no_grants(self):
         """Failed permission read on narrowed ACL isolates secret with no grants."""
@@ -917,7 +993,6 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         record = self._apply(secret, 10, folders, secret_rows, params=params)
 
         self.assertFalse(record._nsf_skip)
-        self.assertEqual(self.importer._nsf_revoked_access, [])
 
     def test_implicit_inherit_break_uses_secret_rows_and_no_group_filter(self):
         """enableInheritPermissions True/omitted but ACL differs → secret_rows, expand groups."""
@@ -949,7 +1024,6 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         self.assertIn(('priya@example.com', 'full-manager'), shares)
         self.assertIn(('david@example.com', 'viewer'), shares)
         # Team not on folder baseline → no revocation for group members via team.
-        self.assertEqual(self.importer._nsf_revoked_access, [])
 
     def test_subfolder_missing_team_inherit_on_and_off(self):
         """Child inherits parent ACL; missing Keeper team filtered on inherit ON only."""
@@ -976,10 +1050,8 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         record_on = self._apply(inherit_on, 2, folders, secret_rows=[], params=params)
         # Folder Owner + secret Owner match → no share; group filtered out of both sides.
         self.assertFalse(getattr(record_on, 'nsf_record_shares', None))
-        self.assertEqual(self.importer._nsf_revoked_access, [])
 
         # Inherit OFF: secret grants group member directly; group_filter=None.
-        self.importer._nsf_revoked_access = []
         inherit_off = {'id': 2, 'name': 'Own ACL', 'enableInheritPermissions': False}
         secret_rows = [
             {'userId': 2, 'secretAccessRoleName': 'Owner'},
@@ -989,7 +1061,6 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         shares = {(share.recipient_email, share.role) for share in (record_off.nsf_record_shares or [])}
         # david has folder role only via missing team → baseline lacks david → direct share.
         self.assertIn(('david@example.com', 'content-manager'), shares)
-        self.assertEqual(self.importer._nsf_revoked_access, [])
 
     def test_root_inherit_true_with_permissions_matches_yield_grants(self):
         """Root inheritPermissions=True is skipped by yield; baseline must also be empty."""
@@ -1014,7 +1085,6 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         shares = {(share.recipient_email, share.role) for share in (record.nsf_record_shares or [])}
         # No folder baseline (matches yield) → every secret principal gets a direct share.
         self.assertEqual(shares, {('priya@example.com', 'full-manager')})
-        self.assertEqual(self.importer._nsf_revoked_access, [])
 
     def test_reuses_lookups_permissions_and_folder_baseline(self):
         """Users, groups, and secret permissions are not fetched again per secret."""
@@ -1089,6 +1159,199 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
             ('test_group', 'full-manager'),
             ('priya@example.com', 'full-manager'),
         })
+
+    def test_inherit_break_folder_is_yielded_without_permission_rows(self):
+        """A Delinea folder that breaks inheritance must still become an NSF boundary."""
+        folders = {
+            11: {
+                'id': 11,
+                'folderPath': 'Scenario1-Parent-Empty',
+                'inheritPermissions': False,
+            },
+        }
+        yielded = list(self.importer._yield_nsf_shared_folders(
+            self.auth, folders, USERS, GROUPS))
+        self.assertEqual(len(yielded), 1)
+        self.assertEqual(yielded[0].path, 'Scenario1-Parent-Empty')
+        self.assertTrue(yielded[0].break_inheritance)
+        self.assertEqual(yielded[0].permissions, [])
+
+    def test_inherit_break_folder_is_yielded_when_all_rows_are_unmappable(self):
+        folders = {
+            12: {
+                'id': 12,
+                'folderPath': 'Unmappable-ACL',
+                'inheritPermissions': False,
+                'permissions': [
+                    {'userId': 9999, 'folderAccessRoleName': 'Owner'},
+                    {'groupId': 8888, 'folderAccessRoleName': 'View'},
+                ],
+            },
+        }
+        yielded = list(self.importer._yield_nsf_shared_folders(
+            self.auth, folders, USERS, GROUPS))
+        self.assertEqual(len(yielded), 1)
+        self.assertEqual(yielded[0].path, 'Unmappable-ACL')
+        self.assertTrue(yielded[0].break_inheritance)
+        self.assertEqual(yielded[0].permissions, [])
+
+    def test_non_string_secret_role_does_not_crash_role_helpers(self):
+        self.assertIsNone(thycotic_secret_role_to_nsf_role(123))
+        result = self.importer._build_nsf_secret_folder_permission(
+            {'userId': 2, 'secretAccessRoleName': 123, 'folderAccessRoleName': 'Owner'},
+            USERS,
+            GROUPS,
+            folder_path='Finance',
+            params=None,
+            old_domain=None,
+            new_domain=None,
+            inherited=True,
+        )
+        self.assertIsNone(result)
+
+    def test_malformed_secret_rows_isolate_instead_of_widening_or_crashing(self):
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None,
+                'permissions': [{'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'}],
+            },
+        }
+        secret = {'id': 77, 'name': 'Malformed', 'enableInheritPermissions': True}
+        for bad_rows in (
+            [{'userId': 2, 'secretAccessRoleName': 123}],
+            [{'secretAccessRoleName': 'View'}],
+            ['corrupt'],
+        ):
+            with self.subTest(bad_rows=bad_rows):
+                self.importer = ThycoticImporter()
+                record = self._apply(secret, 10, folders, bad_rows)
+                self.assertFalse(record._nsf_skip)
+                self.assertTrue(record.folders[0].path.startswith('Finance - Restricted'))
+                self.assertEqual(self.last_shared_folders[0].permissions, [])
+
+        # Unmapped/non-string secret role or mixed corrupt row on inherited folder rows must isolate with no grants.
+        for bad_rows in (
+            [{'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'CustomNoAccess'}],
+            [{'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 123}],
+            [{'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'}, {'secretAccessRoleName': 'View'}],
+        ):
+            with self.subTest(bad_rows=bad_rows):
+                self.importer = ThycoticImporter()
+                bad_folders = {
+                    10: {
+                        'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                        'parentFolderId': None,
+                        'permissions': bad_rows,
+                    },
+                }
+                record = self._apply(
+                    {'id': 78, 'name': 'InheritedBadFolderRole', 'enableInheritPermissions': True},
+                    10, bad_folders, [],
+                )
+                self.assertFalse(record._nsf_skip)
+                self.assertEqual(record.folders[0].path, 'Finance - Restricted')
+                self.assertEqual(self.last_shared_folders[0].permissions, [])
+
+    def test_empty_granted_folder_group_downgraded_is_isolated(self):
+        groups = {20: {'name': 'EmptyTeam', 'users': []}}
+        params = MagicMock()
+        params.user = ''
+        params.available_team_cache = [{'team_name': 'EmptyTeam', 'team_uid': 't20'}]
+        for inherits, folder_secret_role, secret_rows in (
+            (False, 'Owner', [{'groupId': 20, 'secretAccessRoleName': 'View'}]),
+            (True, 'View', []),
+        ):
+            with self.subTest(inherits=inherits):
+                self.importer = ThycoticImporter()
+                folders = {
+                    10: {
+                        'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                        'parentFolderId': None,
+                        'permissions': [{
+                            'groupId': 20,
+                            'folderAccessRoleName': 'Owner',
+                            'secretAccessRoleName': folder_secret_role,
+                        }],
+                    },
+                }
+                secret = {'id': 88, 'name': 'TeamDowngrade', 'enableInheritPermissions': inherits}
+                record = self._apply(secret, 10, folders, secret_rows, groups=groups, params=params)
+                self.assertFalse(record._nsf_skip)
+                self.assertEqual(record.folders[0].path, 'Finance - Restricted')
+                grants = {(p.name, p.role) for p in self.last_shared_folders[0].permissions}
+                self.assertEqual(grants, {('EmptyTeam', 'viewer')})
+
+        # Team whose Delinea members have no resolvable email must also isolate.
+        ghost_groups = {21: {'name': 'GhostTeam', 'users': [999]}}
+        params.available_team_cache = [{'team_name': 'GhostTeam', 'team_uid': 't21'}]
+        self.importer = ThycoticImporter()
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None,
+                'permissions': [{'groupId': 21, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'}],
+            },
+        }
+        record = self._apply(
+            {'id': 89, 'name': 'GhostDowngrade', 'enableInheritPermissions': False},
+            10, folders, [{'groupId': 21, 'secretAccessRoleName': 'View'}],
+            users={}, groups=ghost_groups, params=params,
+        )
+        self.assertEqual(record.folders[0].path, 'Finance - Restricted')
+        self.assertEqual(
+            {(p.name, p.role) for p in self.last_shared_folders[0].permissions},
+            {('GhostTeam', 'viewer')},
+        )
+
+        # Team downgraded even when its only emailed member is import_user or has a direct Owner grant.
+        ops_groups = {20: {'name': 'Ops', 'users': [2]}}
+        params.available_team_cache = [{'team_name': 'Ops', 'team_uid': 't20'}]
+        for import_user, secret_rows, expected in (
+            ('priya@example.com', [{'groupId': 20, 'secretAccessRoleName': 'View'}], {('Ops', 'viewer')}),
+            ('', [{'groupId': 20, 'secretAccessRoleName': 'View'}, {'userId': 2, 'secretAccessRoleName': 'Owner'}],
+             {('Ops', 'viewer'), ('priya@example.com', 'full-manager')}),
+        ):
+            with self.subTest(import_user=import_user):
+                params.user = import_user
+                self.importer = ThycoticImporter()
+                folders = {
+                    10: {
+                        'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                        'parentFolderId': None,
+                        'permissions': [{'groupId': 20, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'}],
+                    },
+                }
+                record = self._apply(
+                    {'id': 90, 'name': 'OpsDowngrade', 'enableInheritPermissions': False},
+                    10, folders, secret_rows, groups=ops_groups, params=params,
+                )
+                self.assertEqual(record.folders[0].path, 'Finance - Restricted')
+                self.assertEqual({(p.name, p.role) for p in self.last_shared_folders[0].permissions}, expected)
+
+    def test_reserved_folder_paths_include_root_and_orphaned_and_base_parent(self):
+        params = MagicMock()
+        params.nested_share_folders = {
+            'u-root': {'name': 'Finance - Restricted', 'parent_uid': 'root'},
+            'u-orphan': {'name': 'Finance - Restricted #2', 'parent_uid': 'missing-parent'},
+            'u-base': {'name': 'Target', 'parent_uid': ''},
+            'u-child': {'name': 'Finance - Restricted', 'parent_uid': 'u-base'},
+        }
+        root_reserved = ThycoticImporter._collect_reserved_folder_paths({}, params)
+        self.assertIn('finance - restricted', root_reserved)
+        self.assertIn('finance - restricted #2', root_reserved)
+        self.assertIn('target', root_reserved)
+
+        scoped_reserved = ThycoticImporter._collect_reserved_folder_paths(
+            {}, params, base_parent_uid='u-base'
+        )
+        self.assertEqual(scoped_reserved, {'finance - restricted'})
+
+        self.importer._nsf_reserved_folder_paths = {'finance - restricted'}
+        path = self.importer._allocate_restricted_folder_path(
+            'Finance', frozenset(), folders={}, params=params
+        )
+        self.assertEqual(path, 'Finance - Restricted #2')
 
     def test_empty_custom_acl_folder_is_yielded_with_broken_inheritance(self):
         folders = {
@@ -1283,7 +1546,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         self.assertEqual(record.folders[0].path, 'Finance - Restricted')
         self.assertEqual(self.importer._nsf_pending_restricted[0].permissions, [])
 
-    def test_empty_granted_folder_group_omitted_from_secret_skips_secret(self):
+    def test_empty_granted_folder_group_omitted_from_secret_is_isolated(self):
         parent_rows = [
             {'groupId': 20, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'View'},
         ]
@@ -1319,6 +1582,196 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
             groups, params=None
         )
         self.assertEqual(matched, [])
+
+
+class TestKeeperFolderPathsAfterInheritBreak(unittest.TestCase):
+    """Inherit-off Delinea folders are imported beside their parent in Keeper."""
+
+    def _keeper_paths(self, folders):
+        ThycoticImporter._rewrite_folder_paths_for_keeper(folders)
+        return {folder_id: folder['folderPath'] for folder_id, folder in folders.items()}
+
+    def test_inherit_off_child_becomes_sibling_of_parent(self):
+        folders = {
+            10: {
+                'id': 10, 'folderName': 'Break Inheritance Testing',
+                'parentFolderId': None, 'inheritPermissions': False,
+                'folderPath': 'Break Inheritance Testing',
+            },
+            11: {
+                'id': 11, 'folderName': 'Scenario1-Parent-Empty',
+                'parentFolderId': 10, 'inheritPermissions': False,
+                'folderPath': 'Break Inheritance Testing\\Scenario1-Parent-Empty',
+            },
+            12: {
+                'id': 12, 'folderName': 'Scenario1-Child',
+                'parentFolderId': 11, 'inheritPermissions': True,
+                'folderPath': 'Break Inheritance Testing\\Scenario1-Parent-Empty\\Scenario1-Child',
+            },
+        }
+        paths = self._keeper_paths(folders)
+        self.assertEqual(paths[10], 'Break Inheritance Testing')
+        self.assertEqual(paths[11], 'Scenario1-Parent-Empty')
+        self.assertEqual(paths[12], 'Scenario1-Parent-Empty\\Scenario1-Child')
+        self.assertEqual(
+            folders[11]['delineaFolderPath'],
+            'Break Inheritance Testing\\Scenario1-Parent-Empty')
+
+    def test_inheriting_grandchild_stays_under_relocated_child(self):
+        folders = {
+            10: {
+                'id': 10, 'folderName': 'Break Inheritance Testing',
+                'parentFolderId': None, 'inheritPermissions': False,
+            },
+            11: {
+                'id': 11, 'folderName': 'Child folder1',
+                'parentFolderId': 10, 'inheritPermissions': False,
+            },
+            12: {
+                'id': 12, 'folderName': 'Grandchild',
+                'parentFolderId': 11, 'inheritPermissions': True,
+            },
+        }
+        paths = self._keeper_paths(folders)
+        self.assertEqual(paths[11], 'Child folder1')
+        self.assertEqual(paths[12], 'Child folder1\\Grandchild')
+
+    def test_nested_inherit_off_child_becomes_sibling_under_grandparent(self):
+        folders = {
+            1: {
+                'id': 1, 'folderName': 'A',
+                'parentFolderId': None, 'inheritPermissions': False,
+                'folderPath': 'A',
+            },
+            2: {
+                'id': 2, 'folderName': 'B',
+                'parentFolderId': 1, 'inheritPermissions': True,
+                'folderPath': 'A\\B',
+            },
+            3: {
+                'id': 3, 'folderName': 'C',
+                'parentFolderId': 2, 'inheritPermissions': False,
+                'folderPath': 'A\\B\\C',
+            },
+        }
+        paths = self._keeper_paths(folders)
+        self.assertEqual(paths[2], 'A\\B')
+        self.assertEqual(paths[3], 'A\\C')
+
+    def test_filtered_root_keeps_original_ancestor_path(self):
+        folders = {
+            10: {
+                'id': 10, 'folderName': 'Break Inheritance Testing',
+                'parentFolderId': 9, 'inheritPermissions': False,
+                'folderPath': 'Company\\Break Inheritance Testing',
+            },
+            11: {
+                'id': 11, 'folderName': 'Scenario1-Parent-Empty',
+                'parentFolderId': 10, 'inheritPermissions': False,
+                'folderPath': 'Company\\Break Inheritance Testing\\Scenario1-Parent-Empty',
+            },
+        }
+        paths = self._keeper_paths(folders)
+        self.assertEqual(paths[10], 'Company\\Break Inheritance Testing')
+        self.assertEqual(paths[11], 'Company\\Scenario1-Parent-Empty')
+
+    def test_duplicate_relocated_names_are_uniquified(self):
+        folders = {
+            10: {
+                'id': 10, 'folderName': 'Parent One',
+                'parentFolderId': None, 'inheritPermissions': False,
+            },
+            20: {
+                'id': 20, 'folderName': 'Parent Two',
+                'parentFolderId': None, 'inheritPermissions': False,
+            },
+            11: {
+                'id': 11, 'folderName': 'Child folder1',
+                'parentFolderId': 10, 'inheritPermissions': False,
+            },
+            21: {
+                'id': 21, 'folderName': 'Child folder1',
+                'parentFolderId': 20, 'inheritPermissions': False,
+            },
+        }
+        paths = self._keeper_paths(folders)
+        self.assertEqual(paths[11], 'Child folder1')
+        self.assertEqual(paths[21], 'Child folder1 (Parent Two)')
+        self.assertNotEqual(paths[11], paths[21])
+
+    def test_rewrite_folder_paths_handles_parent_cycle(self):
+        folders = {
+            1: {
+                'id': 1, 'folderName': 'A',
+                'parentFolderId': 2, 'inheritPermissions': False,
+                'folderPath': 'A',
+            },
+            2: {
+                'id': 2, 'folderName': 'B',
+                'parentFolderId': 1, 'inheritPermissions': False,
+                'folderPath': 'B',
+            },
+        }
+        paths = self._keeper_paths(folders)
+        self.assertEqual(set(paths), {1, 2})
+
+    def test_folder_acl_narrower_handles_ancestor_cycle(self):
+        folders = {
+            1: {
+                'id': 1, 'folderName': 'A',
+                'parentFolderId': 2, 'inheritPermissions': False,
+                'permissions': [{'userId': 2, 'folderAccessRoleId': 1, 'secretAccessRoleId': 1}],
+            },
+            2: {
+                'id': 2, 'folderName': 'B',
+                'parentFolderId': 3, 'inheritPermissions': True,
+            },
+            3: {
+                'id': 3, 'folderName': 'C',
+                'parentFolderId': 2, 'inheritPermissions': True,
+            },
+        }
+        self.assertTrue(ThycoticImporter._folder_acl_is_narrower_than_parent(folders, 1))
+
+    def test_relocated_folder_avoids_existing_keeper_root_folder(self):
+        params = MagicMock()
+        params.nested_share_folders = {
+            'u-conf': {'name': 'Confidential', 'parent_uid': 'root'},
+        }
+        folders = {
+            10: {
+                'id': 10, 'folderName': 'Finance',
+                'parentFolderId': None, 'inheritPermissions': False,
+                'folderPath': 'Finance',
+            },
+            11: {
+                'id': 11, 'folderName': 'Confidential',
+                'parentFolderId': 10, 'inheritPermissions': False,
+                'folderPath': 'Finance\\Confidential',
+            },
+        }
+        ThycoticImporter._rewrite_folder_paths_for_keeper(folders, params=params)
+        self.assertEqual(folders[10]['folderPath'], 'Finance')
+        self.assertEqual(folders[11]['folderPath'], 'Confidential (Finance)')
+
+    def test_folder_narrower_handles_string_ids_and_detects_role_downgrade(self):
+        folders = {
+            1: {
+                'id': 1, 'folderName': 'Parent',
+                'parentFolderId': None, 'inheritPermissions': False,
+                'permissions': [
+                    {'userId': '2', 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+                ],
+            },
+            2: {
+                'id': 2, 'folderName': 'Child',
+                'parentFolderId': 1, 'inheritPermissions': False,
+                'permissions': [
+                    {'userId': '2', 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'View'},
+                ],
+            },
+        }
+        self.assertTrue(ThycoticImporter._folder_acl_is_narrower_than_parent(folders, 2))
 
 
 class TestPamRevokedOverride(unittest.TestCase):
@@ -1401,6 +1854,32 @@ class TestPamRevokedOverride(unittest.TestCase):
                 {'userId': 3, 'secretAccessRoleName': 'Edit'},
                 {'userId': 4, 'secretAccessRoleName': 'View'},
             ],
+        ))
+
+    def test_downgrade_detects_team_user_overlap_and_non_linear_roles(self):
+        from keepercommander.importer.thycotic.pam.models import FindingCollector
+        from keepercommander.importer.thycotic.pam.permission_mapper import PermissionMapper
+
+        groups = {10: {'name': 'Ops', 'users': [2, 3]}}
+        mapper = PermissionMapper(USERS, groups, FindingCollector())
+
+        # Folder grants team Ops Owner; secret grants both members View directly.
+        self.assertTrue(mapper.secret_acl_narrows_folder(
+            [{'groupId': 10, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'}],
+            [
+                {'userId': 2, 'secretAccessRoleName': 'View'},
+                {'userId': 3, 'secretAccessRoleName': 'View'},
+            ],
+        ))
+        # Folder grants Priya Owner directly; secret grants team Ops View.
+        self.assertTrue(mapper.secret_acl_narrows_folder(
+            [{'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'}],
+            [{'groupId': 10, 'secretAccessRoleName': 'View'}],
+        ))
+        # Folder grants share-manager (weight 2); secret grants content-manager (weight 3).
+        self.assertTrue(mapper.secret_acl_narrows_folder(
+            [{'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'View'}],
+            [{'userId': 2, 'secretAccessRoleName': 'Edit'}],
         ))
 
     def test_record_isolated_secret_finding(self):

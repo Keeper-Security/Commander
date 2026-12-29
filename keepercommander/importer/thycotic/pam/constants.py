@@ -54,6 +54,10 @@ SSH_COMMAND_RESTRICTIONS_ACTION = (
     'SSH command restrictions are not imported; enforce equivalent '
     'restrictions before enabling the connection'
 )
+SSH_COMMAND_RESTRICTIONS_UNVERIFIED_ACTION = (
+    'SSH command restrictions could not be verified because settings or policy '
+    'could not be read; verify equivalent restrictions before enabling the connection'
+)
 
 _FRACTIONAL_SECONDS_RE = re.compile(r'(\.\d{6})\d+')
 

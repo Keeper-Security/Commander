@@ -22,6 +22,7 @@ from .constants import (
     PAM_RESOURCE_TYPES,
     PolicySource,
     SSH_COMMAND_RESTRICTIONS_ACTION,
+    SSH_COMMAND_RESTRICTIONS_UNVERIFIED_ACTION,
     SSH_RESTRICTION_KEYS,
     SSH_RESTRICTION_POLICY_GROUP,
     SSH_RESTRICTION_POLICY_ITEM,
@@ -52,6 +53,9 @@ class LauncherMapper:
         rotation_enabled: bool,
         launch_title: str,
         admin_title: str,
+        *,
+        settings_unreadable: bool = False,
+        policy_unreadable: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Build the ``pam_settings`` payload for a PAM resource record.
 
@@ -74,13 +78,20 @@ class LauncherMapper:
         on = FeatureMode.ON.value
         off = FeatureMode.OFF.value
         connections_enabled = bool(mapping.protocol)
-        if (mapping.protocol or '').casefold() == 'ssh':
-            restriction_source = self._ssh_command_restriction_source(
+        if (mapping.protocol or '').strip().casefold() == 'ssh':
+            restriction_source = self._resolve_ssh_command_restriction_source(
                 secret, settings, policy
             )
             if restriction_source is not None:
                 connections_enabled = False
                 self._record_ssh_command_restrictions(secret, restriction_source)
+            elif settings_unreadable or policy_unreadable:
+                connections_enabled = False
+                self._record_ssh_command_restrictions_unverified(
+                    secret,
+                    settings_unreadable=settings_unreadable,
+                    policy_unreadable=policy_unreadable,
+                )
         options = {
             'rotation': on if rotation_enabled else off,
             'connections': on if connections_enabled else off,
@@ -136,7 +147,7 @@ class LauncherMapper:
         )
         return bool(enabled)
 
-    def _ssh_command_restriction_source(
+    def _resolve_ssh_command_restriction_source(
         self,
         secret: Optional[Dict[str, Any]],
         settings: Optional[Dict[str, Any]],
@@ -145,19 +156,36 @@ class LauncherMapper:
         """Return where SSH command restrictions came from, or None if they are off."""
         secret_dict = secret if isinstance(secret, dict) else {}
         settings_dict = settings if isinstance(settings, dict) else {}
-        parsed = (
+        parsed = [
             parse_yes_no_preference(payload.get(key))
             for payload in (secret_dict, settings_dict)
             for key in SSH_RESTRICTION_KEYS
-        )
-        secret_value = next((v for v in parsed if v is not None), None)
+        ]
+        # Fail closed when conflicting aliases or payloads disagree.
+        if True in parsed:
+            secret_value: Optional[bool] = True
+        else:
+            secret_value = next((v for v in parsed if v is not None), None)
         restricted, source = SecretPolicyResolver.resolve_policy_group_item(
             secret_value,
             policy,
             SSH_RESTRICTION_POLICY_GROUP,
             SSH_RESTRICTION_POLICY_ITEM,
         )
-        return source if parse_yes_no_preference(restricted) is True else None
+        parsed_restricted = parse_yes_no_preference(restricted)
+        if parsed_restricted is True or (
+            parsed_restricted is None and source is PolicySource.POLICY_ENFORCED
+        ):
+            return source
+        return None
+
+    @staticmethod
+    def _format_ssh_finding_label(secret_dict: Dict[str, Any]) -> str:
+        secret_id = secret_dict.get('id')
+        name = secret_dict.get('name')
+        if name and secret_id is not None:
+            return f'{name} (#{secret_id})'
+        return str(name or secret_id)
 
     def _record_ssh_command_restrictions(
         self,
@@ -168,13 +196,41 @@ class LauncherMapper:
         secret_id = secret_dict.get('id')
         self._findings.add(
             FindingCategory.SESSION_RECORDING.value,
-            str(secret_dict.get('name') or secret_id),
+            self._format_ssh_finding_label(secret_dict),
             SSH_COMMAND_RESTRICTIONS_ACTION,
         )
         logging.debug(
             'SSH connections disabled for secret %s: command restrictions from %s',
             secret_id,
             source.value,
+        )
+
+    def _record_ssh_command_restrictions_unverified(
+        self,
+        secret: Optional[Dict[str, Any]],
+        *,
+        settings_unreadable: bool,
+        policy_unreadable: bool,
+    ) -> None:
+        secret_dict = secret if isinstance(secret, dict) else {}
+        secret_id = secret_dict.get('id')
+        missing = [
+            name
+            for name, unreadable in (
+                ('settings', settings_unreadable),
+                ('policy', policy_unreadable),
+            )
+            if unreadable
+        ]
+        self._findings.add(
+            FindingCategory.SESSION_RECORDING.value,
+            self._format_ssh_finding_label(secret_dict),
+            SSH_COMMAND_RESTRICTIONS_UNVERIFIED_ACTION,
+        )
+        logging.debug(
+            'SSH connections disabled for secret %s: command restrictions unverified (%s unreadable)',
+            secret_id,
+            ', '.join(missing) or 'unknown',
         )
 
     def build_rdp_options(

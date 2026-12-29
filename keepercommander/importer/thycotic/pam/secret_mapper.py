@@ -312,7 +312,12 @@ class SecretMapper:
         secret_id = parse_positive_int(secret.get('id')) or 0
         secret_name = str(secret.get('name') or secret_id)
         settings = self._client.get_secret_settings(secret_id)
-        policy = self._resolver.resolve_policy_for_secret(secret) or {}
+        unreadable = getattr(self._client, 'unreadable_entities', ()) or ()
+        settings_unreadable = (
+            settings is None and ('secret_settings', secret_id) in unreadable
+        )
+        policy, policy_unreadable = self._resolver.resolve_policy_with_status(secret)
+        policy = policy or {}
         rotation = self._rotation_mapper.resolve_policy(
             secret, settings, policy=policy
         )
@@ -335,6 +340,8 @@ class SecretMapper:
             policy=policy,
             rotation=rotation,
             mapping=mapping,
+            settings_unreadable=settings_unreadable,
+            policy_unreadable=policy_unreadable,
         )
 
     def map_reference_user(self, secret: Dict[str, Any]) -> Dict[str, Any]:
@@ -623,6 +630,8 @@ class SecretMapper:
         policy: Optional[Dict[str, Any]],
         rotation: RotationPolicy,
         mapping: ChangerMapping,
+        settings_unreadable: bool = False,
+        policy_unreadable: bool = False,
     ) -> MappedSecret:
         secret_id = rotation.secret_id
         secret_name = str(secret.get('name') or secret_id)
@@ -652,6 +661,8 @@ class SecretMapper:
         self._attach_pam_settings(
             resource, secret, settings, policy, connection_mapping,
             rotation, launch_title, admin_title,
+            settings_unreadable=settings_unreadable,
+            policy_unreadable=policy_unreadable,
         )
         return MappedSecret(
             secret_id=secret_id,
@@ -724,6 +735,9 @@ class SecretMapper:
         rotation: RotationPolicy,
         launch_title: str,
         admin_title: str,
+        *,
+        settings_unreadable: bool = False,
+        policy_unreadable: bool = False,
     ) -> None:
         pam_settings = self._launcher_mapper.build_pam_settings(
             secret,
@@ -733,6 +747,8 @@ class SecretMapper:
             rotation.state is RotationState.ENABLED,
             launch_title,
             admin_title,
+            settings_unreadable=settings_unreadable,
+            policy_unreadable=policy_unreadable,
         )
         if pam_settings:
             resource['pam_settings'] = pam_settings

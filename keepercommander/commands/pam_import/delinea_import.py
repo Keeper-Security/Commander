@@ -52,6 +52,7 @@ from ...importer.thycotic.nsf_acl import (
     REVOKED_ACCESS_SKIP_REASON,
     UNREADABLE_ACL_SKIP_REASON,
     parse_secret_inherit_permissions,
+    secret_rows_are_untrusted,
 )
 from ...importer.thycotic.pam.parsers import normalize_folder_path, parse_positive_int
 from ...importer.thycotic.pam.secret_mapper import (
@@ -69,6 +70,7 @@ DEFAULT_PROJECT_NAME = 'Delinea Migration'
 DEFAULT_FOLDER_NAME = 'Folder'
 _FOLDER_NAME_UNSAFE_RE = re.compile(r'[^\w\s\-]')
 _FOLDER_NAME_SPACE_RE = re.compile(r'\s+')
+RESTRICTED_FOLDER_SUFFIX = ' - Restricted'
 DEFAULT_PAM_ENVIRONMENT = 'local'
 _NSF_FOLDER_DEFAULTS = {
     'manage_users': False,
@@ -205,22 +207,36 @@ class DelineaFolderNameMapper:
     """Delinea folder name sanitizer and deduplicator."""
 
     def __init__(self) -> None:
-        self._seen: Dict[str, int] = {}
+        self._seen: Dict[Tuple[str, str], int] = {}
         self._used: Set[str] = set()
 
-    def allocate_folder_name(self, raw_name: str) -> str:
-        """Return a unique, sanitized Keeper shared-folder name for one Delinea folder ID."""
+    def allocate_folder_name(self, raw_name: str, *, suffix: str = '') -> str:
+        """Return a unique, sanitized Keeper shared-folder name for one Delinea folder ID.
+
+        When *suffix* is provided (for example ``' - Restricted'``), the base
+        name is truncated before appending *suffix* and any collision counter so
+        the suffix stays intact within ``MAX_SAFE_NAME_LENGTH``.
+        """
+        if len(suffix) >= MAX_SAFE_NAME_LENGTH:
+            raise ValueError(
+                f'suffix length {len(suffix)} must be less than {MAX_SAFE_NAME_LENGTH}'
+            )
         sanitized = _FOLDER_NAME_UNSAFE_RE.sub('', raw_name or '')
         sanitized = _FOLDER_NAME_SPACE_RE.sub(' ', sanitized).strip() or DEFAULT_FOLDER_NAME
-        base = sanitized[:MAX_SAFE_NAME_LENGTH]
-        key = base.casefold()
+        base_limit = max(MAX_SAFE_NAME_LENGTH - len(suffix), 1)
+        base = sanitized[:base_limit].rstrip() or DEFAULT_FOLDER_NAME[:base_limit]
+        key = (base.casefold(), suffix.casefold())
         count = self._seen.get(key, 0) + 1
         while True:
             if count == 1:
-                candidate = base
+                candidate = f'{base}{suffix}'
             else:
-                suffix = f' #{count}'
-                candidate = f'{base[:MAX_SAFE_NAME_LENGTH - len(suffix)]}{suffix}'
+                counter_suffix = f' #{count}'
+                prefix_limit = max(
+                    MAX_SAFE_NAME_LENGTH - len(suffix) - len(counter_suffix), 1
+                )
+                prefix = sanitized[:prefix_limit].rstrip() or DEFAULT_FOLDER_NAME[:prefix_limit]
+                candidate = f'{prefix}{suffix}{counter_suffix}'
             if candidate.casefold() not in self._used:
                 self._seen[key] = count
                 self._used.add(candidate.casefold())
@@ -362,6 +378,7 @@ class DelineaMapper:
         self.matcher: Optional[UserTeamMatcher] = None
         self._unreadable_folder_permission_ids: Set[int] = set()
         self._unreadable_secret_permission_ids: Set[int] = set()
+        self._unreadable_secret_permission_details: Dict[int, str] = {}
         self._secret_permissions_cache: Dict[int, Tuple[List[dict], bool]] = {}
         self._last_folder_rows: Dict[int, List[dict]] = {}
         self._inherited_secrets: List[_InheritedSecretRef] = []
@@ -370,6 +387,7 @@ class DelineaMapper:
         """Read Secret Server and map resources, users, and permissions without vault writes."""
         self._unreadable_folder_permission_ids.clear()
         self._unreadable_secret_permission_ids.clear()
+        self._unreadable_secret_permission_details.clear()
         self._secret_permissions_cache.clear()
         self._last_folder_rows = {}
         self._inherited_secrets = []
@@ -487,9 +505,13 @@ class DelineaMapper:
         folder_name: str,
         secret_rows: List[dict],
         state: _MappingState,
+        *,
+        from_folder: bool = False,
     ) -> str:
         """Return a top-level Restricted folder for this secret ACL, creating it once."""
-        grants = self.permissions.map_isolated_folder_grants(secret_rows)
+        grants = self.permissions.map_isolated_folder_grants(
+            secret_rows, from_folder=from_folder,
+        )
         acl_key = frozenset(
             (grant.principal.kind.value, grant.principal.source_id, grant.role)
             for grant in grants
@@ -499,7 +521,7 @@ class DelineaMapper:
         if existing:
             return existing
         restricted = state.folder_name_mapper.allocate_folder_name(
-            f'{folder_name} - Restricted'
+            folder_name, suffix=RESTRICTED_FOLDER_SUFFIX
         )
         state.isolated_folders[cache_key] = restricted
         state.plan.folder_grants[restricted] = grants
@@ -547,29 +569,55 @@ class DelineaMapper:
             if self._skip_secret_with_revoked_folder_access(secret, secret_rows, baseline, mapped):
                 return
         isolated = False
+        isolated_from_folder = False
         target_folder = folder_name
         isolate_reason = ''
+        isolate_rows = secret_rows
         if secret_acl_unreadable:
             isolated = True
-            isolate_reason = 'secret permissions could not be read'
+            isolate_reason = (
+                self._unreadable_secret_permission_details.get(secret_id)
+                or 'Secret permissions could not be read'
+            )
             secret_rows = []
-        elif (
-            PermissionMapper.is_permission_override(secret, secret_rows, baseline)
-            and self.permissions.secret_acl_narrows_folder(baseline, secret_rows)
-        ):
-            isolated = True
-        if isolated:
-            target_folder = self._allocate_restricted_folder(folder_name, secret_rows or [], state)
-            self._retarget_mapped_folder(mapped, target_folder)
+            isolate_rows = []
+        else:
+            effective_rows, from_folder = PermissionMapper.select_effective_secret_permission_rows(
+                secret, secret_rows, baseline
+            )
+            narrows = (
+                self.permissions.inherited_acl_narrows_folder(effective_rows)
+                if from_folder
+                else self.permissions.secret_acl_narrows_folder(baseline, effective_rows)
+            )
+            if narrows:
+                isolated = True
+                isolated_from_folder = from_folder
+                isolate_rows = (
+                    []
+                    if from_folder and secret_rows_are_untrusted(effective_rows)
+                    else effective_rows
+                )
         if self._skip_secret_with_restricted_references(mapped, state):
             return
         self._strip_skipped_admin_credentials(mapped, state)
+        if isolated:
+            target_folder = self._allocate_restricted_folder(
+                folder_name, isolate_rows or [], state, from_folder=isolated_from_folder,
+            )
+            self._strip_restricted_folder_admin_credentials(
+                mapped, state, target_folder, secret_acl_unreadable=secret_acl_unreadable,
+            )
+            self._retarget_mapped_folder(mapped, target_folder)
         state.admin_acl_checked.add((secret_id, folder_name))
-        self._keep_mapped_secret(state, mapped)
+        self._keep_mapped_secret(state, mapped, track_admin_mapped=not isolated)
         if isolated:
             state.isolated_count += 1
             self.permissions.record_isolated_secret(
-                mapped.title or str(secret_id), target_folder, reason=isolate_reason
+                mapped.title or str(secret_id),
+                target_folder,
+                reason=isolate_reason,
+                replace=secret_acl_unreadable,
             )
             return
         if mapped.resource:
@@ -619,6 +667,8 @@ class DelineaMapper:
         self,
         state: _MappingState,
         mapped: MappedSecret,
+        *,
+        track_admin_mapped: bool = True,
     ) -> None:
         """Append a mapped secret to the import plan."""
         if state is None or mapped is None:
@@ -628,7 +678,12 @@ class DelineaMapper:
         if mapped.resource:
             state.plan.resources.append(mapped.resource)
             admin_id = mapped.rotation.admin_secret_id
-            if len(mapped.resource.get('users') or []) > 1 and admin_id and admin_id != mapped.secret_id:
+            if (
+                track_admin_mapped
+                and len(mapped.resource.get('users') or []) > 1
+                and admin_id
+                and admin_id != mapped.secret_id
+            ):
                 state.mapped_ids.add(admin_id)
         if mapped.login_record:
             state.plan.users.append(mapped.login_record)
@@ -650,15 +705,42 @@ class DelineaMapper:
             and not parse_secret_inherit_permissions(secret, default=False)
         ):
             return f'Folder permissions could not be read. {UNREADABLE_ACL_SKIP_REASON}'
-        if not PermissionMapper.is_permission_override(secret, secret_rows, baseline):
-            return None
-        revoked = self.permissions.find_revoked_principals(baseline, secret_rows)
-        if not revoked:
-            return None
-        removed = ', '.join(
-            principal.name or str(principal.source_id) for principal in revoked
+        effective_rows, from_folder = PermissionMapper.select_effective_secret_permission_rows(
+            secret, secret_rows, baseline
         )
-        return f'{REVOKED_ACCESS_SKIP_REASON} Removed: {removed}'
+        if from_folder:
+            if secret_rows_are_untrusted(effective_rows):
+                return UNREADABLE_ACL_SKIP_REASON
+            downgraded = self.permissions.find_downgraded_principals(
+                effective_rows, effective_rows
+            )
+            if not downgraded:
+                return None
+            lowered = ', '.join(
+                principal.name or str(principal.source_id) for principal in downgraded
+            )
+            return (
+                'Secret role(s) are lower than the folder role in Delinea; '
+                'Keeper shared folders cannot reduce folder access on a record, '
+                f'so this secret was not nested or referenced. Lowered: {lowered}'
+            )
+        revoked = self.permissions.find_revoked_principals(baseline, effective_rows)
+        if revoked:
+            removed = ', '.join(
+                principal.name or str(principal.source_id) for principal in revoked
+            )
+            return f'{REVOKED_ACCESS_SKIP_REASON} Removed: {removed}'
+        downgraded = self.permissions.find_downgraded_principals(baseline, effective_rows)
+        if downgraded:
+            lowered = ', '.join(
+                principal.name or str(principal.source_id) for principal in downgraded
+            )
+            return (
+                'Secret role(s) are lower than the folder role in Delinea; '
+                'Keeper shared folders cannot reduce folder access on a record, '
+                f'so this secret was not nested or referenced. Lowered: {lowered}'
+            )
+        return None
 
     def _skip_secret_with_revoked_folder_access(
         self,
@@ -701,16 +783,14 @@ class DelineaMapper:
         secret_id: int,
         label: str,
         detail: str,
-        *,
-        skipped: bool,
     ) -> Tuple[List[dict], bool]:
-        suffix = f' Secret was skipped. {UNREADABLE_ACL_SKIP_REASON}' if skipped else ''
         self.findings.add(
             FindingCategory.SECRET_PERMISSION.value,
             label,
-            f'{detail}{suffix}',
+            detail,
         )
         self._unreadable_secret_permission_ids.add(secret_id)
+        self._unreadable_secret_permission_details[secret_id] = detail
         result = ([], True)  # type: Tuple[List[dict], bool]
         self._secret_permissions_cache[secret_id] = result
         return result
@@ -737,21 +817,20 @@ class DelineaMapper:
             rows = self.client.list_secret_permissions(secret_id)
         except Exception as exc:
             return self._cache_unreadable_secret_acl(
-                secret_id, finding_label, f'Could not be read: {exc}', skipped=False
+                secret_id, finding_label, f'Could not be read: {exc}'
             )
         if (
             secret_id in self._unreadable_secret_permission_ids
             or self._has_unreadable_entity('secret_permissions', secret_id)
         ):
             return self._cache_unreadable_secret_acl(
-                secret_id, finding_label, 'Could not be read', skipped=False
+                secret_id, finding_label, 'Could not be read'
             )
         if not isinstance(rows, list):
             return self._cache_unreadable_secret_acl(
                 secret_id,
                 finding_label,
                 'Could not be read (unexpected response)',
-                skipped=False,
             )
         result = (rows, False)
         self._secret_permissions_cache[secret_id] = result
@@ -767,12 +846,11 @@ class DelineaMapper:
         folder_id = parse_positive_int(secret.get('folderId'))
         if secret_id is None:
             return None
-        inherits = parse_secret_inherit_permissions(secret, default=False)
         secret_rows, secret_acl_unreadable = self._read_secret_permission_rows(
             secret_id, label=str(secret.get('name') or secret_id), secret=secret
         )
         if secret_acl_unreadable:
-            return None if inherits else UNREADABLE_ACL_SKIP_REASON
+            return UNREADABLE_ACL_SKIP_REASON
         baseline = []
         if folder_id is not None:
             if folder_id not in state.folder_rows:
@@ -807,6 +885,71 @@ class DelineaMapper:
             )
             return True
         return False
+
+    def _admin_acl_covers_folder_grants(
+        self,
+        admin_id: int,
+        restricted_grants: List[AccessGrant],
+        state: _MappingState,
+    ) -> bool:
+        admin_secret = self._fetch_secret_or_record_finding(admin_id)
+        if not isinstance(admin_secret, dict):
+            return False
+        admin_rows, admin_unreadable = self._read_secret_permission_rows(
+            admin_id, label=str(admin_secret.get('name') or admin_id), secret=admin_secret,
+        )
+        if admin_unreadable:
+            return False
+        admin_folder_id = parse_positive_int(admin_secret.get('folderId'))
+        if admin_folder_id is None:
+            admin_baseline: List[dict] = []
+        else:
+            if admin_folder_id not in state.folder_rows:
+                state.folder_rows[admin_folder_id] = self._folder_permission_rows(admin_folder_id)
+            if self._has_unreadable_folder_permissions(admin_folder_id):
+                return False
+            admin_baseline = state.folder_rows.get(admin_folder_id, [])
+        effective_rows, from_folder = PermissionMapper.select_effective_secret_permission_rows(
+            admin_secret, admin_rows, admin_baseline,
+        )
+        return self.permissions.acl_covers_grants(
+            effective_rows, restricted_grants, from_folder=from_folder,
+        )
+
+    def _strip_restricted_folder_admin_credentials(
+        self,
+        mapped: MappedSecret,
+        state: _MappingState,
+        target_folder: str,
+        *,
+        secret_acl_unreadable: bool,
+    ) -> None:
+        """Strip a nested admin credential unless its ACL covers the Restricted folder."""
+        if mapped is None or mapped.resource is None or mapped.rotation is None:
+            return
+        admin_id = mapped.rotation.admin_secret_id
+        if not admin_id or admin_id == mapped.secret_id:
+            return
+        users = list(mapped.resource.get('users') or [])
+        if len(users) <= 1:
+            return
+        restricted_grants = state.plan.folder_grants.get(target_folder) or []
+        if (
+            not secret_acl_unreadable
+            and restricted_grants
+            and self._admin_acl_covers_folder_grants(admin_id, restricted_grants, state)
+        ):
+            return
+        mapped.resource['users'] = users[:1]
+        connection = ((mapped.resource.get('pam_settings') or {}).get('connection') or {})
+        if connection:
+            connection.pop('administrative_credentials', None)
+        self.findings.add(
+            FindingCategory.SECRET_PERMISSION.value,
+            f'{mapped.title}/admin {admin_id}',
+            'Admin secret ACL does not cover all members of the Restricted folder; '
+            f'admin secret {admin_id} was not nested.',
+        )
 
     def _strip_skipped_admin_credentials(self, mapped: MappedSecret, state: _MappingState) -> None:
         """Remove a nested admin user when that admin secret cannot be safely imported."""

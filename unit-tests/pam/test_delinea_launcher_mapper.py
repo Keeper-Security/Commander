@@ -161,6 +161,60 @@ class TestSshCommandRestrictions(unittest.TestCase):
         self.assertEqual(pam_settings['options']['connections'], 'off')
         self.assertEqual(len(ssh_restriction_findings(findings)), 1)
 
+    def test_whitespace_ssh_protocol_is_enforced(self):
+        pam_settings, findings = self._settings(
+            secret={'id': 1, 'restrictSshCommands': True},
+            mapping=replace(SSH_MAPPING, protocol='  ssh  '),
+        )
+        self.assertEqual(pam_settings['options']['connections'], 'off')
+        self.assertEqual(len(ssh_restriction_findings(findings)), 1)
+
+    def test_conflicting_ssh_restriction_aliases_fail_closed(self):
+        pam_settings, findings = self._settings(
+            secret={
+                'id': 1,
+                'restrictSshCommands': False,
+                'enableSshCommandRestrictions': True,
+            },
+        )
+        self.assertEqual(pam_settings['options']['connections'], 'off')
+        self.assertEqual(len(ssh_restriction_findings(findings)), 1)
+
+        pam_settings, findings = self._settings(
+            secret={'id': 2, 'restrictSshCommands': False},
+            settings={'restrictSshCommands': True},
+        )
+        self.assertEqual(pam_settings['options']['connections'], 'off')
+        self.assertEqual(len(ssh_restriction_findings(findings)), 1)
+
+    def test_duplicate_ssh_secret_names_record_separate_findings(self):
+        findings = FindingCollector()
+        mapper = LauncherMapper(findings)
+        for secret_id in (10, 20):
+            mapper.build_pam_settings(
+                {'id': secret_id, 'name': 'web-ssh', 'restrictSshCommands': True},
+                None,
+                None,
+                SSH_MAPPING,
+                False,
+                'root',
+                '',
+            )
+        self.assertEqual(
+            [f.item for f in ssh_restriction_findings(findings)],
+            ['web-ssh (#10)', 'web-ssh (#20)'],
+        )
+
+    def test_malformed_enforced_policy_value_fails_closed(self):
+        for bad_value in (None, 'invalid'):
+            with self.subTest(bad_value=bad_value):
+                pam_settings, findings = self._settings(
+                    secret={'id': 1, 'restrictSshCommands': True},
+                    policy=ssh_restriction_policy('Enforced', bad_value),
+                )
+                self.assertEqual(pam_settings['options']['connections'], 'off')
+                self.assertEqual(len(ssh_restriction_findings(findings)), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

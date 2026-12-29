@@ -958,12 +958,37 @@ def _import(params, file_format, filename, **kwargs):
     # When --nsf is set, skip classic shared-folder domain splitting.
     classic_shared = shared and not use_nsf
 
+    synced_for_nsf = False
+    if use_nsf:
+        # Refresh NSF folder cache before importer.execute computes reserved
+        # paths for relocated and Restricted folders.
+        sync_down.sync_down(params)
+        synced_for_nsf = True
+        if import_into_raw:
+            from .nsf_import import find_nsf_child, resolve_nsf_folder
+            if import_into_raw != import_into:
+                if not resolve_nsf_folder(params, import_into) and resolve_nsf_folder(params, import_into_raw):
+                    logging.warning(
+                        '--folder "%s" contains a backslash; import treats it as a literal folder name '
+                        'rather than a nested NSF path. Pass the NSF folder UID instead.',
+                        import_into_raw,
+                    )
+            elif '/' in import_into:
+                resolved = resolve_nsf_folder(params, import_into)
+                if resolved and resolved != import_into and find_nsf_child(params, import_into, '') != resolved:
+                    logging.warning(
+                        '--folder "%s" contains a slash; import treats it as a literal folder name '
+                        'rather than a nested NSF path. Pass the NSF folder UID instead.',
+                        import_into_raw,
+                    )
+
     for x in importer.execute(filename, params=params, users_only=import_users, filter_folder=filter_folder,
                               old_domain=old_domain, new_domain=new_domain, tmpdir=tmpdir, secret_ids=secret_ids,
                               dry_run=dry_run, target_node=target_node, use_nsf=use_nsf, record_type=record_type,
                               skip_team=skip_team, skip_role=skip_role, skip_user=skip_user,
                               kdbx_password=kdbx_password, kdbx_key_file=kdbx_key_file,
-                              add_users=add_users, add_teams=add_teams, checkout_comment=checkout_comment):
+                              add_users=add_users, add_teams=add_teams, checkout_comment=checkout_comment,
+                              import_into=import_into):
         if isinstance(x, ImportEmptyFolder) and not include_empty_folders:
             continue
         if isinstance(x, (ImportRecord, ImportEmptyFolder)):
@@ -1046,7 +1071,8 @@ def _import(params, file_format, filename, **kwargs):
     if import_users:
         if use_nsf:
             from .nsf_import import apply_nsf_folder_permissions, prepare_nsf_folders
-            sync_down.sync_down(params)
+            if not synced_for_nsf:
+                sync_down.sync_down(params)
             prepare_nsf_folders(params, folders, [], '', folder_depth=folder_depth)
             apply_nsf_folder_permissions(
                 params, folders, manage_users, manage_records, can_edit, can_share)
@@ -1054,7 +1080,8 @@ def _import(params, file_format, filename, **kwargs):
             import_user_permissions(params, folders)
         return
 
-    sync_down.sync_down(params)
+    if not synced_for_nsf:
+        sync_down.sync_down(params)
 
     nsf_base_parent = ''
     if import_into:
