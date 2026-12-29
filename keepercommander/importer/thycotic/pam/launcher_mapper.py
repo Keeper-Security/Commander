@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, Optional
 
 from .constants import (
@@ -19,6 +20,11 @@ from .constants import (
     FeatureMode,
     FindingCategory,
     PAM_RESOURCE_TYPES,
+    PolicySource,
+    SSH_COMMAND_RESTRICTIONS_ACTION,
+    SSH_RESTRICTION_KEYS,
+    SSH_RESTRICTION_POLICY_GROUP,
+    SSH_RESTRICTION_POLICY_ITEM,
 )
 from .models import ChangerMapping, FindingCollector
 from .parsers import parse_positive_int, parse_yes_no_preference
@@ -67,9 +73,17 @@ class LauncherMapper:
         recording = self.is_session_recording_enabled(secret, policy)
         on = FeatureMode.ON.value
         off = FeatureMode.OFF.value
+        connections_enabled = bool(mapping.protocol)
+        if (mapping.protocol or '').casefold() == 'ssh':
+            restriction_source = self._ssh_command_restriction_source(
+                secret, settings, policy
+            )
+            if restriction_source is not None:
+                connections_enabled = False
+                self._record_ssh_command_restrictions(secret, restriction_source)
         options = {
             'rotation': on if rotation_enabled else off,
-            'connections': on if mapping.protocol else off,
+            'connections': on if connections_enabled else off,
             'tunneling': off,
             'graphical_session_recording': on if recording else off,
             'text_session_recording': (
@@ -122,29 +136,46 @@ class LauncherMapper:
         )
         return bool(enabled)
 
+    def _ssh_command_restriction_source(
+        self,
+        secret: Optional[Dict[str, Any]],
+        settings: Optional[Dict[str, Any]],
+        policy: Optional[Dict[str, Any]],
+    ) -> Optional[PolicySource]:
+        """Return where SSH command restrictions came from, or None if they are off."""
+        secret_dict = secret if isinstance(secret, dict) else {}
+        settings_dict = settings if isinstance(settings, dict) else {}
+        parsed = (
+            parse_yes_no_preference(payload.get(key))
+            for payload in (secret_dict, settings_dict)
+            for key in SSH_RESTRICTION_KEYS
+        )
+        secret_value = next((v for v in parsed if v is not None), None)
+        restricted, source = SecretPolicyResolver.resolve_policy_group_item(
+            secret_value,
+            policy,
+            SSH_RESTRICTION_POLICY_GROUP,
+            SSH_RESTRICTION_POLICY_ITEM,
+        )
+        return source if parse_yes_no_preference(restricted) is True else None
+
     def _record_ssh_command_restrictions(
         self,
         secret: Optional[Dict[str, Any]],
-        policy: Optional[Dict[str, Any]],
+        source: PolicySource,
     ) -> None:
-        secret_dict = secret or {}
-        secret_ssh_restrict = secret_dict.get('restrictSshCommands')
-        if secret_ssh_restrict is None:
-            secret_ssh_restrict = secret_dict.get(
-                'enableSshCommandRestrictions'
-            )
-        restricted, _ = SecretPolicyResolver.resolve_policy_group_item(
-            secret_ssh_restrict,
-            policy,
-            'securityItems',
-            'enableSshCommandRestrictions',
+        secret_dict = secret if isinstance(secret, dict) else {}
+        secret_id = secret_dict.get('id')
+        self._findings.add(
+            FindingCategory.SESSION_RECORDING.value,
+            str(secret_dict.get('name') or secret_id),
+            SSH_COMMAND_RESTRICTIONS_ACTION,
         )
-        if restricted:
-            self._findings.add(
-                FindingCategory.SESSION_RECORDING.value,
-                'SSH command restrictions',
-                'Delinea SSH command restrictions have no Keeper equivalent',
-            )
+        logging.debug(
+            'SSH connections disabled for secret %s: command restrictions from %s',
+            secret_id,
+            source.value,
+        )
 
     def build_rdp_options(
         self,
