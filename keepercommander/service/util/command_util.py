@@ -27,6 +27,7 @@ from .throttle import (
 from .protected_records import (
     get_protected_folder_uids,
     get_protected_record_uids,
+    get_protected_service_mode_ksm_app_uids,
     hide_from_folder_cache,
     hide_from_record_cache,
     resolve_sync_down_exempt_uid,
@@ -323,6 +324,7 @@ class CommandExecutor:
             # Checked for every command (not a curated list) so no current or future
             # command can be missed as a way to reference these records.
             protected_uids = get_protected_record_uids(params)
+            protected_ksm_app_uids = get_protected_service_mode_ksm_app_uids(params)
 
             # {slack,gchat}-app-setup --sync-down needs its own config record reachable.
             sync_down_exempt_uid = resolve_sync_down_exempt_uid(command_tokens)
@@ -336,7 +338,11 @@ class CommandExecutor:
 
             protected_command_error = Verifycommand.validate_service_mode_protected_record_command(
                 command_tokens,
-                {**protected_uids, **{uid: '<protected folder>' for uid in protected_folder_uids}},
+                {
+                    **protected_uids,
+                    **protected_ksm_app_uids,
+                    **{uid: '<protected folder>' for uid in protected_folder_uids},
+                },
             )
             if protected_command_error:
                 return blocked(protected_command_error)
@@ -346,7 +352,11 @@ class CommandExecutor:
 
             # Only SailPoint's own record is exempt from handle_command's guard; every other
             # protected record (and the folder cache, which has no exemption) stays hidden throughout.
-            handle_command_uids = {uid: title for uid, title in protected_uids.items() if uid != sailpoint_uid}
+            handle_command_uids = {
+                uid: title
+                for uid, title in {**protected_uids, **protected_ksm_app_uids}.items()
+                if uid != sailpoint_uid
+            }
 
             with hide_from_folder_cache(params, protected_folder_uids), \
                     hide_from_record_cache(params, handle_command_uids):
@@ -358,7 +368,9 @@ class CommandExecutor:
                         response = CommandExecutor.encrypt_response(response)
                         return response, status_code
 
-                with hide_from_record_cache(params, protected_uids):
+                with hide_from_record_cache(
+                    params, {**protected_uids, **protected_ksm_app_uids}
+                ):
                     return_value, printed_output, log_output = CommandExecutor.capture_output_and_logs(params, command)
             response = return_value if return_value else printed_output
 

@@ -21,7 +21,7 @@ class Verifycommand:
     _RECORD_EDIT_COMMANDS = frozenset({'record-add', 'ra', 'record-update', 'ru'})
 
     _PROTECTED_RECORD_MSG = (
-        'Service Mode configuration records are not accessible through Service Mode'
+        'Service Mode-managed resources are not accessible through Service Mode'
     )
 
     # Legacy Commands category — plugin-based rotation/connection commands have no safe Service Mode form
@@ -258,9 +258,15 @@ class Verifycommand:
             return None
 
         from .protected_records import get_protected_record_title_set
-        protected_titles = get_protected_record_title_set()
+        protected_titles = set(get_protected_record_title_set())
 
         uid_set = set(protected_uids) if protected_uids else set()
+        if isinstance(protected_uids, dict):
+            protected_titles.update(
+                title.lower()
+                for title in protected_uids.values()
+                if isinstance(title, str) and title
+            )
         for tok in command_tokens[1:]:
             for candidate in Verifycommand._record_reference_candidates(tok):
                 if candidate.lower() in protected_titles:

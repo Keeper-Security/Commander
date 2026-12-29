@@ -13,6 +13,10 @@ from keepercommander.service.util.command_util import (
 from keepercommander.service.util.exceptions import CommandExecutionError
 from keepercommander.service.util.parse_keeper_response import parse_keeper_response
 from keepercommander.service.util.protected_records import get_protected_record_uids
+from keepercommander.service.docker.models import DockerSetupConstants
+from keepercommander.utils import generate_uid
+
+SERVICE_MODE_KSM_APP_UID_ENV = DockerSetupConstants.SERVICE_MODE_KSM_APP_UID_ENV
 
 PROTECTED_TITLE = 'Commander Service Mode Config'
 PROTECTED_UID = 'PROTECTED_CONFIG_UID'
@@ -28,6 +32,18 @@ def _record_cache_entry(uid, title):
         'shared': False,
         'record_key_unencrypted': b'0' * 32,
         'data_unencrypted': json.dumps({'title': title}).encode('utf-8'),
+    }
+
+
+def _app_record_cache_entry(uid, title):
+    return {
+        'record_uid': uid,
+        'version': 5,
+        'revision': 1,
+        'client_modified_time': 0,
+        'shared': False,
+        'record_key_unencrypted': b'0' * 32,
+        'data_unencrypted': json.dumps({'type': 'app', 'title': title}).encode('utf-8'),
     }
 
 
@@ -327,6 +343,53 @@ class TestProtectedRecordCommandExecution(TestCase):
                 response, status_code, mock_capture, _ = self._run(command)
                 self.assertEqual(status_code, 200)
                 mock_capture.assert_called_once()
+
+    def test_service_mode_ksm_app_is_hidden_from_dispatch(self):
+        app_uid = generate_uid()
+        app_title = 'Custom Terraform Service Mode App'
+        params = _params_with_protected_and_normal_record()
+        params.record_cache[app_uid] = _app_record_cache_entry(app_uid, app_title)
+        visible_during_dispatch = {}
+
+        def fake_capture(p, command):
+            visible_during_dispatch['uids'] = set(p.record_cache)
+            return 'ok', 'ok', ''
+
+        with mock.patch(
+            'keepercommander.service.core.globals.ensure_params_loaded', return_value=params
+        ), mock.patch.dict(
+            'os.environ', {SERVICE_MODE_KSM_APP_UID_ENV: app_uid}, clear=True
+        ), mock.patch.object(
+            CommandExecutor, 'capture_output_and_logs', side_effect=fake_capture
+        ):
+            response, status_code = CommandExecutor.execute('secrets-manager app list')
+
+        self.assertEqual(status_code, 200)
+        self.assertNotIn(app_uid, visible_during_dispatch['uids'])
+        self.assertIn(app_uid, params.record_cache)  # restored after dispatch
+
+    def test_service_mode_ksm_app_cannot_be_targeted_by_title_or_uid(self):
+        app_uid = generate_uid()
+        app_title = 'Custom Terraform Service Mode App'
+        params = _params_with_protected_and_normal_record()
+        params.record_cache[app_uid] = _app_record_cache_entry(app_uid, app_title)
+        for command in (
+            f'secrets-manager app share --app "{app_title}" --email user@example.com',
+            f'secrets-manager token add "{app_title}" --return-tokens',
+            f'secrets-manager app share --app {app_uid} --email user@example.com',
+        ):
+            with self.subTest(command=command), mock.patch(
+                'keepercommander.service.core.globals.ensure_params_loaded',
+                return_value=params,
+            ), mock.patch.dict(
+                'os.environ', {SERVICE_MODE_KSM_APP_UID_ENV: app_uid}, clear=True
+            ), mock.patch.object(
+                CommandExecutor, 'capture_output_and_logs', return_value=('ok', 'ok', '')
+            ) as mock_capture:
+                response, status_code = CommandExecutor.execute(command)
+
+            self.assertEqual(status_code, 403)
+            mock_capture.assert_not_called()
 
     def test_record_cache_is_popped_during_dispatch_and_restored_after(self):
         params = _params_with_protected_and_normal_record()

@@ -990,6 +990,21 @@ class TestProtectedServiceConfigRecords(TestCase):
             self._check(f'record-update --record="{self.PROTECTED_TITLE}" title=x')
         )
 
+    def test_blocks_service_mode_ksm_app_by_uid_or_dynamic_title(self):
+        app_uid = 'SERVICE_MODE_APP_UID_1234567890'
+        protected = {app_uid: 'Custom Commander Service Mode App'}
+        for command in (
+            f'secrets-manager app share --app "{protected[app_uid]}" --email user@example.com',
+            f'secrets-manager token add "{protected[app_uid]}" --return-tokens',
+            f'secrets-manager app share --app {app_uid} --email user@example.com',
+        ):
+            with self.subTest(command=command):
+                error = Verifycommand.validate_service_mode_protected_record_command(
+                    _tokens(command), protected
+                )
+                self.assertIsNotNone(error)
+                self.assertIn('Service Mode-managed resources', error)
+
     def test_equals_form_unrelated_value_is_allowed(self):
         self.assertIsNone(self._check('record-update --record=SOME_OTHER_UID title=x'))
         self.assertIsNone(self._check('record-update --title="My Normal Record" x=y'))

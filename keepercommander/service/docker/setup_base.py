@@ -44,6 +44,7 @@ from .federated_setup import (
     remove_managed_login_artifacts,
     remove_managed_federated_clients,
     remove_managed_federated_client,
+    require_federated_client_account,
     read_jwt_claims,
     RetryableOidcTokenError,
     move_jwt_to_runtime_mount,
@@ -434,9 +435,12 @@ class DockerSetupBase:
         generate_kubernetes_manifest: Optional[bool] = None,
         kubernetes_namespace: Optional[str] = None,
         kubernetes_service_account: Optional[str] = None,
+        params=None,
     ) -> Tuple[DockerLoginMode, Optional[FederatedSetupOptions]]:
         """Resolve login mode and validate OIDC input before provisioning resources."""
         login_mode = DockerSetupBase._select_login_mode(login_flow, command_name)
+        if login_mode is DockerLoginMode.OIDC:
+            require_federated_client_account(params, command_name)
         if login_mode is DockerLoginMode.KSM:
             if any((
                 oidc_token_file,
@@ -670,6 +674,7 @@ class DockerSetupBase:
         from ...config_storage.loader import CONFIG_STORAGE_URL, _is_os_keychain_url
         config_storage = params.config.get(CONFIG_STORAGE_URL, '') if isinstance(params.config, dict) else ''
         if _is_os_keychain_url(config_storage):
+            print(file=sys.stderr)
             raise CommandError(
                 command_name,
                 f'{bcolors.FAIL}{bcolors.BOLD}Error:{bcolors.ENDC} '

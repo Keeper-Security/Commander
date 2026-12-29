@@ -6,7 +6,7 @@ import stat
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +14,7 @@ from unittest import mock
 
 import docker_ksm_utility
 from keepercommander import vault
-from keepercommander.error import CommandError
+from keepercommander.error import CommandError, KeeperApiError
 from keepercommander.display import bcolors
 from keepercommander.proto import APIRequest_pb2, enterprise_pb2
 from keepercommander.service.core.globals import FEDERATED_LOGIN_COMMANDS
@@ -135,19 +135,48 @@ class TestFederatedSetup(unittest.TestCase):
                 ])
                 self.assertEqual(mounted_args.oidc_token_source, 'mounted')
 
-    def test_service_docker_setup_defaults_jwt_path_to_mounted_token_location(self):
+    def test_oidc_admin_preflight_runs_before_jwt_prompt(self):
+        stdout = StringIO()
+        stderr = StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            with self.assertRaisesRegex(
+                CommandError, 'dedicated non-admin Keeper user.*master password'
+            ):
+                DockerSetupBase.collect_login_options(
+                    login_flow='oidc',
+                    oidc_token_file='/does/not/exist.jwt',
+                    command_name='slack-app-setup',
+                    params=SimpleNamespace(is_enterprise_admin=True),
+                )
+
+        self.assertNotIn('OIDC JWT', stdout.getvalue())
+        self.assertEqual(stderr.getvalue(), '\n')
+
+    def test_service_docker_setup_defaults_jwt_path_and_skips_ksm_checks_for_oidc(self):
         from keepercommander.service.commands.service_docker_setup import (
             ServiceDockerSetupCommand,
         )
 
         command = ServiceDockerSetupCommand()
         config_path = os.path.join('/tmp', '.keeper', 'config.json')
+        options = FederatedSetupOptions(
+            token_path='/tmp/provider.jwt',
+            issuer='https://cluster.example.test/',
+            subject='system:serviceaccount:keeper-oidc:commander',
+        )
         with (
-            mock.patch.object(command, '_require_file_based_config'),
-            mock.patch.object(command, '_require_commander_config_file', return_value=config_path),
             mock.patch.object(
-                command, 'collect_login_options', side_effect=RuntimeError('stop')
+                command, 'resolve_commander_config_path', return_value=config_path
+            ),
+            mock.patch.object(command, '_require_file_based_config') as require_file_config,
+            mock.patch.object(command, '_require_commander_config_file') as require_config_file,
+            mock.patch.object(
+                command, 'collect_login_options',
+                return_value=(DockerLoginMode.OIDC, options),
             ) as collect_options,
+            mock.patch.object(
+                command, 'run_setup_steps', side_effect=RuntimeError('stop')
+            ),
         ):
             with self.assertRaisesRegex(RuntimeError, 'stop'):
                 command.execute(SimpleNamespace(server='keepersecurity.com'))
@@ -155,6 +184,118 @@ class TestFederatedSetup(unittest.TestCase):
         self.assertEqual(
             collect_options.call_args.kwargs['default_oidc_token_file'],
             os.path.join('/tmp', '.keeper', 'oidc-token', 'token.jwt'),
+        )
+        require_file_config.assert_not_called()
+        require_config_file.assert_not_called()
+
+    def test_service_docker_setup_checks_config_after_ksm_selection(self):
+        from keepercommander.service.commands.service_docker_setup import (
+            ServiceDockerSetupCommand,
+        )
+
+        command = ServiceDockerSetupCommand()
+        config_path = os.path.join('/tmp', '.keeper', 'config.json')
+        with (
+            mock.patch.object(
+                command, 'resolve_commander_config_path', return_value=config_path
+            ),
+            mock.patch.object(command, '_require_file_based_config') as require_file_config,
+            mock.patch.object(
+                command, '_require_commander_config_file',
+                side_effect=RuntimeError('stop'),
+            ) as require_config_file,
+            mock.patch.object(
+                command, 'collect_login_options',
+                return_value=(DockerLoginMode.KSM, None),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, 'stop'):
+                command.execute(SimpleNamespace(server='keepersecurity.com'))
+
+        require_file_config.assert_called_once_with(
+            mock.ANY, 'service-docker-setup'
+        )
+        require_config_file.assert_called_once_with(
+            'service-docker-setup', config_path, mock.ANY
+        )
+
+    def test_keychain_config_error_is_separated_from_prior_output(self):
+        from keepercommander.config_storage.loader import CONFIG_STORAGE_URL
+
+        params = SimpleNamespace(config={CONFIG_STORAGE_URL: 'keychain://test'})
+        stderr = StringIO()
+        with (
+            mock.patch(
+                'keepercommander.config_storage.loader._is_os_keychain_url',
+                return_value=True,
+            ),
+            redirect_stderr(stderr),
+        ):
+            with self.assertRaises(CommandError):
+                DockerSetupBase._require_file_based_config(params, 'slack-app-setup')
+
+        self.assertEqual(stderr.getvalue(), '\n')
+
+    def test_integration_setup_skips_ksm_checks_for_oidc(self):
+        from keepercommander.service.commands.integrations.slack_app_setup import (
+            SlackAppSetupCommand,
+        )
+
+        command = SlackAppSetupCommand()
+        config_path = os.path.join('/tmp', '.keeper', 'config.json')
+        options = FederatedSetupOptions(
+            token_path='/tmp/provider.jwt',
+            issuer='https://cluster.example.test/',
+            subject='system:serviceaccount:keeper-oidc:commander',
+        )
+        with (
+            mock.patch.object(
+                command, 'resolve_commander_config_path', return_value=config_path
+            ),
+            mock.patch.object(command, '_require_file_based_config') as require_file_config,
+            mock.patch.object(command, '_require_commander_config_file') as require_config_file,
+            mock.patch.object(
+                command, 'collect_login_options',
+                return_value=(DockerLoginMode.OIDC, options),
+            ),
+            mock.patch.object(
+                command, '_run_base_docker_setup', side_effect=RuntimeError('stop')
+            ),
+            redirect_stdout(StringIO()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, 'stop'):
+                command.execute(SimpleNamespace(server='keepersecurity.com'))
+
+        require_file_config.assert_not_called()
+        require_config_file.assert_not_called()
+
+    def test_integration_setup_checks_config_after_ksm_selection(self):
+        from keepercommander.service.commands.integrations.slack_app_setup import (
+            SlackAppSetupCommand,
+        )
+
+        command = SlackAppSetupCommand()
+        config_path = os.path.join('/tmp', '.keeper', 'config.json')
+        with (
+            mock.patch.object(
+                command, 'resolve_commander_config_path', return_value=config_path
+            ),
+            mock.patch.object(command, '_require_file_based_config') as require_file_config,
+            mock.patch.object(
+                command, '_require_commander_config_file',
+                side_effect=RuntimeError('stop'),
+            ) as require_config_file,
+            mock.patch.object(
+                command, 'collect_login_options',
+                return_value=(DockerLoginMode.KSM, None),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, 'stop'):
+                command.execute(SimpleNamespace(server='keepersecurity.com'))
+
+        require_file_config.assert_called_once_with(mock.ANY, 'slack-app-setup')
+        require_config_file.assert_called_once_with(
+            'slack-app-setup', config_path, mock.ANY
         )
 
     def test_standalone_setup_moves_mounted_jwt_after_deployment_files(self):
@@ -619,6 +760,49 @@ class TestFederatedSetup(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(os.stat(config_path).st_mode), 0o600)
             finally:
                 os.unlink(config_path)
+
+    @mock.patch(
+        'keepercommander.service.docker.federated_setup.remove_managed_federated_client'
+    )
+    @mock.patch(
+        'keepercommander.service.docker.federated_setup._prepare_federated_client_name',
+        return_value=DockerSetupConstants.DEFAULT_FEDERATED_CLIENT_NAME,
+    )
+    @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.add_federated_client')
+    def test_admin_access_denial_has_actionable_federated_login_error(
+        self, mock_add_client, _prepare_name, _remove_client
+    ):
+        error = KeeperApiError(
+            'access_denied',
+            'You do not have the required privilege to perform this operation.',
+        )
+        error.additional_info = (
+            "Federated vault session clients aren't allowed because the user is an "
+            'administrator. Use a dedicated non-admin user that logs in with a '
+            'master password only.'
+        )
+        mock_add_client.side_effect = error
+
+        with tempfile.TemporaryDirectory() as config_dir:
+            with mock.patch(
+                'keepercommander.service.docker.federated_setup.utils.get_default_path',
+                return_value=config_dir,
+            ):
+                with self.assertRaisesRegex(
+                    CommandError, 'dedicated non-admin Keeper user.*master password'
+                ):
+                    create_federated_config(
+                        mock.Mock(),
+                        'app-uid',
+                        FederatedSetupOptions(
+                            token_path='/tmp/provider.jwt',
+                            issuer='https://id.example.test/',
+                            subject='client-123@clients',
+                        ),
+                        'slack-app-setup',
+                    )
+
+            self.assertEqual(os.listdir(config_dir), [])
 
     @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.remove_client')
     @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.add_federated_client')

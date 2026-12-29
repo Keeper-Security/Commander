@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 from collections import UserDict
 from collections.abc import MutableMapping
@@ -43,6 +44,98 @@ _GUARDED_FOLDER_CACHE_ATTRS = (
 # Commander's own session (config.json) and Service Mode's own runtime (service_config.json)
 # config files -- always attached under these exact, hardcoded names, never user-choosable.
 _RESERVED_ATTACHMENT_NAMES = frozenset({'config.json', 'service_config.json'})
+_SERVICE_MODE_APP_TITLE_PREFIX = 'commander service mode'
+
+
+def _application_record_title(data) -> Optional[str]:
+    """Return the title only for a KSM application record payload."""
+    if not isinstance(data, dict) or data.get('type') != 'app':
+        return None
+    title = data.get('title')
+    return title if isinstance(title, str) else None
+
+
+def _record_data_dict(record_cache_entry):
+    if not isinstance(record_cache_entry, dict):
+        return None
+    data = record_cache_entry.get('data_unencrypted')
+    if isinstance(data, bytes):
+        try:
+            data = data.decode('utf-8')
+        except UnicodeDecodeError:
+            return None
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except (TypeError, ValueError):
+            return None
+    return data if isinstance(data, dict) else None
+
+
+def get_protected_service_mode_ksm_app_uids(params) -> Dict[str, str]:
+    """Return UIDs/titles of setup-owned KSM apps protected from Service Mode.
+
+    New Compose files pin the app UID, which also covers customized app names.
+    The title-prefix fallback protects the standard Service Mode app names in
+    older deployments whose Compose files predate the UID marker.
+    """
+    # Keep the marker with the Docker setup configuration; import lazily to
+    # avoid pulling Docker setup modules into the command utility at import time.
+    from ..docker.models import DockerSetupConstants
+
+    app_uid_env = DockerSetupConstants.SERVICE_MODE_KSM_APP_UID_ENV
+    protected: Dict[str, str] = {}
+    pinned_uid = (os.environ.get(app_uid_env) or '').strip()
+
+    if pinned_uid:
+        from ..commands.integrations.approvals_setup import is_valid_keeper_uid
+        from ..decorators.logging import logger
+
+        if is_valid_keeper_uid(pinned_uid):
+            protected[pinned_uid] = '<Service Mode KSM application>'
+        else:
+            logger.warning(
+                'protected_records: %s is set but is not a valid record UID; '
+                'falling back to app-title matching',
+                app_uid_env,
+            )
+
+    if params is None:
+        return protected
+
+    caches = []
+    record_cache = getattr(params, 'record_cache', None)
+    if isinstance(record_cache, dict):
+        caches.append(record_cache)
+
+    nested_data = getattr(params, 'nested_share_record_data', None)
+    if isinstance(nested_data, dict):
+        caches.append({
+            uid: value.get('data_json')
+            for uid, value in nested_data.items()
+            if isinstance(value, dict)
+        })
+
+    seen = set()
+    for cache in caches:
+        for uid, entry in cache.items():
+            if uid in seen:
+                continue
+            seen.add(uid)
+            if cache is record_cache:
+                if not isinstance(entry, dict) or entry.get('version') != 5:
+                    continue
+                data = _record_data_dict(entry)
+            else:
+                data = entry if isinstance(entry, dict) else None
+            title = _application_record_title(data)
+            if title and (
+                uid == pinned_uid
+                or title.casefold().startswith(_SERVICE_MODE_APP_TITLE_PREFIX)
+            ):
+                protected[uid] = title
+
+    return protected
 
 
 def _attachment_file_uids(record) -> list:

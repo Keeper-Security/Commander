@@ -94,14 +94,15 @@ class DockerComposeBuilder:
         }
 
         commander_environment = dict(self.commander_environment)
+        login_mode = getattr(self.setup_result, 'login_mode', DockerLoginMode.KSM)
         commander_environment[DockerSetupConstants.LOGIN_MODE_ENV] = (
             DockerLoginMode.OIDC.value
-            if getattr(self.setup_result, 'login_mode', DockerLoginMode.KSM)
-            is DockerLoginMode.OIDC
+            if login_mode is DockerLoginMode.OIDC
             else DockerLoginMode.KSM.value
         )
         commander_volumes: List[Any] = list(self._volumes)
-        if getattr(self.setup_result, 'login_mode', DockerLoginMode.KSM) == DockerLoginMode.OIDC:
+
+        if login_mode == DockerLoginMode.OIDC:
             token_source = getattr(
                 self.setup_result, 'oidc_token_source', OidcTokenSource.KEEPER_RECORD
             )
@@ -123,9 +124,17 @@ class DockerComposeBuilder:
                     'target': DockerSetupConstants.OIDC_MOUNTED_TOKEN_CONTAINER_DIRECTORY,
                     'read_only': True,
                 })
+
+        app_uid = getattr(self.setup_result, 'app_uid', None)
+        if isinstance(app_uid, str) and app_uid.strip():
+            # SetupResult is shared by every setup flow, so pin the created
+            # KSM app here instead of relying on each integration to remember
+            # to add its own protection marker.
+            commander_environment[DockerSetupConstants.SERVICE_MODE_KSM_APP_UID_ENV] = app_uid.strip()
+
         if commander_environment:
             service['environment'] = commander_environment
-        
+
         if commander_volumes:
             service['volumes'] = commander_volumes
         

@@ -97,6 +97,10 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
     def get_docker_service_name(self) -> str:
         return f'{self.get_integration_name().lower()}-app'
 
+    def get_integration_service_name(self) -> Optional[str]:
+        """Return the separately deployed integration service, if there is one."""
+        return self.get_docker_service_name()
+
     def get_docker_container_name(self) -> str:
         return f'keeper-{self.get_integration_name().lower()}-app'
 
@@ -238,11 +242,8 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
             return
 
         command_name = self.get_command_name()
-        self._require_file_based_config(params, command_name)
-        config_path = self._require_commander_config_file(
-            command_name,
-            kwargs.get('config_path'),
-            params,
+        config_path = self.resolve_commander_config_path(
+            kwargs.get('config_path'), params
         )
         login_mode, federated_options = self.collect_login_options(
             login_flow=kwargs.get('login_flow'),
@@ -255,6 +256,7 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
             kubernetes_namespace=kwargs.get('kubernetes_namespace'),
             kubernetes_service_account=kwargs.get('kubernetes_service_account'),
             command_name=command_name,
+            params=params,
             default_oidc_token_file=os.path.join(
                 os.path.dirname(config_path),
                 DockerSetupConstants.OIDC_MOUNTED_TOKEN_DIRECTORY,
@@ -262,6 +264,11 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
             ),
             keeper_server=params.server,
         )
+        if login_mode is DockerLoginMode.KSM:
+            self._require_file_based_config(params, command_name)
+            config_path = self._require_commander_config_file(
+                command_name, config_path, params
+            )
 
         # Phase 1 -- Docker service mode setup
         print(f"\n{bcolors.BOLD}Phase 1: Running Docker Service Mode Setup{bcolors.ENDC}")
@@ -288,7 +295,7 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
                 params.server,
                 compose_services=compose_services,
                 commander_service_name=self.get_commander_service_name(),
-                integration_service_name=self.get_docker_service_name(),
+                integration_service_name=self.get_integration_service_name(),
             )
 
         self._move_mounted_oidc_token(federated_options, command_name)
@@ -565,6 +572,11 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
                                record_uid: str, config, config_path: str,
                                kubernetes_setup=None) -> None:
         display_name = self.get_integration_display_name()
+        integration_container_name = (
+            self.get_docker_container_name()
+            if self.get_integration_service_name()
+            else None
+        )
 
         print(f"\n{bcolors.OKGREEN}{bcolors.BOLD}✓ {display_name} App Integration Setup Complete!{bcolors.ENDC}\n")
 
@@ -583,17 +595,17 @@ class IntegrationSetupCommand(Command, DockerSetupBase, ABC):
             oidc_token_mount_source=setup_result.oidc_token_mount_source,
             cleanup_paths=setup_result.cleanup_paths,
             kubernetes_setup=kubernetes_setup,
-            integration_container_name=self.get_docker_container_name(),
+            integration_container_name=integration_container_name,
             ksm_config_base64_path=setup_result.ksm_config_base64_path,
             ksm_secret_directory=setup_result.ksm_secret_directory,
         )
 
         if setup_result.login_mode is not DockerLoginMode.OIDC:
-            container = self.get_docker_container_name()
-            print(
-                f"  {bcolors.OKGREEN}docker logs {container}{bcolors.ENDC} "
-                f"- View {display_name} App logs"
-            )
+            if integration_container_name:
+                print(
+                    f"  {bcolors.OKGREEN}docker logs {integration_container_name}"
+                    f"{bcolors.ENDC} - View {display_name} App logs"
+                )
             self.print_integration_commands()
 
     def _print_integration_resources(self, record_uid: str, config) -> None:
