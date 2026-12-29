@@ -28,7 +28,7 @@ import requests
 
 from . import record_edit, base, record_totp, record_file_report
 from .base import Command, GroupCommand, RecordMixin, FolderMixin, fields_to_titles
-from .. import api, display, crypto, utils, vault, vault_extensions, subfolder, record_types
+from .. import api, attachment, display, crypto, utils, vault, vault_extensions, subfolder, record_types
 from ..breachwatch import BreachWatch
 from ..display import bcolors
 from ..error import CommandError
@@ -297,6 +297,86 @@ def find_record(params, record_name, types=None):
 class RecordGetUidCommand(Command):
     def get_parser(self):
         return get_info_parser
+
+    @staticmethod
+    def _attachment_details(params, parent_uid, file_uids):
+        """Resolve fileRef UIDs to names for record get output.
+
+        File metadata may be present in the regular record cache, or (for
+        Nested Share Folder records) be available only through the parent
+        record's linked-record data. Name resolution is best effort: always
+        keep the UID in the output even when the file record cannot be loaded.
+        """
+        attachments = []
+        seen = set()
+        unresolved = []
+        known_records = {}
+        for file_uid in file_uids or []:
+            if not isinstance(file_uid, str) or not file_uid or file_uid in seen:
+                continue
+            seen.add(file_uid)
+            unresolved.append(file_uid)
+            try:
+                file_record = attachment._load_attachment_record(params, file_uid)
+            except Exception as e:
+                logging.debug(
+                    'Could not load attachment %s metadata for record %s: %s',
+                    file_uid, parent_uid, e)
+                file_record = None
+            if isinstance(file_record, vault.FileRecord):
+                known_records[file_uid] = file_record
+
+        # A classic get is a cache-only display. For NSF records, fetch all
+        # missing file metadata in one details request rather than one request
+        # per attachment.
+        missing = [uid for uid in unresolved if uid not in known_records]
+        if missing and parent_uid in (getattr(params, 'nested_share_records', {}) or {}):
+            try:
+                linked_records = attachment.load_linked_attachment_records(params, parent_uid, missing)
+            except Exception as e:
+                logging.debug('Could not resolve linked attachments for %s: %s', parent_uid, e)
+                linked_records = {}
+            known_records.update(linked_records)
+
+        for file_uid in unresolved:
+            file_record = known_records.get(file_uid)
+            name = (file_record.name or file_record.title) \
+                if isinstance(file_record, vault.FileRecord) else None
+            attachments.append({'uid': file_uid, **({'name': name} if name else {})})
+        return attachments
+
+    @staticmethod
+    def _file_ref_values(record):
+        if isinstance(record, dict):
+            values = []
+            for field in record.get('fields') or []:
+                if not isinstance(field, dict) or field.get('type') != 'fileRef':
+                    continue
+                field_values = field.get('value')
+                if isinstance(field_values, str):
+                    values.append(field_values)
+                elif isinstance(field_values, list):
+                    values.extend(field_values)
+            return values
+        if not isinstance(record, vault.TypedRecord):
+            return []
+        file_ref = record.get_typed_field('fileRef')
+        values = getattr(file_ref, 'value', None) if file_ref else None
+        if isinstance(values, str):
+            return [values]
+        return values if isinstance(values, list) else []
+
+    @staticmethod
+    def _print_attachment_details(attachments):
+        if not attachments:
+            return
+        print('')
+        print('Attachments:')
+        for item in attachments:
+            name = item.get('name')
+            uid = item['uid']
+            display_name = f'{name} ({uid})' if name else uid
+            print(f'  {display_name}')
 
     @staticmethod
     def _resolve_path_target(params, identifier):
@@ -601,6 +681,14 @@ class RecordGetUidCommand(Command):
                         data = rec['data_unencrypted'] if 'data_unencrypted' in rec else b'{}'
                         data = json.loads(data.decode())
                         ro.update(data)
+                        # api.get_record() returns the legacy Record view for
+                        # both v2 and v3 records. Read fileRef from the
+                        # decrypted typed-record JSON, not from that adapter.
+                        file_refs = self._file_ref_values(data)
+                        if file_refs:
+                            attachment_details = self._attachment_details(params, uid, file_refs)
+                            if attachment_details:
+                                ro['attachments'] = attachment_details
                     if r.notes:
                         ro['notes'] = r.notes
                     ro['version'] = r.version
@@ -773,6 +861,11 @@ class RecordGetUidCommand(Command):
                 else:
                     unmask = kwargs.get('unmask') is True
                     r.display(unmask=unmask)
+                    typed_record = vault.KeeperRecord.load(params, rec)
+                    if isinstance(typed_record, vault.TypedRecord):
+                        self._print_attachment_details(
+                            self._attachment_details(
+                                params, uid, self._file_ref_values(typed_record)))
 
                     # Nested Share Records carry their permissions on the Nested Share Folder
                     # access graph, not in ``rec['shares']['user_permissions']``.

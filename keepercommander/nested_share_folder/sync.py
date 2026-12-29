@@ -574,7 +574,6 @@ def _process_record_links(params, record_links):
                 'record_uid': child_uid,
                 'parent_uid': parent_uid,
                 'record_key': rl.recordKey,
-                'encrypted_key_type': folder_pb2.encrypted_by_data_key_gcm,
                 'source': 'record_link',
             })
 
@@ -585,14 +584,33 @@ def _process_removed_record_links(params, removed_record_links):
         child_uid = utils.base64_url_encode(rrl.childRecordUid) if rrl.childRecordUid else None
         if not child_uid:
             continue
+        parent_uid = utils.base64_url_encode(rrl.parentRecordUid) if rrl.parentRecordUid else None
+        removed_key = rrl.recordKey
         if child_uid in params.nested_share_record_links:
-            if rrl.recordKey:
+            if removed_key or parent_uid:
                 params.nested_share_record_links[child_uid] = [
                     lk for lk in params.nested_share_record_links[child_uid]
-                    if lk.get('record_key') != rrl.recordKey
+                    if not ((not parent_uid or lk.get('parent_uid') == parent_uid) and
+                            (not removed_key or lk.get('record_key') == removed_key))
                 ]
+                if not params.nested_share_record_links[child_uid]:
+                    del params.nested_share_record_links[child_uid]
             else:
                 del params.nested_share_record_links[child_uid]
+        # Record-link keys are also indexed as decryption candidates. Remove the
+        # matching candidate as well, otherwise a stale parent key can keep an
+        # unlinked file record alive or make it appear accessible.
+        if child_uid in params.nested_share_record_keys:
+            params.nested_share_record_keys[child_uid] = [
+                rk for rk in params.nested_share_record_keys[child_uid]
+                if not (
+                    rk.get('source') == 'record_link' and
+                    (not parent_uid or rk.get('parent_uid') == parent_uid) and
+                    (not removed_key or rk.get('record_key') == removed_key)
+                )
+            ]
+            if not params.nested_share_record_keys[child_uid]:
+                del params.nested_share_record_keys[child_uid]
 
 
 def _process_folder_records(params, folder_records):
@@ -656,18 +674,49 @@ def _process_removed_folders(params, removed_folders):
 
 
 def _purge_orphaned_records(params):
-    """Drop records that no longer belong to any folder.
+    """Drop records no longer reachable through a folder or record link.
 
-    Without this pass, records removed via folder deletion would still appear
-    in ``nsf-list`` after a successful removal + sync_down.
+    Linked file records (for example, v4 NSF attachments) are returned by sync
+    even when they are not placed in a folder. Keep those children as long as
+    their parent is still accessible; otherwise the attachment's record-link
+    key and metadata would be purged before they can be used.
     """
     all_folder_record_uids = {
         uid
         for rec_set in params.nested_share_folder_records.values()
         for uid in rec_set
     }
-    orphaned = [uid for uid in list(params.nested_share_records)
-                if uid not in all_folder_record_uids]
+
+    nested_record_uids = set(params.nested_share_records)
+    classic_record_uids = set(getattr(params, 'record_cache', {}) or {}).difference(nested_record_uids)
+    # Start with records that have a folder path, then retain linked children
+    # transitively. Do not treat an orphaned NSF parent as accessible while
+    # deciding whether its child is an orphan; otherwise the child survives
+    # until the next sync pass.
+    retained = all_folder_record_uids.intersection(nested_record_uids)
+    classic_links = getattr(params, 'record_link_cache', {}) or {}
+    if not isinstance(classic_links, dict):
+        classic_links = {}
+    nested_links = getattr(params, 'nested_share_record_links', {}) or {}
+
+    changed = True
+    while changed:
+        accessible_parent_uids = classic_record_uids | retained
+        linked_child_uids = {
+            child_uid
+            for child_uid, links in nested_links.items()
+            if any(link.get('parent_uid') in accessible_parent_uids for link in links)
+        }
+        linked_child_uids.update(
+            child_uid for child_uid, parents in classic_links.items()
+            if isinstance(parents, dict) and
+            any(parent_uid in accessible_parent_uids for parent_uid in parents)
+        )
+        new_retained = retained | linked_child_uids.intersection(nested_record_uids)
+        changed = new_retained != retained
+        retained = new_retained
+
+    orphaned = [uid for uid in list(params.nested_share_records) if uid not in retained]
     for uid in orphaned:
         params.nested_share_records.pop(uid, None)
         params.nested_share_record_data.pop(uid, None)
@@ -919,7 +968,25 @@ def _try_decrypt_record_key(rk, params):
     folder_uid = rk.get('folder_uid')
     parent_uid = rk.get('parent_uid')
 
-    # 1. Try public key decryption (works regardless of source)
+    # Record-link keys are wrapped by their exact parent record key. Never
+    # try the account data key, a different parent's key, or a fallback
+    # encryption type for this relationship.
+    if rk.get('source') == 'record_link':
+        if not parent_uid:
+            return None
+        parent_obj = params.nested_share_records.get(parent_uid) or {}
+        parent_key = parent_obj.get('record_key_unencrypted')
+        if not parent_key:
+            return None
+        try:
+            child_key = crypto.decrypt_aes_key(encrypted_key, parent_key)
+        except Exception as e:
+            logging.debug('Record link %s could not be unwrapped by parent %s: %s',
+                          rk.get('record_uid'), parent_uid, e)
+            return None
+        return child_key if isinstance(child_key, bytes) and len(child_key) == 32 else None
+
+    # 1. Try public key decryption for standalone access keys.
     if key_type == folder_pb2.encrypted_by_public_key:
         if params.rsa_key2:
             try:
@@ -934,20 +1001,6 @@ def _try_decrypt_record_key(rk, params):
             except Exception as e:
                 logging.debug(f"EC decrypt failed: {e}")
         return None
-
-    # 2. For record-link keys, try parent record key then data key
-    if rk.get('source') == 'record_link' and parent_uid:
-        if parent_uid in params.nested_share_records:
-            parent_obj = params.nested_share_records[parent_uid]
-            if 'record_key_unencrypted' in parent_obj:
-                try:
-                    return crypto.decrypt_aes_v2(encrypted_key, parent_obj['record_key_unencrypted'])
-                except Exception:
-                    pass
-                try:
-                    return crypto.decrypt_aes_v1(encrypted_key, parent_obj['record_key_unencrypted'])
-                except Exception:
-                    pass
 
     # Build ordered list of keys to try.
     # Use folderKeyEncryptionType when available to prefer the correct key source:
@@ -977,21 +1030,25 @@ def _try_decrypt_record_key(rk, params):
         if key_type == folder_pb2.encrypted_by_data_key_gcm:
             try:
                 return crypto.decrypt_aes_v2(encrypted_key, dec_key)
-            except Exception:
+            except Exception as e:
+                logging.debug('AES-GCM record-key candidate failed: %s', e)
                 continue
         elif key_type == folder_pb2.encrypted_by_data_key:
             try:
                 return crypto.decrypt_aes_v1(encrypted_key, dec_key)
-            except Exception:
+            except Exception as e:
+                logging.debug('AES-CBC record-key candidate failed: %s', e)
                 continue
         else:
             try:
                 return crypto.decrypt_aes_v2(encrypted_key, dec_key)
-            except Exception:
+            except Exception as e:
+                logging.debug('AES-GCM record-key candidate failed: %s', e)
                 pass
             try:
                 return crypto.decrypt_aes_v1(encrypted_key, dec_key)
-            except Exception:
+            except Exception as e:
+                logging.debug('AES-CBC record-key candidate failed: %s', e)
                 continue
 
     return None
@@ -1084,34 +1141,12 @@ def _decrypt_nested_share_record_keys(params):
                 if not enc_key:
                     continue
                 parent = link.get('parent_uid')
-                if parent and parent in params.nested_share_records:
-                    parent_obj = params.nested_share_records[parent]
-                    if 'record_key_unencrypted' in parent_obj:
-                        try:
-                            record_key = crypto.decrypt_aes_v2(enc_key, parent_obj['record_key_unencrypted'])
-                        except Exception:
-                            try:
-                                record_key = crypto.decrypt_aes_v1(enc_key, parent_obj['record_key_unencrypted'])
-                            except Exception:
-                                pass
-                if not record_key:
-                    try:
-                        record_key = crypto.decrypt_aes_v2(enc_key, params.data_key)
-                    except Exception:
-                        try:
-                            record_key = crypto.decrypt_aes_v1(enc_key, params.data_key)
-                        except Exception:
-                            pass
-                if not record_key and params.rsa_key2:
-                    try:
-                        record_key = crypto.decrypt_rsa(enc_key, params.rsa_key2)
-                    except Exception:
-                        pass
-                if not record_key and params.ecc_key:
-                    try:
-                        record_key = crypto.decrypt_ec(enc_key, params.ecc_key)
-                    except Exception:
-                        pass
+                record_key = _try_decrypt_record_key({
+                    'record_uid': record_uid,
+                    'parent_uid': parent,
+                    'record_key': enc_key,
+                    'source': 'record_link',
+                }, params)
                 if record_key:
                     break
 
