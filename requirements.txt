@@ -30,4 +30,5 @@ winrt-Windows.Foundation; sys_platform == "win32"
 winrt-Windows.Security.Credentials.UI; sys_platform == "win32"
 googleapis-common-protos
 tzlocal>=5.0
+tomli; python_version < "3.11"
 textual

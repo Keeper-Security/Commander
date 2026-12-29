@@ -1470,10 +1470,17 @@ class ShareRecordCommand(Command):
                 logging.info(f'{len(unknowns)} unrecognized share recipient(s) and closest matching contact(s)')
                 dump_report_data(table, ['Username', 'From Contacts'])
                 confirmed = force or user_choice('\tReplace with known matching contact(s)?', 'yn', default='n') == 'y'
+                good_emails = [e for e in emails if e not in unknowns]
                 if confirmed:
-                    good_emails = [e for e in emails if e not in unknowns]
                     replacements = [e for e in username_map.values() if e]
                     emails = [*good_emails, *replacements]
+                else:
+                    logging.warning('Skipping unrecognized share recipient(s): %s', ', '.join(unknowns))
+                    emails = good_emails
+                if not emails:
+                    raise CommandError('share-record', 'No known share recipients left')
+                # prep_request reads the recipients from kwargs
+                kwargs['email'] = emails
 
         if action == 'cancel':
             if kwargs.get('dry_run'):

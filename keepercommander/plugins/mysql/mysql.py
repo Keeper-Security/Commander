@@ -19,10 +19,13 @@ import ssl
        pip3 install pymysql
 
    Optional record fields:
-       cmdr:tls_verify   required (default) | none. The connection uses TLS if the server
-                         supports it; servers without TLS are still connected in plaintext.
-                         "required" verifies the server certificate and hostname.
-                         "none" skips verification, e.g. for self-signed or private-CA certificates.
+       cmdr:tls_verify   required (default) | none | disabled.
+                         "required" requires TLS and verifies the server certificate and hostname.
+                         "none" requires TLS but skips verification, e.g. for self-signed or
+                         private-CA certificates.
+                         "disabled" does not require TLS: the new password may be sent in plaintext.
+                         With "required" or "none", the password is not rotated if the server
+                         does not use TLS.
 """
 
 
@@ -55,15 +58,23 @@ class Rotator:
             old_password = self.password
 
         connect_kwargs = dict(host=self.host, port=self.port, user=self.login, password=old_password)
-        # PyMySQL negotiates TLS only if the server advertises it
-        ctx = ssl.create_default_context()
-        if self.tls_verify == 'none':
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-        connect_kwargs['ssl'] = ctx
+        tls_required = self.tls_verify != 'disabled'
+        if tls_required:
+            ctx = ssl.create_default_context()
+            if self.tls_verify == 'none':
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            connect_kwargs['ssl'] = ctx
 
         try:
-            with pymysql.connect(**connect_kwargs).cursor() as cursor:
+            connection = pymysql.connect(**connect_kwargs)
+            # Older PyMySQL falls back to plaintext when the server does not advertise TLS
+            if tls_required and not getattr(connection, '_secure', False):
+                connection.close()
+                logging.error('MySQL Plugin Error: the server did not negotiate TLS; the password was not rotated. '
+                              'Set cmdr:tls_verify to "disabled" to allow a plaintext connection.')
+                return False
+            with connection.cursor() as cursor:
                 is_old_version = True
                 affected = cursor.execute('select @@version')
                 if affected == 1:
