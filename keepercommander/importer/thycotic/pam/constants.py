@@ -46,6 +46,15 @@ DEFAULT_WINRM_TLS_PORT = '5986'
 # Spreadsheet formula triggers. A leading apostrophe is added on CSV export.
 CSV_FORMULA_PREFIXES = frozenset(('=', '+', '-', '@', '\t', '\r'))
 
+# SSH command restriction keys, checked in order on the secret, then on its settings payload.
+SSH_RESTRICTION_KEYS = ('restrictSshCommands', 'enableSshCommandRestrictions')
+SSH_RESTRICTION_POLICY_GROUP = 'securityItems'
+SSH_RESTRICTION_POLICY_ITEM = 'enableSshCommandRestrictions'
+SSH_COMMAND_RESTRICTIONS_ACTION = (
+    'SSH command restrictions are not imported; enforce equivalent '
+    'restrictions before enabling the connection'
+)
+
 _FRACTIONAL_SECONDS_RE = re.compile(r'(\.\d{6})\d+')
 
 class FeatureMode(Enum):

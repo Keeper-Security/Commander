@@ -16,15 +16,22 @@ from keepercommander.importer.thycotic.pam.permission_mapper import PermissionMa
 from keepercommander.importer.thycotic.pam.secret_mapper import SecretMapper
 
 sys.path.insert(0, os.path.dirname(__file__))
-from _delinea_fixtures import items, secret  # noqa: E402
+from _delinea_fixtures import (  # noqa: E402
+    items,
+    secret,
+    ssh_restriction_findings,
+    ssh_restriction_policy,
+)
 
 
 class _Client:
     """Minimal SecretServerClient double keyed by secret id -> password type name."""
 
-    def __init__(self, secrets, password_types=None):
+    def __init__(self, secrets, password_types=None, policies=None, folders=None):
         self.secrets = secrets
         self.password_types = password_types or {}
+        self.policies = policies or {}
+        self.folders = folders or {}
 
     def get_secret(self, secret_id):
         return self.secrets.get(secret_id)
@@ -48,12 +55,15 @@ class _Client:
     def list_sites(self):
         return {}
 
-    def get_secret_policy(self, _policy_id):
-        return None
+    def get_secret_policy(self, policy_id):
+        return self.policies.get(policy_id)
+
+    def get_folder(self, folder_id):
+        return self.folders.get(folder_id)
 
 
-def _mapper(secrets, password_types):
-    client = _Client(secrets, password_types)
+def _mapper(secrets, password_types, policies=None, folders=None):
+    client = _Client(secrets, password_types, policies, folders)
     findings = FindingCollector()
     resolver = SecretPolicyResolver(client)
     crosswalk = Crosswalk()
@@ -126,6 +136,69 @@ class TestSecretMapperParity(unittest.TestCase):
         self.assertTrue(user['managed'])
         self.assertEqual(mapped.resource['database_type'], 'mssql')
 
+    def test_ssh_secret_policy_disables_connections(self):
+        row = secret(
+            197, 'unix_ssh_test',
+            items=items(machine='10.0.0.8', username='ubuntu', password='pw'),
+            secretPolicyId=4,
+            enableInheritSecretPolicy=False,
+            restrictSshCommands=False,
+        )
+        mapper, findings = _mapper(
+            {197: row},
+            {197: 'Unix Account (SSH)'},
+            policies={4: ssh_restriction_policy()},
+        )
+        resource = mapper.map_secret(row, 'F').resource
+        self.assertEqual(resource['pam_settings']['connection']['protocol'], 'ssh')
+        self.assertEqual(resource['pam_settings']['options']['connections'], 'off')
+        self.assertEqual(
+            [f.item for f in ssh_restriction_findings(findings)], ['unix_ssh_test']
+        )
+
+    def test_ssh_folder_policy_disables_connections(self):
+        row = secret(
+            197, 'unix_ssh_test',
+            items=items(machine='10.0.0.8', username='ubuntu', password='pw'),
+            folderId=96,
+            secretPolicyId=-1,
+            enableInheritSecretPolicy=True,
+            restrictSshCommands=False,
+        )
+        mapper, findings = _mapper(
+            {197: row},
+            {197: 'Unix Account (SSH)'},
+            policies={4: ssh_restriction_policy()},
+            folders={96: {
+                'id': 96,
+                'secretPolicyId': 4,
+                'inheritSecretPolicy': False,
+            }},
+        )
+        resource = mapper.map_secret(row, 'F').resource
+        self.assertEqual(resource['pam_settings']['options']['connections'], 'off')
+        self.assertEqual(
+            [f.item for f in ssh_restriction_findings(findings)], ['unix_ssh_test']
+        )
+
+    def test_rdp_secret_policy_leaves_connections_on(self):
+        row = secret(
+            170, 'VM_CONNECTOR_01',
+            items=items(machine='win01', username='admin', password='pw'),
+            secretPolicyId=4,
+            enableInheritSecretPolicy=False,
+            restrictSshCommands=False,
+        )
+        mapper, findings = _mapper(
+            {170: row},
+            {170: 'Windows Account'},
+            policies={4: ssh_restriction_policy()},
+        )
+        resource = mapper.map_secret(row, 'F').resource
+        self.assertEqual(resource['pam_settings']['connection']['protocol'], 'rdp')
+        self.assertEqual(resource['pam_settings']['options']['connections'], 'on')
+        self.assertEqual(ssh_restriction_findings(findings), [])
+
     def test_login_path_includes_url(self):
         row = secret(39, 'web', items=items(
             username='u', password='p', url='https://example.com'))
@@ -188,6 +261,40 @@ class TestSecretMapperParity(unittest.TestCase):
         self.assertTrue(any(
             finding.category == 'Administrative credentials' and 'AdminB' in finding.action
             for finding in findings))
+
+    def test_merge_keeps_restricted_and_unrestricted_ssh_resources_apart(self):
+        mapper, _ = _mapper({}, {})
+        shared_acl = (('user', 1, 'viewer'),)
+        unrestricted = {
+            'type': 'pamMachine', 'host': 'ssh01', 'port': '22',
+            'folder_path': 'F/F - Resources', 'title': 'ssh01',
+            '_source_acl': shared_acl,
+            '_source_secret_id': 1,
+            'users': [{'title': 'ops'}],
+            'pam_settings': {
+                'options': {'rotation': 'off', 'connections': 'on'},
+                'connection': {'protocol': 'ssh', 'port': '22'},
+            },
+        }
+        restricted = {
+            'type': 'pamMachine', 'host': 'ssh01', 'port': '22',
+            'folder_path': 'F/F - Resources', 'title': 'ssh01',
+            '_source_acl': shared_acl,
+            '_source_secret_id': 2,
+            'users': [{'title': 'deploy'}],
+            'pam_settings': {
+                'options': {'rotation': 'off', 'connections': 'off'},
+                'connection': {'protocol': 'ssh', 'port': '22'},
+            },
+        }
+        for order in ([unrestricted, restricted], [restricted, unrestricted]):
+            with self.subTest(first=order[0]['users'][0]['title']):
+                merged = mapper.merge_resources(order)
+                self.assertEqual(len(merged), 2)
+                by_user = {r['users'][0]['title']: r for r in merged}
+                self.assertEqual(by_user['ops']['pam_settings']['options']['connections'], 'on')
+                self.assertEqual(by_user['deploy']['pam_settings']['options']['connections'], 'off')
+                self.assertNotEqual(by_user['ops']['title'], by_user['deploy']['title'])
 
     def test_merge_keeps_resources_with_different_acls_apart(self):
         mapper, _ = _mapper({}, {})
