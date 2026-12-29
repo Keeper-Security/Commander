@@ -217,7 +217,8 @@ def _sync_down_for_nsf_update(params):
 
 def update_record_v3(params, record_uid, data=None, title=None,
                      record_type=None, fields=None, notes=None,
-                     non_shared_data=None, revision=None):
+                     non_shared_data=None, revision=None,
+                     record_links_add=None, record_links_remove=None):
     """Update an NSF/classic-cached record via vault/records/v3/update.
 
     On ``RS_OUT_OF_SYNC`` with no explicit *revision*, syncs once. When the
@@ -225,6 +226,8 @@ def update_record_v3(params, record_uid, data=None, title=None,
     (or when *data* was omitted), the retry applies those overrides to the
     refreshed record. When the caller supplied a full *data* payload only,
     the sync runs but no retry is attempted — the caller must re-run.
+
+    *record_links_add* is ``{ref_uid: ref_record_key}``, *record_links_remove* a list of ref UIDs.
     """
     rec = get_record_from_cache(params, record_uid)
     if not rec:
@@ -258,6 +261,13 @@ def update_record_v3(params, record_uid, data=None, title=None,
             nsj = pad_aes_gcm(json.dumps(non_shared_data))
             nsb = nsj.encode() if isinstance(nsj, str) else nsj
             ru.non_shared_data = crypto.encrypt_aes_v2(nsb, rk)
+        for ref_uid, ref_key in (record_links_add or {}).items():
+            link = record_pb2.RecordLink()
+            link.record_uid = utils.base64_url_decode(ref_uid)
+            link.record_key = crypto.encrypt_aes_v2(ref_key, rk)
+            ru.record_links_add.append(link)
+        for ref_uid in record_links_remove or ():
+            ru.record_links_remove.append(utils.base64_url_decode(ref_uid))
         return ru
 
     ru = _build_update(data, revision)

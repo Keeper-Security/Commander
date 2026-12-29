@@ -36,7 +36,7 @@ from .pam.vault_target import (
     get_vault_record_title_type, find_pam_records_by_search,
     resolve_pam_config_folder_info, pam_folder_json_payload, place_record_in_folder,
     create_pam_configuration_in_folder, update_pam_record, records_in_folder,
-    reload_pam_record_if_nsf_updated,
+    reload_pam_record_if_nsf_updated, is_pam_nsf_record,
 )
 from .pam.config_helper import configuration_controller_get, \
     pam_configurations_get_all, pam_configuration_remove, \
@@ -86,6 +86,7 @@ from .pam_debug.rotation_setting import PAMDebugRotationSettingsCommand
 from .pam_debug.vertex import PAMDebugVertexCommand
 from .pam.cnapp_commands import PAMCnappCommand
 from .pam_import.commands import PAMProjectCommand
+from .pam_import.nsf_helpers import fetch_file_record_infos, refresh_stale_nsf_records
 from keepercommander.commands.pam_cloud.pam_privileged_access import PAMPrivilegedAccessCommand
 from keepercommander.commands.pam_cloud.pam_cloud_credentials import PAMCloudCommand
 from .pam_launch.launch import PAMLaunchCommand
@@ -111,6 +112,9 @@ from ..vault import TypedRecord
 
 # These characters are based on the Vault
 PAM_DEFAULT_SPECIAL_CHAR = '''!@#$%^?();',.=+[]<>{}-_/\\*&:"`~|'''
+
+SCRIPT_COMMAND = 'rotate script'
+SCRIPT_RECORD_TYPES = ('pamUser', 'pamDirectory')
 
 
 def validate_cron_field(field, min_val, max_val, allow_nth_weekday=None):
@@ -3593,6 +3597,77 @@ class PAMRouterScriptCommand(GroupCommand):
         self.default_verb = 'list'
 
 
+def _refresh_stale_nsf_script_record(params, record):
+    """Reload *record* when its Nested Share Folder copy in the cache is older than the server's."""
+    if not refresh_stale_nsf_records(params, [record.record_uid]):
+        return record
+    reloaded = reload_pam_record_if_nsf_updated(params, record, record.record_uid, True)
+    if not isinstance(reloaded, vault.TypedRecord):
+        raise CommandError(SCRIPT_COMMAND, f'Record "{record.title}" is not a rotation record.')
+    return reloaded
+
+
+def _nsf_script_file_names(params, record_uid, file_uids):
+    """``{file_uid: name}`` fetched from the server; sync does not deliver the file records of NSF records."""
+    if not file_uids or not is_pam_nsf_record(params, record_uid):
+        return {}
+    infos = fetch_file_record_infos(params, file_uids)
+    return {uid: info.get('name') or '' for uid, info in infos.items()}
+
+
+def _find_script_record(params, record_name):
+    if not record_name:
+        raise CommandError(SCRIPT_COMMAND, '"record" argument is required')
+    records = find_pam_records_by_search(params, record_name, record_version=3, record_types=SCRIPT_RECORD_TYPES)
+    if len(records) == 0:
+        raise CommandError(SCRIPT_COMMAND, f'Record "{record_name}" not found')
+    if len(records) > 1:
+        raise CommandError(SCRIPT_COMMAND, f'Record "{record_name}" is not unique. Use record UID.')
+    record = records[0]
+    if not isinstance(record, vault.TypedRecord):
+        raise CommandError(SCRIPT_COMMAND, f'Record "{record.title}" is not a rotation record.')
+    return _refresh_stale_nsf_script_record(params, record)
+
+
+def _find_script_value(params, record, script_name):
+    """``(script_field, script_value)`` of the script given by file UID, title or file name."""
+    script_field = next((x for x in record.fields if x.type == 'script'), None)
+    if script_field is None:
+        raise CommandError(SCRIPT_COMMAND, f'Record "{record.title}" has no rotation scripts.')
+
+    script_value = next((x for x in script_field.value if x.get('fileRef') == script_name), None)
+    if script_value is not None:
+        return script_field, script_value
+
+    name = script_name.casefold()
+    unloaded = []
+    for value in script_field.value:
+        file_record = vault.KeeperRecord.load(params, value.get('fileRef'))
+        if isinstance(file_record, vault.FileRecord):
+            if name in (file_record.title.casefold(), file_record.name.casefold()):
+                return script_field, value
+        elif not file_record:
+            unloaded.append(value)
+
+    names = _nsf_script_file_names(params, record.record_uid, [x.get('fileRef') for x in unloaded])
+    for value in unloaded:
+        if names.get(value.get('fileRef'), '').casefold() == name:
+            return script_field, value
+    raise CommandError(SCRIPT_COMMAND, f'Record "{record.title}" does not have script "{script_name}"')
+
+
+def _script_file_titles(params, record, script_values):
+    """``{file_uid: title}`` of the script files; files that cannot be loaded are left out."""
+    titles = {}
+    for value in script_values:
+        file_record = vault.KeeperRecord.load(params, value['fileRef'])
+        if file_record:
+            titles[value['fileRef']] = file_record.title
+    missing = [x['fileRef'] for x in script_values if x['fileRef'] not in titles]
+    titles.update(_nsf_script_file_names(params, record.record_uid, missing))
+    return titles
+
+
 class PAMScriptListCommand(Command):
     parser = argparse.ArgumentParser(prog='pam rotate script view', parents=[report_output_parser],
                                      description='List script fields')
@@ -3607,23 +3682,16 @@ class PAMScriptListCommand(Command):
         table = []
         header = ['record_uid', 'title', 'record_type', 'script_uid', 'script_name', 'records', 'command']
         for record in find_pam_records_by_search(params, pattern, record_version=3,
-                                                 record_types=('pamUser', 'pamDirectory')):
+                                                 record_types=SCRIPT_RECORD_TYPES):
             if not isinstance(record, vault.TypedRecord):
                 continue
+            record = _refresh_stale_nsf_script_record(params, record)
             for field in (x for x in record.fields if x.type == 'script'):
-                value = field.get_default_value(dict)
-                if not value:
-                    continue
-                file_ref = value.get('fileRef')
-                if not file_ref:
-                    continue
-                file_record = vault.KeeperRecord.load(params, file_ref)
-                if not file_record:
-                    continue
-                records = value.get('recordRef')
-                command = value.get('command')
-                table.append([record.record_uid, record.title, record.record_type, file_record.record_uid,
-                              file_record.title, records, command])
+                values = [x for x in (field.value or []) if isinstance(x, dict) and x.get('fileRef')]
+                titles = _script_file_titles(params, record, values)
+                table.extend([record.record_uid, record.title, record.record_type, x['fileRef'],
+                              titles[x['fileRef']], x.get('recordRef'), x.get('command')]
+                             for x in values if x['fileRef'] in titles)
         fmt = kwargs.get('format')
         if fmt != 'json':
             header = [field_to_title(x) for x in header]
@@ -3645,18 +3713,7 @@ class PAMScriptAddCommand(Command):
         return PAMScriptAddCommand.parser
 
     def execute(self, params, **kwargs):
-        record_name = kwargs.get('record')
-        if not record_name:
-            raise CommandError('rotate script', '"record" argument is required')
-        records = find_pam_records_by_search(params, record_name, record_version=3,
-                                             record_types=('pamUser', 'pamDirectory'))
-        if len(records) == 0:
-            raise CommandError('rotate script', f'Record "{record_name}" not found')
-        if len(records) > 1:
-            raise CommandError('rotate script', f'Record "{record_name}" is not unique. Use record UID.')
-        record = records[0]
-        if not isinstance(record, vault.TypedRecord):
-            raise CommandError('rotate script', f'Record "{record.title}" is not a rotation record.')
+        record = _find_script_record(params, kwargs.get('record'))
 
         script_field = next((x for x in record.fields if x.type == 'script'), None)
         if not script_field:
@@ -3666,7 +3723,7 @@ class PAMScriptAddCommand(Command):
         file_name = kwargs.get('script')
         full_name = os.path.expanduser(file_name)
         if not os.path.isfile(full_name):
-            raise CommandError('rotate script', f'File "{file_name}" not found.')
+            raise CommandError(SCRIPT_COMMAND, f'File "{file_name}" not found.')
 
         facade = record_facades.FileRefRecordFacade()
         facade.record = record
@@ -3696,8 +3753,7 @@ class PAMScriptAddCommand(Command):
             if cmd:
                 script_value['command'] = cmd
 
-        record_management.update_record(params, record)
-        params.sync_data = True
+        update_pam_record(params, record, command=SCRIPT_COMMAND, link_refs=True)
 
 
 class PAMScriptEditCommand(Command):
@@ -3716,43 +3772,12 @@ class PAMScriptEditCommand(Command):
         return PAMScriptEditCommand.parser
 
     def execute(self, params, **kwargs):
-        record_name = kwargs.get('record')
-        if not record_name:
-            raise CommandError('rotate script', '"record" argument is required')
-
-        script_name = kwargs.get('script')  # type: str | None
+        script_name = kwargs.get('script')
         if not script_name:
-            raise CommandError('rotate script', '"script" argument is required')
+            raise CommandError(SCRIPT_COMMAND, '"script" argument is required')
 
-        records = find_pam_records_by_search(params, record_name, record_version=3,
-                                             record_types=('pamUser', 'pamDirectory'))
-        if len(records) == 0:
-            raise CommandError('rotate script', f'Record "{record_name}" not found')
-        if len(records) > 1:
-            raise CommandError('rotate script', f'Record "{record_name}" is not unique. Use record UID.')
-        record = records[0]
-        if not isinstance(record, vault.TypedRecord):
-            raise CommandError('rotate script', f'Record "{record.title}" is not a rotation record.')
-
-        script_field = next((x for x in record.fields if x.type == 'script'), None)
-        if script_field is None:
-            raise CommandError('rotate script', f'Record "{record.title}" has no rotation scripts.')
-        script_value = next((x for x in script_field.value if x.get('fileRef') == script_name), None)
-        if script_value is None:
-            s_name = script_name.casefold()
-            for x in script_field.value:
-                file_uid = x.get('fileRef')
-                file_record = vault.KeeperRecord.load(params, file_uid)
-                if isinstance(file_record, vault.FileRecord):
-                    if file_record.title.casefold() == s_name:
-                        script_value = x
-                        break
-                    elif file_record.name.casefold() == s_name:
-                        script_value = x
-                        break
-
-        if not isinstance(script_value, dict):
-            raise CommandError('rotate script', f'Record "{record.title}" does not have script "{script_name}"')
+        record = _find_script_record(params, kwargs.get('record'))
+        _, script_value = _find_script_value(params, record, script_name)
 
         modified = False
         refs = set()
@@ -3785,10 +3810,9 @@ class PAMScriptEditCommand(Command):
             modified = True
 
         if not modified:
-            raise CommandError('rotate script', 'Nothing to do')
+            raise CommandError(SCRIPT_COMMAND, 'Nothing to do')
 
-        record_management.update_record(params, record)
-        params.sync_data = True
+        update_pam_record(params, record, command=SCRIPT_COMMAND, link_refs=True)
 
 
 class PAMScriptDeleteCommand(Command):
@@ -3801,47 +3825,15 @@ class PAMScriptDeleteCommand(Command):
         return PAMScriptDeleteCommand.parser
 
     def execute(self, params, **kwargs):
-        record_name = kwargs.get('record')
-        if not record_name:
-            raise CommandError('rotate script', '"record" argument is required')
-
-        script_name = kwargs.get('script')  # type: str | None
+        script_name = kwargs.get('script')
         if not script_name:
-            raise CommandError('rotate script', '"script" argument is required')
+            raise CommandError(SCRIPT_COMMAND, '"script" argument is required')
 
-        records = find_pam_records_by_search(params, record_name, record_version=3,
-                                             record_types=('pamUser', 'pamDirectory'))
-        if len(records) == 0:
-            raise CommandError('rotate script', f'Record "{record_name}" not found')
-        if len(records) > 1:
-            raise CommandError('rotate script', f'Record "{record_name}" is not unique. Use record UID.')
-        record = records[0]
-        if not isinstance(record, vault.TypedRecord):
-            raise CommandError('rotate script', f'Record "{record.title}" is not a rotation record.')
-
-        script_field = next((x for x in record.fields if x.type == 'script'), None)
-        if script_field is None:
-            raise CommandError('rotate script', f'Record "{record.title}" has no rotation scripts.')
-        script_value = next((x for x in script_field.value if x.get('fileRef') == script_name), None)
-        if script_value is None:
-            s_name = script_name.casefold()
-            for x in script_field.value:
-                file_uid = x.get('fileRef')
-                file_record = vault.KeeperRecord.load(params, file_uid)
-                if isinstance(file_record, vault.FileRecord):
-                    if file_record.title.casefold() == s_name:
-                        script_value = x
-                        break
-                    elif file_record.name.casefold() == s_name:
-                        script_value = x
-                        break
-
-        if not isinstance(script_value, dict):
-            raise CommandError('rotate script', f'Record "{record.title}" does not have script "{script_name}"')
+        record = _find_script_record(params, kwargs.get('record'))
+        script_field, script_value = _find_script_value(params, record, script_name)
 
         script_field.value.remove(script_value)
-        record_management.update_record(params, record)
-        params.sync_data = True
+        update_pam_record(params, record, command=SCRIPT_COMMAND, link_refs=True)
 
 
 class PAMGatewayActionJobCancelCommand(Command):
