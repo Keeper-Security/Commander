@@ -966,7 +966,16 @@ class ThycoticMixin:
         if not secret_id:
             return [], False
         if secret_permissions is not None:
-            return list(secret_permissions.get(secret_id) or []), False
+            if secret_id not in secret_permissions:
+                if unreadable_ids is not None:
+                    unreadable_ids.add(secret_id)
+                return [], True
+            rows = secret_permissions.get(secret_id)
+            if not isinstance(rows, list):
+                if unreadable_ids is not None:
+                    unreadable_ids.add(secret_id)
+                return [], True
+            return list(rows), False
         try:
             rows = auth.thycotic_search_complete(
                 select_api_endpoint(auth, 'secret_permissions', secret_id=secret_id)
@@ -1934,7 +1943,7 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         self._nsf_isolated_access = []
         self._nsf_isolated_folders = {}
         self._nsf_yielded_restricted = set()
-        self._nsf_pending_restricted = {}
+        self._nsf_pending_restricted = []
         self._nsf_revoked_access = []
         self._nsf_downgraded_access = []
         self._nsf_unreadable_folders = set()
@@ -2468,11 +2477,8 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                 field_label = ThycoticImporter.adjust_field_label(record, 'oneTimeCode', '', rt)
                 record.fields.append(RecordField(type='oneTimeCode', label=field_label, value=field_value))
 
-            if use_nsf and secret_id:
-                for shared_folder in self._apply_nsf_secret_acl(
-                    record, secret, secret_id, folder_id, folders,
-                    users_by_id, groups_by_id, secret_permissions,
-                    folder_baselines, auth, **kwargs):
+            if use_nsf:
+                for shared_folder in self.__dict__.pop('_nsf_pending_restricted', []) or []:
                     yield shared_folder
 
             yield record
@@ -2504,14 +2510,15 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         print(tabulate(table, headers='keys', maxcolwidths=[None, 40, 60]), end='\n\n')
         print(f'  {ISOLATED_ACCESS_ACTION}\n')
 
-    def print_nsf_revoked_access(self):
-        """Surface any remaining revoked-access warnings (legacy / unexpected)."""
-        rows = getattr(self, '_nsf_revoked_access', None) or []
+    def _print_nsf_acl_table(self, attr_name, headers, heading, action, label='NSF ACL warning'):
+        # type: (str, List[str], str, str, str) -> None
+        """Print the tracked ``self.<attr_name>`` rows as a table, then the follow-up action."""
+        rows = getattr(self, attr_name, None) or []
         if not rows:
             return
-        table = [dict(zip(['Secret ID', 'Title'], row)) for row in rows]
-        maxcolwidths = [None, 40]
-        print(f'\nNSF ACL: {len(table)} secret(s) with revoked folder access:')
+        table = [dict(zip(headers, row)) for row in rows]
+        maxcolwidths = [None, 40] + [None] * (len(headers) - 2)
+        print(f'\n{label}: {len(table)} {heading}:')
         print(tabulate(table, headers='keys', maxcolwidths=maxcolwidths), end='\n\n')
         if action:
             print(f'  {action}\n')
@@ -2766,10 +2773,13 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
 
         Returns True when the caller must not migrate this secret.
         """
-        if not self._apply_nsf_secret_acl(
+        applied = self._apply_nsf_secret_acl(
                 record, secret, secret_id, folder_id, folders,
                 users_by_id, groups_by_id, secret_permissions,
-                folder_baselines, auth, **kwargs):
+                folder_baselines, auth, **kwargs)
+        if applied is not True:
+            if applied:
+                self.__dict__.setdefault('_nsf_pending_restricted', []).extend(applied)
             return False
         revoked_emails = [
             email for sid, _title, email, _role in self._nsf_revoked_access
@@ -2854,10 +2864,10 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                 secret_id, title, target_folder_id)
             return True
         if in_folder and secret_id in unreadable_secrets:
-            logging.warning(
-                'Skipping secret id=%s title=%r: secret permissions could not be read',
-                secret_id, title)
-            return True
+            # MM-64: unreadable secret ACLs are isolated with no grants rather
+            # than left in the original folder.
+            read_failed = True
+            secret_rows = []
         if in_folder and not folder_rows:
             folder_rows = self._folder_permission_rows_for_folder(auth, target_folder_id)
             if self._has_unreadable_folder_permissions(folders, folder_id):
@@ -2900,11 +2910,20 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                 baseline_rows, record_rows, groups_lookup, params
             )
             if missing_groups:
-                self._track_nsf_acl_warnings(
-                    '_nsf_revoked_access', record, secret_id, missing_groups,
-                    'NSF ACL: secret id=%s title=%r: %s has folder role %s but was removed from '
-                    'the secret ACL')
-                return True
+                # Empty granted folder groups have no member emails, so email
+                # narrowing cannot see the omission. Isolate onto the secret ACL.
+                return self._isolate_nsf_secret_record(
+                    record,
+                    secret_id,
+                    folder_id,
+                    folders,
+                    secret_rows if not read_failed else [],
+                    users_lookup,
+                    groups_lookup,
+                    old_domain=old_domain,
+                    new_domain=new_domain,
+                    params=params,
+                )
 
         folder_baseline = folder_baselines.get(folder_id)
         if folder_baseline is None:
@@ -2923,17 +2942,22 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                 new_domain=new_domain,
             ) if record_rows else {}
             import_user = (getattr(params, 'user', None) or '').strip().lower()
+            folder_for_narrow = folder_baseline
             if import_user:
                 record_roles = {
                     email: role for email, role in record_roles.items()
                     if email.strip().lower() != import_user
                 }
-            narrowed = narrowed_folder_emails(folder_baseline, record_roles)
+                folder_for_narrow = {
+                    email: role for email, role in folder_baseline.items()
+                    if email.strip().lower() != import_user
+                }
+            narrowed = narrowed_folder_emails(folder_for_narrow, record_roles)
             needs_isolation = (
                 read_failed
                 or bool(narrowed)
-                or (not record_rows and bool(folder_baseline))
-                or (bool(record_rows) and not record_roles and bool(folder_baseline))
+                or (not record_rows and bool(folder_for_narrow))
+                or (bool(record_rows) and not record_roles and bool(folder_for_narrow))
             )
             if needs_isolation:
                 return self._isolate_nsf_secret_record(
@@ -2949,7 +2973,7 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                     params=params,
                 )
 
-        return self._attach_secret_nsf_permissions(
+        self._attach_secret_nsf_permissions(
             record,
             secret_id,
             record_rows,
@@ -2962,6 +2986,7 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             new_domain=new_domain,
             params=params,
         )
+        return []
 
     @staticmethod
     def _restricted_folder_base_path(folder_path):

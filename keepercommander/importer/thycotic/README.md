@@ -267,7 +267,7 @@ Delinea roles map to documented Keeper NSF roles only (no requestor, which has n
 
 Where the record role comes from:
 - **Secret inherits permissions** (`enableInheritPermissions: true` on `/v1/secrets/{id}` or `/v2/secrets/{id}`): the secret role on the folder's ACL (the folder that grants access, or its nearest ancestor with its own permissions)
-- **Secret does not inherit** (`enableInheritPermissions: false`): the secret's own permissions (`/v1/secret-permissions`). If the flag is missing, a secret whose ACL differs from its folder's is still treated as not inheriting.
+- **Secret does not inherit** (`enableInheritPermissions: false`): the secret's own permissions (`/v1/secret-permissions`). If the flag is missing, the secret is treated as not inheriting.
 - **Secret with no folder**: the secret's own permissions
 
 **Direct record shares** are created only when a user's record role differs from the role they get on the record's Keeper folder, or when the user has no folder role (not on the folder, or the secret has no folder). The record stays in its folder; Keeper applies the record-level role over the folder role. Group members covered by a team folder grant are compared at the team's role, and the importing user is never shared to.

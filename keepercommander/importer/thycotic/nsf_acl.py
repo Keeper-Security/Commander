@@ -45,6 +45,11 @@ DELINEA_SECRET_TO_NSF: Dict[str, str] = {
     'list': 'viewer',
 }
 
+REVOKED_ACCESS_ACTION = (
+    'Removed from this secret in Delinea, but Keeper NSF cannot deny access while the '
+    'user still has the folder role — remediate manually (separate folder / remove folder grant)'
+)
+
 REVOKED_ACCESS_SKIP_REASON = (
     'Folder user(s) were removed from this secret in Delinea. Keeper shared folders '
     'grant folder access to every record in the folder, so this secret was not migrated.'

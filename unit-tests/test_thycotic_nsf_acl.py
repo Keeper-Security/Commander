@@ -607,8 +607,8 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         self.assertFalse(record._nsf_skip)
         self.assertEqual(self.last_shared_folders, [])
 
-    def test_downgrade_warns_when_folder_owner_has_view_on_secret(self):
-        """Priya Owner on folder; inherit OFF secret gives Priya View → warn downgrade."""
+    def test_downgrade_isolates_when_folder_owner_has_view_on_secret(self):
+        """Priya Owner on folder; inherit OFF secret gives Priya View → Restricted folder."""
         parent_rows = [
             {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
             {'userId': 3, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
@@ -625,14 +625,16 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
             {'userId': 3, 'secretAccessRoleName': 'Edit'},
         ]
 
-        with self.assertLogs(level='WARNING') as logs:
+        with self.assertLogs(level='WARNING'):
             record = self._apply(secret, 10, folders, secret_rows)
 
         self.assertFalse(record._nsf_skip)
-        self.assertEqual(self.importer._nsf_revoked_access, [])
-        self.assertEqual(self.importer._nsf_downgraded_access,
-                         [(99, 'Executive Comp', 'priya@example.com', 'full-manager', 'viewer')])
-        self.assertTrue(any('priya@example.com' in line for line in logs.output))
+        self.assertEqual(record.folders[0].path, 'Finance - Restricted')
+        grants = {(perm.name, perm.role) for perm in self.last_shared_folders[0].permissions}
+        self.assertEqual(grants, {
+            ('priya@example.com', 'viewer'),
+            ('david@example.com', 'content-manager'),
+        })
 
     def test_downgrade_warns_for_inheriting_secret(self):
         """Inherit ON with folder row Owner/View still leaves full-manager via the folder."""
@@ -653,8 +655,8 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         self.assertEqual(self.importer._nsf_downgraded_access,
                          [(7, 'Inherited', 'priya@example.com', 'full-manager', 'viewer')])
 
-    def test_revocation_skips_when_folder_owner_omitted_from_secret(self):
-        """Alice Owner on folder; secret inherit OFF omits Alice → skip the secret."""
+    def test_revocation_isolates_secret_to_restricted_folder(self):
+        """Folder owner omitted from secret → Restricted folder with secret ACL only."""
         parent_rows = [
             {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
             {'userId': 3, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
@@ -671,14 +673,17 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         with self.assertLogs(level='WARNING') as logs:
             record = self._apply(secret, 10, folders, secret_rows)
 
-        self.assertTrue(record._nsf_skip)
+        self.assertFalse(record._nsf_skip)
         self.assertFalse(getattr(record, 'nsf_record_shares', None))
-        self.assertEqual(len(self.importer._nsf_revoked_access), 1)
-        secret_id, title, email, folder_role = self.importer._nsf_revoked_access[0]
-        self.assertEqual((secret_id, title, email, folder_role),
-                         (99, 'Executive Comp', 'priya@example.com', 'full-manager'))
-        self.assertTrue(any('priya@example.com' in line for line in logs.output))
-        self.assertNotIn(REVOKED_ACCESS_SKIP_REASON, ' '.join(logs.output))
+        self.assertEqual(record.folders[0].path, 'Finance - Restricted')
+        self.assertEqual(len(self.importer._nsf_isolated_access), 1)
+        secret_id, title, path = self.importer._nsf_isolated_access[0]
+        self.assertEqual((secret_id, title, path),
+                         (99, 'Executive Comp', 'Finance - Restricted'))
+        grants = {(perm.name, perm.role) for perm in self.last_shared_folders[0].permissions}
+        self.assertEqual(grants, {('david@example.com', 'content-manager')})
+        self.assertTrue(any('Finance - Restricted' in line for line in logs.output))
+        self.assertIn(ISOLATED_ACCESS_ACTION, ' '.join(logs.output))
 
     def test_downgrade_isolates_secret(self):
         """Folder Edit lowered to View on the secret → Restricted folder."""
@@ -705,8 +710,8 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
             ('david@example.com', 'viewer'),
         })
 
-    def test_empty_inherit_off_acl_skips_every_folder_user(self):
-        """Inherit OFF with no secret rows would otherwise keep folder access."""
+    def test_empty_inherit_off_acl_is_isolated(self):
+        """Inherit OFF with no secret rows → Restricted folder with no grants."""
         parent_rows = [
             {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
             {'userId': 3, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
@@ -722,13 +727,12 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         with self.assertLogs(level='WARNING'):
             record = self._apply(secret, 10, folders, [])
 
-        self.assertTrue(record._nsf_skip)
-        self.assertEqual(
-            sorted(email for _sid, _title, email, _role in self.importer._nsf_revoked_access),
-            ['david@example.com', 'priya@example.com'])
+        self.assertFalse(record._nsf_skip)
+        self.assertEqual(record.folders[0].path, 'Finance - Restricted')
+        self.assertEqual(self.last_shared_folders[0].permissions, [])
 
-    def test_unreadable_inherit_off_acl_skips_the_secret(self):
-        """A failed secret-permissions fetch skips with an unreadable reason (not revoked)."""
+    def test_unreadable_inherit_off_acl_is_isolated(self):
+        """A failed secret-permissions fetch isolates with no grants."""
         parent_rows = [
             {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
         ]
@@ -739,7 +743,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
             },
         }
         secret = {'id': 99, 'name': 'Executive Comp', 'enableInheritPermissions': False}
-        self.auth.thycotic_search.side_effect = RuntimeError('secret-permissions down')
+        self.auth.thycotic_search_complete.side_effect = RuntimeError('secret-permissions down')
         record = Record()
         record.title = 'Executive Comp'
         skipped_secrets = []
@@ -749,11 +753,10 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
                 record, secret, 99, 10, folders, USERS, GROUPS, None, {}, self.auth,
                 skipped_secrets)
 
-        self.assertTrue(skipped)
-        self.assertEqual(self.importer._nsf_revoked_access, [])
-        self.assertIn(99, self.importer._nsf_unreadable_secrets)
-        self.assertIn(UNREADABLE_ACL_SKIP_REASON, skipped_secrets[0]['Message'])
-        self.assertNotIn(REVOKED_ACCESS_SKIP_REASON, skipped_secrets[0]['Message'])
+        self.assertFalse(skipped)
+        self.assertEqual(skipped_secrets, [])
+        self.assertEqual(record.folders[0].path, 'Finance - Restricted')
+        self.assertEqual(self.importer._nsf_pending_restricted[0].permissions, [])
 
     def test_inherit_on_with_empty_secret_rows_is_not_skipped(self):
         folder_rows = [
@@ -772,7 +775,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         self.assertFalse(record._nsf_skip)
         self.assertEqual(self.importer._nsf_revoked_access, [])
 
-    def test_skip_helper_records_skipped_secret(self):
+    def test_same_acl_secrets_share_one_restricted_folder(self):
 
         parent_rows = [
             {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
@@ -797,8 +800,8 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         self.assertEqual(len(first_shared), 1)
         self.assertEqual(self.last_shared_folders, [])
 
-    def test_skip_helper_records_skipped_secret(self):
-        """Test skip helper records skipped secret."""
+    def test_skip_helper_isolates_revoked_secret(self):
+        """Skip helper isolates a revoked secret instead of dropping it."""
         parent_rows = [
             {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
             {'userId': 3, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
@@ -819,11 +822,10 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
             record, secret, 99, 10, folders, USERS, GROUPS, {99: secret_rows},
             {}, self.auth, skipped_secrets)
 
-        self.assertTrue(skipped)
-        self.assertEqual(skipped_secrets[0]['ID'], 99)
-        self.assertEqual(skipped_secrets[0]['Status'], 'Skipped')
-        self.assertIn(REVOKED_ACCESS_SKIP_REASON, skipped_secrets[0]['Message'])
-        self.assertIn('priya@example.com', skipped_secrets[0]['Message'])
+        self.assertFalse(skipped)
+        self.assertEqual(skipped_secrets, [])
+        self.assertEqual(record.folders[0].path, 'Finance - Restricted')
+        self.assertEqual(len(self.importer._nsf_pending_restricted), 1)
 
     def test_additive_override_stays_in_folder(self):
         """Secret only adds a principal → keep folder path and direct shares."""
@@ -887,7 +889,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
                 ],
             },
         }
-        self.auth.thycotic_search.side_effect = RuntimeError('boom')
+        self.auth.thycotic_search_complete.side_effect = RuntimeError('boom')
         record = Record()
         record.title = 'Unreadable'
         shared = self.importer._apply_nsf_secret_acl(
@@ -1166,7 +1168,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         self.assertTrue(skipped)
         self.assertIn('Folder permissions could not be read', skipped_secrets[0]['Message'])
 
-    def test_missing_inherit_flag_with_empty_secret_acl_is_skipped(self):
+    def test_missing_inherit_flag_with_empty_secret_acl_is_isolated(self):
         parent_rows = [
             {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
         ]
@@ -1181,8 +1183,8 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         with self.assertLogs(level='WARNING'):
             record = self._apply(secret, 10, folders, [])
 
-        self.assertTrue(record._nsf_skip)
-        self.assertEqual(self.importer._nsf_revoked_access[0][2], 'priya@example.com')
+        self.assertFalse(record._nsf_skip)
+        self.assertEqual(record.folders[0].path, 'Finance - Restricted')
 
     def test_inheriting_child_under_unreadable_custom_folder_is_skipped(self):
         folders = {
@@ -1256,7 +1258,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         self.assertEqual(folders[2]['permissions'], [])
         self.assertTrue(folders[2].get('_permissions_unreadable'))
 
-    def test_unreadable_inherit_on_secret_acl_is_skipped_in_nsf_import(self):
+    def test_unreadable_inherit_on_secret_acl_is_isolated_in_nsf_import(self):
         parent_rows = [
             {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
         ]
@@ -1267,7 +1269,7 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
             },
         }
         secret = {'id': 99, 'name': 'Maybe override', 'enableInheritPermissions': True}
-        self.auth.thycotic_search.side_effect = RuntimeError('secret-permissions down')
+        self.auth.thycotic_search_complete.side_effect = RuntimeError('secret-permissions down')
         record = Record()
         record.title = 'Maybe override'
         skipped_secrets = []
@@ -1277,8 +1279,9 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
                 record, secret, 99, 10, folders, USERS, GROUPS, None, {}, self.auth,
                 skipped_secrets)
 
-        self.assertTrue(skipped)
-        self.assertIn(UNREADABLE_ACL_SKIP_REASON, skipped_secrets[0]['Message'])
+        self.assertFalse(skipped)
+        self.assertEqual(record.folders[0].path, 'Finance - Restricted')
+        self.assertEqual(self.importer._nsf_pending_restricted[0].permissions, [])
 
     def test_empty_granted_folder_group_omitted_from_secret_skips_secret(self):
         parent_rows = [
@@ -1297,8 +1300,9 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         with self.assertLogs(level='WARNING'):
             record = self._apply(secret, 10, folders, [], groups=groups)
 
-        self.assertTrue(record._nsf_skip)
-        self.assertEqual(self.importer._nsf_revoked_access[0][2], 'EmptyTeam')
+        self.assertFalse(record._nsf_skip)
+        self.assertEqual(record.folders[0].path, 'Finance - Restricted')
+        self.assertEqual(self.last_shared_folders[0].permissions, [])
 
     def test_missing_empty_granted_groups_skips_unknown_group_and_parses_string_id(self):
         baseline_rows = [
