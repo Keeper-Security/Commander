@@ -1,6 +1,7 @@
 import logging
 
 from ..folder import FolderMoveCommand
+from ..pam_import.record_loader import load_pam_record
 from ... import api, record_management, vault, vault_extensions
 from ...error import CommandError
 from ...nested_share_folder.folder_record_api import move_record_v3
@@ -595,11 +596,32 @@ def reload_pam_record_if_nsf_updated(params, record, record_uid, was_nsf_updated
     return record
 
 
-def update_pam_record(params, record, command='pam', force_nsf=False) -> bool:
+def _nsf_record_link_changes(params, record):
+    """``({ref_uid: ref_key}, [ref_uid])`` to link / unlink, comparing *record* with its cached copy."""
+    existing = load_pam_record(params, record.record_uid)
+    existing_refs = (vault_extensions.extract_typed_record_refs(existing)
+                     if isinstance(existing, vault.TypedRecord) else set())
+    refs = vault_extensions.extract_typed_record_refs(record)
+    links_add = {}
+    for ref in refs.difference(existing_refs):
+        ref_key = (record.linked_keys or {}).get(ref)
+        if not ref_key:
+            ref_record = vault.KeeperRecord.load(params, ref)
+            if ref_record:
+                ref_key = ref_record.record_key
+        if ref_key:
+            links_add[ref] = ref_key
+    return links_add, list(existing_refs.difference(refs))
+
+
+def update_pam_record(params, record, command='pam', force_nsf=False, link_refs=False) -> bool:
     """Update a PAM record via NSF v3 API or classic record_management.
 
     Returns True if the record was updated via NSF and the in-memory object is now stale
     and must be reloaded from cache. Returns False for classic updates using deferred sync.
+
+    *link_refs*: on the NSF path, also link / unlink refs (files) added to / removed from the record.
+    The classic path always does.
     """
     from ..nested_share_folder.helpers import normalize_nsf_user_message
     from ...nested_share_folder.record_api import update_record_v3
@@ -609,10 +631,13 @@ def update_pam_record(params, record, command='pam', force_nsf=False) -> bool:
         if not isinstance(record, vault.TypedRecord):
             raise CommandError(command, 'Nested Share Folder record update requires a typed record')
 
+        links_add, links_remove = _nsf_record_link_changes(params, record) if link_refs else (None, None)
         result = update_record_v3(
             params,
             record.record_uid,
             data=vault_extensions.extract_typed_record_data(record),
+            record_links_add=links_add,
+            record_links_remove=links_remove,
         )
         if not result.get('success'):
             raise CommandError(command, normalize_nsf_user_message(result.get('message')) or
