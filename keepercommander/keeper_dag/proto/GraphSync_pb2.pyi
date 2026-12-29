@@ -44,6 +44,8 @@ class _RefTypeEnumTypeWrapper(google.protobuf.internal.enum_type_wrapper._EnumTy
     RFT_USER_INFO: _RefType.ValueType  # 16
     RFT_TEAM_INFO: _RefType.ValueType  # 17
     RFT_ROLE: _RefType.ValueType  # 18
+    RFT_SCHEDULE: _RefType.ValueType  # 19
+    RFT_PAM_PROFILE: _RefType.ValueType  # 22
 
 class RefType(_RefType, metaclass=_RefTypeEnumTypeWrapper): ...
 
@@ -66,6 +68,8 @@ RFT_NOTIFICATION: RefType.ValueType  # 15
 RFT_USER_INFO: RefType.ValueType  # 16
 RFT_TEAM_INFO: RefType.ValueType  # 17
 RFT_ROLE: RefType.ValueType  # 18
+RFT_SCHEDULE: RefType.ValueType  # 19
+RFT_PAM_PROFILE: RefType.ValueType  # 22
 Global___RefType: typing_extensions.TypeAlias = RefType
 
 class _GraphSyncDataType:

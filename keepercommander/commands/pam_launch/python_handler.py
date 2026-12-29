@@ -69,6 +69,20 @@ from .terminal_size import default_handshake_dpi
 if TYPE_CHECKING:
     pass
 
+# Bounds for one inbound clipboard stream (remote -> local OS clipboard), all in BYTES.
+# guacd's per-connection clipboard buffer (clipboard-buffer-size, stored in the PAM record as
+# clipboardBufferSize in bytes) is 256 KB..50 MB; the Gateway clamps to the same range
+# (keeper-pam-connections guacr-handlers CLIPBOARD_MIN_SIZE / CLIPBOARD_MAX_SIZE).
+MIN_REMOTE_CLIPBOARD_BYTES = 256 * 1024
+MAX_REMOTE_CLIPBOARD_BYTES = 50 * 1024 * 1024
+
+
+def _remote_clipboard_limit(configured: Any) -> int:
+    """Per-stream cap in bytes: the record's clipboardBufferSize clamped to [MIN, MAX]; MAX if unset/invalid."""
+    if isinstance(configured, int) and not isinstance(configured, bool) and configured > 0:
+        return max(MIN_REMOTE_CLIPBOARD_BYTES, min(configured, MAX_REMOTE_CLIPBOARD_BYTES))
+    return MAX_REMOTE_CLIPBOARD_BYTES
+
 
 class GuacamoleHandler:
     """
@@ -114,7 +128,7 @@ class GuacamoleHandler:
                 - audio_mimetypes: List of supported audio types (optional)
                 - image_mimetypes: List of supported image types (optional)
                 - guacd_params: Additional guacd parameters dict (optional)
-                - clipboard: Optional {disableCopy, disablePaste} from PAM (optional)
+                - clipboard: Optional {disableCopy, disablePaste, bufferSize (bytes)} from PAM (optional)
                 - normalize_crlf: When True, map CRLF to LF on Guacamole STDOUT blobs only (``pam launch -n``).
                     Default False preserves raw CRLF (CLI default).
             on_ready: Optional callback when Guacamole connection is ready
@@ -145,6 +159,9 @@ class GuacamoleHandler:
         self.remote_clipboard_stream_index: int = -1
         self._remote_clipboard_mimetype: Optional[str] = None
         self._remote_clipboard_acc = bytearray()
+        self._remote_clipboard_overflow = False
+        # guacd's clipboard-buffer-size from the PAM record (bytes) when known; guacd truncates to it.
+        self._remote_clipboard_max = _remote_clipboard_limit(_clip.get('bufferSize'))
 
         # Feature detection for CLI pipe mode
         # STDOUT pipe: if the server supports plaintext SSH/TTY mode, it sends a STDOUT pipe
@@ -614,6 +631,7 @@ class GuacamoleHandler:
         self.remote_clipboard_stream_index = idx
         self._remote_clipboard_mimetype = mimetype
         self._remote_clipboard_acc.clear()
+        self._remote_clipboard_overflow = False
         try:
             self._send_ack(stream, 'OK', '0')
         except Exception as e:
@@ -633,8 +651,18 @@ class GuacamoleHandler:
         except ValueError:
             return False
         try:
-            if not self._clipboard_disable_copy:
-                self._remote_clipboard_acc.extend(base64.b64decode(b64_data))
+            if not self._clipboard_disable_copy and not self._remote_clipboard_overflow:
+                data = base64.b64decode(b64_data)
+                if len(self._remote_clipboard_acc) + len(data) > self._remote_clipboard_max:
+                    # Drop the whole stream (never copy a partial clipboard) but keep acking.
+                    self._remote_clipboard_overflow = True
+                    self._remote_clipboard_acc.clear()
+                    logging.warning(
+                        'Remote clipboard is larger than %d bytes; '
+                        'it is not copied to the local clipboard', self._remote_clipboard_max
+                    )
+                else:
+                    self._remote_clipboard_acc.extend(data)
             self._send_ack(stream_index, 'OK', '0')
         except Exception as e:
             logging.error(f"Inbound clipboard blob error: {e}")
@@ -682,6 +710,7 @@ class GuacamoleHandler:
             self.remote_clipboard_stream_index = -1
             self._remote_clipboard_mimetype = None
             self._remote_clipboard_acc.clear()
+            self._remote_clipboard_overflow = False
         return True
 
     def _format_instruction(self, *elements) -> bytes:
@@ -780,10 +809,8 @@ class GuacamoleHandler:
             end_instruction = self._format_instruction('end', stream_index)
             self._send_to_gateway(end_instruction)
 
-            # Log for debugging
-            if logging.getLogger().isEnabledFor(logging.DEBUG):
-                preview = data[:20].decode('utf-8', errors='replace') if len(data) <= 20 else data[:20].decode('utf-8', errors='replace') + '...'
-                logging.debug(f"STDIN: sent {len(data)} bytes: {repr(preview)}")
+            # Never log content: typed input may be a password at a remote prompt
+            logging.debug("STDIN: sent %d bytes", len(data))
 
         except Exception as e:
             logging.error(f"Error sending stdin: {e}")
@@ -873,9 +900,9 @@ class GuacamoleHandler:
             self._send_to_gateway(instruction)
             # Log key events for debugging (only press, not release to reduce spam)
             if pressed:
-                # Show printable chars, hex for control/special keys
+                # Don't log printable chars: they may be a password typed at a remote prompt
                 if 32 <= keysym < 127:
-                    logging.debug(f"KEY: '{chr(keysym)}' (0x{keysym:04X})")
+                    logging.debug("KEY: printable")
                 else:
                     logging.debug(f"KEY: 0x{keysym:04X} (special)")
         except Exception as e:

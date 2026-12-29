@@ -20,7 +20,7 @@ DATA = {'project': 'P1', 'pam_data': {'resources': [{'type': 'pamMachine', 'titl
 
 def run_import(process_data_result, dry_run=False):
     cmd = PAMProjectImportCommand()
-    params = MagicMock()
+    params = MagicMock(service_mode=False)
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, 'p.json')
         with open(path, 'w', encoding='utf-8') as fh:

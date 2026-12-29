@@ -51,7 +51,7 @@ from .base import (
     set_user_record_uid
 )
 from .dry_run_log import log_severity_prefix, print_dry_run_plan
-from .service_files import skip_files_in_service_mode
+from .service_files import skip_files_in_service_mode, require_service_input_file
 from .eta import print_total_took
 from .port_forward_validation import preflight_port_forward
 from .workflow_apply import validate_workflow_principals
@@ -443,6 +443,7 @@ class PAMProjectExtendCommand(Command):
         dry_run = kwargs.get("dry_run", False) is True
         file_name = str(kwargs.get("file_name") or "")
         config_name = str(kwargs.get("config") or "")
+        require_service_input_file(params, file_name, "pam project extend")    # Service Mode: only this request's FILEDATA file
 
         api.sync_down(params)
         # no need to populate params.enterprise (users/teams caches).

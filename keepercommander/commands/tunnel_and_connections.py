@@ -16,6 +16,7 @@ import logging
 import os
 import platform
 import requests
+import shlex
 import signal
 import socket
 import struct
@@ -60,12 +61,10 @@ from ..subfolder import find_folders, try_resolve_path
 from ..utils import value_to_boolean
 from ..constants import get_relay_host, get_keeper_host_for_services
 
-# Per-record map of pending lease-expiry timers. Used by PAMTunnelStartCommand
-# to cancel any prior timer for the same record before scheduling a new one,
-# so a re-run of `pam tunnel start` in the same shell session doesn't leave
-# the original timer alive and produce duplicate "Tunnel access expired"
-# messages from the prior tunnel.
-_LEASE_EXPIRY_TIMERS_BY_RECORD: Dict[str, threading.Timer] = {}
+# Per-tube map (tube_id -> timer) of pending lease-expiry timers. Keyed by tube,
+# not record, so a second `pam tunnel start` for the same record doesn't cancel
+# the first tunnel's expiry enforcement.
+_LEASE_EXPIRY_TIMERS_BY_TUBE: Dict[str, threading.Timer] = {}
 # Maps record_uid -> threading.Event used by --foreground / --run modes to break
 # their blocking wait when the workflow lease expires. Set by the mode block,
 # read by the lease-expiry callback. Default interactive mode does NOT register
@@ -76,6 +75,47 @@ _LEASE_SHUTDOWN_EVENTS_BY_RECORD: Dict[str, threading.Event] = {}
 # block below after fg_shutdown wakes, so the process exits with the same code
 # `pam launch` uses for the same condition.
 _AI_CLOSED_EXIT_CODE_BY_RECORD: Dict[str, int] = {}
+
+
+def _schedule_lease_expiry(tube_registry, tube_id, record_uid, seconds_until_expiry):
+    """Close ``tube_id`` when the workflow lease expires.
+
+    Timers are keyed by tube so several tunnels for one record each expire on
+    their own.
+    """
+    def _close_on_lease_expiry(_tube_id=tube_id, _record_uid=record_uid):
+        try:
+            print_above_keeper_prompt(
+                f"\n{bcolors.WARNING}Tunnel access lease expired for "
+                f"{_record_uid}. Closing the tunnel; any in-flight "
+                f"forwarded connections will be terminated."
+                f"{bcolors.ENDC}"
+            )
+            try:
+                tube_registry.close_tube(
+                    _tube_id, reason=CloseConnectionReasons.AdminClosed,
+                )
+            except Exception as e:
+                logging.debug(
+                    f"[lease-expiry tunnel record={_record_uid}] "
+                    f"close_tube failed: {e}"
+                )
+            # Wake any --foreground / --run blocking wait so the
+            # process self-terminates. Default interactive mode
+            # does not register an event here.
+            shutdown_event = _LEASE_SHUTDOWN_EVENTS_BY_RECORD.get(_record_uid)
+            if shutdown_event is not None:
+                shutdown_event.set()
+        except Exception as e:
+            logging.debug(f"Lease-expiry tunnel notice failed: {e}")
+        finally:
+            _LEASE_EXPIRY_TIMERS_BY_TUBE.pop(_tube_id, None)
+
+    timer = threading.Timer(seconds_until_expiry, _close_on_lease_expiry)
+    timer.daemon = True
+    _LEASE_EXPIRY_TIMERS_BY_TUBE[tube_id] = timer
+    timer.start()
+    return timer
 
 
 def _coerce_settings_subdicts(entry, *keys):
@@ -142,6 +182,20 @@ def _classify_proxy_target(record_uid, record_type, protocol, is_keeper_proxy, l
         return False, False, False, "--credential is not yet supported for KeeperDB Proxy tunnels."
 
     return is_keeperdb_proxy, is_keeperrdp_proxy, is_keeperssh_proxy, None
+
+
+def _linked_profile_protocol(params, record_uid):
+    # A record linked to a PAM profile has no pamSettings; returns the profile protocol ('' when unset), or None when not linked
+    try:
+        encrypted_session_token, encrypted_transmission_key, transmission_key = get_keeper_tokens(params)
+        tdag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, record_uid,
+                         transmission_key=transmission_key)
+        if not tdag.get_profile_uid(record_uid):
+            return None
+        return (tdag.get_profile_protocol(record_uid) or '').strip().lower()
+    except Exception as e:
+        logging.debug('PAM profile lookup failed for %s: %s', record_uid, e)
+        return None
 
 
 def _detect_proxy_backend(record_type, protocol, pam_settings_value):
@@ -1058,7 +1112,8 @@ class PAMTunnelStartCommand(Command):
 
         # Validate PAM settings
         pam_settings = record.get_typed_field('pamSettings')
-        if not pam_settings:
+        profile_protocol = _linked_profile_protocol(params, record_uid) if not pam_settings else None
+        if not pam_settings and profile_protocol is None:
             print(f"{bcolors.FAIL}PAM Settings not configured for record {record_uid}'.{bcolors.ENDC}")
             print(f"{bcolors.WARNING}This is done by running {bcolors.OKBLUE}'pam tunnel edit {record_uid} "
                   f"--enable-tunneling --config [ConfigUID]'"
@@ -1079,7 +1134,7 @@ class PAMTunnelStartCommand(Command):
         # much a proxy tunnel as one started with --proxy/--credential, and
         # must show the same post-start proxy-ready banner.
         record_type = record.record_type
-        protocol = self._resolve_connection_protocol(pam_settings_value)
+        protocol = self._resolve_connection_protocol(pam_settings_value) or profile_protocol or ''
         is_keeperdb_proxy, is_keeperrdp_proxy, is_keeperssh_proxy = _detect_proxy_backend(
             record_type, protocol, pam_settings_value)
         db_type_for_banner = self._resolve_database_type(record, pam_settings_value) if is_keeperdb_proxy else None
@@ -1334,7 +1389,7 @@ class PAMTunnelStartCommand(Command):
                 tunnel_parts.extend(['--pid-file', pid_file])
             if no_trickle_ice:
                 tunnel_parts.append('--no-trickle-ice')
-            bg_cmd.append(' '.join(tunnel_parts))
+            bg_cmd.append(' '.join(shlex.quote(p) for p in tunnel_parts))
 
             print(f"{bcolors.OKBLUE}Starting tunnel in background...{bcolors.ENDC}")
             try:
@@ -1524,52 +1579,9 @@ class PAMTunnelStartCommand(Command):
                 seconds_until_expiry = (workflow_expires_on_ms / 1000.0) - time.time()
                 tube_id = result.get('tube_id')
                 if tube_id and seconds_until_expiry > 0:
-                    # Dedup: cancel any pending lease-expiry timer for this
-                    # record from a previous `pam tunnel start` in the same
-                    # shell session. Without this, a re-run of the command
-                    # leaves the prior timer scheduled and duplicate
-                    # "Tunnel access lease expired" messages fire.
-                    prior = _LEASE_EXPIRY_TIMERS_BY_RECORD.pop(record_uid, None)
-                    if prior is not None:
-                        try:
-                            prior.cancel()
-                        except Exception:
-                            pass
-
-                    def _close_on_lease_expiry(_tube_id=tube_id, _record_uid=record_uid):
-                        try:
-                            print_above_keeper_prompt(
-                                f"\n{bcolors.WARNING}Tunnel access lease expired for "
-                                f"{_record_uid}. Closing the tunnel; any in-flight "
-                                f"forwarded connections will be terminated."
-                                f"{bcolors.ENDC}"
-                            )
-                            try:
-                                tube_registry.close_tube(
-                                    _tube_id, reason=CloseConnectionReasons.AdminClosed,
-                                )
-                            except Exception as e:
-                                logging.debug(
-                                    f"[lease-expiry tunnel record={_record_uid}] "
-                                    f"close_tube failed: {e}"
-                                )
-                            # Wake any --foreground / --run blocking wait so the
-                            # process self-terminates. Default interactive mode
-                            # does not register an event here.
-                            shutdown_event = _LEASE_SHUTDOWN_EVENTS_BY_RECORD.get(_record_uid)
-                            if shutdown_event is not None:
-                                shutdown_event.set()
-                        except Exception as e:
-                            logging.debug(f"Lease-expiry tunnel notice failed: {e}")
-                        finally:
-                            _LEASE_EXPIRY_TIMERS_BY_RECORD.pop(_record_uid, None)
-
-                    timer = threading.Timer(
-                        seconds_until_expiry, _close_on_lease_expiry,
+                    _schedule_lease_expiry(
+                        tube_registry, tube_id, record_uid, seconds_until_expiry,
                     )
-                    timer.daemon = True
-                    _LEASE_EXPIRY_TIMERS_BY_RECORD[record_uid] = timer
-                    timer.start()
             # The helper will show endpoint table when local socket is actually listening
             connect_timeout = kwargs.get('connect_timeout', 30)
 
@@ -3189,6 +3201,9 @@ class PAMConnectionEditCommand(Command):
     parser.add_argument('--rotate-on-termination', required=False, dest='rotate_on_termination',
                         choices=['on', 'off'],
                         help='Rotate launch credentials when the PAM session ends (DAG resource meta)')
+    parser.add_argument('--pam-profile', required=False, dest='pam_profile', action='store_true',
+                        help='Configure the record as a PAM resource profile. Use it on the first configuration of a '
+                             'record that is not configured for PAM yet; a configured record cannot become a profile')
     parser.add_argument('--silent', '-s', required=False, dest='silent', action='store_true',
 					help='Silent mode - don\'t print PAM User, PAM Config etc.')
 
@@ -3660,7 +3675,24 @@ class PAMConnectionEditCommand(Command):
 
             tdag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, config_uid,
                              transmission_key=transmission_key)
-            if config_uid and existing_config_uid != config_uid:
+            new_profile = bool(kwargs.get('pam_profile')) and not tdag.is_pam_profile(record_uid)
+            if new_profile and existing_config_uid:
+                raise CommandError('pam connection edit',
+                    f'{bcolors.FAIL}Record "{record_uid}" is already configured for PAM. '
+                    f'A configured record cannot become a PAM profile.{bcolors.ENDC}')
+            if new_profile and not config_uid:
+                raise CommandError('pam connection edit',
+                    f'{bcolors.FAIL}--pam-profile requires --configuration on the first configuration.{bcolors.ENDC}')
+            if new_profile or tdag.is_pam_profile(record_uid):
+                tdag.pam_profile_uid = record_uid
+                tdag.pam_profile_protocol = _get_effective_protocol() or None
+            if new_profile:
+                tdag.configure_pam_profile(record_uid)
+                tdag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key, config_uid,
+                                 transmission_key=transmission_key)
+                tdag.pam_profile_uid = record_uid
+                tdag.pam_profile_protocol = _get_effective_protocol() or None
+            elif config_uid and existing_config_uid != config_uid:
                 if existing_config_uid:
                     old_dag = TunnelDAG(params, encrypted_session_token, encrypted_transmission_key,
                                         existing_config_uid, transmission_key=transmission_key)

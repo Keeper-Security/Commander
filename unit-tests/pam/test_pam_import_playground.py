@@ -285,6 +285,13 @@ class TestComposeBuilder(unittest.TestCase):
         self.assertIn("apparmor=unconfined", gw["security_opt"])
         self.assertEqual(gw["environment"]["GATEWAY_CONFIG"], "GWCONFIGB64==")
 
+    def test_all_images_pinned_by_digest(self):
+        """No service may use a mutable tag - a later pull must not swap the image."""
+        for name, svc in self.doc["services"].items():
+            self.assertRegex(
+                svc["image"], r"@sha256:[0-9a-f]{64}$",
+                f"{name} image is not digest-pinned: {svc['image']}")
+
     def test_credentials_in_env(self):
         env = self.doc["services"]["db-mysql-1"]["environment"]
         self.assertEqual(env["MYSQL_ROOT_PASSWORD"], self.c.mysql_root_password)

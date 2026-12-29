@@ -13,7 +13,7 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from keepercommander import utils
 from keepercommander.error import CommandError, KeeperApiError
@@ -258,51 +258,20 @@ class TestCreateKsmAppOwnership(unittest.TestCase):
 
 class TestCreateClientDevice(unittest.TestCase):
     @patch('keepercommander.service.docker.setup_base.DockerSetupPrinter')
+    @patch('keepercommander.service.docker.setup_base.KSMCommand.remove_client')
     @patch('keepercommander.service.docker.setup_base.KSMCommand.get_app_info')
     @patch('keepercommander.service.docker.setup_base.KSMCommand.add_client')
-    @patch('keepercommander.service.docker.setup_base.uuid.uuid4')
-    def test_duplicate_default_client_name_retries_with_unique_name(
-        self, mock_uuid4, mock_add_client, mock_get_app_info, mock_printer
+    def test_replaces_default_and_legacy_setup_clients_with_one_stable_client(
+        self, mock_add_client, mock_get_app_info, mock_remove_client, mock_printer
     ):
-        mock_uuid4.return_value.hex = 'deadbeef01234567'
-        mock_get_app_info.return_value = [SimpleNamespace(clients=[])]
-        mock_add_client.side_effect = [
-            KeeperApiError('duplicate_app_client_name', 'duplicate_app_client_name'),
-            [{'config': 'generated-config'}],
-        ]
+        from keepercommander.proto import enterprise_pb2
 
-        result = DockerSetupBase()._create_client_device(
-            _params(), 'APP_UID', APP_NAME
-        )
-
-        self.assertEqual(result, 'generated-config')
-        self.assertEqual(mock_add_client.call_count, 2)
-        self.assertEqual(
-            mock_add_client.call_args_list[0].kwargs['client_name'],
-            'Commander Service Mode - KSM App Client',
-        )
-        self.assertEqual(
-            mock_add_client.call_args_list[1].kwargs['client_name'],
-            'Commander Service Mode - KSM App Client deadbeef',
-        )
-        mock_printer.print_warning.assert_called_once()
-        mock_printer.print_success.assert_called_once_with(
-            'Client device created successfully'
-        )
-
-    @patch('keepercommander.service.docker.setup_base.DockerSetupPrinter')
-    @patch('keepercommander.service.docker.setup_base.KSMCommand.get_app_info')
-    @patch('keepercommander.service.docker.setup_base.KSMCommand.add_client')
-    @patch('keepercommander.service.docker.setup_base.uuid.uuid4')
-    def test_existing_default_client_uses_verified_unique_name(
-        self, mock_uuid4, mock_add_client, mock_get_app_info, _mock_printer
-    ):
-        mock_uuid4.return_value.hex = 'deadbeef01234567'
-        mock_get_app_info.return_value = [
-            SimpleNamespace(clients=[
-                SimpleNamespace(id='Commander Service Mode - KSM App Client')
-            ])
-        ]
+        base_name = 'Commander Service Mode - KSM App Client'
+        old_names = [base_name, f'{base_name} deadbeef']
+        mock_get_app_info.return_value = [SimpleNamespace(clients=[
+            SimpleNamespace(id=name, appClientType=enterprise_pb2.GENERAL)
+            for name in old_names
+        ])]
         mock_add_client.return_value = [{'config': 'generated-config'}]
 
         result = DockerSetupBase()._create_client_device(
@@ -310,66 +279,64 @@ class TestCreateClientDevice(unittest.TestCase):
         )
 
         self.assertEqual(result, 'generated-config')
-        mock_add_client.assert_called_once()
-        self.assertEqual(
-            mock_add_client.call_args.kwargs['client_name'],
-            'Commander Service Mode - KSM App Client deadbeef',
+        mock_remove_client.assert_called_once_with(
+            ANY, 'APP_UID', old_names, force=True
         )
+        mock_add_client.assert_called_once_with(
+            params=ANY,
+            app_name_or_uid='APP_UID',
+            count=1,
+            unlock_ip=True,
+            first_access_expire_on=60,
+            access_expire_in_min=None,
+            client_name=base_name,
+            config_init='b64',
+            silent=True,
+        )
+        mock_printer.print_warning.assert_called_once()
 
     @patch('keepercommander.service.docker.setup_base.DockerSetupPrinter')
+    @patch('keepercommander.service.docker.setup_base.KSMCommand.remove_client')
     @patch('keepercommander.service.docker.setup_base.KSMCommand.get_app_info')
     @patch('keepercommander.service.docker.setup_base.KSMCommand.add_client')
-    def test_duplicate_response_with_visible_client_does_not_retry(
-        self, mock_add_client, mock_get_app_info, _mock_printer
+    def test_does_not_remove_a_non_bootstrap_client_with_reserved_name(
+        self, mock_add_client, mock_get_app_info, mock_remove_client, _printer
     ):
-        client_name = 'Commander Service Mode - KSM App Client'
-        mock_get_app_info.side_effect = [
-            [SimpleNamespace(clients=[])],
-            [SimpleNamespace(clients=[SimpleNamespace(id=client_name)])],
-        ]
+        from keepercommander.proto import enterprise_pb2
+
+        name = 'Commander Service Mode - KSM App Client'
+        mock_get_app_info.return_value = [SimpleNamespace(clients=[SimpleNamespace(
+            id=name,
+            appClientType=999,
+        )])]
+
+        with self.assertRaisesRegex(CommandError, 'non-bootstrap KSM client'):
+            DockerSetupBase()._create_client_device(_params(), 'APP_UID', APP_NAME)
+
+        mock_remove_client.assert_not_called()
+        mock_add_client.assert_not_called()
+
+    @patch('keepercommander.service.docker.setup_base.DockerSetupPrinter')
+    @patch('keepercommander.service.docker.setup_base.KSMCommand.remove_client')
+    @patch('keepercommander.service.docker.setup_base.KSMCommand.get_app_info')
+    @patch('keepercommander.service.docker.setup_base.KSMCommand.add_client')
+    def test_duplicate_response_fails_without_creating_a_suffixed_client(
+        self, mock_add_client, mock_get_app_info, mock_remove_client, _printer
+    ):
+        mock_get_app_info.return_value = [SimpleNamespace(clients=[])]
         mock_add_client.side_effect = KeeperApiError(
             'duplicate_app_client_name', 'duplicate_app_client_name'
         )
 
-        with self.assertRaises(CommandError) as ctx:
+        with self.assertRaisesRegex(CommandError, 'No additional client was created'):
             DockerSetupBase()._create_client_device(_params(), 'APP_UID', APP_NAME)
 
-        self.assertIn('avoid creating a duplicate client device', ctx.exception.message)
+        mock_remove_client.assert_not_called()
         mock_add_client.assert_called_once()
-        self.assertEqual(mock_get_app_info.call_count, 2)
-
-    @patch('keepercommander.service.docker.setup_base.DockerSetupPrinter')
-    @patch('keepercommander.service.docker.setup_base.KSMCommand.get_app_info')
-    @patch('keepercommander.service.docker.setup_base.KSMCommand.add_client')
-    @patch('keepercommander.service.docker.setup_base.uuid.uuid4')
-    def test_duplicate_on_retry_checks_state_and_stops(
-        self, mock_uuid4, mock_add_client, mock_get_app_info, _mock_printer
-    ):
-        mock_uuid4.return_value.hex = 'deadbeef01234567'
-        retry_name = 'Commander Service Mode - KSM App Client deadbeef'
-        mock_get_app_info.side_effect = [
-            [SimpleNamespace(clients=[])],
-            [SimpleNamespace(clients=[])],
-            [SimpleNamespace(clients=[SimpleNamespace(id=retry_name)])],
-        ]
-        mock_add_client.side_effect = [
-            KeeperApiError('duplicate_app_client_name', 'duplicate_app_client_name'),
-            KeeperApiError('duplicate_app_client_name', 'duplicate_app_client_name'),
-        ]
-
-        with self.assertRaises(CommandError) as ctx:
-            DockerSetupBase()._create_client_device(_params(), 'APP_UID', APP_NAME)
-
-        self.assertIn('exists after the retry', ctx.exception.message)
-        client_names = [
-            call.kwargs['client_name'] for call in mock_add_client.call_args_list
-        ]
         self.assertEqual(
-            client_names,
-            ['Commander Service Mode - KSM App Client', retry_name],
+            mock_add_client.call_args.kwargs['client_name'],
+            'Commander Service Mode - KSM App Client',
         )
-        self.assertEqual(mock_add_client.call_count, 2)
-        self.assertEqual(mock_get_app_info.call_count, 3)
 
 
 class TestIntegrationLookupOwnership(unittest.TestCase):

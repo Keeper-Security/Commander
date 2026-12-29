@@ -10,11 +10,20 @@
 # Contact: ops@keepersecurity.com
 #
 import logging
+import ssl
+
 import oracledb
 
 """Commander Plugin for Oracle Database Server
-   Dependencies: 
+   Dependencies:
        pip3 install oracledb
+
+   The connection always uses TLS (protocol "tcps"). A custom "dsn" must not specify protocol "tcp".
+
+   Optional record fields:
+       cmdr:tls_verify   required (default) | none.
+                         "required" verifies the server certificate and hostname (DN).
+                         "none" skips verification, e.g. for self-signed or private-CA certificates.
 """
 
 
@@ -22,13 +31,14 @@ ORACLE_MAX_PASSWORD_LENGTH = 30
 
 
 class Rotator:
-    def __init__(self, login, password, host='localhost', port=None, db='', dsn=None, **kwargs):
+    def __init__(self, login, password, host='localhost', port=None, db='', dsn=None, tls_verify=None, **kwargs):
         self.host = host
         self.port = port
         self.login = login
         self.password = password
         self.db = db
         self.dsn = dsn
+        self.tls_verify = (tls_verify or 'required').strip().lower()
 
     def rotate_start_msg(self):
         """Display msg before starting rotation"""
@@ -62,14 +72,29 @@ class Rotator:
 
         user = self.login
         dsn = self.dsn if self.dsn else f'{self.host}/{self.db}'
-        kwargs = {'user': user, 'password': old_password, 'dsn': dsn}
-        if self.port:
-            kwargs['port'] = self.port
+        kwargs = {'user': user, 'password': old_password, 'protocol': 'tcps'}
+        if self.tls_verify == 'none':
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            kwargs['ssl_context'] = ctx
+            kwargs['ssl_server_dn_match'] = False
 
         connection = ''
         result = False
         try:
-            connection = oracledb.connect(**kwargs)
+            if self.port:
+                kwargs['port'] = int(self.port)
+            params = oracledb.ConnectParams(**kwargs)
+            # values in the connect string override keyword parameters
+            params.parse_connect_string(dsn)
+            protocols = params.protocol
+            if isinstance(protocols, str):
+                protocols = [protocols]
+            if any((x or '').lower() != 'tcps' for x in protocols):
+                logging.error('Oracle connection "%s" is not encrypted. Use protocol "tcps" in dsn.', dsn)
+                return False
+            connection = oracledb.connect(params=params)
             with connection.cursor() as cursor:
                 logging.debug(f'Connected to {dsn}')
                 quoted_user = '"' + user.replace('"', '""') + '"'

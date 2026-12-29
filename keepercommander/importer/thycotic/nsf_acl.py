@@ -45,9 +45,20 @@ DELINEA_SECRET_TO_NSF: Dict[str, str] = {
     'list': 'viewer',
 }
 
-REVOKED_ACCESS_ACTION = (
-    'Removed from this secret in Delinea, but Keeper NSF cannot deny access while the '
-    'user still has the folder role — remediate manually (separate folder / remove folder grant)'
+REVOKED_ACCESS_SKIP_REASON = (
+    'Folder user(s) were removed from this secret in Delinea. Keeper shared folders '
+    'grant folder access to every record in the folder, so this secret was not migrated.'
+)
+
+UNREADABLE_ACL_SKIP_REASON = (
+    'Permissions could not be read in Delinea. Keeper shared folders grant folder '
+    'access to every record in the folder, so this secret was not migrated.'
+)
+
+DOWNGRADED_ACCESS_ACTION = (
+    'Secret role in Delinea is lower than the folder role, but Keeper NSF cannot reduce '
+    'folder access with a record share, so the user keeps the folder role on this record '
+    '— remediate manually (separate folder / lower folder grant)'
 )
 
 ISOLATED_ACCESS_ACTION = (
@@ -78,7 +89,7 @@ def thycotic_secret_role_to_nsf_role(
     return DELINEA_SECRET_TO_NSF.get(secret_access_role_name.strip().casefold())
 
 
-def _norm_role(role: Optional[str]) -> Optional[str]:
+def _normalize_role(role: Optional[str]) -> Optional[str]:
     """Return a lowercase hyphenated NSF role name, or None when blank."""
     if not role or not isinstance(role, str):
         return None
@@ -94,7 +105,7 @@ def merge_nsf_roles(
     Unknown role names raise ValueError instead of being treated as viewer.
     None means there is no grant on that side.
     """
-    current, incoming = _norm_role(current), _norm_role(incoming)
+    current, incoming = _normalize_role(current), _normalize_role(incoming)
     if not current or not incoming:
         return current or incoming
     return merge_record_access_roles(current, incoming)
@@ -324,9 +335,9 @@ def parse_secret_inherit_permissions(
     ``/v1/secrets/{id}`` and ``/v2/secrets/{id}``. Older field names are
     still checked. When none of those keys are present, return *default*.
 
-    NSF keeps the Delinea default (inherit) and then compares the ACLs.
-    The classic importer passes ``default=False`` so a missing flag does
-    not replace a narrower secret ACL with the folder ACL.
+    Classic, NSF, and PAM importers pass ``default=False`` so a missing flag
+    does not widen access to the folder ACL or treat an empty/unreadable secret
+    ACL as inheriting.
     """
     for key in (
         'enableInheritPermissions',
@@ -353,7 +364,7 @@ def revoked_folder_emails(
     """Emails on the folder ACL omitted from a non-inheriting secret ACL.
 
     Keeper NSF has no deny/no-access record share, so folder cascade would keep
-    these principals on the record. Callers isolate those secrets or warn.
+    these principals on the record. Callers isolate those secrets.
     """
     effective_folder_roles = folder_roles or {}
     effective_secret_roles = secret_roles or {}
@@ -364,25 +375,38 @@ def narrowed_folder_emails(
     folder_roles: Optional[Dict[str, str]],
     secret_roles: Optional[Dict[str, str]],
 ) -> List[str]:
-    """Emails whose folder role is missing from or lower than the secret role.
+    """Emails with folder role removed or lowered by secret ACL.
 
-    A missing secret role is a revocation. A secret role with a lower
-    ``NSF_ROLE_WEIGHTS`` value than the folder role is a downgrade. Both need
-    isolation because Keeper NSF cannot deny or lower access on one record.
+    Union of revoked_folder_emails() (folder role missing from secret)
+    and emails from downgraded_folder_roles() (folder role higher than secret role).
+    """
+    revoked = revoked_folder_emails(folder_roles, secret_roles)
+    downgraded_tuples = downgraded_folder_roles(folder_roles, secret_roles)
+    downgraded_emails = [email for email, _, _ in downgraded_tuples]
+    return sorted(set(revoked) | set(downgraded_emails))
+
+
+def downgraded_folder_roles(
+    folder_roles: Optional[Dict[str, str]],
+    secret_roles: Optional[Dict[str, str]],
+) -> List[Tuple[str, str, str]]:
+    """``(email, folder_role, secret_role)`` where the folder grants more than the secret.
+
+    Keeper NSF access is additive: a lower direct record share cannot remove
+    rights the user inherits from the folder. A principal is flagged when the
+    folder role includes any permission the secret role lacks, which also
+    covers roles that cannot be ranked (e.g. share-manager vs content-manager).
+    Principals omitted from the secret are reported by ``revoked_folder_emails``.
     """
     effective_folder_roles = folder_roles or {}
-    effective_secret_roles = secret_roles or {}
-    narrowed: List[str] = []
-    for email, folder_role in effective_folder_roles.items():
-        secret_role = effective_secret_roles.get(email)
-        if secret_role is None:
-            narrowed.append(email)
+    downgraded: List[Tuple[str, str, str]] = []
+    for email, secret_role in sorted((secret_roles or {}).items()):
+        folder_role = effective_folder_roles.get(email)
+        if not folder_role or not secret_role:
             continue
-        folder_weight = NSF_ROLE_WEIGHTS.get(_norm_role(folder_role) or '', 0)
-        secret_weight = NSF_ROLE_WEIGHTS.get(_norm_role(secret_role) or '', 0)
-        if secret_weight < folder_weight:
-            narrowed.append(email)
-    return sorted(narrowed)
+        if merge_nsf_roles(secret_role, folder_role) != _normalize_role(secret_role):
+            downgraded.append((email, folder_role, secret_role))
+    return downgraded
 
 def nsf_record_shares_for_secret_acl(
     secret_roles: Optional[Dict[str, str]],

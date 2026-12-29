@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import csv
+import unicodedata
 from dataclasses import replace
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -78,11 +79,34 @@ def _validate_port(value: str, field_name: str, line_num: int) -> None:
         )
 
 
+def _skip_ignorable(text: str, start: int = 0) -> int:
+    """Return the index of the first non-whitespace, non-control char at or after ``start``.
+
+    Control characters are Unicode category ``Cc`` (C0, DEL and C1).
+    """
+    if start < 0:
+        raise ValueError(f'start must be non-negative, got {start}')
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if not (ch.isspace() or unicodedata.category(ch) == 'Cc'):
+            break
+        i += 1
+    return i
+
+
 def _escape_csv_formula(value: Any) -> str:
-    """Guard against spreadsheet formula injection on CSV export."""
+    """Prefix cells that a spreadsheet would evaluate as a formula.
+
+    Leading whitespace and control characters are skipped before checking
+    CSV_FORMULA_PREFIXES, so values like "\\n=..." are also guarded.
+    _unescape_csv_formula reverses this on import.
+    """
     text = '' if value is None else str(value)
-    stripped = text.lstrip(' ')
-    if stripped[:1] in CSV_FORMULA_PREFIXES:
+    if (
+        text[:1] in CSV_FORMULA_PREFIXES
+        or text[_skip_ignorable(text):][:1] in CSV_FORMULA_PREFIXES
+    ):
         return "'" + text
     return text
 
@@ -92,7 +116,10 @@ def _unescape_csv_formula(value: Optional[str]) -> str:
     text = value or ''
     if text.startswith("'"):
         rest = text[1:]
-        if rest.lstrip(' ')[:1] in CSV_FORMULA_PREFIXES:
+        if (
+            rest[:1] in CSV_FORMULA_PREFIXES
+            or rest[_skip_ignorable(rest):][:1] in CSV_FORMULA_PREFIXES
+        ):
             return rest
     return text.strip()
 

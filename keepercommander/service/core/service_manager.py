@@ -93,7 +93,10 @@ class ServiceManager:
             # Check if SSL is configured to determine the correct protocol
             ssl_context = cls.get_ssl_context(config_data)
             protocol = "https" if ssl_context else "http"
-            
+            if not ssl_context and config_data.get("certfile"):
+                print(f"Warning: TLS certificate settings are configured, but the certificate or key file "
+                      f"was not found in {utils.get_default_path()}. The service is starting without HTTPS.")
+
             if queue_enabled == "y":
                 print(
                     f"Commander Service (async) is starting on \033[1m{protocol}://localhost:{port}/api/v2/executecommand-async\033[0m\n"

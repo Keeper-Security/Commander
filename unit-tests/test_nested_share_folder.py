@@ -1005,6 +1005,32 @@ class TestNestedShareFolderRecordCommands(TestCase):
                         record_type='general', fields=[])
 
     @patch('keepercommander.commands.nested_share_folder.record_commands._nsf.create_record_v3')
+    def test_add_record_rejects_viewer_folder_access(self, mock_create):
+        from keepercommander.commands.nested_share_folder import NestedShareRecordAddCommand
+        fuid, fobj = _make_folder()
+        params = _make_params(
+            user='viewer@example.com',
+            nested_share_folders={fuid: fobj},
+            nested_share_folder_accesses={
+                fuid: [{
+                    'folder_uid': fuid,
+                    'access_type_uid': _ACCOUNT_UID,
+                    'access_type': int(folder_pb2.AT_USER),
+                    'access_role_type': int(folder_pb2.VIEWER),
+                    'permissions': {'can_add': False},
+                }]
+            },
+        )
+
+        with self.assertRaises(CommandError) as ctx:
+            NestedShareRecordAddCommand().execute(
+                params, title='Blocked NSF record', record_type='general',
+                folder_uid=fuid, fields=[], force=True)
+
+        self.assertIn('permission to add items to this folder', str(ctx.exception))
+        mock_create.assert_not_called()
+
+    @patch('keepercommander.commands.nested_share_folder.record_commands._nsf.create_record_v3')
     def test_add_record_rejects_restricted_record_type(self, mock_create):
         from keepercommander.commands.nested_share_folder import NestedShareRecordAddCommand
         fuid, fobj = _make_folder()

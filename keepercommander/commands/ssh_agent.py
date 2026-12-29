@@ -674,13 +674,14 @@ class SshAgentContext(logging.Handler):
         path = os.path.expanduser('~')
         path = os.path.join(path, '.keeper')
         if not os.path.isdir(path):
-            os.mkdir(path)
+            os.mkdir(path, 0o700)
         self.path = os.path.join(path, f'{username or "commander"}.ssh_agent')
         if os.path.exists(self.path):
             os.remove(self.path)
 
         self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._server.bind(self.path)
+        os.chmod(self.path, 0o600)
         while True:
             if not self._server:
                 break

@@ -291,8 +291,9 @@ class TestBuildPlanGlue(Quiet):
 
     def run_build(self, pam_json, state=None, config=True, service_mode=False):
         cfg = SimpleNamespace(record_uid=tp.CFG, version=6)
-        params = SimpleNamespace(record_cache={tp.M1: {}, tp.U1: {}}, service_mode=service_mode)
         with tempfile.TemporaryDirectory() as tmp:
+            params = SimpleNamespace(record_cache={tp.M1: {}, tp.U1: {}}, service_mode=service_mode,
+                                     service_request_temp_dir=tmp)
             path = os.path.join(tmp, 'in.json')
             with open(path, 'w', encoding='utf-8') as fh:
                 json.dump(pam_json, fh)

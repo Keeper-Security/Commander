@@ -18,6 +18,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+from keepercommander.error import CommandError
 from keepercommander.commands.pam_import import service_files as sf
 from keepercommander.commands.pam_import import update_plan as up
 from keepercommander.commands.pam_import.import_items import ImportItem
@@ -150,7 +151,7 @@ class TestImportAndExtendDropTheFiles(unittest.TestCase):
                 mock.patch.object(edit, 'preflight_port_forward', side_effect=self._spy(seen)), \
                 mock.patch('builtins.print'), self.assertLogs(level='WARNING') as logs:
             logging.warning('placeholder')                       # assertLogs needs at least one record
-            edit.PAMProjectImportCommand().run_import(SimpleNamespace(service_mode=service_mode),
+            edit.PAMProjectImportCommand().run_import(SimpleNamespace(service_mode=service_mode, service_request_temp_dir=tmp),
                                                     file_name=self._write(tmp), project_name='P1')
         return seen, logs.output
 
@@ -166,7 +167,7 @@ class TestImportAndExtendDropTheFiles(unittest.TestCase):
                 mock.patch.object(extend, 'preflight_port_forward', side_effect=self._spy(seen)), \
                 mock.patch('builtins.print'), self.assertLogs(level='WARNING') as logs:
             logging.warning('placeholder')
-            extend.PAMProjectExtendCommand()._execute(SimpleNamespace(service_mode=service_mode),
+            extend.PAMProjectExtendCommand()._execute(SimpleNamespace(service_mode=service_mode, service_request_temp_dir=tmp),
                                                       file_name=self._write(tmp), config='cfg')
         return seen, logs.output
 
@@ -232,7 +233,7 @@ class TestSampleDataInServiceMode(unittest.TestCase):
             with open(path, 'w', encoding='utf-8') as fh:
                 json.dump({'project': 'P', 'options': {'generate_sample_data': True}, 'pam_data': {}}, fh)
             with self.assertLogs(level=logging.ERROR) as logs:
-                reached, sync, gen = self._run(SimpleNamespace(service_mode=True), file_name=path)
+                reached, sync, gen = self._run(SimpleNamespace(service_mode=True, service_request_temp_dir=tmp), file_name=path)
         self.assertFalse(reached)
         sync.assert_not_called()
         gen.assert_not_called()
@@ -248,6 +249,137 @@ class TestSampleDataInServiceMode(unittest.TestCase):
     def test_outside_service_mode_the_flag_is_honored(self):
         reached, _sync, _gen = self._run(SimpleNamespace(service_mode=False), sample_data=True)
         self.assertTrue(reached)
+
+
+class TestRequireServiceInputFile(unittest.TestCase):
+    """The import JSON (--filename) is host input: in Service Mode only this request's FILEDATA file is accepted."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.req_dir = self._tmp.name
+        self.good = os.path.join(self.req_dir, 'filedata.json')
+        with open(self.good, 'w', encoding='utf-8') as fh:
+            fh.write('{"pam_data": {"users": []}}')
+        self.params = SimpleNamespace(service_mode=True, service_request_temp_dir=self.req_dir)
+
+    def _refusal(self, file_name, params=None):
+        with self.assertRaises(CommandError) as ctx:
+            sf.require_service_input_file(params or self.params, file_name, 'pam project update')
+        return str(ctx.exception)
+
+    def test_noop_outside_service_mode(self):
+        for params in (SimpleNamespace(service_mode=False), SimpleNamespace()):
+            sf.require_service_input_file(params, '/etc/passwd', 'pam project update')
+            sf.require_service_input_file(params, '{"pam_data": {}}', 'pam project update')
+
+    def test_accepts_the_request_file(self):
+        sf.require_service_input_file(self.params, self.good, 'pam project update')
+
+    def test_refuses_every_other_input_with_one_constant_message(self):
+        outside = os.path.join(self._tmp.name + '-other', 'x.json')          # does not exist
+        existing = os.path.abspath(__file__)                                 # exists, outside the request dir
+        cases = [existing, outside, '/etc/passwd', 'relative.json', '', '   ', '{"pam_data": {"users": []}}',
+                 os.path.join(self.req_dir, '..', os.path.basename(existing)),
+                 os.path.join(self.req_dir, 'sub', '..', '..', 'x.json'), self.req_dir, 'bad\x00name']
+        messages = {self._refusal(c) for c in cases}
+        self.assertEqual(messages, {'pam project update: ' + sf.HOST_INPUT_SERVICE_MODE_MSG})
+
+    def test_message_does_not_echo_the_value(self):
+        self.assertNotIn('secret-name', self._refusal('/var/secret-name.json'))
+
+    def test_fails_closed_without_a_request_dir(self):
+        for params in (SimpleNamespace(service_mode=True), SimpleNamespace(service_mode=True, service_request_temp_dir=None),
+                       SimpleNamespace(service_mode=True, service_request_temp_dir='')):
+            self.assertTrue(self._refusal(self.good, params).endswith(sf.HOST_INPUT_SERVICE_MODE_MSG))
+
+    def test_sibling_directory_with_the_same_prefix_is_refused(self):
+        sibling = self.req_dir + '_evil'
+        self.assertTrue(self._refusal(os.path.join(sibling, 'filedata.json')).endswith(sf.HOST_INPUT_SERVICE_MODE_MSG))
+
+    def test_symlink_pointing_out_of_the_request_dir_is_refused(self):
+        link = os.path.join(self.req_dir, 'link.json')
+        try:
+            os.symlink(os.path.abspath(__file__), link)
+        except (OSError, NotImplementedError, AttributeError):
+            self.skipTest('symlinks are not available')
+        self.assertTrue(self._refusal(link).endswith(sf.HOST_INPUT_SERVICE_MODE_MSG))
+
+    def test_decision_does_not_probe_the_disk_for_a_refused_path(self):
+        with mock.patch('os.path.isfile', side_effect=AssertionError('isfile')), \
+                mock.patch('os.path.exists', side_effect=AssertionError('exists')), \
+                mock.patch('builtins.open', side_effect=AssertionError('open')):
+            self.assertTrue(self._refusal('/etc/passwd').endswith(sf.HOST_INPUT_SERVICE_MODE_MSG))
+
+
+class TestCommandsRefuseHostInput(unittest.TestCase):
+    """update / extend / import refuse a host path before they read the disk or the vault."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.host_file = os.path.join(self._tmp.name, 'host.json')           # a real file OUTSIDE the request dir
+        with open(self.host_file, 'w', encoding='utf-8') as fh:
+            fh.write('{"pam_data": {"users": []}}')
+        self.req_dir = os.path.join(self._tmp.name, 'req')
+        os.mkdir(self.req_dir)
+        self.params = SimpleNamespace(service_mode=True, service_request_temp_dir=self.req_dir)
+
+    def _assert_refused(self, call):
+        with mock.patch('keepercommander.api.sync_down', side_effect=AssertionError('sync_down')), \
+                mock.patch('os.path.isfile', side_effect=AssertionError('isfile')), \
+                mock.patch('builtins.open', side_effect=AssertionError('open')):
+            for name in (self.host_file, '/nonexistent/x.json', '{"pam_data": {"users": []}}'):
+                with self.assertRaises(CommandError) as ctx:
+                    call(name)
+                self.assertTrue(str(ctx.exception).endswith(sf.HOST_INPUT_SERVICE_MODE_MSG), str(ctx.exception))
+
+    def test_update(self):
+        from keepercommander.commands.pam_import import update
+        self._assert_refused(lambda name: update.PAMProjectUpdateCommand().build_plan(
+            self.params, {'file_name': name, 'config': 'CFG'}, 'merge', False))
+
+    def test_extend(self):
+        from keepercommander.commands.pam_import import extend
+        self._assert_refused(lambda name: extend.PAMProjectExtendCommand()._execute(
+            self.params, file_name=name, config='CFG'))
+
+    def test_import(self):
+        from keepercommander.commands.pam_import import edit
+        self._assert_refused(lambda name: edit.PAMProjectImportCommand().run_import(
+            self.params, file_name=name, project_name='P'))
+
+    def test_import_with_supplied_data_is_not_a_file_read(self):
+        from keepercommander.commands.pam_import import edit
+        with mock.patch.object(sf, 'require_service_input_file', side_effect=AssertionError('guard')):
+            # `data=` is an in-process hand-over (never a CLI value): no file is involved, so no guard
+            try:
+                edit.PAMProjectImportCommand().run_import(self.params, file_name='', project_name='P', data={})
+            except AssertionError as e:
+                self.fail(f'guard consulted for supplied data: {e}')
+            except Exception:       # the import proper needs a vault; only the guard matters here
+                pass
+
+
+class TestExecutorSetsRequestDir(unittest.TestCase):
+
+    def test_request_dir_is_set_during_the_command_and_reset_after(self):
+        from keepercommander.service.util.command_util import CommandExecutor
+        params = SimpleNamespace(service_mode=False, service_request_temp_dir=None, environment_variables={})
+        seen = {}
+
+        def capture(p, command):
+            seen['dir'] = p.service_request_temp_dir
+            return None, 'ok', ''
+
+        temp = os.path.join(tempfile.gettempdir(), 'keeper_svc_x', 'f.json')
+        with mock.patch('keepercommander.service.core.globals.ensure_params_loaded', return_value=params), \
+                mock.patch.object(CommandExecutor, 'capture_output_and_logs', side_effect=capture), \
+                mock.patch('keepercommander.service.util.command_util.get_protected_record_uids', return_value={}), \
+                mock.patch('keepercommander.service.util.command_util.get_protected_folder_uids', return_value=set()):
+            CommandExecutor.execute('ls', temp_files=[temp])
+        self.assertEqual(seen.get('dir'), os.path.dirname(temp))
+        self.assertIsNone(params.service_request_temp_dir)
 
 
 class TestUpdateUsesTheSameText(unittest.TestCase):
