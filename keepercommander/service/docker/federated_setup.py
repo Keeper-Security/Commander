@@ -62,6 +62,11 @@ FEDERATED_ADMIN_ACCOUNT_ERROR = (
 
 def require_federated_client_account(params, command_name: str) -> None:
     """Reject known administrator accounts before starting OIDC provisioning."""
+    if params is None:
+        raise CommandError(
+            command_name,
+            'Unable to verify the Keeper account for federated OIDC setup.',
+        )
     if getattr(params, 'is_enterprise_admin', False) is True:
         raise CommandError(command_name, FEDERATED_ADMIN_ACCOUNT_ERROR)
 
@@ -287,14 +292,17 @@ def create_federated_config(params, app_uid: str, options: FederatedSetupOptions
             except OSError as cleanup_error:
                 logging.warning('Could not remove generated federated config %s: %s',
                                 config_path, cleanup_error)
-        additional_info = str(getattr(e, 'additional_info', '') or '').casefold()
         if (
             isinstance(e, KeeperApiError)
             and str(getattr(e, 'result_code', '')).casefold() == 'access_denied'
-            and 'federated vault session clients' in additional_info
-            and 'administrator' in additional_info
         ):
-            raise CommandError(command_name, FEDERATED_ADMIN_ACCOUNT_ERROR) from e
+            details = getattr(e, 'additional_info', None) or str(e)
+            raise CommandError(
+                command_name,
+                'Keeper denied federated-client creation. If this account is an '
+                'enterprise administrator, use a dedicated non-admin account that '
+                f'signs in with a master password. Keeper details: {details}',
+            ) from e
         if isinstance(e, CommandError):
             raise
         raise CommandError(command_name, f'Failed to create federated client: {e}')

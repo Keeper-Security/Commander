@@ -135,7 +135,7 @@ class TestFederatedSetup(unittest.TestCase):
                 ])
                 self.assertEqual(mounted_args.oidc_token_source, 'mounted')
 
-    def test_oidc_admin_preflight_runs_before_jwt_prompt(self):
+    def test_sailpoint_oidc_admin_preflight_runs_before_jwt_prompt(self):
         stdout = StringIO()
         stderr = StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
@@ -145,12 +145,54 @@ class TestFederatedSetup(unittest.TestCase):
                 DockerSetupBase.collect_login_options(
                     login_flow='oidc',
                     oidc_token_file='/does/not/exist.jwt',
-                    command_name='slack-app-setup',
+                    command_name='sailpoint-app-setup',
                     params=SimpleNamespace(is_enterprise_admin=True),
                 )
 
         self.assertNotIn('OIDC JWT', stdout.getvalue())
         self.assertEqual(stderr.getvalue(), '')
+
+    def test_oidc_without_account_context_fails_closed(self):
+        with self.assertRaisesRegex(
+            CommandError, 'Unable to verify the Keeper account'
+        ):
+            DockerSetupBase.collect_login_options(
+                login_flow='oidc',
+                oidc_token_file='/does/not/exist.jwt',
+                command_name='sailpoint-app-setup',
+            )
+
+    def test_oidc_setup_warns_that_admin_commands_may_fail(self):
+        token = _jwt({
+            'iss': 'https://id.example.test/',
+            'sub': 'client-123@clients',
+        })
+        with tempfile.NamedTemporaryFile(mode='w', delete=False) as token_file:
+            token_file.write(token)
+            token_path = token_file.name
+        try:
+            output = StringIO()
+            with redirect_stdout(output):
+                mode, _ = DockerSetupBase.collect_login_options(
+                    login_flow='oidc',
+                    oidc_token_file=token_path,
+                    oidc_token_source='mounted',
+                    oidc_jwks_uri='',
+                    generate_kubernetes_manifest=False,
+                    command_name='sailpoint-app-setup',
+                    params=SimpleNamespace(is_enterprise_admin=False),
+                )
+        finally:
+            os.unlink(token_path)
+
+        self.assertEqual(mode, DockerLoginMode.OIDC)
+        warning = output.getvalue()
+        self.assertIn('federated vault session uses the permissions', warning)
+        self.assertIn('enterprise-user --invite', warning)
+        self.assertIn('--add-role', warning)
+        self.assertIn('--add-team', warning)
+        self.assertIn('device-approve', warning)
+        self.assertIn('epm', warning)
 
     def test_service_docker_setup_defaults_jwt_path_and_skips_ksm_checks_for_oidc(self):
         from keepercommander.service.commands.service_docker_setup import (
@@ -493,6 +535,7 @@ class TestFederatedSetup(unittest.TestCase):
                     oidc_token_file=token_path,
                     keeper_server='keepersecurity.com',
                     command_name='test-setup',
+                    params=SimpleNamespace(is_enterprise_admin=False),
                 )
         finally:
             os.unlink(token_path)
@@ -517,6 +560,7 @@ class TestFederatedSetup(unittest.TestCase):
                         oidc_token_source='record',
                         oidc_jwks_uri='',
                         command_name='test-setup',
+                        params=SimpleNamespace(is_enterprise_admin=False),
                     )
 
         self.assertEqual(mode, DockerLoginMode.OIDC)
@@ -551,6 +595,7 @@ class TestFederatedSetup(unittest.TestCase):
                         oidc_token_source='record',
                         oidc_jwks_uri='',
                         command_name='test-setup',
+                        params=SimpleNamespace(is_enterprise_admin=False),
                     )
 
         self.assertEqual(mode, DockerLoginMode.OIDC)
@@ -582,6 +627,7 @@ class TestFederatedSetup(unittest.TestCase):
                     kubernetes_namespace='keeper-oidc',
                     kubernetes_service_account='commander',
                     command_name='test-setup',
+                    params=SimpleNamespace(is_enterprise_admin=False),
                     keeper_server='keepersecurity.com',
                 )
         finally:
@@ -613,6 +659,7 @@ class TestFederatedSetup(unittest.TestCase):
                     login_flow='oidc',
                     oidc_token_file=token_path,
                     command_name='test-setup',
+                    params=SimpleNamespace(is_enterprise_admin=False),
                 )
             mock_input.assert_not_called()
 
@@ -624,6 +671,7 @@ class TestFederatedSetup(unittest.TestCase):
                 DockerSetupBase.collect_login_options(
                     login_flow='oidc',
                     command_name='test-setup',
+                    params=SimpleNamespace(is_enterprise_admin=False),
                 )
             mock_input.assert_not_called()
         finally:
@@ -769,18 +817,14 @@ class TestFederatedSetup(unittest.TestCase):
         return_value=DockerSetupConstants.DEFAULT_FEDERATED_CLIENT_NAME,
     )
     @mock.patch('keepercommander.service.docker.federated_setup.KSMCommand.add_federated_client')
-    def test_admin_access_denial_has_actionable_federated_login_error(
+    def test_access_denial_has_actionable_federated_login_error(
         self, mock_add_client, _prepare_name, _remove_client
     ):
         error = KeeperApiError(
             'access_denied',
             'You do not have the required privilege to perform this operation.',
         )
-        error.additional_info = (
-            "Federated vault session clients aren't allowed because the user is an "
-            'administrator. Use a dedicated non-admin user that logs in with a '
-            'master password only.'
-        )
+        error.additional_info = 'The request is not permitted.'
         mock_add_client.side_effect = error
 
         with tempfile.TemporaryDirectory() as config_dir:
@@ -789,7 +833,7 @@ class TestFederatedSetup(unittest.TestCase):
                 return_value=config_dir,
             ):
                 with self.assertRaisesRegex(
-                    CommandError, 'dedicated non-admin Keeper user.*master password'
+                    CommandError, 'If this account is an enterprise administrator'
                 ):
                     create_federated_config(
                         mock.Mock(),
@@ -1052,6 +1096,7 @@ class TestFederatedSetup(unittest.TestCase):
                     login_flow='oidc',
                     oidc_token_file=token_path,
                     command_name='test-setup',
+                    params=SimpleNamespace(is_enterprise_admin=False),
                     default_oidc_token_file='/tmp/.keeper/oidc-token/token.jwt',
                 )
             rendered = output.getvalue()
@@ -1092,6 +1137,7 @@ class TestFederatedSetup(unittest.TestCase):
                     mode, options = DockerSetupBase.collect_login_options(
                         login_flow='oidc',
                         command_name='test-setup',
+                    params=SimpleNamespace(is_enterprise_admin=False),
                     )
 
         self.assertEqual(mode, DockerLoginMode.OIDC)
@@ -1125,6 +1171,7 @@ class TestFederatedSetup(unittest.TestCase):
                     login_flow='oidc',
                     oidc_token_file=source,
                     command_name='test-setup',
+                    params=SimpleNamespace(is_enterprise_admin=False),
                     keeper_server='keepersecurity.com',
                 )
 
@@ -1187,6 +1234,7 @@ class TestFederatedSetup(unittest.TestCase):
                     oidc_token_file=source,
                     oidc_token_source='mounted',
                     command_name='test-setup',
+                    params=SimpleNamespace(is_enterprise_admin=False),
                     keeper_server='keepersecurity.com',
                 )
 
@@ -1230,6 +1278,7 @@ class TestFederatedSetup(unittest.TestCase):
                     oidc_token_source='mounted',
                     oidc_jwks_uri='',
                     command_name='test-setup',
+                    params=SimpleNamespace(is_enterprise_admin=False),
                 )
 
         self.assertEqual(mode, DockerLoginMode.OIDC)
@@ -1267,6 +1316,7 @@ class TestFederatedSetup(unittest.TestCase):
                     oidc_token_file=source,
                     oidc_token_source='mounted',
                     command_name='test-setup',
+                    params=SimpleNamespace(is_enterprise_admin=False),
                 )
 
     def test_mounted_oidc_cli_options_need_no_local_jwt_prompt(self):
@@ -1294,6 +1344,7 @@ class TestFederatedSetup(unittest.TestCase):
                     oidc_subject='system:serviceaccount:keeper-oidc:commander',
                     oidc_jwks_uri='',
                     command_name='test-setup',
+                    params=SimpleNamespace(is_enterprise_admin=False),
                 )
 
         self.assertEqual(mode, DockerLoginMode.OIDC)
@@ -1325,6 +1376,7 @@ class TestFederatedSetup(unittest.TestCase):
                     login_flow='oidc',
                     oidc_token_file=token_path,
                     command_name='test-setup',
+                    params=SimpleNamespace(is_enterprise_admin=False),
                 )
         finally:
             os.unlink(token_path)

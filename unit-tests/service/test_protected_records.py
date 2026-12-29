@@ -3,6 +3,7 @@ import os
 from unittest import TestCase, mock
 
 from keepercommander import params as params_module, vault
+from keepercommander.commands.pam_import.record_loader import iter_accessible_record_uids
 from keepercommander.subfolder import RootFolderNode, SharedFolderNode
 from keepercommander.utils import generate_uid
 from keepercommander.service.util.protected_records import (
@@ -113,7 +114,7 @@ class TestProtectedServiceModeKSMApps(TestCase):
         uid = generate_uid()
         p = params_module.KeeperParams()
         p.record_cache = {}
-        p.nested_share_records = {}
+        p.nested_share_records = {uid: {'version': 5}}
         p.nested_share_record_data = {
             uid: {'data_json': {'type': 'app', 'title': 'Commander Service Mode - App'}}
         }
@@ -134,6 +135,22 @@ class TestProtectedServiceModeKSMApps(TestCase):
             protected_uids = get_protected_record_uids(p)
 
         self.assertEqual(get_protected_folder_uids(p, protected_uids), {folder_uid})
+
+    def test_accessible_uids_include_unprotected_records_inside_record_cache_guard(self):
+        p = params_module.KeeperParams()
+        p.record_cache = {'PROTECTED': {}, 'CLASSIC': {}}
+        p.nested_share_records = {'PROTECTED': {}, 'NSF': {}}
+        p.nested_share_record_data = {
+            'PROTECTED': {},
+            'NSF_DATA': {},
+            'CLASSIC': {},
+        }
+
+        with hide_from_record_cache(p, {'PROTECTED': 'Protected record'}):
+            self.assertEqual(
+                set(iter_accessible_record_uids(p)),
+                {'CLASSIC', 'NSF', 'NSF_DATA'},
+            )
 
 
 class TestGetProtectedRecordTitleSet(TestCase):

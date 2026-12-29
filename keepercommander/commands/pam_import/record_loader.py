@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Iterator, Optional
 
 from ... import vault
@@ -22,7 +23,7 @@ def iter_accessible_record_uids(params) -> Iterator[str]:
     seen = set()
     for attr in ('record_cache', 'nested_share_records'):
         cache = getattr(params, attr, None)
-        if not isinstance(cache, dict):
+        if not isinstance(cache, Mapping):
             continue
         for uid in cache:
             if uid not in seen:
@@ -30,9 +31,10 @@ def iter_accessible_record_uids(params) -> Iterator[str]:
                 yield uid
 
     nsf_record_data = getattr(params, 'nested_share_record_data', None)
-    if isinstance(nsf_record_data, dict):
+    if isinstance(nsf_record_data, Mapping):
         for uid in nsf_record_data:
             if uid not in seen:
+                seen.add(uid)
                 yield uid
 
 
@@ -65,7 +67,7 @@ def load_pam_record(params, record_uid: str) -> Optional[vault.KeeperRecord]:
         dj = rd['data_json']
         version = nsf_records.get(record_uid, {}).get('version', 3)
         if isinstance(dj, dict):
-            if version == 5 or dj.get('type') == 'app':
+            if version == 5:
                 keeper_record = vault.ApplicationRecord()
                 keeper_record.record_uid = record_uid
                 keeper_record.load_record_data(dj, None)
