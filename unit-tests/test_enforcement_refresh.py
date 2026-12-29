@@ -2,7 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from keepercommander import enforcement_refresh as er
-from keepercommander.loginv3 import LoginV3API
+from keepercommander.loginv3 import LoginV3API, LoginV3Flow
 from keepercommander.params import KeeperParams
 from keepercommander.proto import AccountSummary_pb2, SyncDown_pb2
 
@@ -293,3 +293,82 @@ def test_sync_down_full_sync_newer_marker_on_later_page():
     params.enforcements_as_of_ms = 100
     _run_sync(params, [_sync_response([90], has_more=True), _sync_response([150])])
     assert params.enforcements_pending_ms == 150
+
+
+def test_marker_noted_during_fetch_survives_successful_refresh():
+    params = make_params()
+    er.note_markers(params, 100, incremental=True, now=0.0)
+
+    def fetch(p):
+        er.note_markers(p, 200, incremental=True, now=500.0)
+        return True, 150
+
+    with patch.object(LoginV3API, 'refreshEnforcements', side_effect=fetch):
+        assert er.refresh_if_due(params, now=1000.0)
+    assert params.enforcements_pending_ms == 200
+    assert params.enforcements_refresh_due is not None
+    assert params.enforcements_refresh_due > 1000.0
+
+
+def test_session_expired_failure_logs_warning(caplog):
+    from keepercommander.error import KeeperApiError
+    params = make_params()
+    er.note_markers(params, 100, incremental=True, now=0.0)
+    exc = KeeperApiError('session_token_expired', 'expired')
+    with patch.object(LoginV3API, 'refreshEnforcements', side_effect=exc), \
+            caplog.at_level('WARNING'):
+        er.refresh_if_due(params, now=1000.0)
+    assert any(r.levelname == 'WARNING' and 'session expired' in r.getMessage()
+               for r in caplog.records)
+    assert params.enforcements_pending_ms == 100
+
+
+def test_account_summary_sets_enforcements_only_flag():
+    params = make_params()
+    with patch('keepercommander.loginv3.api.communicate_rest') as comm:
+        LoginV3API.accountSummary(params, enforcements_only=True)
+        rq = comm.call_args.args[1]
+        assert rq.enforcementsOnly is True
+        assert rq.summaryVersion == 3
+        comm.reset_mock()
+        LoginV3API.accountSummary(params)
+        rq = comm.call_args.args[1]
+        assert rq.enforcementsOnly is False
+        assert rq.summaryVersion == 3
+
+
+def test_login_summary_sets_as_of_ms_and_strips_key():
+    params = make_params()
+    params.data_key = b'k' * 32
+    rs = _summary({'a': 'b'}, 0)
+    rs.Enforcements.asOfMs = 123
+    rs.settings.SetInParent()
+    rs.license.SetInParent()
+    with patch.object(LoginV3API, 'accountSummary', return_value=rs):
+        LoginV3Flow.populateAccountSummary(params)
+    assert params.enforcements_as_of_ms == 123
+    assert 'as_of_ms' not in params.enforcements
+
+
+def test_apply_enforcements_clears_covered_pending_marker():
+    params = make_params()
+    er.note_markers(params, 100, incremental=True, now=0.0)
+    LoginV3API.applyEnforcements(params, {'strings': []}, 100)
+    assert params.enforcements_pending_ms is None
+    assert params.enforcements_refresh_due is None
+
+
+def test_apply_enforcements_keeps_newer_pending_marker():
+    params = make_params()
+    er.note_markers(params, 100, incremental=True, now=0.0)
+    LoginV3API.applyEnforcements(params, {'strings': []}, 99)
+    assert params.enforcements_pending_ms == 100
+    assert params.enforcements_refresh_due is not None
+
+
+def test_sync_down_records_marker_when_keeper_drive_disallowed():
+    params = make_params()
+    params.sync_down_token = b'old'
+    params.disallowed_features = ['keeper_drive']
+    _run_sync(params, [_sync_response([42])])
+    assert params.enforcements_pending_ms == 42

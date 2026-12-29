@@ -1161,6 +1161,12 @@ class LoginV3API:
             enforcements = {k: v for k, v in enforcements.items() if k != 'as_of_ms'}
         params.enforcements = enforcements
         params.enforcements_as_of_ms = as_of_ms
+        pending = params.enforcements_pending_ms
+        if pending is not None and as_of_ms is not None and as_of_ms >= pending:
+            # This map already covers the recorded marker. No refresh is needed.
+            params.enforcements_pending_ms = None
+            params.enforcements_refresh_due = None
+            params.enforcements_refresh_attempts = 0
         if params.enforcements and 'logout_timer_desktop' in params.enforcements:
             logout_timer = params.enforcements['logout_timer_desktop']
             if logout_timer > 0:
