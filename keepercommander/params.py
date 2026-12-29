@@ -239,6 +239,10 @@ class KeeperParams:
         self.license = None
         self.settings = None
         self.enforcements = None
+        self.enforcements_as_of_ms = None         # type: Optional[int]
+        self.enforcements_pending_ms = None       # type: Optional[int]
+        self.enforcements_refresh_due = None      # type: Optional[float]
+        self.enforcements_refresh_attempts = 0
         self.enterprise = None
         self.automators = None
         self.is_enterprise_admin = False
@@ -341,6 +345,10 @@ class KeeperParams:
         self.license = None
         self.settings = None
         self.enforcements = None
+        self.enforcements_as_of_ms = None
+        self.enforcements_pending_ms = None
+        self.enforcements_refresh_due = None
+        self.enforcements_refresh_attempts = 0
         self.is_enterprise_admin = False
         self.disallowed_features = []
         self.enterprise = None

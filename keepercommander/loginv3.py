@@ -563,13 +563,8 @@ class LoginV3Flow:
 
         # enforcements
         if 'enforcements' in acct_summary_dict_snake_case:
-            params.enforcements = acct_summary_dict_snake_case['enforcements']
-            if params.enforcements:
-                if 'logout_timer_desktop' in params.enforcements:
-                    logout_timer = params.enforcements['logout_timer_desktop']
-                    if logout_timer > 0:
-                        if params.logout_timer == 0 or logout_timer < params.logout_timer:
-                            params.logout_timer = logout_timer
+            LoginV3API.applyEnforcements(params, acct_summary_dict_snake_case['enforcements'],
+                                         acct_summary.Enforcements.asOfMs or None)
 
         params.forbid_rsa = acct_summary_dict_snake_case.get('forbid_key_type2') is True
         params.is_enterprise_admin = acct_summary_dict_snake_case.get('is_enterprise_admin') is True
@@ -1159,9 +1154,52 @@ class LoginV3API:
         return True
 
     @staticmethod
-    def accountSummary(params: KeeperParams):
+    def applyEnforcements(params, enforcements, as_of_ms):
+        # type: (KeeperParams, Optional[dict], Optional[int]) -> None
+        """Replace the held enforcement map. Never merges with the previous map."""
+        if isinstance(enforcements, dict):
+            enforcements = {k: v for k, v in enforcements.items() if k != 'as_of_ms'}
+        params.enforcements = enforcements
+        params.enforcements_as_of_ms = as_of_ms
+        pending = params.enforcements_pending_ms
+        if pending is not None and as_of_ms is not None and as_of_ms >= pending:
+            # This map already covers the recorded marker. No refresh is needed.
+            params.enforcements_pending_ms = None
+            params.enforcements_refresh_due = None
+            params.enforcements_refresh_attempts = 0
+        if params.enforcements and 'logout_timer_desktop' in params.enforcements:
+            logout_timer = params.enforcements['logout_timer_desktop']
+            if logout_timer > 0:
+                if params.logout_timer == 0 or logout_timer < params.logout_timer:
+                    params.logout_timer = logout_timer
+
+    @staticmethod
+    def refreshEnforcements(params):    # type: (KeeperParams) -> Tuple[bool, Optional[int]]
+        """Fetch enforcements only and replace the held map.
+
+        Returns (applied, as_of_ms). A response without an Enforcements message is
+        not applied. A response older than the held asOfMs is not applied.
+        """
+        rs = LoginV3API.accountSummary(params, enforcements_only=True)
+        if not rs.HasField('Enforcements'):
+            logging.debug('Enforcements-only response has no Enforcements message')
+            return False, None
+        as_of_ms = rs.Enforcements.asOfMs or None
+        held = params.enforcements_as_of_ms
+        if as_of_ms is not None and held is not None and as_of_ms < held:
+            logging.debug('Ignoring stale enforcements: asOfMs %s < held %s', as_of_ms, held)
+            return False, as_of_ms
+        as_json = MessageToJson(rs.Enforcements, preserving_proto_field_name=False)
+        enforcements = decamelize(json.loads(as_json))
+        LoginV3API.applyEnforcements(params, enforcements, as_of_ms)
+        return True, as_of_ms
+
+    @staticmethod
+    def accountSummary(params: KeeperParams, enforcements_only: bool = False):
         rq = AccountSummary_pb2.AccountSummaryRequest()
         rq.summaryVersion = 3
+        if enforcements_only:
+            rq.enforcementsOnly = True
         return api.communicate_rest(params, rq, 'login/account_summary', rs_type=AccountSummary_pb2.AccountSummaryElements)
 
     @staticmethod
