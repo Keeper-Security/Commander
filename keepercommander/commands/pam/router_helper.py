@@ -108,6 +108,10 @@ def router_configure_universal_sync(params, proto_request, transmission_key=None
     return rs
 
 
+def router_link_pam_profile(params, proto_request):
+    return _post_request_to_router(params, 'link_pam_profile', rq_proto=proto_request, rs_type=pam_pb2.PAMProfileLinksResponse)
+
+
 def router_get_rotation_schedules(params, proto_request):
     return _post_request_to_router(params, 'get_rotation_schedules', rq_proto=proto_request, rs_type=pam_pb2.PAMRotationSchedulesResponse)
 
@@ -761,7 +765,7 @@ class _AccessElevationSocket:
             self.headers['Cookie'] = cookie_header
         self._ssl_context = None
         if self.url.startswith('wss://'):
-            self._ssl_context = ssl.create_default_context()
+            self._ssl_context = utils.create_ssl_context(params.ssl_verify)
             if params.ssl_verify is False:
                 self._ssl_context.check_hostname = False
                 self._ssl_context.verify_mode = ssl.CERT_NONE

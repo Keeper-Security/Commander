@@ -35,7 +35,8 @@ class DataStruct(DataStructBase):
         RefType.NOTIFICATION: gs_pb2.RefType.RFT_NOTIFICATION,
         RefType.USER_INFO: gs_pb2.RefType.RFT_USER_INFO,
         RefType.TEAM_INFO: gs_pb2.RefType.RFT_TEAM_INFO,
-        RefType.ROLE: gs_pb2.RefType.RFT_ROLE
+        RefType.ROLE: gs_pb2.RefType.RFT_ROLE,
+        RefType.PAM_PROFILE: gs_pb2.RefType.RFT_PAM_PROFILE
     }
 
     DATA_TO_PB_MAP = {

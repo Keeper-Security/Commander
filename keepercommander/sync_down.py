@@ -67,11 +67,24 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
             shared_folder = params.shared_folder_cache[sf_uid]
             if 'shared_folder_key_unencrypted' in shared_folder:
                 del shared_folder['shared_folder_key_unencrypted']
-                if 'records' in shared_folder:
-                    for sfr in shared_folder['records']:
-                        record_uid = sfr['record_uid']
-                        if record_uid not in params.meta_data_cache:
-                            delete_record_key(record_uid)
+            if 'name_unencrypted' in shared_folder:
+                del shared_folder['name_unencrypted']
+            if 'data_unencrypted' in shared_folder:
+                del shared_folder['data_unencrypted']
+            if 'records' in shared_folder:
+                for sfr in shared_folder['records']:
+                    if 'record_key_unencrypted' in sfr:
+                        del sfr['record_key_unencrypted']
+                    record_uid = sfr['record_uid']
+                    if record_uid not in params.meta_data_cache:
+                        delete_record_key(record_uid)
+
+    def delete_shared_folder_team_key(sf_uid, team_uid):
+        if team_uid in params.team_cache:
+            delete_shared_folder_key(sf_uid)
+            team = params.team_cache[team_uid]
+            if 'shared_folder_keys' in team:
+                team['shared_folder_keys'] = [x for x in team['shared_folder_keys'] if x['shared_folder_uid'] != sf_uid]
 
     def delete_team_key(team_uid):
         if team_uid in params.team_cache:
@@ -518,6 +531,7 @@ def _sync_down_impl(params, record_types=False):   # type: (KeeperParams, bool) 
             for rsft in response.removedSharedFolderTeams:
                 shared_folder_uid = utils.base64_url_encode(rsft.sharedFolderUid)
                 team_uid = utils.base64_url_encode(rsft.teamUid)
+                delete_shared_folder_team_key(shared_folder_uid, team_uid)
                 if shared_folder_uid in params.shared_folder_cache:
                     sf = params.shared_folder_cache[shared_folder_uid]
                     if 'teams' in sf:

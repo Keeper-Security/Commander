@@ -75,6 +75,16 @@ class GitHubOrganizationVisibility(int, metaclass=_enum_type_wrapper.EnumTypeWra
     PRIVATE: _ClassVar[GitHubOrganizationVisibility]
     SELECTED: _ClassVar[GitHubOrganizationVisibility]
 
+class PAMProfileLinkStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    PLS_OK: _ClassVar[PAMProfileLinkStatus]
+    PLS_NO_RECORD_ACCESS: _ClassVar[PAMProfileLinkStatus]
+    PLS_NO_PROFILE_ACCESS: _ClassVar[PAMProfileLinkStatus]
+    PLS_PROFILE_NOT_CONFIGURED: _ClassVar[PAMProfileLinkStatus]
+    PLS_RECORD_IS_PROFILE: _ClassVar[PAMProfileLinkStatus]
+    PLS_ENFORCEMENT: _ClassVar[PAMProfileLinkStatus]
+    PLS_ERROR: _ClassVar[PAMProfileLinkStatus]
+
 class NhiCategory(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     NHI_CATEGORY_UNKNOWN: _ClassVar[NhiCategory]
@@ -124,6 +134,13 @@ ORGANIZATION: GitHubScope
 ALL: GitHubOrganizationVisibility
 PRIVATE: GitHubOrganizationVisibility
 SELECTED: GitHubOrganizationVisibility
+PLS_OK: PAMProfileLinkStatus
+PLS_NO_RECORD_ACCESS: PAMProfileLinkStatus
+PLS_NO_PROFILE_ACCESS: PAMProfileLinkStatus
+PLS_PROFILE_NOT_CONFIGURED: PAMProfileLinkStatus
+PLS_RECORD_IS_PROFILE: PAMProfileLinkStatus
+PLS_ENFORCEMENT: PAMProfileLinkStatus
+PLS_ERROR: PAMProfileLinkStatus
 NHI_CATEGORY_UNKNOWN: NhiCategory
 PAM_USER: NhiCategory
 PAM_RESOURCE: NhiCategory
@@ -521,7 +538,7 @@ class PAMServiceNames(_message.Message):
     def __init__(self, resourceUid: _Optional[bytes] = ..., names: _Optional[bytes] = ...) -> None: ...
 
 class PAMResourceConfig(_message.Message):
-    __slots__ = ("recordUid", "networkUid", "adminUid", "meta", "connectionSettings", "connectUsers", "domainUid", "jitSettings", "keeperAiSettings", "updateServices")
+    __slots__ = ("recordUid", "networkUid", "adminUid", "meta", "connectionSettings", "connectUsers", "domainUid", "jitSettings", "keeperAiSettings", "updateServices", "sftpUser", "administrativeSettings", "portForwardSettings", "pamProfile")
     RECORDUID_FIELD_NUMBER: _ClassVar[int]
     NETWORKUID_FIELD_NUMBER: _ClassVar[int]
     ADMINUID_FIELD_NUMBER: _ClassVar[int]
@@ -532,6 +549,10 @@ class PAMResourceConfig(_message.Message):
     JITSETTINGS_FIELD_NUMBER: _ClassVar[int]
     KEEPERAISETTINGS_FIELD_NUMBER: _ClassVar[int]
     UPDATESERVICES_FIELD_NUMBER: _ClassVar[int]
+    SFTPUSER_FIELD_NUMBER: _ClassVar[int]
+    ADMINISTRATIVESETTINGS_FIELD_NUMBER: _ClassVar[int]
+    PORTFORWARDSETTINGS_FIELD_NUMBER: _ClassVar[int]
+    PAMPROFILE_FIELD_NUMBER: _ClassVar[int]
     recordUid: bytes
     networkUid: bytes
     adminUid: bytes
@@ -542,7 +563,11 @@ class PAMResourceConfig(_message.Message):
     jitSettings: bytes
     keeperAiSettings: bytes
     updateServices: bool
-    def __init__(self, recordUid: _Optional[bytes] = ..., networkUid: _Optional[bytes] = ..., adminUid: _Optional[bytes] = ..., meta: _Optional[bytes] = ..., connectionSettings: _Optional[bytes] = ..., connectUsers: _Optional[_Union[UidList, _Mapping]] = ..., domainUid: _Optional[bytes] = ..., jitSettings: _Optional[bytes] = ..., keeperAiSettings: _Optional[bytes] = ..., updateServices: _Optional[bool] = ...) -> None: ...
+    sftpUser: UidList
+    administrativeSettings: bytes
+    portForwardSettings: bytes
+    pamProfile: bool
+    def __init__(self, recordUid: _Optional[bytes] = ..., networkUid: _Optional[bytes] = ..., adminUid: _Optional[bytes] = ..., meta: _Optional[bytes] = ..., connectionSettings: _Optional[bytes] = ..., connectUsers: _Optional[_Union[UidList, _Mapping]] = ..., domainUid: _Optional[bytes] = ..., jitSettings: _Optional[bytes] = ..., keeperAiSettings: _Optional[bytes] = ..., updateServices: _Optional[bool] = ..., sftpUser: _Optional[_Union[UidList, _Mapping]] = ..., administrativeSettings: _Optional[bytes] = ..., portForwardSettings: _Optional[bytes] = ..., pamProfile: _Optional[bool] = ...) -> None: ...
 
 class PAMUniversalSyncFolder(_message.Message):
     __slots__ = ("uid",)
@@ -569,7 +594,7 @@ class GitHubConfig(_message.Message):
     def __init__(self, scope: _Optional[_Union[GitHubScope, str]] = ..., owner: _Optional[bytes] = ..., organizationVisibility: _Optional[_Union[GitHubOrganizationVisibility, str]] = ..., repos: _Optional[_Iterable[_Union[GitHubRepository, _Mapping]]] = ...) -> None: ...
 
 class PAMUniversalSyncConfig(_message.Message):
-    __slots__ = ("networkUid", "enabled", "dryRunEnabled", "folders", "syncIdentity", "vaultName", "github")
+    __slots__ = ("networkUid", "enabled", "dryRunEnabled", "folders", "syncIdentity", "vaultName", "github", "objectStorageBucket")
     NETWORKUID_FIELD_NUMBER: _ClassVar[int]
     ENABLED_FIELD_NUMBER: _ClassVar[int]
     DRYRUNENABLED_FIELD_NUMBER: _ClassVar[int]
@@ -577,6 +602,7 @@ class PAMUniversalSyncConfig(_message.Message):
     SYNCIDENTITY_FIELD_NUMBER: _ClassVar[int]
     VAULTNAME_FIELD_NUMBER: _ClassVar[int]
     GITHUB_FIELD_NUMBER: _ClassVar[int]
+    OBJECTSTORAGEBUCKET_FIELD_NUMBER: _ClassVar[int]
     networkUid: bytes
     enabled: bool
     dryRunEnabled: bool
@@ -584,7 +610,8 @@ class PAMUniversalSyncConfig(_message.Message):
     syncIdentity: bytes
     vaultName: bytes
     github: GitHubConfig
-    def __init__(self, networkUid: _Optional[bytes] = ..., enabled: _Optional[bool] = ..., dryRunEnabled: _Optional[bool] = ..., folders: _Optional[_Iterable[_Union[PAMUniversalSyncFolder, _Mapping]]] = ..., syncIdentity: _Optional[bytes] = ..., vaultName: _Optional[bytes] = ..., github: _Optional[_Union[GitHubConfig, _Mapping]] = ...) -> None: ...
+    objectStorageBucket: bytes
+    def __init__(self, networkUid: _Optional[bytes] = ..., enabled: _Optional[bool] = ..., dryRunEnabled: _Optional[bool] = ..., folders: _Optional[_Iterable[_Union[PAMUniversalSyncFolder, _Mapping]]] = ..., syncIdentity: _Optional[bytes] = ..., vaultName: _Optional[bytes] = ..., github: _Optional[_Union[GitHubConfig, _Mapping]] = ..., objectStorageBucket: _Optional[bytes] = ...) -> None: ...
 
 class PAMUniversalSyncPreCheckRequest(_message.Message):
     __slots__ = ("networkUid", "folderUids")
@@ -607,6 +634,36 @@ class PAMUniversalSyncPreCheckResponse(_message.Message):
     RESULTS_FIELD_NUMBER: _ClassVar[int]
     results: _containers.RepeatedCompositeFieldContainer[PAMUniversalSyncPreCheckResult]
     def __init__(self, results: _Optional[_Iterable[_Union[PAMUniversalSyncPreCheckResult, _Mapping]]] = ...) -> None: ...
+
+class PAMProfileLinkItem(_message.Message):
+    __slots__ = ("recordUid", "profileUid")
+    RECORDUID_FIELD_NUMBER: _ClassVar[int]
+    PROFILEUID_FIELD_NUMBER: _ClassVar[int]
+    recordUid: bytes
+    profileUid: bytes
+    def __init__(self, recordUid: _Optional[bytes] = ..., profileUid: _Optional[bytes] = ...) -> None: ...
+
+class PAMProfileLinksRequest(_message.Message):
+    __slots__ = ("items",)
+    ITEMS_FIELD_NUMBER: _ClassVar[int]
+    items: _containers.RepeatedCompositeFieldContainer[PAMProfileLinkItem]
+    def __init__(self, items: _Optional[_Iterable[_Union[PAMProfileLinkItem, _Mapping]]] = ...) -> None: ...
+
+class PAMProfileLinkResult(_message.Message):
+    __slots__ = ("recordUid", "status", "message")
+    RECORDUID_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    recordUid: bytes
+    status: PAMProfileLinkStatus
+    message: str
+    def __init__(self, recordUid: _Optional[bytes] = ..., status: _Optional[_Union[PAMProfileLinkStatus, str]] = ..., message: _Optional[str] = ...) -> None: ...
+
+class PAMProfileLinksResponse(_message.Message):
+    __slots__ = ("results",)
+    RESULTS_FIELD_NUMBER: _ClassVar[int]
+    results: _containers.RepeatedCompositeFieldContainer[PAMProfileLinkResult]
+    def __init__(self, results: _Optional[_Iterable[_Union[PAMProfileLinkResult, _Mapping]]] = ...) -> None: ...
 
 class CnappWebhookRequest(_message.Message):
     __slots__ = ("networkUid", "provider", "clientId", "clientSecret", "apiEndpointUrl", "authUrl", "encryptionRecordKeyId", "controllerUid", "webhookId")

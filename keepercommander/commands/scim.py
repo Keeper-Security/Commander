@@ -520,11 +520,12 @@ class ScimPushCommand(EnterpriseCommand):
         self.sync_users(scim_url, token, keeper_users, other_users, dry_run, destructive=destructive)
         self.sync_membership(scim_url, token, keeper_groups, keeper_users, other_users, dry_run, destructive=destructive)
         api.query_enterprise(params)
-        auto_approve = kwargs.get('auto_approve') or ''
-        if auto_approve != 'off':
-            team_approve = TeamApproveCommand()
-            team_approve.execute(params)
-            api.query_enterprise(params)
+        if not dry_run:
+            auto_approve = kwargs.get('auto_approve') or ''
+            if auto_approve != 'off':
+                team_approve = TeamApproveCommand()
+                team_approve.execute(params)
+                api.query_enterprise(params)
 
     @staticmethod
     def sync_groups(scim_url, token,
@@ -540,7 +541,7 @@ class ScimPushCommand(EnterpriseCommand):
             if match_round == 0:
                 group_lookup = {x.external_id: x for x in keeper_group_copy.values() if x.external_id}
             elif match_round == 1:
-                group_lookup = {x.name.casefold(): x for x in keeper_group_copy.values()}
+                group_lookup = {x.name.casefold(): x for x in keeper_group_copy.values() if not x.external_id}
             else:
                 continue
 

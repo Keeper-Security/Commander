@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import shlex
+import stat
 import sys
 
 from pathlib import Path
@@ -27,6 +28,36 @@ from . import cli, rest_api, utils
 from .params import KeeperParams
 from .config_storage import loader
 from .constants import resolve_server, invalid_server_message
+
+
+def is_trusted_cwd_config(file_path):    # type: (str) -> bool
+    """config.json found in the current directory is used only if it is a regular file
+    owned by the current user and not accessible by others."""
+    if os.path.islink(file_path) or not os.path.isfile(file_path):
+        logging.warning('Ignoring "%s": not a regular file', file_path)
+        return False
+    if sys.platform == 'win32':
+        utils.ensure_config_permissions(file_path)
+        return True
+
+    file_stat = os.lstat(file_path)
+    if file_stat.st_uid != os.getuid():
+        logging.warning('Ignoring "%s": file is not owned by the current user', file_path)
+        return False
+    mode = stat.S_IMODE(file_stat.st_mode)
+    if mode & 0o077:
+        answer = ''
+        if sys.stdin.isatty():
+            try:
+                answer = input(f'Configuration file "{file_path}" has insecure permissions {oct(mode)}.\n'
+                               'Restrict permissions to 600 and use this file? (y/N): ')
+            except EOFError:
+                pass
+        if answer.strip().lower() != 'y':
+            logging.warning('Ignoring "%s": insecure file permissions %s', file_path, oct(mode))
+            return False
+        os.chmod(file_path, stat.S_IRUSR | stat.S_IWUSR)
+    return True
 
 
 def get_params_from_config(config_filename=None, launched_with_shortcut=False, data_dir=None):    # type: (Optional[str], bool, Optional[str]) -> KeeperParams
@@ -42,11 +73,12 @@ def get_params_from_config(config_filename=None, launched_with_shortcut=False, d
 
     config_filename = config_filename or get_env_config()
     if not config_filename:
-        config_filename = 'config.json'
-        if launched_with_shortcut or not os.path.isfile(config_filename):
-            config_filename = os.path.join(utils.get_default_path(data_dir), config_filename)
-        else:
-            config_filename = os.path.join(os.getcwd(), config_filename)
+        # Personal data folder first; config.json in the current directory only as a fallback
+        config_filename = os.path.join(utils.get_default_path(data_dir), 'config.json')
+        if not launched_with_shortcut and not os.path.isfile(config_filename):
+            cwd_config = os.path.join(os.getcwd(), 'config.json')
+            if os.path.lexists(cwd_config) and is_trusted_cwd_config(cwd_config):
+                config_filename = cwd_config
     else:
         config_filename = os.path.expanduser(config_filename)
 
@@ -170,6 +202,25 @@ def _is_known_command(token):
     )
 
 
+def _shadows_command_name(token):
+    """True if ``token`` names a Commander command, alias, shell built-in or login email.
+
+    Used to stop a same-named file in the cwd (e.g. a downloaded attachment
+    called ``sync-down``) from being run as a batch script in place of the
+    command. Matches case-insensitively because macOS and Windows filesystems
+    are case-insensitive by default.
+    """
+    from .commands.base import command_info
+    # `keeper user@example.com` is the login shortcut handled in cli.do_command.
+    return utils.is_email(token) or any(
+        _is_known_command(name)
+        or name in cli.INLINE_COMMANDS
+        or name in cli.OPTIONAL_COMMANDS
+        or name in command_info
+        for name in {token, token.lower()}
+    )
+
+
 def _extract_shell_log_file(parser, argv):
     """Extract startup ``--file`` / ``--file=PATH`` when launching the shell.
 
@@ -250,6 +301,8 @@ parser.add_argument('--data-dir', dest='data_dir', action='store', help='Directo
 parser.add_argument('--new-login', dest='new_login', action='store_true', help='Force full login flow (bypass persistent login)')
 parser.add_argument('--config-file', dest='config_file', action='store_true',
                     help='Store credentials in config.json instead of the OS-native keychain')
+parser.add_argument('--batch-file', dest='batch_file', action='store', metavar='PATH',
+                    help='Run Commander commands from a file (one per line); stops on the first error')
 parser.add_argument('command', nargs='?', type=str, action='store', help='Command')
 parser.add_argument('options', nargs='*', action='store', help='Options')
 parser.error = usage
@@ -277,9 +330,6 @@ def main(from_package=False):
     ssl_cert_file = utils.get_ssl_cert_file()
     if ssl_cert_file:
         os.environ['SSL_CERT_FILE'] = ssl_cert_file
-    else:
-        logging.warning("Warning: SSL certificate verification has been disabled. This is not recommended for production use.")
-        os.environ.pop('SSL_CERT_FILE', None)
 
     errno = 0
 
@@ -323,7 +373,7 @@ def main(from_package=False):
                 # Boolean flags: skip only the flag itself (no value follows).
                 value_main_parser_args = ['--config', '--server', '--user', '--password',
                                           '--launched-with-shortcut', '--proxy',
-                                          '--data-dir', '-ks', '-ku', '-kp', '-lwsc']
+                                          '--data-dir', '--batch-file', '-ks', '-ku', '-kp', '-lwsc']
                 bool_main_parser_args = ['--version', '--debug', '--silent', '--batch-mode',
                                          '--unmask-all', '--fail-on-throttle',
                                          '--new-login', '--config-file', '--skip-scan']
@@ -413,6 +463,17 @@ def main(from_package=False):
         print(f'Keeper Commander, version {__version__}')
         return
 
+    if opts.batch_file:
+        if opts.command:
+            logging.error('Error: --batch-file cannot be combined with a command')
+            sys.exit(1)
+        try:
+            with open(opts.batch_file, 'r') as f:
+                params.commands.extend(x.strip() for x in f)
+        except OSError as e:
+            logging.error('Error: cannot read batch file "%s": %s', opts.batch_file, e.strerror)
+            sys.exit(1)
+
     # 'keeper -h' with no command → show brief help and exit.
     # 'keeper <command> -h' keeps -h in original_args_after_command for the command.
     if not opts.command and _wants_help(flags):
@@ -432,7 +493,7 @@ def main(from_package=False):
     if opts.command == '?':
         usage('')
 
-    if not opts.command and from_package:
+    if not opts.command and from_package and not opts.batch_file:
         opts.command = 'shell'
 
     # If no command provided, show helpful welcome message
@@ -481,7 +542,9 @@ def main(from_package=False):
                 # set the file sentinel for this session so any subsequent login
                 # uses file-based storage, without forcing a re-login now.
                 params.config[loader.CONFIG_STORAGE_URL] = 'file'
-        elif opts.command and os.path.isfile(opts.command):
+        elif opts.command and not _shadows_command_name(opts.command) and os.path.isfile(opts.command):
+            logging.warning('Deprecated: running commands from a file without --batch-file will be removed '
+                            'in a future release. Use: keeper --batch-file %s', shlex.quote(opts.command))
             with open(opts.command, 'r') as f:
                 lines = f.readlines()
                 params.commands.extend([x.strip() for x in lines])
@@ -489,6 +552,11 @@ def main(from_package=False):
             params.batch_mode = True
         else:
             if opts.command:
+                if os.path.isfile(opts.command):
+                    # A command name always wins over a same-named file in the cwd.
+                    logging.warning('File "%s" was not run as a batch file because the name is reserved '
+                                    'for a Commander command. Use "keeper --batch-file %s" to run the file.',
+                                    opts.command, shlex.quote(opts.command))
                 # Use the filtered original argument order to preserve proper flag/value pairing
                 options = ' '.join([shlex.quote(x) for x in original_args_after_command]) if original_args_after_command else ''
                 # Inject --new-login / --config-file into login if main parser captured them

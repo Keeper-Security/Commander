@@ -476,6 +476,17 @@ def extract_typed_field(field):     # type: (vault.TypedField) -> dict
     field_type = field.type or 'text'
     field_values = []
     default_value = None    # type: Union[None, str, int, Dict[str, str]]
+    if field_type == 'keyValuePairs':
+        # Property file groups are stored exactly as built (property_file.set_field_blocks); the generic
+        # default-filling below is for single-object field types.
+        field_values = [x for x in (field.value if isinstance(field.value, list) else [field.value])
+                        if x is not None]
+        result = {'type': field_type, 'value': field_values}
+        if field.label:
+            result['label'] = field.label
+        if field.required is True:
+            result['required'] = True
+        return result
     if field_type in record_types.RecordFields:
         rt = record_types.RecordFields[field_type]
         if rt.type in record_types.FieldTypes:

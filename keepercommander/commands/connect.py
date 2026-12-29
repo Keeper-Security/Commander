@@ -51,6 +51,9 @@ mysql_parser = argparse.ArgumentParser(prog='mysql', description='Establishes co
                                        parents=[report_output_parser])
 mysql_parser.add_argument('record', nargs='?', type=str, action='store',
                           help='record path or UID. Record types: "Database"')
+mysql_parser.add_argument('--tls-verify', dest='tls_verify', action='store', choices=['none', 'required'],
+                          help='TLS certificate verification. Overrides the record "tls_verify" field. '
+                               '"required" passes --ssl-mode=VERIFY_IDENTITY. Default: mysql client default')
 mysql_parser.add_argument('query', nargs='*', type=str, action='store',
                           help='SQL query')
 
@@ -58,6 +61,9 @@ postgres_parser = argparse.ArgumentParser(prog='postgresql', description='Establ
                                           parents=[report_output_parser])
 postgres_parser.add_argument('record', nargs='?', type=str, action='store',
                              help='record path or UID. Record types: "Database"')
+postgres_parser.add_argument('--tls-verify', dest='tls_verify', action='store', choices=['none', 'required'],
+                             help='TLS certificate verification. Overrides the record "tls_verify" field. '
+                                  '"required" sets PGSSLMODE=verify-full. Default: libpq default')
 postgres_parser.add_argument('database', nargs='?', type=str, action='store',
                              help='Postgres database name.')
 
@@ -150,6 +156,18 @@ class BaseConnectCommand(Command, RecordMixin):
                 except Exception as e:
                     logging.debug(e)
             self.run_at_the_end.clear()
+
+    @staticmethod
+    def get_tls_verify(record, cli_value):    # type: (KeeperRecord, Optional[str]) -> Optional[str]
+        """Returns 'none', 'required', or None when not configured (keep the client default)"""
+        value = cli_value or BaseConnectCommand.get_custom_field(record, 'tls_verify')
+        if not value:
+            return None
+        value = value.strip().lower()
+        if value not in ('none', 'required'):
+            logging.warning('Record "%s": unsupported tls_verify value "%s". Using "required".', record.title, value)
+            value = 'required'
+        return value
 
     def get_extra_options(self, params, record, application):
         # type: (KeeperParams, KeeperRecord, str) -> str
@@ -575,9 +593,14 @@ class ConnectMysqlCommand(BaseConnectCommand):
         self.run_at_the_end.clear()
 
         command = ['mysql']
+        tls_verify = BaseConnectCommand.get_tls_verify(record, kwargs.get('tls_verify'))
+        if tls_verify == 'required':
+            command.append('--ssl-mode=VERIFY_IDENTITY')
+        elif tls_verify == 'none':
+            command.append('--ssl-mode=PREFERRED')
         options = self.get_extra_options(params, record, 'mysql')
         if options:
-            command.append(options.strip())
+            command.extend(shlex.split(options.strip(), posix=False))
         command.extend(['--host', host_name, '--user', login])
         if port:
             command.extend(['--port', port])
@@ -630,7 +653,7 @@ class ConnectPostgresCommand(BaseConnectCommand):
 
         command = [postgresql]    # type: List[str]
         if self.extra_parameters:
-            command.extend(self.extra_parameters)
+            command.extend(shlex.split(self.extra_parameters, posix=False))
         command.extend(['-h', host_name])
         if port:
             command.extend(['-p', port])
@@ -644,6 +667,18 @@ class ConnectPostgresCommand(BaseConnectCommand):
             def clear_env():
                 os.putenv('PGPASSWORD', '')
             self.run_at_the_end.append(clear_env)
+
+        tls_verify = BaseConnectCommand.get_tls_verify(record, kwargs.get('tls_verify'))
+        if tls_verify:
+            original_ssl_mode = os.environ.get('PGSSLMODE')
+            os.putenv('PGSSLMODE', 'verify-full' if tls_verify == 'required' else 'prefer')
+
+            def restore_ssl_mode():
+                if original_ssl_mode is None:
+                    os.unsetenv('PGSSLMODE')
+                else:
+                    os.putenv('PGSSLMODE', original_ssl_mode)
+            self.run_at_the_end.append(restore_ssl_mode)
 
         self.command = shlex.join(command)
         logging.info('Connecting to "%s" ...', record.title)
