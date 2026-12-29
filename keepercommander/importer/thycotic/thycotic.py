@@ -52,7 +52,6 @@ from ... import record_types, vault, api
 from .nsf_acl import (
     DOWNGRADED_ACCESS_ACTION,
     ISOLATED_ACCESS_ACTION,
-    REVOKED_ACCESS_SKIP_REASON,
     UNREADABLE_ACL_SKIP_REASON,
     collect_group_user_ids,
     downgraded_folder_roles,
@@ -63,7 +62,6 @@ from .nsf_acl import (
     nsf_record_shares_for_secret_acl,
     parse_secret_inherit_permissions,
     record_roles_by_email,
-    revoked_folder_emails,
     secret_acl_differs_from_folder_rows,
     thycotic_folder_role_to_nsf_role,
     thycotic_secret_role_to_nsf_role,
@@ -1272,9 +1270,6 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         super().__init__()
         self._last_keep_alive = int(datetime.datetime.utcnow().timestamp())
         self._keep_alive_period = 30 * 60
-        # {(secret_id, title, email, folder_role), ...} for non-inheriting secrets that
-        # omit a folder principal — those secrets are skipped (NSF cannot deny).
-        self._nsf_revoked_access = []
         # {(secret_id, title, email, folder_role, secret_role), ...} where the folder
         # role grants more than the secret role — NSF cannot reduce folder access.
         self._nsf_downgraded_access = []
@@ -2008,7 +2003,6 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         self._nsf_isolated_folders = {}
         self._nsf_yielded_restricted = set()
         self._nsf_pending_restricted = []
-        self._nsf_revoked_access = []
         self._nsf_downgraded_access = []
         self._nsf_unreadable_folders = set()
         self._nsf_unreadable_secrets = set()
@@ -2018,7 +2012,6 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             yield from self._do_import_body(filename, **kwargs)
         finally:
             self.print_nsf_isolated_access()
-            self.print_nsf_revoked_access()
             self.print_nsf_downgraded_access()
 
     def _do_import_body(self, filename, **kwargs):
@@ -2591,16 +2584,6 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         if action:
             print(f'  {action}\n')
 
-    def print_nsf_revoked_access(self):
-        """Surface secrets skipped because folder principals were omitted from the secret ACL."""
-        self._print_nsf_acl_table(
-            '_nsf_revoked_access',
-            ['Secret ID', 'Title', 'Email', 'Folder role'],
-            'principal(s) removed from a secret in Delinea; those secrets were skipped because '
-            'Keeper NSF cannot deny folder access on one record',
-            '',
-            label='NSF ACL skip')
-
     def print_nsf_downgraded_access(self):
         """Surface principals whose secret role is lower than their folder role (no NSF reduce)."""
         self._print_nsf_acl_table(
@@ -2957,7 +2940,7 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         users_by_id, groups_by_id, secret_permissions,
         folder_baselines, auth, skipped_secrets, **kwargs):
         # type: (Record, Dict, int, Optional[int], Dict[int, Dict], Dict[int, Dict], Dict[int, Dict], Optional[Dict], Dict, ThycoticAuth, List[dict], ...) -> bool
-        """Apply NSF ACL and skip the secret when folder users were removed from it.
+        """Apply NSF ACL, isolate narrowed secrets, and skip when the folder ACL cannot be trusted.
 
         Returns True when the caller must not migrate this secret.
         """
@@ -2969,21 +2952,12 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             if applied:
                 self.__dict__.setdefault('_nsf_pending_restricted', []).extend(applied)
             return False
-        revoked_emails = [
-            email for sid, _title, email, _role in self._nsf_revoked_access
-            if sid == secret_id
-        ]
-        unreadable_secrets = self.__dict__.get('_nsf_unreadable_secrets') or set()
         changed_folder_skips = self.__dict__.get('_nsf_changed_folder_skips') or set()
-        if revoked_emails:
-            reason = f'{REVOKED_ACCESS_SKIP_REASON} Removed: {", ".join(revoked_emails)}'
-        elif secret_id in changed_folder_skips:
+        if secret_id in changed_folder_skips:
             reason = (
                 'Folder permissions changed after folder load; secret was not migrated '
                 'to avoid granting mismatched folder access.'
             )
-        elif secret_id in unreadable_secrets:
-            reason = f'Secret permissions could not be read. {UNREADABLE_ACL_SKIP_REASON}'
         elif self._has_unreadable_folder_permissions(folders, folder_id):
             reason = f'Folder permissions could not be read. {UNREADABLE_ACL_SKIP_REASON}'
         else:
@@ -3169,7 +3143,6 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             users_lookup,
             groups_by_id=groups_lookup,
             group_filter=record_group_filter,
-            check_revocations=False,
             old_domain=old_domain,
             new_domain=new_domain,
             params=params,
@@ -3342,22 +3315,6 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             logging.warning(log_format, secret_id, title, *row, *log_suffix)
             tracked.append((secret_id, title, *row))
 
-    def _warn_nsf_revoked_access(self, record, secret_id, folder_baseline, record_roles, import_user=''):
-        # type: (Record, int, Dict[str, str], Dict[str, str], str) -> bool
-        """Track folder principals omitted from a non-inheriting secret (no NSF deny).
-
-        Returns True when any such principal remains after excluding the import user.
-        """
-        revoked = revoked_folder_emails(folder_baseline, record_roles)
-        if import_user:
-            revoked = [email for email in revoked if email.strip().lower() != import_user]
-        rows = [(email, folder_baseline.get(email) or '-') for email in revoked]
-        self._track_nsf_acl_warnings(
-            '_nsf_revoked_access', record, secret_id, rows,
-            'NSF ACL: secret id=%s title=%r: %s has folder role %s but was removed from the '
-            'secret ACL')
-        return bool(revoked)
-
     def _warn_nsf_downgraded_access(self, record, secret_id, folder_baseline, record_roles):
         # type: (Record, int, Dict[str, str], Dict[str, str]) -> None
         """Warn when a secret role is lower than the folder role (a record share cannot reduce it)."""
@@ -3376,25 +3333,17 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
         *,
         groups_by_id,
         group_filter=None,
-        check_revocations=False,
         old_domain=None,
         new_domain=None,
         params=None,
     ):
-        # type: (Record, int, List[Dict], Dict[str, str], Dict[int, Dict], ...) -> bool
-        """Attach NSF record shares for users whose record role differs from their folder role.
-
-        Returns True when the secret must be skipped because folder principals
-        were removed from a non-inheriting secret ACL.
-        """
+        # type: (Record, int, List[Dict], Dict[str, str], Dict[int, Dict], ...) -> None
+        """Attach NSF record shares for users whose record role differs from their folder role."""
         import_user = (getattr(params, 'user', None) or '').strip().lower()
 
         if not record_rows:
             nsf_acl_log('secret id=%s: no permission rows — no record shares', secret_id)
-            if check_revocations:
-                return self._warn_nsf_revoked_access(
-                    record, secret_id, folder_baseline or {}, {}, import_user)
-            return False
+            return
 
         record_roles = record_roles_by_email(
             record_rows,
@@ -3408,10 +3357,7 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             nsf_acl_log(
                 'secret id=%s: %d permission row(s) but no mappable user/group emails',
                 secret_id, len(record_rows))
-            if check_revocations:
-                return self._warn_nsf_revoked_access(
-                    record, secret_id, folder_baseline or {}, {}, import_user)
-            return False
+            return
 
         if import_user:
             record_roles = {
@@ -3419,9 +3365,6 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
                 if email.strip().lower() != import_user
             }
 
-        if check_revocations and self._warn_nsf_revoked_access(
-                record, secret_id, folder_baseline or {}, record_roles, import_user):
-            return True
         # Applies whether or not the secret inherits: a folder row such as
         # Owner/View still leaves the user with full-manager on the record.
         if folder_baseline:
@@ -3444,7 +3387,7 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             nsf_acl_log(
                 'secret id=%s title=%r: no record shares (record roles match folder roles)',
                 secret_id, record.title)
-            return False
+            return
 
         record.nsf_record_shares = [
             NsfRecordShare(recipient_email=email, role=nsf_role)
@@ -3459,7 +3402,6 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
             'secret id=%s title=%r: queued %d record share(s) on record.nsf_record_shares: %s',
             secret_id, record.title, len(shares),
             ', '.join(f'{share_email}={share_role}' for share_email, share_role in shares))
-        return False
 
 class ThycoticAuth:
     max_throttle_retries = 3

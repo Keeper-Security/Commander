@@ -701,14 +701,11 @@ class DelineaMapper:
         secret_id: int,
         label: str,
         detail: str,
-        *,
-        skipped: bool,
     ) -> Tuple[List[dict], bool]:
-        suffix = f' Secret was skipped. {UNREADABLE_ACL_SKIP_REASON}' if skipped else ''
         self.findings.add(
             FindingCategory.SECRET_PERMISSION.value,
             label,
-            f'{detail}{suffix}',
+            detail,
         )
         self._unreadable_secret_permission_ids.add(secret_id)
         result = ([], True)  # type: Tuple[List[dict], bool]
@@ -737,21 +734,20 @@ class DelineaMapper:
             rows = self.client.list_secret_permissions(secret_id)
         except Exception as exc:
             return self._cache_unreadable_secret_acl(
-                secret_id, finding_label, f'Could not be read: {exc}', skipped=False
+                secret_id, finding_label, f'Could not be read: {exc}'
             )
         if (
             secret_id in self._unreadable_secret_permission_ids
             or self._has_unreadable_entity('secret_permissions', secret_id)
         ):
             return self._cache_unreadable_secret_acl(
-                secret_id, finding_label, 'Could not be read', skipped=False
+                secret_id, finding_label, 'Could not be read'
             )
         if not isinstance(rows, list):
             return self._cache_unreadable_secret_acl(
                 secret_id,
                 finding_label,
                 'Could not be read (unexpected response)',
-                skipped=False,
             )
         result = (rows, False)
         self._secret_permissions_cache[secret_id] = result

@@ -7,7 +7,6 @@ from unittest.mock import MagicMock, patch
 from keepercommander.importer.importer import Record
 from keepercommander.importer.thycotic.nsf_acl import (
     ISOLATED_ACCESS_ACTION,
-    REVOKED_ACCESS_SKIP_REASON,
     UNREADABLE_ACL_SKIP_REASON,
     downgraded_folder_roles,
     merge_nsf_roles,
@@ -773,7 +772,6 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         record = self._apply(secret, 10, folders, [])
 
         self.assertFalse(record._nsf_skip)
-        self.assertEqual(self.importer._nsf_revoked_access, [])
 
     def test_same_acl_secrets_share_one_restricted_folder(self):
 
@@ -875,7 +873,6 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         self.assertFalse(record._nsf_skip)
         shares = {(share.recipient_email, share.role) for share in (record.nsf_record_shares or [])}
         self.assertIn(('clint@example.com', 'viewer'), shares)
-        self.assertEqual(self.importer._nsf_revoked_access, [])
 
     def test_permission_read_failure_isolates_with_no_grants(self):
         """Failed permission read on narrowed ACL isolates secret with no grants."""
@@ -917,7 +914,6 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         record = self._apply(secret, 10, folders, secret_rows, params=params)
 
         self.assertFalse(record._nsf_skip)
-        self.assertEqual(self.importer._nsf_revoked_access, [])
 
     def test_implicit_inherit_break_uses_secret_rows_and_no_group_filter(self):
         """enableInheritPermissions True/omitted but ACL differs → secret_rows, expand groups."""
@@ -949,7 +945,6 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         self.assertIn(('priya@example.com', 'full-manager'), shares)
         self.assertIn(('david@example.com', 'viewer'), shares)
         # Team not on folder baseline → no revocation for group members via team.
-        self.assertEqual(self.importer._nsf_revoked_access, [])
 
     def test_subfolder_missing_team_inherit_on_and_off(self):
         """Child inherits parent ACL; missing Keeper team filtered on inherit ON only."""
@@ -976,10 +971,8 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         record_on = self._apply(inherit_on, 2, folders, secret_rows=[], params=params)
         # Folder Owner + secret Owner match → no share; group filtered out of both sides.
         self.assertFalse(getattr(record_on, 'nsf_record_shares', None))
-        self.assertEqual(self.importer._nsf_revoked_access, [])
 
         # Inherit OFF: secret grants group member directly; group_filter=None.
-        self.importer._nsf_revoked_access = []
         inherit_off = {'id': 2, 'name': 'Own ACL', 'enableInheritPermissions': False}
         secret_rows = [
             {'userId': 2, 'secretAccessRoleName': 'Owner'},
@@ -989,7 +982,6 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         shares = {(share.recipient_email, share.role) for share in (record_off.nsf_record_shares or [])}
         # david has folder role only via missing team → baseline lacks david → direct share.
         self.assertIn(('david@example.com', 'content-manager'), shares)
-        self.assertEqual(self.importer._nsf_revoked_access, [])
 
     def test_root_inherit_true_with_permissions_matches_yield_grants(self):
         """Root inheritPermissions=True is skipped by yield; baseline must also be empty."""
@@ -1014,7 +1006,6 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         shares = {(share.recipient_email, share.role) for share in (record.nsf_record_shares or [])}
         # No folder baseline (matches yield) → every secret principal gets a direct share.
         self.assertEqual(shares, {('priya@example.com', 'full-manager')})
-        self.assertEqual(self.importer._nsf_revoked_access, [])
 
     def test_reuses_lookups_permissions_and_folder_baseline(self):
         """Users, groups, and secret permissions are not fetched again per secret."""

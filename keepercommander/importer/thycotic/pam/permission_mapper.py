@@ -16,7 +16,6 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ..nsf_acl import (
     ISOLATED_ACCESS_ACTION,
-    REVOKED_ACCESS_ACTION,
     _normalize_role,
     _permission_principal_key,
     collect_group_user_ids,
@@ -310,21 +309,6 @@ class PermissionMapper:
             ),
             expand_teams=False,
         )
-
-    def record_revoked_overrides(
-        self,
-        folder_rows: List[Dict[str, Any]],
-        secret_rows: List[Dict[str, Any]],
-        secret_label: str,
-    ) -> None:
-        """Record findings for folder principals omitted from an override ACL."""
-        for principal in self.find_revoked_principals(folder_rows, secret_rows):
-            label = f'{secret_label}/{principal.name or principal.source_id}'
-            self._findings.add(
-                FindingCategory.SECRET_PERMISSION.value,
-                label,
-                REVOKED_ACCESS_ACTION,
-            )
 
     def record_isolated_secret(
         self,
