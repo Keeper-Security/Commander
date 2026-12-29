@@ -121,13 +121,17 @@ class TestPAMProjectExportCommand(unittest.TestCase):
         self.params = MagicMock()
         self.params.record_cache = {uid: {} for uid in _RECORDS}
 
-    def _execute(self, project_uid=CONFIG_UID, output=None):
-        """Run execute() with load_pam_record mocked."""
+    def _execute(self, project_uid=CONFIG_UID, output=None, include_uids=True):
+        """Run execute() with load_pam_record mocked.
+
+        Existing tests look records up by UID, so they request ``--include-uids``.
+        The portable default (no record UIDs) is covered separately.
+        """
         with patch("keepercommander.commands.pam_import.export.load_pam_record",
                    side_effect=_fake_load):
             with patch.object(self.cmd, "_load_dag_context",
                               return_value=(dict(_DEFAULT_ALLOWED), [], {})):
-                kwargs = {"project_uid": project_uid}
+                kwargs = {"project_uid": project_uid, "include_uids": include_uids}
                 if output:
                     kwargs["output"] = output
                 return self.cmd.execute(self.params, **kwargs)
@@ -284,7 +288,7 @@ class TestPAMProjectExportCommand(unittest.TestCase):
                 with patch.object(
                     self.cmd, "_build_user_title_index", wraps=self.cmd._build_user_title_index
                 ) as mock_index:
-                    self.cmd.execute(self.params, project_uid=CONFIG_UID)
+                    self.cmd.execute(self.params, project_uid=CONFIG_UID, include_uids=True)
                     mock_index.assert_not_called()
 
     # ── --output flag ────────────────────────────────────────────
@@ -407,7 +411,7 @@ class TestKCMImportRoundTrip(unittest.TestCase):
                    side_effect=_load):
             with patch.object(self.cmd, "_load_dag_context",
                               return_value=(dict(_DEFAULT_ALLOWED), [], {})):
-                return self.cmd.execute(self.params, project_uid=self.KCM_CFG)
+                return self.cmd.execute(self.params, project_uid=self.KCM_CFG, include_uids=True)
 
     def test_title_based_user_link_resolved(self):
         """KCM resource → export must include the user via title resolution."""
@@ -433,7 +437,7 @@ class TestKCMImportRoundTrip(unittest.TestCase):
                 with patch.object(
                     self.cmd, "_build_user_title_index", wraps=self.cmd._build_user_title_index
                 ) as mock_index:
-                    self.cmd.execute(self.params, project_uid=self.KCM_CFG)
+                    self.cmd.execute(self.params, project_uid=self.KCM_CFG, include_uids=True)
                     mock_index.assert_called_once()
 
     def test_list_launch_credentials_exports_first_entry(self):
@@ -549,7 +553,7 @@ class TestPAMProjectExportNSF(unittest.TestCase):
     def _execute(self):
         with patch.object(self.cmd, "_load_dag_context",
                           return_value=(dict(_DEFAULT_ALLOWED), [], {})):
-            return self.cmd.execute(self.params, project_uid=self.NSF_CFG)
+            return self.cmd.execute(self.params, project_uid=self.NSF_CFG, include_uids=True)
 
     def test_nsf_config_export_succeeds(self):
         parsed = json.loads(self._execute())
@@ -686,7 +690,7 @@ class TestPAMProjectExportFolderDiscovery(unittest.TestCase):
                    side_effect=_load):
             with patch.object(self.cmd, "_load_dag_context",
                               return_value=(dict(_DEFAULT_ALLOWED), [], {})):
-                return self.cmd.execute(self.params, project_uid=self.CFG)
+                return self.cmd.execute(self.params, project_uid=self.CFG, include_uids=True)
 
     def test_empty_resource_ref_discovers_folder_resources(self):
         parsed = json.loads(self._execute())
@@ -898,7 +902,7 @@ class TestExportImportParseContract(unittest.TestCase):
                    side_effect=lambda _p, uid: self.records.get(uid)):
             with patch.object(self.cmd, "_load_dag_context",
                               return_value=(dict(_DEFAULT_ALLOWED), [], {})):
-                return json.loads(self.cmd.execute(self.params, project_uid=CONFIG_UID))
+                return json.loads(self.cmd.execute(self.params, project_uid=CONFIG_UID, include_uids=True))
 
     def test_exported_json_loads_via_import_object_loaders(self):
         from keepercommander.commands.pam_import.base import (
@@ -992,7 +996,7 @@ class TestAclCredentialExport(unittest.TestCase):
                    side_effect=lambda _p, uid: self.records.get(uid)):
             with patch.object(self.cmd, "_load_dag_context", side_effect=_load_dag):
                 with patch.object(self.cmd, "_discover_project_record_uids", side_effect=_discover):
-                    return json.loads(self.cmd.execute(self.params, project_uid=CONFIG_UID))
+                    return json.loads(self.cmd.execute(self.params, project_uid=CONFIG_UID, include_uids=True))
 
     def test_acl_flags_become_admin_and_launch_titles(self):
         parsed = self._execute(acl={
@@ -1225,6 +1229,65 @@ class TestExtractedMethods(unittest.TestCase):
             self.cmd._process_extra_users(self.params, [USER1_UID, USER2_UID], user_book)
             self.assertEqual(len(user_book.top_level_users), 1)
             self.assertEqual(user_book.top_level_users[0]["uid"], USER2_UID)
+
+
+class TestExportPortableUids(unittest.TestCase):
+    """Default export omits source-vault record UIDs so another tenant can import the file."""
+
+    def setUp(self):
+        from keepercommander.commands.pam_import.export import PAMProjectExportCommand
+        self.cmd = PAMProjectExportCommand()
+        self.params = MagicMock()
+        self.params.record_cache = {uid: {} for uid in _RECORDS}
+
+    def _execute(self, include_uids=False):
+        with patch("keepercommander.commands.pam_import.export.load_pam_record",
+                   side_effect=_fake_load):
+            with patch.object(self.cmd, "_load_dag_context",
+                              return_value=(dict(_DEFAULT_ALLOWED), [], {})):
+                return json.loads(self.cmd.execute(
+                    self.params, project_uid=CONFIG_UID, include_uids=include_uids))
+
+    def test_default_export_omits_record_uids(self):
+        parsed = self._execute()
+        for res in parsed["pam_data"]["resources"]:
+            self.assertNotIn("uid", res)
+            for user in res.get("users") or []:
+                self.assertNotIn("uid", user)
+        for user in parsed["pam_data"]["users"]:
+            self.assertNotIn("uid", user)
+        self.assertEqual({r["title"] for r in parsed["pam_data"]["resources"]},
+                         {"Linux Server", "Postgres DB"})
+        self.assertEqual({u["title"] for u in parsed["pam_data"]["users"]},
+                         {"Admin User", "DB User"})
+
+    def test_include_uids_writes_source_record_uids(self):
+        parsed = self._execute(include_uids=True)
+        self.assertEqual({r["uid"] for r in parsed["pam_data"]["resources"]},
+                         {MACHINE_UID, DB_UID})
+        self.assertEqual({u["uid"] for u in parsed["pam_data"]["users"]},
+                         {USER1_UID, USER2_UID})
+
+    def test_default_export_loads_through_import_without_uid_errors(self):
+        from keepercommander.commands.pam_import.base import PamMachineObject, PamUserObject
+        parsed = self._execute()
+        for user in parsed["pam_data"]["users"]:
+            loaded = PamUserObject.load(user)
+            self.assertIsNone(loaded.uid_imported)
+            self.assertEqual(loaded.title, user["title"])
+        machine = next(r for r in parsed["pam_data"]["resources"] if r["type"] == "pamMachine")
+        loaded = PamMachineObject.load(machine)
+        self.assertIsNone(loaded.uid_imported)
+        self.assertEqual(loaded.title, "Linux Server")
+
+    def test_omit_record_uids_also_strips_nested_users(self):
+        from keepercommander.commands.pam_import.export import PAMProjectExportCommand
+        resources = [{"uid": "r1", "title": "box", "users": [{"uid": "u1", "title": "admin"}]}]
+        users = [{"uid": "u2", "title": "shared"}]
+        PAMProjectExportCommand._omit_record_uids(resources, users)
+        self.assertNotIn("uid", resources[0])
+        self.assertNotIn("uid", resources[0]["users"][0])
+        self.assertNotIn("uid", users[0])
 
 
 if __name__ == "__main__":

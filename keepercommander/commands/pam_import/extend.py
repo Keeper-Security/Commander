@@ -377,6 +377,19 @@ def _shf_uids_holding_record_types(params, ksm_shared_folders: list, record_type
     return found
 
 
+def _clear_nested_imported_uids(obj) -> None:
+    """Drop JSON ``uid`` values from users nested under a resource."""
+    for usr in getattr(obj, "users", None) or []:
+        usr.uid_imported = None
+
+
+def _clear_imported_uids(resources, users) -> None:
+    """Drop JSON ``uid`` values so matching falls back to folder_path + title, then title."""
+    for obj in chain(resources or [], users or []):
+        obj.uid_imported = None
+        _clear_nested_imported_uids(obj)
+
+
 def _record_identifier(obj, fallback_login: str = "") -> str:
     """Return identifier for error messages: uid if present, else title, else login (for users)."""
     uid = getattr(obj, "uid_imported", None) or getattr(obj, "uid", None)
@@ -426,6 +439,8 @@ class PAMProjectExtendCommand(Command):
                         help="Existing folder (UID or folder path) for new users. Overrides folder_path of users in the JSON.")
     parser.add_argument("--dry-run", "-d", required=False, dest="dry_run", action="store_true", default=False, help="Test import without modifying vault.")
     parser.add_argument("--verbose", "-v", required=False, dest="verbose", action="store_true", default=False, help="With --dry-run: also print the dry-run plan (creation tiers, Step 2 dispatch, deferred references).")
+    parser.add_argument("--ignore-uids", required=False, dest="ignore_uids", action="store_true", default=False,
+                        help="Ignore record UIDs in the JSON and match by title. Use this with an export from another vault or tenant.")
 
     def get_parser(self):
         return PAMProjectExtendCommand.parser
@@ -441,6 +456,7 @@ class PAMProjectExtendCommand(Command):
 
     def _execute(self, params, **kwargs):
         dry_run = kwargs.get("dry_run", False) is True
+        ignore_uids = kwargs.get("ignore_uids", False) is True
         file_name = str(kwargs.get("file_name") or "")
         config_name = str(kwargs.get("config") or "")
         require_service_input_file(params, file_name, "pam project extend")    # Service Mode: only this request's FILEDATA file
@@ -557,7 +573,7 @@ class PAMProjectExtendCommand(Command):
 
         project = {
             "data": {"pam_data": pam_data},
-            "options": {"dry_run": dry_run, "file_name": file_name},
+            "options": {"dry_run": dry_run, "file_name": file_name, "ignore_uids": ignore_uids},
             "ksm_app_uid": ksmapp_uid,
             "ksm_shared_folders": ksm_shared_folders,
             "folders": folders,
@@ -932,6 +948,9 @@ class PAMProjectExtendCommand(Command):
                 obj = PamCloudResourceObject.load(machine, rotation_params)
             if obj:
                 resources.append(obj)
+
+        if options.get("ignore_uids", False) is True:
+            _clear_imported_uids(resources, users)
 
         for obj in chain(resources, users):
             if not (isinstance(getattr(obj, "uid", None), str) and RecordV3.is_valid_ref_uid(obj.uid)):

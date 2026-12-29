@@ -17,6 +17,18 @@ Initial Import.
 
 **Record titles must be unique.** `pam project extend` and `pam project update` match the records of the JSON with the vault by title, so two records (resources and users, nested users included) with the same title in the same scope - the same `folder_path`, or "global" without one - are an error in all three commands: the import stops before any change is made (also with `--dry-run`) and lists each duplicate. Titles are compared without surrounding spaces and without regard to case. Give the records distinct `"title"` values (or an explicit `"uid"`).
 
+### `pam project export`
+
+Export a PAM configuration and its linked records to the same JSON that `import` / `extend` / `update` read.
+
+`pam project export --project-uid=<uid> [--output=file.json] [--include-uids]`
+
+- `--project-uid`, `-p` – PAM configuration record UID to export.
+- `--output`, `-o` – File path for the JSON (default: print to stdout). The file is written with mode `0600`.
+- `--include-uids` – Write the source-vault record UIDs into `pam_data`. By default those UIDs are **omitted**, so the file can be imported into another vault or tenant: `extend` and `update` then match records by title. Pass `--include-uids` when the target is the **same** vault and you want exact UID matching (for example after a title change).
+
+An older export that still contains UIDs from another vault can be reused with `pam project extend --ignore-uids` or `pam project update --ignore-uids`.
+
 
 ### Sample data (Discovery Playground)
 
@@ -47,7 +59,7 @@ Notes:
 
 Adding new PAM resources and users to an existing PAM configuration from an import file. The command validates folders and records, then creates only new items (match by title, existing records are skipped). The import JSON format is the same.
 **Extend only adds - it never updates existing records.** A new resource is created with all of its settings, users and credentials (administrative and launch credentials, options, JIT, KeeperAI, workflow, ...). An **existing** resource found in the JSON is left exactly as it is: its entry only anchors the **new** users nested under it, and those users are added (linked to the machine, with their rotation and service accounts). Extend ignores all machine-level settings of an existing machine entry - its options, `administrative_credentials` and `launch_credentials` included - without a warning; to change existing records use `pam project update` (or the Web Vault / `pam connection edit`).  
-`pam project extend --config=<uid_or_title> --filename=/path/to/import.json [--resources-folder=<uid_or_path>] [--users-folder=<uid_or_path>] [--dry-run]`
+`pam project extend --config=<uid_or_title> --filename=/path/to/import.json [--resources-folder=<uid_or_path>] [--users-folder=<uid_or_path>] [--dry-run] [--ignore-uids]`
 
 - `--config`, `-c` → PAM Configuration record UID or title.
 - `--filename`, `-f` → JSON file to load import data from.
@@ -55,6 +67,7 @@ Adding new PAM resources and users to an existing PAM configuration from an impo
 - `--users-folder` → Existing folder (UID or folder path) for new users, incl. users nested in resources. Overrides `folder_path` of users in the JSON (a warning is printed).
 - `--dry-run`, `-d` → Test import without modifying vault. Prints the estimated run time and the pre-flight warnings; add `--verbose` to see the plan.
 - `--verbose`, `-v` → With `--dry-run`: also print the dry-run plan (creation tiers, Step 2 dispatch, deferred references).
+- `--ignore-uids` → Ignore `"uid"` values in the JSON and match records by `folder_path` + title, then title. Use this with an export from another vault or tenant.
 
 > **Notes:**
 - Folder for new records: 1) `--resources-folder`/`--users-folder`, 2) `folder_path` in the JSON, 3) autodetect — folders named `<project> - Resources`/`<project> - Users`, otherwise the folder where existing resources (pamMachine, pamDatabase, pamDirectory, pamRemoteBrowser, pamCloudResource) or users (pamUser, login) live. If autodetect is ambiguous or finds nothing the command fails; add `folder_path` or use the options above.
@@ -76,9 +89,10 @@ Brings **existing** PAM records in line with the same import JSON that `import` 
 | `-y`, `--yes` | Do not ask for confirmation. Required in Service Mode and when input is not a terminal. |
 | `--include-passwords` | Replace the vault passwords with the JSON ones (skipped by default). |
 | `--skip-attachments` | Do not compare or upload attachment / script files. |
+| `--ignore-uids` | Ignore `"uid"` values in the JSON and match by title. Use this with an export from another vault or tenant. |
 | `--syntax-help` | The long help; cannot be combined with other options. |
 
-**Which records are compared.** The records in the folders shared to the KSM application of the configuration. A JSON item is matched by `uid`, else by `folder_path` + title, else by title. These are **plan errors**: everything is listed and nothing is written: the record is not found, it is in a folder that is not shared to the application, the title matches several records, two JSON items match one record, the record type differs, the record belongs to another configuration or is not linked to this one (`update` does not link resources), you have no write permission (checked for classic records and for Nested Share Folder records), or a file named in the JSON is missing on this computer (fix the path or use `--skip-attachments`).
+**Which records are compared.** The records in the folders shared to the KSM application of the configuration. A JSON item is matched by `uid`, else by `folder_path` + title, else by title. `--ignore-uids` skips the JSON `uid` and matches by title. These are **plan errors**: everything is listed and nothing is written: the record is not found, it is in a folder that is not shared to the application, the title matches several records, two JSON items match one record, the record type differs, the record belongs to another configuration or is not linked to this one (`update` does not link resources), you have no write permission (checked for classic records and for Nested Share Folder records), or a file named in the JSON is missing on this computer (fix the path or use `--skip-attachments`).
 
 **The JSON keys you wrote decide.** The comparison looks only at the keys that are written in the JSON item. A key you did not write is never reset to a default: a JSON without `"port"` does not change a port that is already in the vault.
 

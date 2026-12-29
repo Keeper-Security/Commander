@@ -164,6 +164,12 @@ class PAMProjectExportCommand(Command):
         required=False, dest="output", action="store",
         help="File path to write JSON output (default: print to stdout).",
     )
+    parser.add_argument(
+        "--include-uids",
+        required=False, dest="include_uids", action="store_true", default=False,
+        help="Write source-vault record UIDs into the JSON. Omit this for a portable "
+             "export that can be imported into another vault or tenant (records match by title).",
+    )
 
     def get_parser(self):
         return PAMProjectExportCommand.parser
@@ -171,6 +177,7 @@ class PAMProjectExportCommand(Command):
     def execute(self, params, **kwargs):
         project_uid = (kwargs.get("project_uid") or "").strip()
         output_file = (kwargs.get("output") or "").strip()
+        include_uids = kwargs.get("include_uids", False) is True
         self._nsf_perm_noted = False
       
         # PAM graph edges (vault_reader.GraphState): option flags, JIT and KeeperAI settings live there
@@ -228,6 +235,12 @@ class PAMProjectExportCommand(Command):
                 "users": top_level_users,
             },
         }
+        # Record UIDs belong to the source vault. A default export is meant to be
+        # imported into another vault or tenant, where those UIDs do not exist and
+        # extend/update would fail with "uid not found". Keep UIDs internally while
+        # building the file (credential linking, nested-user disambiguation).
+        if not include_uids:
+            self._omit_record_uids(resources_list, top_level_users)
 
         output_json = json.dumps(result, indent=2, sort_keys=True)
         if self._export_contains_password(resources_list, top_level_users):
@@ -250,6 +263,27 @@ class PAMProjectExportCommand(Command):
             )
             return
         print(f"{bcolors.OKGREEN}PAM project exported to: {path}{bcolors.ENDC}")
+
+    @staticmethod
+    def _drop_uid(item) -> None:
+        if isinstance(item, dict):
+            item.pop("uid", None)
+
+    @staticmethod
+    def _omit_resource_uids(resources_list) -> None:
+        """Drop source-vault UIDs from exported resources and their nested users."""
+        for resource in resources_list or []:
+            PAMProjectExportCommand._drop_uid(resource)
+            if isinstance(resource, dict):
+                for user in resource.get("users") or []:
+                    PAMProjectExportCommand._drop_uid(user)
+
+    @staticmethod
+    def _omit_record_uids(resources_list, top_level_users) -> None:
+        """Drop source-vault record UIDs from the import JSON (resources, users, nested users)."""
+        PAMProjectExportCommand._omit_resource_uids(resources_list)
+        for user in top_level_users or []:
+            PAMProjectExportCommand._drop_uid(user)
 
     @staticmethod
     def _user_has_secret(user: dict) -> bool:

@@ -68,13 +68,13 @@ def _scope(params, shares=None, roots=None):
     return scope, calls
 
 
-def _map(params, scope, resources=(), users=(), folder_paths=None, rotation_profiles=None):
+def _map(params, scope, resources=(), users=(), folder_paths=None, rotation_profiles=None, ignore_uids=False):
     pam_data = {'resources': list(resources), 'users': list(users)}
     if rotation_profiles:
         pam_data['rotation_profiles'] = rotation_profiles
     project = {
         'data': {'pam_data': pam_data},
-        'options': {'dry_run': True},
+        'options': {'dry_run': True, 'ignore_uids': ignore_uids},
         'ksm_app_uid': 'app1',
         'ksm_shared_folders': [{'uid': 'SHF', 'name': 'sf', 'source': 'classic'}],
         'folders': {'path_to_folder_uid': dict(folder_paths or {}),
@@ -138,6 +138,27 @@ class TestExtendMatching(unittest.TestCase):
         resources, _, errors, _ = _map(params, scope, resources=[_machine('renamed', uid=UID_WEB)])
         self.assertEqual(errors, [])
         self.assertEqual((resources[0]._extend_tag, resources[0].uid), ('existing', UID_WEB))
+
+    def test_ignore_uids_matches_by_title_when_the_json_uid_is_from_another_vault(self):
+        params = _params()
+        scope, _ = _scope(params)
+        missing = 'Z' * 22
+        resources, users, errors, new_count = _map(
+            params, scope,
+            resources=[_machine('web', uid=missing)],
+            users=[{'type': 'pamUser', 'title': 'bob-user', 'login': 'bob', 'uid': missing}],
+            ignore_uids=True)
+        self.assertEqual(errors, [])
+        self.assertEqual((resources[0]._extend_tag, resources[0].uid), ('existing', UID_WEB))
+        self.assertEqual((users[0]._extend_tag, users[0].uid), ('existing', UID_BOB))
+        self.assertEqual(new_count, 0)
+
+    def test_without_ignore_uids_a_foreign_uid_is_still_an_error(self):
+        params = _params()
+        scope, _ = _scope(params)
+        missing = 'Z' * 22
+        _, _, errors, _ = _map(params, scope, resources=[_machine('web', uid=missing)])
+        self.assertEqual(errors, [f'uid "{missing}" not found in KSM app for record uid "{missing}"'])
 
     def test_folder_path_matches_inside_that_folder_only(self):
         params = _params()
