@@ -65,7 +65,7 @@ def thycotic_folder_role_to_nsf_role(
     folder_access_role_name: Optional[str],
 ) -> Optional[str]:
     """Map a Delinea folder access role (folder permission only) to an NSF folder role."""
-    if not folder_access_role_name:
+    if not isinstance(folder_access_role_name, str) or not folder_access_role_name:
         return None
     return DELINEA_FOLDER_ONLY_TO_NSF.get(folder_access_role_name.strip().casefold())
 
@@ -78,7 +78,7 @@ def thycotic_secret_role_to_nsf_role(
     API returns Owner/Edit/View/List only; extended flags are separate fields.
     List maps to viewer. Unknown roles return None (no viewer fallback).
     """
-    if not secret_access_role_name:
+    if not isinstance(secret_access_role_name, str) or not secret_access_role_name:
         return None
     return DELINEA_SECRET_TO_NSF.get(secret_access_role_name.strip().casefold())
 
@@ -211,6 +211,8 @@ def _apply_permission_row(
 ) -> None:
     from .pam.parsers import parse_positive_int
 
+    if not isinstance(row, dict):
+        return
     role = role_of(row)
     if not role:
         return
@@ -283,6 +285,8 @@ def record_roles_by_email(
 def _permission_principal_key(perm_row: Dict[str, Any]) -> Optional[Tuple[str, int]]:
     from .pam.parsers import parse_positive_int
 
+    if not isinstance(perm_row, dict):
+        return None
     user_id = parse_positive_int(perm_row.get('userId'))
     group_id = parse_positive_int(perm_row.get('groupId'))
     if user_id is not None:
@@ -292,15 +296,38 @@ def _permission_principal_key(perm_row: Dict[str, Any]) -> Optional[Tuple[str, i
     return None
 
 
+def secret_rows_are_untrusted(rows: Optional[List[Any]]) -> bool:
+    """True when any secret-permission row is malformed or has an unknown secret role.
+
+    Empty/``None``/``'none'`` ``secretAccessRoleName`` is a folder-only grant,
+    not a failed ACL.
+    """
+    for row in rows or []:
+        if not isinstance(row, dict) or _permission_principal_key(row) is None:
+            return True
+        raw_secret_role = row.get('secretAccessRoleName')
+        if raw_secret_role is not None and not isinstance(raw_secret_role, str):
+            return True
+        if (
+            isinstance(raw_secret_role, str)
+            and raw_secret_role.strip().casefold() not in ('', 'none')
+            and not thycotic_secret_role_to_nsf_role(raw_secret_role)
+        ):
+            return True
+    return False
+
+
 def permission_grant_signature(
     perm_rows: Optional[List[Dict[str, Any]]],
 ) -> Set[Tuple[Tuple[str, int], str]]:
     """Stable set of (principal, secretAccessRoleName) for ACL comparison."""
     signature: Set[Tuple[Tuple[str, int], str]] = set()
     for row in perm_rows or []:
+        if not isinstance(row, dict):
+            continue
         principal = _permission_principal_key(row)
         secret_role = row.get('secretAccessRoleName')
-        if not principal or not secret_role:
+        if not principal or not isinstance(secret_role, str) or not secret_role:
             continue
         signature.add((principal, secret_role.strip().lower()))
     return signature

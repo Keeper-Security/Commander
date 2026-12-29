@@ -98,6 +98,10 @@ class RoleResolver:
         Returns:
             Keeper NSF role name, or None when neither role maps.
         """
+        if folder_role is not None and not isinstance(folder_role, str):
+            return None
+        if secret_role is not None and not isinstance(secret_role, str):
+            return None
         folder_norm = (folder_role or '').strip().casefold()
         secret_norm = (secret_role or '').strip().casefold()
         if secret_norm in _EMPTY_DELINEA_ROLES:
@@ -107,7 +111,9 @@ class RoleResolver:
     @staticmethod
     def map_secret_to_nsf(secret_role: Optional[str]) -> Optional[str]:
         """Map Delinea ``secretAccessRoleName`` to an NSF record role."""
-        normalized = (secret_role or '').strip().casefold()
+        if not isinstance(secret_role, str):
+            return None
+        normalized = secret_role.strip().casefold()
         if normalized in _EMPTY_DELINEA_ROLES:
             return None
         return DELINEA_SECRET_TO_NSF.get(normalized)
@@ -117,7 +123,7 @@ class RoleResolver:
         nsf_role: Optional[str],
     ) -> Optional[Tuple[bool, bool]]:
         """Convert an NSF role name to classic ``(can_edit, can_share)``."""
-        if not nsf_role:
+        if not isinstance(nsf_role, str) or not nsf_role:
             return None
         return NSF_TO_CLASSIC_RECORD_FLAGS.get(nsf_role.strip().casefold())
 
@@ -126,6 +132,6 @@ class RoleResolver:
         nsf_role: Optional[str],
     ) -> Optional[Tuple[bool, bool]]:
         """Convert an NSF role name to classic ``(manage_users, manage_records)``."""
-        if not nsf_role:
+        if not isinstance(nsf_role, str) or not nsf_role:
             return None
         return NSF_TO_CLASSIC_FOLDER_FLAGS.get(nsf_role.strip().casefold())

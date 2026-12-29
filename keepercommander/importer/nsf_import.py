@@ -223,7 +223,7 @@ def _unpack_nsf_create_item(item):
     return name, parent_uid or '', bool(inherit_permissions)
 
 
-def _nsf_create_specs(items):
+def _build_nsf_create_specs(items):
     # type: (List[Tuple]) -> List[Dict[str, Any]]
     """Build ``create_folders_batch_v3`` specs from create items."""
     specs = []
@@ -275,7 +275,7 @@ def create_nsf_folders_batch(params, folders):
     created_uids = []  # type: List[str]
     for start in range(0, len(folders), NSF_FOLDER_BATCH_SIZE):
         chunk = folders[start:start + NSF_FOLDER_BATCH_SIZE]
-        specs = _nsf_create_specs(chunk)
+        specs = _build_nsf_create_specs(chunk)
         results = call_with_throttle_retry(
             'NSF folder create',
             create_folders_batch_v3,
@@ -297,19 +297,29 @@ def _disable_nsf_folder_inheritance(params, folder_uid, folder_path):
     from ..nested_share_folder.folder_api import update_folder_v3
 
     try:
-        call_with_throttle_retry(
+        result = call_with_throttle_retry(
             f'NSF folder break inheritance for "{folder_path}"',
             update_folder_v3,
             params,
             folder_uid,
             inherit_permissions=False,
         )
-        return True
     except Exception as exc:
         logging.error(
             'Failed to break inheritance on NSF folder "%s": %s',
             folder_path, exc)
         return False
+    if not isinstance(result, dict) or result.get('success') is not True:
+        detail = (
+            result.get('message') or result.get('status')
+            if isinstance(result, dict)
+            else f'unexpected response: {type(result).__name__}'
+        )
+        logging.error(
+            'Failed to break inheritance on NSF folder "%s": %s',
+            folder_path, detail or 'unknown error')
+        return False
+    return True
 
 
 def ensure_nsf_path(params, comps, parent_uid=''):
@@ -379,7 +389,7 @@ def _folder_comp_lists(folders, records, folder_depth=None):
     return targets
 
 
-def _inherit_break_paths(folders, effective_depth):
+def _collect_inherit_break_paths(folders, effective_depth):
     # type: (List[ImportSharedFolder], int) -> Set[Tuple[str, ...]]
     """Return flattened paths of import folders that must break inheritance."""
     inherit_break_paths = set()  # type: Set[Tuple[str, ...]]
@@ -432,7 +442,7 @@ def prepare_nsf_folders(params, folders, records, base_parent_uid='', folder_dep
 
     targets = _folder_comp_lists(folders, records, effective_depth)
 
-    inherit_break_paths = _inherit_break_paths(folders, effective_depth)
+    inherit_break_paths = _collect_inherit_break_paths(folders, effective_depth)
 
     # path_tuple -> folder_uid
     uid_by_path = {}  # type: Dict[Tuple[str, ...], str]
@@ -461,6 +471,13 @@ def prepare_nsf_folders(params, folders, records, base_parent_uid='', folder_dep
                 uid_by_path[path_tuple] = existing
                 if path_tuple in inherit_break_paths:
                     folder_path = PathDelimiter.join(path_tuple)
+                    if parent_uid:
+                        logging.warning(
+                            'Breaking inheritance on existing NSF subfolder "%s"; '
+                            'Keeper preserves parent grants that already flowed into it — '
+                            'review existing folder access manually.',
+                            folder_path,
+                        )
                     if not _disable_nsf_folder_inheritance(params, existing, folder_path):
                         raise CommandError(
                             'import',
@@ -487,6 +504,12 @@ def prepare_nsf_folders(params, folders, records, base_parent_uid='', folder_dep
         else:
             path_tuple = tuple(comps)
             target.uid = uid_by_path.get(path_tuple, '')
+            if (
+                getattr(target, 'break_inheritance', False) is True
+                and target.uid
+                and path_tuple in inherit_break_paths
+            ):
+                target._inheritance_broken = True
         row = (PathDelimiter.join(orig_comps), PathDelimiter.join(comps), target.uid)
         if row[:2] not in seen_mapping:
             seen_mapping.add(row[:2])
@@ -618,7 +641,10 @@ def apply_nsf_folder_permissions(
     failed_inheritance_uids: Set[str] = set()
     inheritance_failures: List[str] = []
     for fol in nsf_folders:
-        if getattr(fol, 'break_inheritance', False) is True:
+        if (
+            getattr(fol, 'break_inheritance', False) is True
+            and not getattr(fol, '_inheritance_broken', False)
+        ):
             folder_path = fol.path or fol.uid
             if not _disable_nsf_folder_inheritance(params, fol.uid, folder_path):
                 failed_inheritance_uids.add(fol.uid)

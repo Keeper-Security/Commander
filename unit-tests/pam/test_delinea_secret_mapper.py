@@ -21,17 +21,19 @@ from _delinea_fixtures import (  # noqa: E402
     secret,
     ssh_restriction_findings,
     ssh_restriction_policy,
+    ssh_unverified_findings,
 )
 
 
 class _Client:
     """Minimal SecretServerClient double keyed by secret id -> password type name."""
 
-    def __init__(self, secrets, password_types=None, policies=None, folders=None):
+    def __init__(self, secrets, password_types=None, policies=None, folders=None, unreadable_entities=()):
         self.secrets = secrets
         self.password_types = password_types or {}
         self.policies = policies or {}
         self.folders = folders or {}
+        self.unreadable_entities = list(unreadable_entities)
 
     def get_secret(self, secret_id):
         return self.secrets.get(secret_id)
@@ -62,8 +64,8 @@ class _Client:
         return self.folders.get(folder_id)
 
 
-def _mapper(secrets, password_types, policies=None, folders=None):
-    client = _Client(secrets, password_types, policies, folders)
+def _mapper(secrets, password_types, policies=None, folders=None, unreadable_entities=()):
+    client = _Client(secrets, password_types, policies, folders, unreadable_entities)
     findings = FindingCollector()
     resolver = SecretPolicyResolver(client)
     crosswalk = Crosswalk()
@@ -153,7 +155,7 @@ class TestSecretMapperParity(unittest.TestCase):
         self.assertEqual(resource['pam_settings']['connection']['protocol'], 'ssh')
         self.assertEqual(resource['pam_settings']['options']['connections'], 'off')
         self.assertEqual(
-            [f.item for f in ssh_restriction_findings(findings)], ['unix_ssh_test']
+            [f.item for f in ssh_restriction_findings(findings)], ['unix_ssh_test (#197)']
         )
 
     def test_ssh_folder_policy_disables_connections(self):
@@ -178,7 +180,62 @@ class TestSecretMapperParity(unittest.TestCase):
         resource = mapper.map_secret(row, 'F').resource
         self.assertEqual(resource['pam_settings']['options']['connections'], 'off')
         self.assertEqual(
-            [f.item for f in ssh_restriction_findings(findings)], ['unix_ssh_test']
+            [f.item for f in ssh_restriction_findings(findings)], ['unix_ssh_test (#197)']
+        )
+
+    def test_ssh_unreadable_settings_disables_connections(self):
+        row = secret(
+            197, 'unix_ssh_test',
+            items=items(machine='10.0.0.8', username='ubuntu', password='pw'),
+            restrictSshCommands=False,
+        )
+        mapper, findings = _mapper(
+            {197: row},
+            {197: 'Unix Account (SSH)'},
+            unreadable_entities=[('secret_settings', 197)],
+        )
+        resource = mapper.map_secret(row, 'F').resource
+        self.assertEqual(resource['pam_settings']['options']['connections'], 'off')
+        self.assertEqual(
+            [f.item for f in ssh_unverified_findings(findings)], ['unix_ssh_test (#197)']
+        )
+
+    def test_ssh_unreadable_policy_disables_connections(self):
+        row = secret(
+            197, 'unix_ssh_test',
+            items=items(machine='10.0.0.8', username='ubuntu', password='pw'),
+            secretPolicyId=4,
+            enableInheritSecretPolicy=False,
+            restrictSshCommands=False,
+        )
+        mapper, findings = _mapper(
+            {197: row},
+            {197: 'Unix Account (SSH)'},
+            policies={},
+        )
+        resource = mapper.map_secret(row, 'F').resource
+        self.assertEqual(resource['pam_settings']['options']['connections'], 'off')
+        self.assertEqual(
+            [f.item for f in ssh_unverified_findings(findings)], ['unix_ssh_test (#197)']
+        )
+
+    def test_ssh_unreadable_folder_policy_disables_connections(self):
+        row = secret(
+            197, 'unix_ssh_test',
+            items=items(machine='10.0.0.8', username='ubuntu', password='pw'),
+            folderId=96,
+            enableInheritSecretPolicy=True,
+            restrictSshCommands=False,
+        )
+        mapper, findings = _mapper(
+            {197: row},
+            {197: 'Unix Account (SSH)'},
+            folders={},
+        )
+        resource = mapper.map_secret(row, 'F').resource
+        self.assertEqual(resource['pam_settings']['options']['connections'], 'off')
+        self.assertEqual(
+            [f.item for f in ssh_unverified_findings(findings)], ['unix_ssh_test (#197)']
         )
 
     def test_rdp_secret_policy_leaves_connections_on(self):
@@ -643,6 +700,54 @@ class TestSecretAclKey(unittest.TestCase):
                 ['bad-row'], include_folder_roles=True,
             ),
             (),
+        )
+        non_string_role_rows = [{'userId': 10, 'secretAccessRoleName': 123}]
+        self.assertEqual(
+            PermissionMapper.select_effective_secret_permission_rows(
+                {'id': 8, 'enableInheritPermissions': True}, non_string_role_rows, folder_rows,
+            ),
+            (non_string_role_rows, False),
+        )
+        from keepercommander.importer.thycotic.pam.role_mapper import RoleResolver
+        self.assertIsNone(RoleResolver.map_secret_to_nsf(123))
+        self.assertIsNone(RoleResolver.map_folder_to_nsf('Owner', 123))
+        self.assertIsNone(RoleResolver.to_classic_record_flags(123))
+        self.assertIsNone(RoleResolver.to_classic_folder_flags(123))
+        pm = PermissionMapper({}, {}, FindingCollector())
+        self.assertTrue(pm.secret_acl_narrows_folder(folder_rows, non_string_role_rows))
+
+        # Downgraded team masked by member's higher direct grant must still narrow,
+        # and user-only ACL must not cover a required team grant.
+        from keepercommander.importer.thycotic.pam.constants import PrincipalKind
+        from keepercommander.importer.thycotic.pam.models import AccessGrant, Principal
+        team_groups = {20: {'name': 'Ops', 'users': [10]}}
+        team_pm = PermissionMapper({10: {'userName': 'alice', 'emailAddress': 'alice@example.com'}}, team_groups, FindingCollector())
+        self.assertTrue(team_pm.secret_acl_narrows_folder(
+            [{'groupId': 20, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'}],
+            [{'groupId': 20, 'secretAccessRoleName': 'View'}, {'userId': 10, 'secretAccessRoleName': 'Owner'}],
+        ))
+        self.assertFalse(team_pm.acl_covers_grants(
+            [{'userId': 10, 'secretAccessRoleName': 'Owner'}],
+            [AccessGrant(Principal(PrincipalKind.TEAM, 20, 'Ops'), 'viewer')],
+        ))
+
+    def test_string_false_enable_inherit_secret_policy_uses_secret_policy_id(self):
+        row = secret(
+            197, 'unix_ssh_test',
+            items=items(machine='10.0.0.8', username='ubuntu', password='pw'),
+            secretPolicyId=4,
+            enableInheritSecretPolicy='false',
+            restrictSshCommands=False,
+        )
+        mapper, findings = _mapper(
+            {197: row},
+            {197: 'Unix Account (SSH)'},
+            policies={4: ssh_restriction_policy()},
+        )
+        resource = mapper.map_secret(row, 'F').resource
+        self.assertEqual(resource['pam_settings']['options']['connections'], 'off')
+        self.assertEqual(
+            [f.item for f in ssh_restriction_findings(findings)], ['unix_ssh_test (#197)']
         )
 
 
