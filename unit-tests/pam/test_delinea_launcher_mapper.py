@@ -1,5 +1,6 @@
 """LauncherMapper: SSH command restrictions must not become unrestricted connections."""
 
+from dataclasses import replace
 import os
 import sys
 import unittest
@@ -131,6 +132,34 @@ class TestSshCommandRestrictions(unittest.TestCase):
         )
         self.assertEqual(pam_settings['options']['connections'], 'on')
         self.assertEqual(ssh_restriction_findings(findings), [])
+
+    def test_blank_and_unset_strings_fall_through_to_alias_and_settings(self):
+        for raw_value in ('', '   ', 'NotSet', 'Default', 'invalid'):
+            with self.subTest(raw_value=raw_value, fallback='secret_alias'):
+                pam_settings, findings = self._settings(
+                    secret={
+                        'id': 1,
+                        'restrictSshCommands': raw_value,
+                        'enableSshCommandRestrictions': 'Yes',
+                    },
+                )
+                self.assertEqual(pam_settings['options']['connections'], 'off')
+                self.assertEqual(len(ssh_restriction_findings(findings)), 1)
+            with self.subTest(raw_value=raw_value, fallback='settings_alias'):
+                pam_settings, findings = self._settings(
+                    secret={'id': 1, 'restrictSshCommands': raw_value},
+                    settings={'enableSshCommandRestrictions': 'Yes'},
+                )
+                self.assertEqual(pam_settings['options']['connections'], 'off')
+                self.assertEqual(len(ssh_restriction_findings(findings)), 1)
+
+    def test_uppercase_ssh_protocol_is_enforced(self):
+        pam_settings, findings = self._settings(
+            secret={'id': 1, 'restrictSshCommands': True},
+            mapping=replace(SSH_MAPPING, protocol='SSH'),
+        )
+        self.assertEqual(pam_settings['options']['connections'], 'off')
+        self.assertEqual(len(ssh_restriction_findings(findings)), 1)
 
 
 if __name__ == '__main__':

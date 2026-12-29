@@ -262,6 +262,40 @@ class TestSecretMapperParity(unittest.TestCase):
             finding.category == 'Administrative credentials' and 'AdminB' in finding.action
             for finding in findings))
 
+    def test_merge_keeps_restricted_and_unrestricted_ssh_resources_apart(self):
+        mapper, _ = _mapper({}, {})
+        shared_acl = (('user', 1, 'viewer'),)
+        unrestricted = {
+            'type': 'pamMachine', 'host': 'ssh01', 'port': '22',
+            'folder_path': 'F/F - Resources', 'title': 'ssh01',
+            '_source_acl': shared_acl,
+            '_source_secret_id': 1,
+            'users': [{'title': 'ops'}],
+            'pam_settings': {
+                'options': {'rotation': 'off', 'connections': 'on'},
+                'connection': {'protocol': 'ssh', 'port': '22'},
+            },
+        }
+        restricted = {
+            'type': 'pamMachine', 'host': 'ssh01', 'port': '22',
+            'folder_path': 'F/F - Resources', 'title': 'ssh01',
+            '_source_acl': shared_acl,
+            '_source_secret_id': 2,
+            'users': [{'title': 'deploy'}],
+            'pam_settings': {
+                'options': {'rotation': 'off', 'connections': 'off'},
+                'connection': {'protocol': 'ssh', 'port': '22'},
+            },
+        }
+        for order in ([unrestricted, restricted], [restricted, unrestricted]):
+            with self.subTest(first=order[0]['users'][0]['title']):
+                merged = mapper.merge_resources(order)
+                self.assertEqual(len(merged), 2)
+                by_user = {r['users'][0]['title']: r for r in merged}
+                self.assertEqual(by_user['ops']['pam_settings']['options']['connections'], 'on')
+                self.assertEqual(by_user['deploy']['pam_settings']['options']['connections'], 'off')
+                self.assertNotEqual(by_user['ops']['title'], by_user['deploy']['title'])
+
     def test_merge_keeps_resources_with_different_acls_apart(self):
         mapper, _ = _mapper({}, {})
         alice = {

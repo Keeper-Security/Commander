@@ -188,12 +188,16 @@ def _resource_merge_key(
     host_key = (resource.get('host') or '').strip().casefold()
     if not host_key:
         return (index,)
+    pam_settings = resource.get('pam_settings')
+    options = pam_settings.get('options') if isinstance(pam_settings, dict) else None
+    connections = options.get('connections') if isinstance(options, dict) else None
     return (
         resource.get('type'),
         host_key,
         str(resource.get('port') or ''),
         resource.get('folder_path'),
         resource[_SOURCE_ACL],
+        connections,
     )
 
 

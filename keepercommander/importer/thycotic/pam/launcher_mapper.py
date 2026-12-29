@@ -74,7 +74,7 @@ class LauncherMapper:
         on = FeatureMode.ON.value
         off = FeatureMode.OFF.value
         connections_enabled = bool(mapping.protocol)
-        if mapping.protocol == 'ssh':
+        if (mapping.protocol or '').casefold() == 'ssh':
             restriction_source = self._ssh_command_restriction_source(
                 secret, settings, policy
             )
@@ -145,14 +145,14 @@ class LauncherMapper:
         """Return where SSH command restrictions came from, or None if they are off."""
         secret_dict = secret if isinstance(secret, dict) else {}
         settings_dict = settings if isinstance(settings, dict) else {}
-        candidates = (
-            payload.get(key)
+        parsed = (
+            parse_yes_no_preference(payload.get(key))
             for payload in (secret_dict, settings_dict)
             for key in SSH_RESTRICTION_KEYS
         )
-        secret_value = next((v for v in candidates if v is not None), None)
+        secret_value = next((v for v in parsed if v is not None), None)
         restricted, source = SecretPolicyResolver.resolve_policy_group_item(
-            parse_yes_no_preference(secret_value),
+            secret_value,
             policy,
             SSH_RESTRICTION_POLICY_GROUP,
             SSH_RESTRICTION_POLICY_ITEM,
