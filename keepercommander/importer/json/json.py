@@ -23,8 +23,9 @@ from contextlib import contextmanager
 from .. import imp_exp
 from ..direct_shares import iter_direct_record_shares
 from ..importer import (BaseFileImporter, BaseExporter, Record, RecordField, RecordSchemaField, RecordReferences,
-                        Folder, SharedFolder, EmptyFolder, Permission, ensure_file_format, Team, Attachment, RecordShare,
-                        BaseDownloadMembership, BaseDownloadRecordType, RecordType, RecordTypeField)
+                        Folder, SharedFolder, NestedSharedFolder, EmptyFolder, Permission, ensure_file_format, Team,
+                        Attachment, RecordShare, BaseDownloadMembership, BaseDownloadRecordType, RecordType,
+                        RecordTypeField)
 from ... import api, utils, record_types
 from ...error import CommandError
 from ...proto import enterprise_pb2
@@ -130,7 +131,12 @@ class KeeperJsonMixin:
             for f in j_record['folders']:
                 folder = Folder()
                 folder.domain = f.get('shared_folder')
-                folder.path = f.get('folder')
+                if f.get('nested_shared_folder'):
+                    folder.path = f.get('nested_shared_folder')
+                    folder.is_nsf = True
+                else:
+                    folder.path = f.get('folder')
+                    folder.is_nsf = False
                 folder.can_edit = f.get('can_edit')
                 folder.can_share = f.get('can_share')
                 record.folders.append(folder)
@@ -217,6 +223,7 @@ class KeeperJsonImporter(BaseFileImporter, KeeperJsonMixin):
 
         records = None
         folders = None
+        nested_folders = None
         empty_folders = None
         teams = None
         if type(export) == list:
@@ -225,6 +232,7 @@ class KeeperJsonImporter(BaseFileImporter, KeeperJsonMixin):
         elif type(export) == dict:
             records = export.get('records')
             folders = export.get('shared_folders')
+            nested_folders = export.get('nested_shared_folders')
             empty_folders = export.get('empty_folders')
             teams = export.get('teams') if users_only else None
 
@@ -259,13 +267,44 @@ class KeeperJsonImporter(BaseFileImporter, KeeperJsonMixin):
 
                 yield fol
 
+        if isinstance(nested_folders, list):
+            for nsf in nested_folders:
+                if not isinstance(nsf, dict) or not nsf.get('path'):
+                    continue
+                fol = NestedSharedFolder()
+                fol.uid = nsf.get('uid')
+                fol.path = nsf.get('path')
+                if 'break_inheritance' in nsf and nsf['break_inheritance'] is not None:
+                    fol.break_inheritance = nsf['break_inheritance']
+                fol.permissions = []
+                permissions = nsf.get('permissions') or []
+                if not isinstance(permissions, list):
+                    permissions = [permissions]
+                for perm in permissions:
+                    if not isinstance(perm, dict):
+                        continue
+                    p = Permission()
+                    p.uid = perm.get('uid')
+                    p.name = perm.get('name')
+                    role = perm.get('role')
+                    if isinstance(role, str) and role.strip():
+                        p.role = role.strip()
+                    if p.uid or p.name:
+                        fol.permissions.append(p)
+                yield fol
+
         if isinstance(empty_folders, list) and not users_only:
             for ef in empty_folders:
                 if not isinstance(ef, dict):
                     continue
                 folder = Folder()
                 folder.domain = ef.get('shared_folder')
-                folder.path = ef.get('folder')
+                if ef.get('nested_shared_folder'):
+                    folder.path = ef.get('nested_shared_folder')
+                    folder.is_nsf = True
+                else:
+                    folder.path = ef.get('folder')
+                    folder.is_nsf = False
                 if folder.domain or folder.path:
                     empty = EmptyFolder()
                     empty.folders.append(folder)
@@ -308,6 +347,7 @@ class KeeperJsonImporter(BaseFileImporter, KeeperJsonMixin):
 class KeeperJsonExporter(BaseExporter):
     def do_export(self, filename, items, zip_archive=None, **kwargs):
         shared_folders = []     # type: List[SharedFolder]
+        nested_folders = []     # type: List[NestedSharedFolder]
         records = []            # type: List[Record]
         teams = []              # type: List[Team]
         empty_folders = []      # type: List[EmptyFolder]
@@ -320,6 +360,8 @@ class KeeperJsonExporter(BaseExporter):
                 records.append(item)
             elif isinstance(item, SharedFolder):
                 shared_folders.append(item)
+            elif isinstance(item, NestedSharedFolder):
+                nested_folders.append(item)
             elif isinstance(item, Team):
                 teams.append(item)
             elif isinstance(item, EmptyFolder):
@@ -365,6 +407,27 @@ class KeeperJsonExporter(BaseExporter):
                     sfo['permissions'].append(po)
             sfs.append(sfo)
 
+        nsfs = []
+        for nsf in nested_folders:
+            nso = {
+                'path': nsf.path,
+            }
+            if nsf.uid:
+                nso['uid'] = nsf.uid
+            if nsf.break_inheritance is True:
+                nso['break_inheritance'] = True
+            nso['permissions'] = []
+            for perm in nsf.permissions or []:
+                po = {
+                    'name': perm.name,
+                }
+                if perm.uid:
+                    po['uid'] = perm.uid
+                if perm.role:
+                    po['role'] = perm.role
+                nso['permissions'].append(po)
+            nsfs.append(nso)
+
         efs = []
         for ef in empty_folders:
             for folder in ef.folders:
@@ -373,7 +436,7 @@ class KeeperJsonExporter(BaseExporter):
                     if folder.domain:
                         efo['shared_folder'] = folder.domain
                     if folder.path:
-                        efo['folder'] = folder.path
+                        efo['nested_shared_folder' if folder.is_nsf else 'folder'] = folder.path
                     efs.append(efo)
 
         rs = []
@@ -458,7 +521,7 @@ class KeeperJsonExporter(BaseExporter):
                         if folder.domain:
                             fo['shared_folder'] = folder.domain
                         if folder.path:
-                            fo['folder'] = folder.path
+                            fo['nested_shared_folder' if folder.is_nsf else 'folder'] = folder.path
                         if folder.can_edit:
                             fo['can_edit'] = True
                         if folder.can_share:
@@ -484,6 +547,8 @@ class KeeperJsonExporter(BaseExporter):
             jo['teams'] = ts
         if sfs:
             jo['shared_folders'] = sfs
+        if nsfs:
+            jo['nested_shared_folders'] = nsfs
         if efs:
             jo['empty_folders'] = efs
         if rs:
@@ -515,6 +580,9 @@ class KeeperJsonExporter(BaseExporter):
             print('')
 
     def has_shared_folders(self):
+        return True
+
+    def has_nested_shared_folders(self):
         return True
 
     def has_empty_folders(self):
@@ -564,6 +632,13 @@ class KeeperMembershipDownload(BaseDownloadMembership):
                         perm.manage_records = user.get('manage_records', False)
                         sf.permissions.append(perm)
                 yield sf
+
+        from ..nsf_export import collect_nested_shared_folders
+        for nsf in collect_nested_shared_folders(params):
+            for perm in nsf.permissions or []:
+                if perm.uid and perm.name:
+                    teams[perm.uid] = perm.name
+            yield nsf
 
         if kwargs.get('folders_only') is not True:
             enterprise_teams = {}    # type: Dict[int, List[str]]
