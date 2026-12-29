@@ -151,3 +151,27 @@ class TestApplyMembershipNsf(TestCase):
             sync.assert_called_once()
         finally:
             os.unlink(file_name)
+
+    def test_safes_filter_applies_to_nested_folders(self):
+        _, grant, update, _ = self._apply(safes='Extra_Child')
+        granted = [(c.args[1], c.args[2]) for c in grant.call_args_list]
+        self.assertEqual(granted, [('EXTRA', 'priya@example.com')])
+        update.assert_not_called()
+
+    def test_pam_project_warns_and_leaves_nested_folders_unchanged(self):
+        with self.assertLogs(level='WARNING') as logs:
+            _, grant, _, _ = self._apply(pam_project='Proj')
+        self.assertTrue(any('--pam-project applies to classic shared folders only' in line for line in logs.output))
+        self.assertEqual(len(grant.call_args_list), 4)
+
+    def test_ambiguous_path_match_is_skipped_when_uid_unknown(self):
+        params = _params({
+            'DUP-1': {'name': 'Shared', 'parent_uid': ''},
+            'DUP-2': {'name': 'Shared', 'parent_uid': ''},
+        })
+        entry = NestedSharedFolder()
+        entry.path, entry.uid, entry.permissions = 'Shared', 'UNKNOWN', []
+        with self.assertLogs(level='WARNING') as logs:
+            resolved = nsf_import.resolve_existing_nsf_folders(params, [entry])
+        self.assertEqual(resolved, [])
+        self.assertTrue(any('Multiple Nested Share Folders match' in line for line in logs.output))

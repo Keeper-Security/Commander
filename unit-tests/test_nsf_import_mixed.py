@@ -179,6 +179,92 @@ class TestMixedImport(TestCase):
         with self.assertRaises(CommandError):
             imp_exp._import(_params(), 'json', 'file.json', use_nsf=True, no_nsf=True)
 
+    def test_explicit_folder_markers_separate_colliding_personal_and_nsf_names(self):
+        personal = _record('Private', path='Finance')
+        personal.folders[0].is_nsf = False
+        nsf_rec = _record('Shared', path='Finance')
+        nsf_rec.folders[0].is_nsf = True
+        fin_nsf = _nested('Finance', 'FIN-NSF')
+
+        classic_out, nsf_out = nsf_import.split_nsf_records([personal, nsf_rec], [fin_nsf], [])
+        self.assertEqual([r.title for r in classic_out], ['Private'])
+        self.assertEqual([r.title for r in nsf_out], ['Shared'])
+
+    def test_shared_flag_preserves_classic_folder_under_nsf_path(self):
+        classic_sf = _classic('PAM Environments\\Classic Team')
+        nsf_root = _nested('PAM Environments', 'PAM-NSF')
+        classic_rec = _record('Classic', path='PAM Environments\\Classic Team')
+        _FakeImporter.items = [classic_sf, nsf_root, classic_rec]
+        with mock.patch('keepercommander.importer.imp_exp.importer_for_format', return_value=_FakeImporter), \
+                mock.patch('keepercommander.importer.imp_exp.sync_down.sync_down'), \
+                mock.patch('keepercommander.commands.pam_import.nsf_helpers.sync_down_preserving_nsf_keys'), \
+                mock.patch('keepercommander.importer.imp_exp.prepare_record_add_or_update', return_value=([], [], {})), \
+                mock.patch('keepercommander.importer.imp_exp.prepare_folder_add', return_value=[]) as folder_add, \
+                mock.patch('keepercommander.importer.nsf_import.prepare_nsf_folders', return_value=(0, [])) as prep_nsf, \
+                mock.patch('keepercommander.importer.nsf_import.apply_nsf_folder_permissions'), \
+                mock.patch('keepercommander.importer.nsf_import.apply_nsf_record_permissions'):
+            imp_exp._import(_params({'PAM-NSF': {'name': 'PAM Environments', 'parent_uid': ''}}),
+                            'json', 'file.json', shared=True)
+
+        self.assertEqual([r.title for r in folder_add.call_args.args[2]], ['Classic'])
+        self.assertEqual(prep_nsf.call_args.args[2], [])
+
+    def test_mixed_import_preserves_nsf_keys_across_sync_down(self):
+        nsf_rec = _record('Nsf', path='MM3_NSF_Root')
+        root = _nested('MM3_NSF_Root', 'ROOT')
+        _FakeImporter.items = [root, nsf_rec]
+        params = _params({'ROOT': {'name': 'MM3_NSF_Root', 'parent_uid': ''}})
+        with mock.patch('keepercommander.importer.imp_exp.importer_for_format', return_value=_FakeImporter), \
+                mock.patch('keepercommander.importer.imp_exp.sync_down.sync_down') as plain_sync, \
+                mock.patch('keepercommander.commands.pam_import.nsf_helpers.sync_down_preserving_nsf_keys') as safe_sync, \
+                mock.patch('keepercommander.importer.imp_exp.prepare_record_add_or_update',
+                           return_value=([], [], {})), \
+                mock.patch('keepercommander.importer.imp_exp.prepare_folder_add', return_value=[]), \
+                mock.patch('keepercommander.importer.imp_exp.prepare_record_link',
+                           return_value=[{'command': 'move'}]), \
+                mock.patch('keepercommander.importer.imp_exp.api.execute_batch'), \
+                mock.patch('keepercommander.importer.imp_exp.grant_imported_record_shares'), \
+                mock.patch('keepercommander.importer.nsf_import.prepare_nsf_folders', return_value=(0, [])), \
+                mock.patch('keepercommander.importer.nsf_import.apply_nsf_folder_permissions'), \
+                mock.patch('keepercommander.importer.nsf_import.apply_nsf_record_permissions'):
+            imp_exp._import(params, 'json', 'file.json')
+
+        # Only the initial sync before folder creation should be plain sync_down.
+        self.assertEqual(plain_sync.call_count, 1)
+        self.assertGreaterEqual(safe_sync.call_count, 3)
+
+    def test_users_only_without_nsf_resolves_existing_without_creating(self):
+        root = _nested('MM3_NSF_Root', 'ROOT', role_for='david@example.com')
+        _FakeImporter.items = [root]
+        params = _params({'ROOT': {'name': 'MM3_NSF_Root', 'parent_uid': ''}})
+        with mock.patch('keepercommander.importer.imp_exp.importer_for_format', return_value=_FakeImporter), \
+                mock.patch('keepercommander.importer.imp_exp.sync_down.sync_down'), \
+                mock.patch('keepercommander.importer.imp_exp.import_user_permissions'), \
+                mock.patch('keepercommander.importer.nsf_import.prepare_nsf_folders') as prep, \
+                mock.patch('keepercommander.importer.nsf_import.resolve_existing_nsf_folders',
+                           return_value=[root]) as resolve, \
+                mock.patch('keepercommander.importer.nsf_import.apply_nsf_folder_permissions') as apply_folders:
+            imp_exp._import(params, 'json', 'file.json', users_only=True)
+
+        prep.assert_not_called()
+        resolve.assert_called_once_with(params, [root])
+        apply_folders.assert_called_once()
+
+    def test_users_only_with_nsf_folder_uid_resolves_base_parent(self):
+        child = _nested('Child', 'CHILD')
+        _FakeImporter.items = [child]
+        params = _params({'TARGET': {'name': 'Target', 'parent_uid': ''}})
+        with mock.patch('keepercommander.importer.imp_exp.importer_for_format', return_value=_FakeImporter), \
+                mock.patch('keepercommander.importer.imp_exp.sync_down.sync_down'), \
+                mock.patch('keepercommander.importer.nsf_import.resolve_nsf_folder', return_value='TARGET'), \
+                mock.patch('keepercommander.importer.nsf_import.prepare_nsf_folders',
+                           return_value=(0, [])) as prep, \
+                mock.patch('keepercommander.importer.nsf_import.apply_nsf_folder_permissions'):
+            imp_exp._import(params, 'json', 'file.json', use_nsf=True, users_only=True, import_into='TARGET')
+
+        self.assertEqual(prep.call_args.args[3], 'TARGET')
+        self.assertEqual(prep.call_args.args[1][0].path, 'Child')
+
 
 class TestMixedRecordMatching(TestCase):
     def test_each_record_is_matched_against_its_own_kind(self):

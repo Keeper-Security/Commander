@@ -99,6 +99,11 @@ def get_import_folder(params, folder_uid, record_uid):
                             folder.can_share = sfr['can_share']
                             folder.can_edit = sfr['can_edit']
                             break
+        elif uid == folder_uid and (
+            f.type == BaseFolderNode.NestedShareFolderType
+            or uid in (getattr(params, 'nested_share_folders', None) or {})
+        ):
+            folder.is_nsf = True
 
         name = f.name.replace(PathDelimiter, 2*PathDelimiter)
         if is_path:
@@ -956,6 +961,7 @@ def _import(params, file_format, filename, **kwargs):
     successful_import_count = 0
 
     folders = []        # type: List[ImportSharedFolder]
+    classic_declared_folders = []  # type: List[ImportSharedFolder]
     nested_folders = []  # type: List[ImportNestedSharedFolder]
     records = []        # type: List[ImportRecord]
     empty_folders = []  # type: List[ImportEmptyFolder]
@@ -1000,7 +1006,7 @@ def _import(params, file_format, filename, **kwargs):
                 if not x.folders:
                     x.folders = [ImportFolder()]
                 for f in x.folders:
-                    if classic_shared:
+                    if classic_shared and not getattr(f, 'is_nsf', None):
                         d_comps = list(path_components(f.domain)) if f.domain else []
                         p_comps = list(path_components(f.path)) if f.path else []
                         if len(d_comps) > 0:
@@ -1031,6 +1037,13 @@ def _import(params, file_format, filename, **kwargs):
             records.append(x)
         elif isinstance(x, ImportSharedFolder):
             if classic_shared:
+                if x.path:
+                    name = x.path.lower().lstrip('\\')
+                    if not filter_folder or importer.support_folder_filter() or \
+                            name == filter_folder_lower or name.startswith(f'{filter_folder_lower}\\'):
+                        classic_ref = ImportSharedFolder()
+                        classic_ref.path = PathDelimiter.join([import_into, x.path]) if import_into else x.path
+                        classic_declared_folders.append(classic_ref)
                 continue
             if filter_folder and not importer.support_folder_filter():
                 name = x.path.lower().lstrip('\\')
@@ -1068,14 +1081,30 @@ def _import(params, file_format, filename, **kwargs):
     if import_users:
         if not use_nsf:
             import_user_permissions(params, folders)
-        nsf_targets = folders + nested_folders if use_nsf else nested_folders
-        if nsf_targets:
-            from .nsf_import import apply_nsf_folder_permissions, nsf_folder_uid_lookup, prepare_nsf_folders
+        if use_nsf:
+            nsf_targets = folders + nested_folders
+            if nsf_targets:
+                from .nsf_import import apply_nsf_folder_permissions, nsf_folder_uid_lookup, prepare_nsf_folders, \
+                    resolve_nsf_folder
+                sync_down.sync_down(params)
+                nsf_base_parent = ''
+                if import_into:
+                    resolved_nsf = resolve_nsf_folder(params, import_into)
+                    if resolved_nsf and import_into == resolved_nsf:
+                        nsf_base_parent = resolved_nsf
+                        _strip_path_prefix([], nsf_targets, import_into)
+                known_uids = None if (import_into or not nested_folders) else nsf_folder_uid_lookup(params, nested_folders)
+                prepare_nsf_folders(params, nsf_targets, [], nsf_base_parent,
+                                    folder_depth=folder_depth, known_folder_uids=known_uids)
+                apply_nsf_folder_permissions(
+                    params, nsf_targets, manage_users, manage_records, can_edit, can_share)
+        elif nested_folders:
+            from .nsf_import import apply_nsf_folder_permissions, resolve_existing_nsf_folders
             sync_down.sync_down(params)
-            known_uids = None if import_into else (nsf_folder_uid_lookup(params, nested_folders) or None)
-            prepare_nsf_folders(params, nsf_targets, [], '', folder_depth=folder_depth, known_folder_uids=known_uids)
-            apply_nsf_folder_permissions(
-                params, nsf_targets, manage_users, manage_records, can_edit, can_share)
+            resolved = resolve_existing_nsf_folders(params, nested_folders)
+            if resolved:
+                apply_nsf_folder_permissions(
+                    params, resolved, manage_users, manage_records, can_edit, can_share)
         return
 
     sync_down.sync_down(params)
@@ -1102,8 +1131,8 @@ def _import(params, file_format, filename, **kwargs):
     if use_nsf:
         from .nsf_import import ensure_nsf_record_folders, flatten_record_folder_paths, nsf_folder_uid_lookup
         # With --folder the import goes to a new location, so folders are not reused by UID.
-        if not import_into:
-            known_nsf_uids = nsf_folder_uid_lookup(params, nested_folders) or None
+        if not import_into and nested_folders:
+            known_nsf_uids = nsf_folder_uid_lookup(params, nested_folders)
         folders.extend(nested_folders)
         declared_nsf_folders.extend(nested_folders)
         flatten_record_folder_paths(records + empty_folders)
@@ -1120,11 +1149,11 @@ def _import(params, file_format, filename, **kwargs):
         from .nsf_import import ensure_nsf_record_folders, flatten_record_folder_paths, nsf_folder_uid_lookup, \
             split_nsf_records
         classic_records, nsf_records = split_nsf_records(
-            records, nested_folders, folders, domain_is_classic=not classic_shared)
+            records, nested_folders, folders + classic_declared_folders, domain_is_classic=not classic_shared)
         classic_empty, nsf_empty = split_nsf_records(
-            empty_folders, nested_folders, folders, domain_is_classic=not classic_shared)
-        if not import_into:
-            known_nsf_uids = nsf_folder_uid_lookup(params, nested_folders) or None
+            empty_folders, nested_folders, folders + classic_declared_folders, domain_is_classic=not classic_shared)
+        if not import_into and nested_folders:
+            known_nsf_uids = nsf_folder_uid_lookup(params, nested_folders)
         else:
             logging.info('Nested Share Folders cannot sit inside "%s"; they are imported under a '
                          'top-level Nested Share Folder with that name', import_into_raw)
@@ -1598,7 +1627,11 @@ def _import(params, file_format, filename, **kwargs):
         record_links = prepare_record_link(params, records)
         if record_links:
             api.execute_batch(params, record_links)
-            sync_down.sync_down(params)
+            if use_nsf or mixed_nsf:
+                from ..commands.pam_import.nsf_helpers import sync_down_preserving_nsf_keys
+                sync_down_preserving_nsf_keys(params)
+            else:
+                sync_down.sync_down(params)
         if use_nsf or mixed_nsf:
             nsf_record_links = prepare_nsf_record_link(params, records if use_nsf else nsf_records)
             if nsf_record_links:
@@ -1643,7 +1676,11 @@ def _import(params, file_format, filename, **kwargs):
             finally:
                 sfu_rqs = None
 
-        sync_down.sync_down(params)
+        if use_nsf or mixed_nsf:
+            from ..commands.pam_import.nsf_helpers import sync_down_preserving_nsf_keys
+            sync_down_preserving_nsf_keys(params)
+        else:
+            sync_down.sync_down(params)
         grant_imported_record_shares(params, records)
 
         # upload attachments

@@ -202,3 +202,42 @@ class TestImportPassesNestedFolders(TestCase):
     def test_import_into_folder_does_not_reuse_uids(self):
         _, _, prepare, _ = self._run(import_into='Target')
         self.assertIsNone(prepare.call_args.kwargs['known_folder_uids'])
+
+    def test_duplicate_path_uids_are_not_clobbered(self):
+        params = _params({
+            'UID-1': {'name': 'Renamed1', 'parent_uid': ''},
+            'UID-2': {'name': 'Renamed2', 'parent_uid': ''},
+        })
+        f1 = _nested('Shared', 'UID-1')
+        f2 = _nested('Shared', 'UID-2')
+        with self.assertLogs(level='WARNING'):
+            lookup = nsf_import.nsf_folder_uid_lookup(params, [f1, f2])
+        self.assertEqual(lookup, {})
+        with mock.patch(CREATE) as create:
+            nsf_import.prepare_nsf_folders(params, [f1, f2], [], known_folder_uids=lookup)
+        create.assert_not_called()
+        self.assertEqual((f1.uid, f2.uid), ('UID-1', 'UID-2'))
+
+    def test_folder_depth_flattening_still_resolves_leaf_by_original_path(self):
+        params = _params({
+            'A': {'name': 'A', 'parent_uid': ''},
+            'B': {'name': 'B', 'parent_uid': 'A'},
+            'LEAF': {'name': 'Leaf_Renamed', 'parent_uid': 'OTHER'},
+        })
+        leaf_nsf = _nested('A\\B\\Leaf', 'LEAF')
+        rec, rec_fol = _record('A\\B\\Leaf')
+        lookup = nsf_import.nsf_folder_uid_lookup(params, [leaf_nsf])
+        with mock.patch(CREATE) as create:
+            nsf_import.prepare_nsf_folders(params, [], [rec], folder_depth=2, known_folder_uids=lookup)
+        create.assert_not_called()
+        self.assertEqual(rec_fol.uid, 'LEAF')
+
+    def test_deleted_parent_is_not_recreated_when_child_matches_by_uid(self):
+        params = _params({'CHILD': {'name': 'Child', 'parent_uid': 'OTHER'}})
+        child = _nested('OldParent\\Child', 'CHILD')
+        rec, rec_fol = _record('OldParent\\Child\\Grand')
+        lookup = nsf_import.nsf_folder_uid_lookup(params, [child])
+        with mock.patch(CREATE, return_value=['GRAND-UID']) as create:
+            nsf_import.prepare_nsf_folders(params, [child], [rec], known_folder_uids=lookup)
+        create.assert_called_once_with(params, [('Grand', 'CHILD')])
+        self.assertEqual(rec_fol.uid, 'GRAND-UID')

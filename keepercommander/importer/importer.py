@@ -239,6 +239,7 @@ class Folder:
         self.path = None       # type: Optional[str]
         self.can_edit = None   # type: Optional[str]
         self.can_share = None  # type: Optional[str]
+        self.is_nsf = None     # type: Optional[bool]
 
     def get_folder_path(self):
         path = self.domain or ''

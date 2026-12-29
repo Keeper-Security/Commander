@@ -105,18 +105,25 @@ def _path_key(comps):  # type: (Iterable[str]) -> Tuple[str, ...]
 def nsf_folder_uid_lookup(params, nested_folders):
     # type: (KeeperParams, List[Any]) -> Dict[Tuple[str, ...], str]
     """Map each exported NSF path to its folder UID when that UID still exists in this vault."""
-    lookup = {}  # type: Dict[Tuple[str, ...], str]
-    for fol in nested_folders or []:
-        uid = getattr(fol, 'uid', None)
-        key = _path_key(path_components(fol.path or ''))
-        if not uid or not key:
+    uid_by_path = {}  # type: Dict[Tuple[str, ...], str]
+    duplicate_paths = set()  # type: Set[Tuple[str, ...]]
+    for folder in nested_folders or []:
+        folder_uid = getattr(folder, 'uid', None)
+        path_key = _path_key(path_components(folder.path or ''))
+        if not folder_uid or not path_key or path_key in duplicate_paths:
             continue
-        if is_nsf_folder(params, uid):
-            lookup[key] = uid
+        if is_nsf_folder(params, folder_uid):
+            if path_key in uid_by_path and uid_by_path[path_key] != folder_uid:
+                del uid_by_path[path_key]
+                duplicate_paths.add(path_key)
+                logging.warning('Multiple Nested Share Folders share path "%s"; skipping path-based UID lookup',
+                                folder.path)
+            else:
+                uid_by_path[path_key] = folder_uid
         else:
             logging.debug('Nested Share Folder UID %s for "%s" is not in this vault; matching by path',
-                          uid, fol.path)
-    return lookup
+                          folder_uid, folder.path)
+    return uid_by_path
 
 
 def split_nsf_records(records, nested_folders, classic_folders, domain_is_classic=True):
@@ -135,6 +142,11 @@ def split_nsf_records(records, nested_folders, classic_folders, domain_is_classi
     classic_keys.discard(())
 
     def _is_nsf(fol):
+        is_nsf_marker = getattr(fol, 'is_nsf', None)
+        if is_nsf_marker is True:
+            return True
+        if is_nsf_marker is False:
+            return False
         if fol.domain and domain_is_classic:
             return False
         comps = []
@@ -196,7 +208,13 @@ def resolve_existing_nsf_folders(params, nested_folders):
         for comp in path_components(fol.path or ''):
             if not comp:
                 continue
-            found = find_nsf_child(params, comp, parent) or ''
+            matches = _find_nsf_children(params, comp, parent)
+            if len(matches) > 1:
+                logging.warning('Multiple Nested Share Folders match "%s"; its permissions were not applied',
+                                fol.path)
+                found = ''
+                break
+            found = matches[0] if matches else ''
             if not found:
                 break
             parent = found
@@ -254,12 +272,13 @@ def ensure_nsf_record_folders(records, folders, default_name=None):
             _add_shared(fol.path or fol.domain)
 
 
-def find_nsf_child(params, folder_name, parent_uid):
-    # type: (KeeperParams, str, Optional[str]) -> Optional[str]
-    """Find an NSF child named *folder_name* under *parent_uid* (or vault root)."""
+def _find_nsf_children(params, folder_name, parent_uid):
+    # type: (KeeperParams, str, Optional[str]) -> List[str]
+    """Return all NSF child UIDs named *folder_name* under *parent_uid* (or vault root)."""
     nsf_folders = getattr(params, 'nested_share_folders', None) or {}
     name_lower = (folder_name or '').lower()
     looking_for_root = not parent_uid
+    matches = []
     for fuid, fobj in nsf_folders.items():
         if (fobj.get('name') or '').lower() != name_lower:
             continue
@@ -271,10 +290,17 @@ def find_nsf_child(params, folder_name, parent_uid):
         )
         if looking_for_root:
             if is_root_child:
-                return fuid
+                matches.append(fuid)
         elif raw_parent == parent_uid:
-            return fuid
-    return None
+            matches.append(fuid)
+    return matches
+
+
+def find_nsf_child(params, folder_name, parent_uid):
+    # type: (KeeperParams, str, Optional[str]) -> Optional[str]
+    """Find an NSF child named *folder_name* under *parent_uid* (or vault root)."""
+    matches = _find_nsf_children(params, folder_name, parent_uid)
+    return matches[0] if matches else None
 
 
 def _nsf_folder_ancestor_depth(params, folder_uid):
@@ -444,6 +470,16 @@ def _folder_comp_lists(folders, records, folder_depth=None):
     return targets
 
 
+def _lookup_known_nsf_uid(known_folder_uids, path_tuple, is_leaf=False, orig_comps=None):
+    # type: (Optional[Dict[Tuple[str, ...], str]], Tuple[str, ...], bool, Optional[List[str]]) -> Optional[str]
+    if not known_folder_uids:
+        return None
+    uid = known_folder_uids.get(_path_key(path_tuple))
+    if not uid and is_leaf and orig_comps and orig_comps != list(path_tuple):
+        uid = known_folder_uids.get(_path_key(orig_comps))
+    return uid
+
+
 def prepare_nsf_folders(params, folders, records, base_parent_uid='', folder_depth=None, known_folder_uids=None):
     # type: (KeeperParams, List[ImportSharedFolder], List[ImportRecord], str, Optional[int], Optional[Dict[Tuple[str, ...], str]]) -> Tuple[int, List[Tuple[str, str, str]]]
     """Create NSF folder trees for import shared folders and record folders.
@@ -475,6 +511,27 @@ def prepare_nsf_folders(params, folders, records, base_parent_uid='', folder_dep
 
     targets = _folder_comp_lists(folders, records, effective_depth)
 
+    orig_by_path = {}  # type: Dict[Tuple[str, ...], Optional[List[str]]]
+    needed_paths = set()  # type: Set[Tuple[str, ...]]
+    if known_folder_uids:
+        for _, orig, comps in targets:
+            if comps and orig != comps:
+                pt = tuple(comps)
+                if pt in orig_by_path and orig_by_path[pt] != orig:
+                    orig_by_path[pt] = None
+                else:
+                    orig_by_path[pt] = orig
+        for target, _orig, comps in targets:
+            if known_folder_uids is not None and is_nsf_folder(params, getattr(target, 'uid', None)):
+                continue
+            for k in range(len(comps), 0, -1):
+                pt = tuple(comps[:k])
+                is_leaf = (k == len(comps))
+                orig_match = orig_by_path.get(pt) if is_leaf else None
+                if _lookup_known_nsf_uid(known_folder_uids, pt, is_leaf=is_leaf, orig_comps=orig_match):
+                    break
+                needed_paths.add(pt)
+
     # path_tuple -> folder_uid
     uid_by_path = {}  # type: Dict[Tuple[str, ...], str]
     if base_parent_uid:
@@ -485,19 +542,18 @@ def prepare_nsf_folders(params, folders, records, base_parent_uid='', folder_dep
     for depth in range(1, max_depth + 1):
         pending = []  # type: List[Tuple[Tuple[str, ...], str, str]]
         seen = set()  # type: set
-        for _, _orig, comps in targets:
+        for target, _orig, comps in targets:
             if len(comps) < depth:
+                continue
+            if depth == len(comps) and known_folder_uids is not None and is_nsf_folder(params, getattr(target, 'uid', None)):
                 continue
             path_tuple = tuple(comps[:depth])
             if path_tuple in uid_by_path or path_tuple in seen:
                 continue
-            parent_tuple = path_tuple[:-1]
-            if parent_tuple not in uid_by_path and parent_tuple != ():
-                # Parent should have been resolved at previous depth.
-                continue
-            parent_uid = uid_by_path.get(parent_tuple, base_parent_uid or '')
             name = path_tuple[-1]
-            known_uid = (known_folder_uids or {}).get(_path_key(path_tuple))
+            is_leaf = (depth == len(comps))
+            orig_match = orig_by_path.get(path_tuple) if is_leaf else None
+            known_uid = _lookup_known_nsf_uid(known_folder_uids, path_tuple, is_leaf=is_leaf, orig_comps=orig_match)
             if known_uid:
                 current_name = ((getattr(params, 'nested_share_folders', None) or {}).get(known_uid) or {}).get('name')
                 if current_name and current_name.casefold() != name.casefold():
@@ -505,10 +561,20 @@ def prepare_nsf_folders(params, folders, records, base_parent_uid='', folder_dep
                                  PathDelimiter.join(path_tuple), known_uid, current_name)
                 uid_by_path[path_tuple] = known_uid
                 continue
+            if known_folder_uids and path_tuple not in needed_paths:
+                continue
+            parent_tuple = path_tuple[:-1]
+            if parent_tuple not in uid_by_path and parent_tuple != ():
+                # Parent should have been resolved at previous depth.
+                continue
+            parent_uid = uid_by_path.get(parent_tuple, base_parent_uid or '')
             existing = find_nsf_child(params, name, parent_uid)
             if existing:
                 uid_by_path[path_tuple] = existing
                 continue
+            if known_folder_uids and parent_uid and _nsf_folder_ancestor_depth(params, parent_uid) >= effective_depth:
+                logging.warning('Creating Nested Share Folder "%s" under %s exceeds folder depth limit %d',
+                                PathDelimiter.join(path_tuple), parent_uid, effective_depth)
             seen.add(path_tuple)
             pending.append((path_tuple, name, parent_uid))
 
@@ -528,7 +594,9 @@ def prepare_nsf_folders(params, folders, records, base_parent_uid='', folder_dep
             target.uid = base_parent_uid or ''
         else:
             path_tuple = tuple(comps)
-            target.uid = uid_by_path.get(path_tuple, '')
+            existing_uid = getattr(target, 'uid', None)
+            if not (known_folder_uids is not None and existing_uid and is_nsf_folder(params, existing_uid)):
+                target.uid = uid_by_path.get(path_tuple, '')
         row = (PathDelimiter.join(orig_comps), PathDelimiter.join(comps), target.uid)
         if row[:2] not in seen_mapping:
             seen_mapping.add(row[:2])

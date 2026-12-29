@@ -238,6 +238,90 @@ class TestNestedSharedFoldersJson(TestCase):
         self.assertEqual((loaded.uid, loaded.path, loaded.break_inheritance), ('ROOT', 'Root', True))
         self.assertEqual(_perms(loaded), [('david@example.com', None, 'content-manager')])
 
+    def test_record_and_empty_folder_nsf_marker_round_trips(self):
+        from keepercommander.importer.importer import EmptyFolder, Folder, Record
+        from keepercommander.importer import imp_exp
+
+        params = _params()
+        personal = BaseFolderNode(BaseFolderNode.UserFolderType)
+        personal.uid, personal.name = 'PERS', 'Finance'
+        nsf = _node('NSF_FIN', 'Finance')
+        params.folder_cache['PERS'] = personal
+        params.folder_cache['NSF_FIN'] = nsf
+        params.nested_share_folders['NSF_FIN'] = _nsf()
+
+        self.assertIsNone(imp_exp.get_import_folder(params, 'PERS', 'R1').is_nsf)
+        self.assertIs(imp_exp.get_import_folder(params, 'NSF_FIN', 'R2').is_nsf, True)
+
+        rec = Record()
+        rec.title = 'Both'
+        f_pers = Folder()
+        f_pers.path = 'Finance'
+        f_nsf = Folder()
+        f_nsf.path, f_nsf.is_nsf = 'Finance', True
+        rec.folders = [f_pers, f_nsf]
+
+        empty = EmptyFolder()
+        ef_nsf = Folder()
+        ef_nsf.path, ef_nsf.is_nsf = 'Finance', True
+        empty.folders = [ef_nsf]
+
+        file_name = self._write([rec, empty])
+        with open(file_name, encoding='utf-8') as f:
+            raw = json.load(f)
+        self.assertEqual(raw['records'][0]['folders'], [
+            {'folder': 'Finance'},
+            {'nested_shared_folder': 'Finance'},
+        ])
+        self.assertEqual(raw['empty_folders'], [{'nested_shared_folder': 'Finance'}])
+
+        items = list(KeeperJsonImporter().do_import(file_name))
+        loaded_empty = [x for x in items if isinstance(x, EmptyFolder)][0]
+        loaded_rec = [x for x in items if isinstance(x, Record)][0]
+        self.assertIs(loaded_empty.folders[0].is_nsf, True)
+        self.assertEqual([(f.path, f.is_nsf) for f in loaded_rec.folders], [
+            ('Finance', False),
+            ('Finance', True),
+        ])
+
+    def test_invalid_break_inheritance_is_preserved_for_validation(self):
+        from keepercommander.error import CommandError
+
+        with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False, encoding='utf-8') as f:
+            json.dump({'nested_shared_folders': [{'path': 'Root', 'break_inheritance': 'yes'}]}, f)
+            file_name = f.name
+        self.addCleanup(os.remove, file_name)
+        items = list(KeeperJsonImporter().do_import(file_name))
+        with self.assertRaises(CommandError):
+            items[0].validate()
+
+    def test_denied_accessor_is_excluded_even_when_inherited_and_warns(self):
+        access = {
+            'EXTRA': [
+                _row('PRIYA', 'AT_USER', 'VIEWER', 'priya@example.com', inherited=True),
+                _row('PRIYA', 'AT_USER', 'VIEWER', 'priya@example.com', denied=True),
+                _row('DAVID', 'AT_USER', 'CONTENT_MANAGER', 'david@example.com', inherited=True),
+            ],
+        }
+        with self.assertLogs(level='WARNING') as logs:
+            folders = _collect(_params(), access=access, folder_filter={'EXTRA'})
+        self.assertEqual(_perms(folders['EXTRA']), [('david@example.com', None, 'content-manager')])
+        self.assertTrue(any('denied access' in line for line in logs.output))
+
+    def test_repeated_continuation_token_breaks_pagination_loop(self):
+        params = _params()
+        looping_page = {
+            'results': [{'folder_uid': 'ROOT', 'accessors': [DAVID], 'success': True}],
+            'has_more': True,
+            'continuation_token': 123,
+        }
+        with mock.patch(ACCESS_API, return_value=looping_page) as api_mock, \
+                self.assertLogs(level='WARNING') as logs:
+            folders = collect_nested_shared_folders(params, {'ROOT'})
+        self.assertEqual(api_mock.call_count, 2)
+        self.assertEqual([(f.uid, f.permissions) for f in folders], [('ROOT', [])])
+        self.assertTrue(any('repeated continuation token' in line for line in logs.output))
+
 
 class TestKeeperMembershipNestedSharedFolders(TestCase):
     def test_download_membership_yields_nested_folders_and_their_teams(self):

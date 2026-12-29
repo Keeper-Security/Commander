@@ -56,6 +56,7 @@ def _load_folder_accessors(params, folder_uids):
     for start in range(0, len(folder_uids), NSF_FOLDER_ACCESS_BATCH_SIZE):
         chunk = folder_uids[start:start + NSF_FOLDER_ACCESS_BATCH_SIZE]
         token = None
+        seen_tokens = set()
         while True:
             try:
                 rs = call_with_throttle_retry(
@@ -78,6 +79,13 @@ def _load_folder_accessors(params, folder_uids):
             token = rs.get('continuation_token')
             if not rs.get('has_more') or token is None:
                 break
+            if token in seen_tokens:
+                logging.warning('Stopping access pagination for %d Nested Share Folder(s): '
+                                'repeated continuation token', len(chunk))
+                for uid in chunk:
+                    accessors.pop(uid, None)
+                break
+            seen_tokens.add(token)
     return accessors
 
 
@@ -95,6 +103,7 @@ def _folder_permissions(folder_uid, folder_obj, accessors, include_inherited=Fal
     By default only grants set on the folder itself are kept. With *include_inherited*
     each accessor's highest role is kept whether it is inherited or direct.
     """
+    denied_uids = {a.get('accessor_uid') for a in accessors if a.get('denied_access') and a.get('accessor_uid')}
     inherited = {(a.get('accessor_uid'), a.get('role')) for a in accessors if a.get('inherited')}
     chosen = {}   # type: Dict[str, dict]
     order = []    # type: List[str]
@@ -102,6 +111,8 @@ def _folder_permissions(folder_uid, folder_obj, accessors, include_inherited=Fal
         if accessor.get('denied_access') or _is_owner(accessor, folder_obj):
             continue
         accessor_uid = accessor.get('accessor_uid')
+        if accessor_uid in denied_uids:
+            continue
         role_type = accessor.get('role')
         if not include_inherited:
             if accessor.get('inherited'):
@@ -171,8 +182,11 @@ def collect_nested_shared_folders(params, folder_filter=None):
         # When the parent is left out of the file, its inherited access has to travel with this folder.
         parent_uid = folder_obj.get('parent_uid')
         parent_left_out = allowed is not None and parent_uid in nsf_folders and parent_uid not in allowed
+        folder_accessors = accessors.get(folder_uid) or []
+        if not breaks_inheritance and any(a.get('denied_access') for a in folder_accessors):
+            logging.warning('Nested Share Folder "%s" has denied access entries that are not exported', nsf.path)
         nsf.permissions = _folder_permissions(
-            folder_uid, folder_obj, accessors.get(folder_uid) or [],
+            folder_uid, folder_obj, folder_accessors,
             include_inherited=parent_left_out and not breaks_inheritance)
         if folder_uid not in accessors:
             logging.warning('Nested Share Folder "%s" exported without permissions', nsf.path)

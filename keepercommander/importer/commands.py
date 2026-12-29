@@ -1051,10 +1051,17 @@ class ApplyMembershipCommand(Command):
             before = len(shared_folders)
             shared_folders = filter_shared_folders_by_safes(shared_folders, safes_pattern)
             logging.info('Safe filter matched %d of %d shared folder(s).', len(shared_folders), before)
+            if nested_folders:
+                before_nsf = len(nested_folders)
+                nested_folders = filter_shared_folders_by_safes(nested_folders, safes_pattern)
+                logging.info('Safe filter matched %d of %d nested shared folder(s).', len(nested_folders), before_nsf)
 
         pam_project = (kwargs.get('pam_project') or "").strip()
         if pam_project:
             shared_folders = apply_pam_project_to_folders(shared_folders, pam_project)
+            if nested_folders:
+                logging.warning('--pam-project applies to classic shared folders only; '
+                                '%d nested shared folder(s) left unchanged.', len(nested_folders))
 
         if kwargs.get('list_safes') is True:
             if not shared_folders:

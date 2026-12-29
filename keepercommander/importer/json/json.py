@@ -131,7 +131,12 @@ class KeeperJsonMixin:
             for f in j_record['folders']:
                 folder = Folder()
                 folder.domain = f.get('shared_folder')
-                folder.path = f.get('folder')
+                if f.get('nested_shared_folder'):
+                    folder.path = f.get('nested_shared_folder')
+                    folder.is_nsf = True
+                else:
+                    folder.path = f.get('folder')
+                    folder.is_nsf = False
                 folder.can_edit = f.get('can_edit')
                 folder.can_share = f.get('can_share')
                 record.folders.append(folder)
@@ -269,8 +274,8 @@ class KeeperJsonImporter(BaseFileImporter, KeeperJsonMixin):
                 fol = NestedSharedFolder()
                 fol.uid = nsf.get('uid')
                 fol.path = nsf.get('path')
-                if nsf.get('break_inheritance') is True:
-                    fol.break_inheritance = True
+                if 'break_inheritance' in nsf and nsf['break_inheritance'] is not None:
+                    fol.break_inheritance = nsf['break_inheritance']
                 fol.permissions = []
                 permissions = nsf.get('permissions') or []
                 if not isinstance(permissions, list):
@@ -294,7 +299,12 @@ class KeeperJsonImporter(BaseFileImporter, KeeperJsonMixin):
                     continue
                 folder = Folder()
                 folder.domain = ef.get('shared_folder')
-                folder.path = ef.get('folder')
+                if ef.get('nested_shared_folder'):
+                    folder.path = ef.get('nested_shared_folder')
+                    folder.is_nsf = True
+                else:
+                    folder.path = ef.get('folder')
+                    folder.is_nsf = False
                 if folder.domain or folder.path:
                     empty = EmptyFolder()
                     empty.folders.append(folder)
@@ -426,7 +436,7 @@ class KeeperJsonExporter(BaseExporter):
                     if folder.domain:
                         efo['shared_folder'] = folder.domain
                     if folder.path:
-                        efo['folder'] = folder.path
+                        efo['nested_shared_folder' if folder.is_nsf else 'folder'] = folder.path
                     efs.append(efo)
 
         rs = []
@@ -511,7 +521,7 @@ class KeeperJsonExporter(BaseExporter):
                         if folder.domain:
                             fo['shared_folder'] = folder.domain
                         if folder.path:
-                            fo['folder'] = folder.path
+                            fo['nested_shared_folder' if folder.is_nsf else 'folder'] = folder.path
                         if folder.can_edit:
                             fo['can_edit'] = True
                         if folder.can_share:
