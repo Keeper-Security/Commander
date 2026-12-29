@@ -549,17 +549,26 @@ class DelineaMapper:
         isolated = False
         target_folder = folder_name
         isolate_reason = ''
+        isolate_rows = secret_rows
         if secret_acl_unreadable:
             isolated = True
             isolate_reason = 'secret permissions could not be read'
             secret_rows = []
-        elif (
-            PermissionMapper.is_permission_override(secret, secret_rows, baseline)
-            and self.permissions.secret_acl_narrows_folder(baseline, secret_rows)
-        ):
-            isolated = True
+            isolate_rows = []
+        else:
+            effective_rows, from_folder = PermissionMapper.select_effective_secret_permission_rows(
+                secret, secret_rows, baseline
+            )
+            narrows = (
+                self.permissions.inherited_acl_narrows_folder(effective_rows)
+                if from_folder
+                else self.permissions.secret_acl_narrows_folder(baseline, effective_rows)
+            )
+            if narrows:
+                isolated = True
+                isolate_rows = effective_rows
         if isolated:
-            target_folder = self._allocate_restricted_folder(folder_name, secret_rows or [], state)
+            target_folder = self._allocate_restricted_folder(folder_name, isolate_rows or [], state)
             self._retarget_mapped_folder(mapped, target_folder)
         if self._skip_secret_with_restricted_references(mapped, state):
             return

@@ -158,19 +158,34 @@ class PermissionMapper:
         Missing ``enableInheritPermissions`` defaults to ``False`` (fail closed)
         so an absent flag never widens a secret to its folder ACL. Non-empty
         unparseable secret rows also fail closed instead of falling back to the
-        folder ACL.
+        folder ACL. Inherit-on folder-only rows keep the folder ACL.
         """
         secret_list = list(secret_rows or [])
         folder_list = list(folder_rows or [])
         if PermissionMapper.is_permission_override(secret, secret_list, folder_list):
             return secret_list, False
-        if secret_list and not PermissionMapper.build_secret_acl_key(secret_list):
+        if secret_list and PermissionMapper._secret_rows_are_untrusted(secret_list):
             return secret_list, False
         if isinstance(secret, dict) and parse_secret_inherit_permissions(
             secret, default=False,
         ):
             return folder_list, True
         return secret_list, False
+
+    @staticmethod
+    def _secret_rows_are_untrusted(rows: List[Any]) -> bool:
+        """True when secret rows have a bad principal or an unknown secret role.
+
+        Empty ``secretAccessRoleName`` is a folder-only grant, not a failed ACL.
+        """
+        for row in rows or []:
+            if not isinstance(row, dict) or _permission_principal_key(row) is None:
+                return True
+            if _has_secret_role(row) and not RoleResolver.map_secret_to_nsf(
+                row.get('secretAccessRoleName')
+            ):
+                return True
+        return False
 
     @staticmethod
     def _parse_secret_acl_entry(
@@ -265,11 +280,26 @@ class PermissionMapper:
         """
         folder_roles = {
             (grant.principal.kind, grant.principal.source_id): grant
-            for grant in self.map_folder_grants(folder_rows)
+            for grant in self._collect_grants(
+                folder_rows,
+                lambda row: RoleResolver.map_folder_to_nsf(
+                    row.get('folderAccessRoleName'),
+                    row.get('secretAccessRoleName'),
+                ),
+                expand_teams=False,
+                record_findings=False,
+            )
         }
         secret_roles = {
             (grant.principal.kind, grant.principal.source_id): grant
-            for grant in self.map_isolated_folder_grants(secret_rows)
+            for grant in self._collect_grants(
+                secret_rows,
+                lambda row: RoleResolver.map_secret_to_nsf(
+                    row.get('secretAccessRoleName')
+                ),
+                expand_teams=False,
+                record_findings=False,
+            )
         }
         downgraded: List[Principal] = []
         for key, folder_grant in folder_roles.items():
@@ -292,6 +322,18 @@ class PermissionMapper:
             self.find_revoked_principals(folder_rows, secret_rows)
             or self.find_downgraded_principals(folder_rows, secret_rows)
         )
+
+    def inherited_acl_narrows_folder(
+        self,
+        folder_rows: List[Dict[str, Any]],
+    ) -> bool:
+        """True when an inherit-on secret has a lower mapped secret role than the folder.
+
+        Folder-only rows keep the folder role. A mapped secret role such as
+        Owner/View still leaves the folder role higher than the secret, so the
+        secret must be isolated.
+        """
+        return bool(self.find_downgraded_principals(folder_rows, folder_rows))
 
     def map_isolated_folder_grants(
         self,
@@ -441,6 +483,7 @@ class PermissionMapper:
         rows: Iterable[Dict[str, Any]],
         role_extractor: _RoleExtractor,
         expand_teams: bool,
+        record_findings: bool = True,
     ) -> List[AccessGrant]:
         best_by_principal: Dict[Tuple[PrincipalKind, int], AccessGrant] = {}
         for row in rows or []:
@@ -451,11 +494,12 @@ class PermissionMapper:
                 continue
             role = role_extractor(row)
             if not role:
-                self._findings.add(
-                    FindingCategory.PERMISSION.value,
-                    str(principal.name or principal.source_id),
-                    'No Keeper role for this Delinea permission',
-                )
+                if record_findings:
+                    self._findings.add(
+                        FindingCategory.PERMISSION.value,
+                        str(principal.name or principal.source_id),
+                        'No Keeper role for this Delinea permission',
+                    )
                 continue
             targets = (
                 self._expand_team_members(principal)

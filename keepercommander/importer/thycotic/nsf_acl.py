@@ -55,12 +55,6 @@ UNREADABLE_ACL_SKIP_REASON = (
     'access to every record in the folder, so this secret was not migrated.'
 )
 
-DOWNGRADED_ACCESS_ACTION = (
-    'Secret role in Delinea is lower than the folder role, but Keeper NSF cannot reduce '
-    'folder access with a record share, so the user keeps the folder role on this record '
-    '— remediate manually (separate folder / lower folder grant)'
-)
-
 ISOLATED_ACCESS_ACTION = (
     'Secret ACL removes or lowers folder access; Keeper NSF cannot deny access on one '
     'record, so the secret was moved to a Restricted shared folder with the secret ACL only'

@@ -635,8 +635,8 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
             ('david@example.com', 'content-manager'),
         })
 
-    def test_downgrade_warns_for_inheriting_secret(self):
-        """Inherit ON with folder row Owner/View still leaves full-manager via the folder."""
+    def test_downgrade_isolates_inheriting_secret(self):
+        """Inherit ON with folder row Owner/View cannot leave full-manager on the record."""
         folder_rows = [
             {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'View'},
         ]
@@ -649,10 +649,30 @@ class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
         secret = {'id': 7, 'name': 'Inherited', 'enableInheritPermissions': True}
 
         with self.assertLogs(level='WARNING'):
-            self._apply(secret, 10, folders, [])
+            record = self._apply(secret, 10, folders, [])
 
-        self.assertEqual(self.importer._nsf_downgraded_access,
-                         [(7, 'Inherited', 'priya@example.com', 'full-manager', 'viewer')])
+        self.assertFalse(record._nsf_skip)
+        self.assertEqual(record.folders[0].path, 'Finance - Restricted')
+        grants = {(perm.name, perm.role) for perm in self.last_shared_folders[0].permissions}
+        self.assertEqual(grants, {('priya@example.com', 'viewer')})
+
+    def test_inherit_on_folder_only_rows_stay_in_original_folder(self):
+        """Inherit ON folder-only rows keep folderAccessRoleName grants."""
+        folder_rows = [
+            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': None},
+        ]
+        folders = {
+            10: {
+                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
+                'parentFolderId': None, 'permissions': folder_rows,
+            },
+        }
+        secret = {'id': 7, 'name': 'Inherited', 'enableInheritPermissions': True}
+
+        record = self._apply(secret, 10, folders, [])
+
+        self.assertFalse(record._nsf_skip)
+        self.assertEqual(self.last_shared_folders, [])
 
     def test_revocation_isolates_secret_to_restricted_folder(self):
         """Folder owner omitted from secret → Restricted folder with secret ACL only."""

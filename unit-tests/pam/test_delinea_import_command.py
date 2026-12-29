@@ -865,8 +865,15 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
             folder_roles,
             {'sarah': 'content-share-manager', 'emma': 'content-manager', 'matteo': 'content-manager'},
         )
-        # Sarah's Owner/Edit folder role already covers secret Edit.
-        self.assertEqual(secret_roles, {'emma': 'full-manager', 'matteo': 'full-manager'})
+        # Owner/Edit leaves sarah with a higher folder role than secret Edit.
+        mapped = self.orchestrator(folders=['Servers']).map(Crosswalk())
+        self.assertIn('Restricted', mapped.resources[0]['folder_path'])
+        restricted = next(name for name in mapped.folder_grants if 'Restricted' in name)
+        self.assertEqual(
+            {grant.principal.name: grant.role for grant in mapped.folder_grants[restricted]},
+            {'sarah': 'content-manager', 'emma': 'full-manager', 'matteo': 'full-manager'},
+        )
+        self.assertEqual(secret_roles, {})
 
     def test_folder_only_rows_emit_no_spurious_permission_findings(self):
         folder_rows = [
@@ -888,6 +895,8 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.assertEqual(folder_roles, {'sarah': 'full-manager', 'emma': 'viewer', 'matteo': 'viewer'})
         self.assertEqual(mapped.secret_grants, [])
         self.assertFalse(any(f.category == 'Permission' for f in orchestrator.findings))
+        self.assertFalse(any('Restricted' in (resource.get('folder_path') or '')
+                             for resource in mapped.resources))
 
         # A bogus non-empty secret role must still surface a Permission finding.
         bad_rows = [{'userId': 11, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'Bogus'}]
@@ -1561,6 +1570,22 @@ class TestRevokedSecretAclSkip(unittest.TestCase):
         self.client.secret_permission_rows = {1: []}
         mapped = self.orchestrator().map(Crosswalk())
         self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
+        self.assertNotIn('Restricted', mapped.resources[0]['folder_path'])
+
+    def test_inherit_on_owner_view_folder_row_is_isolated(self):
+        self.client.secrets[1]['enableInheritPermissions'] = True
+        self.client.folder_permission_rows = {
+            5: [{'userId': 10, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'View'}],
+        }
+        self.client.secret_permission_rows = {1: []}
+        mapped = self.orchestrator().map(Crosswalk())
+        self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
+        self.assertIn('Restricted', mapped.resources[0]['folder_path'])
+        restricted = next(name for name in mapped.folder_grants if 'Restricted' in name)
+        self.assertEqual(
+            {grant.principal.name: grant.role for grant in mapped.folder_grants[restricted]},
+            {'alice': 'viewer'},
+        )
 
     def test_unreadable_inherit_off_acl_is_isolated(self):
         self.client.secrets[1]['enableInheritPermissions'] = False

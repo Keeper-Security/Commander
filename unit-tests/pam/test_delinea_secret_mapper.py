@@ -506,6 +506,15 @@ class TestSecretAclKey(unittest.TestCase):
             ),
             (folder_rows, True),
         )
+        folder_only_rows = [
+            {'userId': 20, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': None},
+        ]
+        self.assertEqual(
+            PermissionMapper.select_effective_secret_permission_rows(
+                {'id': 7, 'enableInheritPermissions': True}, folder_only_rows, folder_only_rows,
+            ),
+            (folder_only_rows, True),
+        )
         self.assertEqual(
             PermissionMapper.select_effective_secret_permission_rows(
                 {'id': 4, 'enableInheritPermissions': True}, [], folder_rows,
