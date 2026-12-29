@@ -887,6 +887,52 @@ class TestRecord(TestCase):
 
         prepare.assert_called_once_with(params, record_uid)
 
+    def test_download_attachment_command_accepts_nsf_attachment_uid(self):
+        params = get_synced_params()
+        record_uid = utils.generate_uid()
+        file_uid = utils.generate_uid()
+        params.nested_share_records[record_uid] = {
+            'record_uid': record_uid,
+            'version': 3,
+        }
+        params.nested_share_record_data[record_uid] = {
+            'data_json': {
+                'title': 'Shared record',
+                'type': 'login',
+                'fields': [{'type': 'fileRef', 'value': [file_uid]}],
+            },
+        }
+        cmd = record_edit.RecordDownloadAttachmentCommand()
+
+        with mock.patch(
+                'keepercommander.attachment.prepare_attachment_download',
+                return_value=[]) as prepare:
+            cmd.execute(params, records=[file_uid])
+
+        prepare.assert_called_once_with(
+            params, record_uid, attachment_name=file_uid)
+
+    def test_download_attachment_command_accepts_classic_attachment_uid(self):
+        params = get_synced_params()
+        record_uid = utils.generate_uid()
+        file_uid = utils.generate_uid()
+        params.record_cache[record_uid] = {
+            'record_uid': record_uid,
+            'version': 2,
+            'extra_unencrypted': json.dumps({
+                'files': [{'id': file_uid}],
+            }).encode('utf-8'),
+        }
+        cmd = record_edit.RecordDownloadAttachmentCommand()
+
+        with mock.patch(
+                'keepercommander.attachment.prepare_attachment_download',
+                return_value=[]) as prepare:
+            cmd.execute(params, records=[file_uid])
+
+        prepare.assert_called_once_with(
+            params, record_uid, attachment_name=file_uid)
+
     def test_delete_attachment_command(self):
         params = get_synced_params()
         record_uid = next((x['record_uid'] for x in params.record_cache.values()

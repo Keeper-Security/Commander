@@ -1774,12 +1774,46 @@ class RecordDownloadAttachmentCommand(Command):
             self.get_parser().print_help()
             return
 
-        record_uids = set()
+        # A target value is either None (download every attachment from that
+        # record) or a set of file UIDs (download only those files). Keep file
+        # UID targets separate from record UID targets so callers can pass an
+        # attachment UID directly without downloading every file on its parent.
+        record_targets = {}
+
+        def add_record_target(record_uid, attachment_uid=None):
+            if record_uid not in record_targets:
+                record_targets[record_uid] = set() if attachment_uid else None
+            if attachment_uid and record_targets[record_uid] is not None:
+                record_targets[record_uid].add(attachment_uid)
+
         for record in records:
+            cached_record = attachment._load_attachment_record(params, record)
+            if isinstance(cached_record, vault.FileRecord):
+                # File records with their own key can be downloaded directly.
+                # If the key is not cached, resolve the attachment through its
+                # accessible parent(s), where the record-link key may be held.
+                if cached_record.record_key:
+                    add_record_target(record)
+                else:
+                    parent_uids = _find_attachment_parent_uids(params, record)
+                    for parent_uid in parent_uids:
+                        add_record_target(parent_uid, record)
+                continue
+            if cached_record:
+                add_record_target(record)
+                continue
+
+            # Linked NSF attachments are not always represented as a
+            # standalone cached FileRecord. Resolve their accessible parents
+            # from sync link data or the parent's fileRef values.
+            parent_uids = _find_attachment_parent_uids(params, record)
+            if parent_uids:
+                for parent_uid in parent_uids:
+                    add_record_target(parent_uid, record)
+                continue
+
             folder = None
-            if record in params.record_cache or record in (getattr(params, 'nested_share_records', {}) or {}):
-                record_uids.add(record)
-            elif record in params.folder_cache:
+            if record in params.folder_cache:
                 folder = params.folder_cache[record]
             else:
                 rs = try_resolve_path(params, record)
@@ -1793,7 +1827,7 @@ class RecordDownloadAttachmentCommand(Command):
                                     r = attachment._load_attachment_record(params, uid)
                                     if isinstance(r, (vault.PasswordRecord, vault.TypedRecord)):
                                         if r.title.lower() == name.lower():
-                                            record_uids.add(r.record_uid)
+                                            add_record_target(r.record_uid)
                         else:
                             folder = fol
             if folder:
@@ -1808,9 +1842,9 @@ class RecordDownloadAttachmentCommand(Command):
                         for record_uid in params.subfolder_record_cache[uid]:
                             if record_uid in params.record_cache or \
                                     record_uid in (getattr(params, 'nested_share_records', {}) or {}):
-                                record_uids.add(record_uid)
+                                add_record_target(record_uid)
 
-        if len(record_uids) == 0:
+        if len(record_targets) == 0:
             logging.error('Record(s) "%s" not found', ', '.join(records))
             return
         output_dir = kwargs.get('out_dir')
@@ -1823,8 +1857,20 @@ class RecordDownloadAttachmentCommand(Command):
 
         preserve_dir = kwargs.get('preserve_dir') is True
         record_title = kwargs.get('record_title') is True
-        for record_uid in record_uids:
-            attachments = list(attachment.prepare_attachment_download(params, record_uid))
+        downloaded_file_uids = set()
+        for record_uid, attachment_uids in record_targets.items():
+            if attachment_uids is None:
+                attachments = list(attachment.prepare_attachment_download(params, record_uid))
+            else:
+                attachments = []
+                for attachment_uid in sorted(attachment_uids):
+                    attachments.extend(attachment.prepare_attachment_download(
+                        params, record_uid, attachment_name=attachment_uid))
+            attachments = [
+                item for item in attachments
+                if item.file_id not in downloaded_file_uids
+            ]
+            downloaded_file_uids.update(item.file_id for item in attachments)
             if len(attachments) == 0:
                 continue
 
@@ -1948,6 +1994,85 @@ class RecordUploadAttachmentCommand(Command):
             else:
                 record_management.update_record(params, record)
             params.sync_data = True
+
+
+def _find_attachment_parent_uids(params, attachment_uid):
+    """Find cached accessible records that reference an attachment UID."""
+    classic_records = getattr(params, 'record_cache', {}) or {}
+    nsf_records = getattr(params, 'nested_share_records', {}) or {}
+    accessible_uids = set(classic_records) | set(nsf_records)
+    parents = set()
+
+    # Sync normally provides child-to-parent record-link relationships. Keep
+    # only parents that are present in this user's accessible record caches.
+    for link in (getattr(params, 'nested_share_record_links', {}) or {}).get(
+            attachment_uid, []):
+        parent_uid = link.get('parent_uid')
+        if parent_uid in accessible_uids:
+            parents.add(parent_uid)
+    parent_links = (getattr(params, 'record_link_cache', {}) or {}).get(
+        attachment_uid) or {}
+    if isinstance(parent_links, dict):
+        parents.update(parent_uid for parent_uid in parent_links if parent_uid in accessible_uids)
+
+    def as_json_dict(value):
+        if isinstance(value, dict):
+            return value
+        if isinstance(value, bytes):
+            try:
+                value = value.decode('utf-8')
+            except UnicodeDecodeError:
+                return None
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except (TypeError, ValueError):
+                return None
+            return value if isinstance(value, dict) else None
+        return None
+
+    def data_references_attachment(data):
+        if not isinstance(data, dict):
+            return False
+        for field_list_name in ('fields', 'custom'):
+            fields = data.get(field_list_name) or []
+            if isinstance(fields, dict):
+                fields = [fields]
+            elif not isinstance(fields, list):
+                continue
+            for field in fields:
+                if not isinstance(field, dict) or field.get('type') != 'fileRef':
+                    continue
+                values = field.get('value') or []
+                if isinstance(values, str):
+                    values = [values]
+                if isinstance(values, list) and attachment_uid in values:
+                    return True
+        return False
+
+    # Link caches can be incomplete after incremental syncs. Check decrypted
+    # parent record data as well, including legacy attachment IDs.
+    for parent_uid, cached in classic_records.items():
+        if not isinstance(cached, dict):
+            continue
+        if data_references_attachment(as_json_dict(cached.get('data_unencrypted'))):
+            parents.add(parent_uid)
+            continue
+        extra = as_json_dict(cached.get('extra_unencrypted'))
+        files = extra.get('files') if isinstance(extra, dict) else None
+        if isinstance(files, list) and any(
+                isinstance(file_info, dict) and file_info.get('id') == attachment_uid
+                for file_info in files):
+            parents.add(parent_uid)
+
+    for parent_uid in nsf_records:
+        nsf_data = (getattr(params, 'nested_share_record_data', {}) or {}).get(
+            parent_uid) or {}
+        if isinstance(nsf_data, dict) and data_references_attachment(
+                as_json_dict(nsf_data.get('data_json'))):
+            parents.add(parent_uid)
+
+    return sorted(parents)
 
 
 def _resolve_attachment_parent_uid(params, identifier):
