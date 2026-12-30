@@ -3,6 +3,7 @@ Unit tests for PAM RBI Edit command - KC-1034 Feature Parity
 
 Tests the new CLI arguments added to expose RBI settings:
 - Browser Settings: --allow-url-navigation, --ignore-server-cert, --allow-file-uploads, --allow-file-downloads (on/off/default)
+- Browser Settings: --suppress-js-dialogs (on/off/default), --accepted-language-codes (HTTP Accept-Language value)
 - URL Filtering: --allowed-urls, --allowed-resource-urls (multi-value)
 - Autofill: --autofill-targets (multi-value)
 - Clipboard: --allow-copy, --allow-paste (on/off/default)
@@ -132,6 +133,21 @@ class TestPamRbiEditArguments(unittest.TestCase):
     def test_allow_file_downloads_not_provided(self):
         args = self.parser.parse_args(['--record', 'test-record', '--key-events', 'on'])
         self.assertIsNone(args.allow_file_downloads)
+
+    def test_suppress_js_dialogs_choices(self):
+        for value in ('on', 'off', 'default'):
+            args = self.parser.parse_args(['--record', 'test-record', '--suppress-js-dialogs', value])
+            self.assertEqual(args.suppress_js_dialogs, value)
+
+    def test_accepted_language_codes(self):
+        args = self.parser.parse_args([
+            '--record', 'test-record', '--accepted-language-codes', 'en-US,en;q=0.9'
+        ])
+        self.assertEqual(args.accepted_language_codes, 'en-US,en;q=0.9')
+
+    def test_accept_language_alias(self):
+        args = self.parser.parse_args(['--record', 'test-record', '--accept-language', 'fr'])
+        self.assertEqual(args.accepted_language_codes, 'fr')
 
     def test_allowed_urls_single(self):
         args = self.parser.parse_args(['--record', 'test-record', '--allowed-urls', '*.example.com'])
@@ -337,6 +353,45 @@ class TestPamRbiEditExecute(unittest.TestCase):
         self.pam_settings['connection']['allowUrlManipulation'] = True
         self.command.execute(self.mock_params, record='test-record', allow_url_navigation='default')
         self.assertNotIn('allowUrlManipulation', self.pam_settings['connection'])
+
+    @mock.patch('keepercommander.commands.tunnel_and_connections.RecordMixin.resolve_single_record')
+    @mock.patch('keepercommander.commands.tunnel_and_connections.update_pam_record', return_value=False)
+    def test_cloud_resource_suppresses_js_dialogs_and_sets_accepted_languages(self, mock_update, mock_resolve):
+        mock_resolve.return_value = self.mock_record
+        self.mock_record.record_type = 'pamCloudResource'
+
+        self.command.execute(
+            self.mock_params,
+            record='test-record',
+            suppress_js_dialogs='on',
+            accepted_language_codes=' en-US,en;q=0.9 ',
+        )
+
+        connection = self.pam_settings['connection']
+        self.assertIs(connection['suppressJsDialogs'], True)
+        self.assertEqual(connection['acceptLanguage'], 'en-US,en;q=0.9')
+        mock_update.assert_called_once()
+
+    @mock.patch('keepercommander.commands.tunnel_and_connections.RecordMixin.resolve_single_record')
+    @mock.patch('keepercommander.commands.tunnel_and_connections.update_pam_record', return_value=False)
+    def test_rbi_settings_can_be_reset_to_default(self, mock_update, mock_resolve):
+        mock_resolve.return_value = self.mock_record
+        self.pam_settings['connection'].update({
+            'suppressJsDialogs': True,
+            'acceptLanguage': 'en-US,en;q=0.9',
+        })
+
+        self.command.execute(
+            self.mock_params,
+            record='test-record',
+            suppress_js_dialogs='default',
+            accepted_language_codes='default',
+        )
+
+        connection = self.pam_settings['connection']
+        self.assertNotIn('suppressJsDialogs', connection)
+        self.assertNotIn('acceptLanguage', connection)
+        mock_update.assert_called_once()
 
     @mock.patch('keepercommander.commands.tunnel_and_connections.RecordMixin.resolve_single_record')
     @mock.patch('keepercommander.commands.tunnel_and_connections.update_pam_record')
@@ -647,6 +702,8 @@ class TestPamRbiEditHelp(unittest.TestCase):
         self.assertIn('--ignore-server-cert', help_text)
         self.assertIn('--allow-file-uploads', help_text)
         self.assertIn('--allow-file-downloads', help_text)
+        self.assertIn('--suppress-js-dialogs', help_text)
+        self.assertIn('--accepted-language-codes', help_text)
         self.assertIn('--allowed-urls', help_text)
         self.assertIn('--allowed-resource-urls', help_text)
         self.assertIn('--autofill-targets', help_text)
