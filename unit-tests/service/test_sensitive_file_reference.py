@@ -182,4 +182,9 @@ class TestServiceModeSensitiveFileReference(TestCase):
         self.assertLess(time.perf_counter() - start, 1.0)
 
     def test_unresolvable_argument_is_ignored(self):
-        self.assertIsNone(self._check_sensitive('generate --word-list bad\0path'))
+        self.assertIsNone(Verifycommand.validate_service_mode_sensitive_file_reference(
+            ['generate', '--word-list', 'bad\0path']))
+
+    def test_tokenizer_rejects_nul(self):
+        with self.assertRaises(ValueError):
+            _tokens('generate --word-list bad\0path')
