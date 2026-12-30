@@ -718,8 +718,9 @@ class Verifycommand:
         for enforcement in getattr(ns, 'enforcements', None) or []:
             _, _, value = enforcement.partition(':')
             value = value.strip()
-            if value[:6].upper() == '$FILE=' or '$FILE=' in value.upper():
-                path = value.split('=', 1)[1].strip() if '=' in value else ''
+            # Deliberately a substring match (stricter than the dispatcher's startswith): fail closed.
+            if '$FILE=' in value.upper():
+                path = value.split('=', 1)[1].strip()
                 if not Verifycommand._is_service_temp_path(path, request_temp_dir):
                     return Verifycommand._HOST_FS_MSG
         return None
@@ -854,8 +855,9 @@ class Verifycommand:
             expanded = os.path.expanduser(path)
             if os.path.islink(expanded):
                 return False
-            resolved = os.path.normcase(os.path.abspath(expanded))
-            root = os.path.normcase(os.path.abspath(request_temp_dir))
+            # realpath resolves symlinks in intermediate directories too
+            resolved = os.path.normcase(os.path.realpath(expanded))
+            root = os.path.normcase(os.path.realpath(request_temp_dir))
             return resolved == root or resolved.startswith(root + os.sep)
         except (OSError, ValueError):
             return False

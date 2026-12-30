@@ -1057,13 +1057,6 @@ Examples:
         return PAMProjectKCMImportCommand.parser
 
     def execute(self, params, **kwargs):
-        db_host = kwargs.get('db_host') or ''
-        docker_detect = kwargs.get('docker_detect', False)
-
-        if not db_host and not docker_detect:
-            raise CommandError('kcm-import',
-                'Either --db-host or --docker-detect is required')
-
         # Service Mode callers are remote API consumers scoped only by command
         # name. This command reads vault passwords / container secrets and
         # sends them to a caller-chosen host, and its DB password has no other
@@ -1072,6 +1065,13 @@ Examples:
         if getattr(params, 'service_mode', False) is True:
             raise CommandError('kcm-import',
                 'This command is not permitted in Service Mode')
+
+        db_host = kwargs.get('db_host') or ''
+        docker_detect = kwargs.get('docker_detect', False)
+
+        if not db_host and not docker_detect:
+            raise CommandError('kcm-import',
+                'Either --db-host or --docker-detect is required')
 
         folder_mode = kwargs.get('folder_mode', 'ksm')
         output_file = kwargs.get('output') or ''
