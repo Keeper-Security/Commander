@@ -142,6 +142,7 @@ class Verifycommand:
             Verifycommand.validate_service_mode_host_path_args,
             Verifycommand.validate_service_mode_parsed_path_args,
             Verifycommand.validate_service_mode_file_input_command,
+            Verifycommand.validate_service_mode_enforcement_file_command,
             Verifycommand.validate_service_mode_sensitive_file_reference,
         ):
             error = validator(command_tokens, request_temp_dir)
@@ -692,6 +693,35 @@ class Verifycommand:
                 return Verifycommand._HOST_FS_MSG
             return None
 
+        return None
+
+    @staticmethod
+    def validate_service_mode_enforcement_file_command(command_tokens, request_temp_dir=None):
+        """enterprise-role --enforcement KEY:$FILE=<path> reads or creates <path> on the host.
+
+        Only a path inside this request's temp dir (the FILEDATA substitution) is allowed.
+        Fails closed when the arguments cannot be parsed.
+        """
+        if not command_tokens or command_tokens[0].lower() not in ('enterprise-role', 'er'):
+            return None
+        from ...commands.enterprise import enterprise_role_parser
+        parser = copy.deepcopy(enterprise_role_parser)
+        for action in parser._actions:
+            action.required = False
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                ns, _ = parser.parse_known_args(command_tokens[1:])
+        except (Exception, SystemExit):
+            return Verifycommand._HOST_FS_MSG + (
+                ': the enforcement arguments of this command could not be validated'
+            )
+        for enforcement in getattr(ns, 'enforcements', None) or []:
+            _, _, value = enforcement.partition(':')
+            value = value.strip()
+            if value[:6].upper() == '$FILE=' or '$FILE=' in value.upper():
+                path = value.split('=', 1)[1].strip() if '=' in value else ''
+                if not Verifycommand._is_service_temp_path(path, request_temp_dir):
+                    return Verifycommand._HOST_FS_MSG
         return None
 
     @staticmethod
