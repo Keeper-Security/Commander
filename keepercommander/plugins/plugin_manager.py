@@ -202,7 +202,7 @@ def get_rotation_record_kwargs(record):
     return plugin_kwargs
 
 
-def get_plugin(record, rotate_name, plugin_name=None, host=None, port=None):
+def get_plugin(record, rotate_name, plugin_name=None, host=None, port=None, login=None):
     """Load plugin based on given record and alt identifier
 
     Return plugin_name (str), plugin (object with rotate method)
@@ -218,6 +218,8 @@ def get_plugin(record, rotate_name, plugin_name=None, host=None, port=None):
     plugin_kwargs = {}
     plugin_kwargs.update(cmdr_kwargs)
     plugin_kwargs.update(get_rotation_record_kwargs(record))
+    if login is not None:
+        plugin_kwargs['login'] = login
     if 'host' in plugin_kwargs:
         server = plugin_kwargs['host']
         h, sep, p = server.partition(':')

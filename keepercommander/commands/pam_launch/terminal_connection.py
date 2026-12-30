@@ -1716,10 +1716,9 @@ def _open_terminal_webrtc_tunnel(params: KeeperParams,
         # if 'protocol_specific' in settings and settings['protocol_specific']:
         #     offer_data["protocolSettings"] = settings['protocol_specific']
 
-        secret_params = ('password', 'private-key', 'passphrase', 'client-key')
-        logged_offer = dict(offer_data, guacd_params={
-            k: '***' if k in secret_params else v for k, v in offer_guacd_params.items()})
-        logging.debug(f"Sending initial offer with connection parameters: {json.dumps(logged_offer, indent=2)}")
+        # Never serialize the offer into logs: guacd_params can contain vault
+        # credentials and private keys, including fields not known to this code.
+        logging.debug("Sending initial offer for protocol %s to gateway %s", protocol, gateway_uid)
         data_bytes = string_to_bytes(json.dumps(offer_data))
         encrypted_data = tunnel_encrypt(symmetric_key, data_bytes)
 

@@ -50,13 +50,19 @@ rotate_parser.add_argument(
 rotate_parser.add_argument('--plugin', dest='plugin', action='store', help='Force rotation plugin (optional)')
 rotate_parser.add_argument('--host', dest='host', action='store', help='Optional host (override record value)')
 rotate_parser.add_argument('--port', dest='port', action='store', help='Optional port (override record value)')
+rotate_parser.add_argument(
+    '--login', dest='login', action='store',
+    help='Optional login to rotate (overrides the record, applies to every --match result, and is saved back on '
+         'success)'
+)
 rotate_parser.add_argument('-r', '--rules', dest='rules', action='store', help='Optional rules (override record value)')
 rotate_parser.add_argument(
     '-l', '--length', type=int, dest='length', action='store', help='Optional password length (override record value)'
 )
 rotate_parser.add_argument('--password', dest='password', action='store', help='Optional new password')
 rotate_parser.add_argument(
-    '--force', dest='force', action='store_true', help='force all matches to rotate without prompt'
+    '--force', dest='force', action='store_true',
+    help='force all matches to rotate without prompt (Windows rotations require --login)'
 )
 rotate_parser.add_argument(
     'name', nargs='?', type=str, action='store', help='record UID or name assigned to rotate command'
@@ -191,6 +197,39 @@ def update_custom_text_fields(record, new_field_dict):
             record.custom.append(CustomField({'type': 'text', 'name': k, 'value': v}))
 
 
+def _get_record_login(record):
+    if isinstance(record, PasswordRecord):
+        return record.login
+    if isinstance(record, TypedRecord):
+        login_field = record.get_typed_field('login')
+        if login_field:
+            return login_field.get_default_value(str)
+    return None
+
+
+def _set_record_login(record, login):
+    """Set or clear the login field on a rotation record."""
+    if isinstance(record, PasswordRecord):
+        record.login = login
+    elif isinstance(record, TypedRecord):
+        login_field = record.get_typed_field('login')
+        if login_field:
+            if login is None:
+                record.fields.remove(login_field)
+            else:
+                login_field.value = [login]
+        elif login is not None:
+            record.fields.append(TypedField({'type': 'login', 'value': [login]}))
+
+
+def _confirm_rotation(prompt):
+    try:
+        return confirm(prompt)
+    except EOFError:
+        logging.error('Password rotation requires confirmation, but no interactive input is available.')
+        return False
+
+
 def update_password(params, record, new_password, plugin):
     if hasattr(plugin, 'update_password'):
         plugin.update_password(record, new_password)
@@ -252,8 +291,12 @@ def get_new_password(plugin, rules=None, length=None):
 
 
 def rotate_password(params, record_uid, rotate_name=None, plugin_name=None, host=None, port=None, rules=None,
-                    length=None, new_password=None):
+                    length=None, new_password=None, login=None, force=False, confirm_record=False):
     """ Rotate the password for the specified record """
+    if login is not None and not login.strip():
+        logging.error('The login override cannot be empty.')
+        return False
+
     api.sync_down(params)
     record = KeeperRecord.load(params, record_uid)
     if api.resolve_record_write_path(params, record_uid) is None:
@@ -263,7 +306,7 @@ def rotate_password(params, record_uid, rotate_name=None, plugin_name=None, host
         )
         return False
 
-    rs = plugin_manager.get_plugin(record, rotate_name, plugin_name, host, port)
+    rs = plugin_manager.get_plugin(record, rotate_name, plugin_name, host, port, login)
     if not isinstance(rs, tuple):
         return False
     if len(rs) != 3:
@@ -271,6 +314,22 @@ def rotate_password(params, record_uid, rotate_name=None, plugin_name=None, host
 
     plugin_name, plugin_kwargs, plugin = rs
     if not plugin:
+        return False
+
+    if plugin_name == 'windows':
+        target_login = plugin_kwargs.get('login')
+        if force and login is None:
+            logging.error(
+                'Windows password rotation with --force requires an explicit --login target.'
+            )
+            return False
+        if not force and not _confirm_rotation(
+            f'Rotate Windows account "{target_login}" for record "{record.title}"?'
+        ):
+            logging.info('Password rotation cancelled.')
+            return False
+    elif confirm_record and not force and not _confirm_rotation(f'Rotate password for record {record.title}?'):
+        logging.info('Password rotation cancelled.')
         return False
 
     if new_password is None:
@@ -311,6 +370,11 @@ def rotate_password(params, record_uid, rotate_name=None, plugin_name=None, host
         )
         return False
 
+    original_login = _get_record_login(record)
+    if login is not None:
+        # Keep the stored login aligned with the account whose password was reset.
+        _set_record_login(record, plugin_kwargs.get('login'))
+
     if update_password(params, record, new_password, plugin):
         api.sync_down(params)
         new_record = KeeperRecord.load(params, record_uid)
@@ -319,10 +383,14 @@ def rotate_password(params, record_uid, rotate_name=None, plugin_name=None, host
         logging.info(f'Password rotation successful for record "{new_record.title}".')
         return True
     elif hasattr(plugin, 'revert') and plugin.revert(record, new_password):
+        if login is not None:
+            _set_record_login(record, original_login)
         logging.warning(
             f'Unable to update the record "{record.title}" (uid=[{record.record_uid}]), so the rotation was reverted.'
         )
     else:
+        if login is not None:
+            _set_record_login(record, original_login)
         if hasattr(plugin, 'revert_failed_msg'):
             plugin.revert_failed_msg()
         else:
@@ -382,7 +450,8 @@ class RecordRotateCommand(Command):
                 rotate_password(
                     params, record_uid, rotate_name=rotate_name, plugin_name=kwargs.get('plugin'),
                     host=kwargs.get('host'), port=kwargs.get('port'), rules=kwargs.get('rules'),
-                    length=kwargs.get('length'), new_password=kwargs.get('password')
+                    length=kwargs.get('length'), new_password=kwargs.get('password'),
+                    login=kwargs.get('login'), force=force
                 )
                 if print_result:
                     record = api.get_record(params, record_uid)
@@ -394,14 +463,14 @@ class RecordRotateCommand(Command):
             for r in results:
                 if r.version not in (2, 3):
                     continue
-                if force or confirm(f'Rotate password for record {r.title}?'):
-                    rotate_password(
-                        params, r.record_uid, plugin_name=kwargs.get('plugin'), new_password=kwargs.get('password'),
-                        host=kwargs.get('host'), port=kwargs.get('port'), rules=kwargs.get('rules')
-                    )
-                    if print_result:
-                        record = api.get_record(params, r.record_uid)
-                        record.display()
+                rotate_password(
+                    params, r.record_uid, plugin_name=kwargs.get('plugin'), new_password=kwargs.get('password'),
+                    host=kwargs.get('host'), port=kwargs.get('port'), rules=kwargs.get('rules'),
+                    login=kwargs.get('login'), force=force, confirm_record=True
+                )
+                if print_result:
+                    record = api.get_record(params, r.record_uid)
+                    record.display()
         else:
             RecordRotateCommand.find_endpoints(params)
             if RecordRotateCommand.Endpoints:
