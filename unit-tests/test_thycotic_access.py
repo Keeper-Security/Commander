@@ -72,17 +72,17 @@ class TestThycoticImportTarget(TestCase):
 
     def test_user_at_https_url_is_not_double_prefixed(self):
         username, host = self._parse(
-            'user@https://metron.secretservercloud.com/')
+            'user@https://sometenant.secretservercloud.com/')
         self.assertEqual(username, 'user')
-        self.assertEqual(host, 'https://metron.secretservercloud.com')
+        self.assertEqual(host, 'https://sometenant.secretservercloud.com')
         auth = thycotic.ThycoticAuth(host)
-        self.assertEqual(auth.base_url, 'https://metron.secretservercloud.com/')
+        self.assertEqual(auth.base_url, 'https://sometenant.secretservercloud.com/')
         self.assertNotIn('https://https://', auth.base_url + 'oauth2/token')
 
     def test_user_at_bare_host_gets_one_scheme(self):
-        username, host = self._parse('user@metron.secretservercloud.com')
+        username, host = self._parse('user@sometenant.secretservercloud.com')
         self.assertEqual(username, 'user')
-        self.assertEqual(host, 'https://metron.secretservercloud.com/')
+        self.assertEqual(host, 'https://sometenant.secretservercloud.com/')
 
     def test_bare_tenant_keeps_username_and_cloud_host(self):
         username, host = self._parse('user@acme')
@@ -90,9 +90,32 @@ class TestThycoticImportTarget(TestCase):
         self.assertEqual(host, 'https://acme.secretservercloud.com/')
 
     def test_full_url_leaves_username_empty(self):
-        username, host = self._parse('https://metron.secretservercloud.com/')
+        username, host = self._parse('https://sometenant.secretservercloud.com/')
         self.assertEqual(username, '')
-        self.assertEqual(host, 'https://metron.secretservercloud.com/')
+        self.assertEqual(host, 'https://sometenant.secretservercloud.com/')
+
+    def test_host_with_port_becomes_https(self):
+        self.assertEqual(parse_thycotic_import_target('user@ss.example.com:443'),
+                         ('user', 'https://ss.example.com:443/'))
+        self.assertEqual(parse_thycotic_import_target('user@ss.example.com:8443/SecretServer'),
+                         ('user', 'https://ss.example.com:8443/SecretServer/'))
+
+    def test_http_url_is_rejected_before_auth(self):
+        self.assertIsNone(parse_thycotic_import_target('http://sometenant.secretservercloud.com/'))
+        self.assertIsNone(parse_thycotic_import_target('HTTP://sometenant.secretservercloud.com/'))
+        self.assertIsNone(parse_thycotic_import_target('ftp://sometenant.secretservercloud.com/'))
+        self.assertIsNone(parse_thycotic_import_target('http://'))
+        self.assertIsNone(parse_thycotic_import_target('https://'))
+        self.assertIsNone(parse_thycotic_import_target('https:///path'))
+        self.assertIsNone(parse_thycotic_import_target('https://[::1'))
+        self.assertIsNone(parse_thycotic_import_target('user@http://sometenant.secretservercloud.com/'))
+        self.assertIsNone(parse_thycotic_import_target('alice@http://'))
+        with self.assertLogs(level='WARNING') as logged:
+            self.assertIsNone(parse_thycotic_import_target('alice@http://ss.example.com/'))
+        self.assertFalse(any('alice' in message for message in logged.output))
+        with self.assertRaises(ValueError) as raised:
+            thycotic.ThycoticAuth('http://sometenant.secretservercloud.com/')
+        self.assertIn('HTTPS', str(raised.exception))
 
 
 class TestThycoticFolderAcl(TestCase):
@@ -898,6 +921,18 @@ class TestPermissionEdgeCases(TestCase):
         self.assertEqual(url('acme/'), 'https://acme.secretservercloud.com/')
         self.assertEqual(url('https://ss.example.com/'), 'https://ss.example.com')
         self.assertEqual(url('ss.example.com'), 'https://ss.example.com/')
+        self.assertEqual(url('ss.example.com:443'), 'https://ss.example.com:443/')
+        self.assertEqual(url('ss.example.com:8443/SecretServer'), 'https://ss.example.com:8443/SecretServer/')
+        with self.assertRaises(ValueError):
+            url('http://ss.example.com/')
+        with self.assertRaises(ValueError):
+            url('HTTP://ss.example.com/')
+        with self.assertRaises(ValueError):
+            url('http://')
+        with self.assertRaises(ValueError):
+            url('https://')
+        with self.assertRaises(ValueError):
+            url('https:///path')
 
     def test_import_target_without_host_is_rejected(self):
         self.assertIsNone(parse_thycotic_import_target('user@'))
@@ -1721,3 +1756,90 @@ class TestThycoticAuthTlsVerification(TestCase):
             auth._get('https://ss.example.com/api/v1/secrets/1')
         get.assert_called_once()
         self.assertIs(get.call_args.kwargs['verify'], True)
+
+    def test_http_base_url_is_rejected_before_password_post(self):
+        with mock.patch.object(thycotic.requests, 'post') as post:
+            for bad_url in ('http://ss.example.com', 'ftp://ss.example.com', 'https://', '   ', ''):
+                with self.assertRaises(ValueError) as raised:
+                    thycotic.ThycoticAuth(bad_url)
+                self.assertIn('HTTPS', str(raised.exception))
+            post.assert_not_called()
+
+    def test_authenticate_refuses_http_and_disables_redirects(self):
+        auth = thycotic.ThycoticAuth('https://ss.example.com')
+        auth.base_url = 'http://ss.example.com/'
+        with mock.patch.object(thycotic.requests, 'post') as post:
+            with self.assertRaises(ValueError) as raised:
+                auth.authenticate('alice', 'secret')
+            self.assertIn('HTTPS', str(raised.exception))
+            post.assert_not_called()
+
+        auth = thycotic.ThycoticAuth('https://ss.example.com')
+        totp_required = self._token_response(status_code=400, payload={'error': 'TOTP required'})
+        ok = self._token_response()
+        with mock.patch.object(thycotic.requests, 'post', side_effect=[totp_required, ok]) as post:
+            auth.authenticate('alice', 'secret', on_totp=lambda: '123456')
+        self.assertEqual(post.call_count, 2)
+        for call in post.call_args_list:
+            self.assertIs(call.kwargs['allow_redirects'], False)
+
+    def test_authenticate_totp_retry_refuses_mutated_http_base_url(self):
+        auth = thycotic.ThycoticAuth('https://ss.example.com')
+        totp_required = self._token_response(status_code=400, payload={'error': 'TOTP required'})
+
+        def downgrade_then_totp():
+            auth.base_url = 'http://ss.example.com/'
+            return '123456'
+
+        with mock.patch.object(thycotic.requests, 'post', return_value=totp_required) as post:
+            with self.assertRaises(ValueError):
+                auth.authenticate('alice', 'secret', on_totp=downgrade_then_totp)
+        post.assert_called_once()
+
+    def test_refresh_auth_token_refuses_http_and_disables_redirects(self):
+        auth = thycotic.ThycoticAuth('https://ss.example.com')
+        auth.refresh_token = 'ref-old'
+        auth.base_url = 'http://ss.example.com/'
+        with mock.patch.object(thycotic.requests, 'post') as post:
+            with self.assertRaises(ValueError):
+                auth.refresh_auth_token()
+            post.assert_not_called()
+
+        auth = thycotic.ThycoticAuth('https://ss.example.com')
+        auth.refresh_token = 'ref-old'
+        with mock.patch.object(thycotic.requests, 'post', return_value=self._token_response()) as post:
+            auth.refresh_auth_token()
+        post.assert_called_once()
+        self.assertIs(post.call_args.kwargs['allow_redirects'], False)
+
+    def test_secret_read_refuses_http_and_disables_redirects(self):
+        auth = thycotic.ThycoticAuth('https://ss.example.com')
+        with mock.patch.object(thycotic.requests, 'get') as get:
+            with self.assertRaises(ValueError) as raised:
+                auth._get('http://ss.example.com/api/v1/secrets/1')
+            self.assertIn('HTTPS', str(raised.exception))
+            get.assert_not_called()
+
+        ok = mock.Mock(status_code=200)
+        with mock.patch.object(thycotic.requests, 'get', return_value=ok) as get:
+            auth._get('https://ss.example.com/api/v1/secrets/1')
+        get.assert_called_once()
+        self.assertIs(get.call_args.kwargs['allow_redirects'], False)
+
+        auth.base_url = 'http://ss.example.com/'
+        with mock.patch.object(thycotic.requests, 'get') as get, \
+                mock.patch.object(thycotic.time, 'sleep') as sleep:
+            with self.assertRaises(ValueError):
+                auth._read_entity('/v1/secrets/1')
+            get.assert_not_called()
+            sleep.assert_not_called()
+
+    def test_connect_to_server_rejects_http_and_blank_before_credentials(self):
+        with mock.patch.object(thycotic.requests, 'post') as post, \
+                mock.patch('builtins.input') as prompt:
+            for bad_url in ('http://ss.example.com', 'http://', 'https://', '   '):
+                result = thycotic.ThycoticMixin.connect_to_server(
+                    url=bad_url, username='alice', password='secret')
+                self.assertIsNone(result)
+            post.assert_not_called()
+            prompt.assert_not_called()

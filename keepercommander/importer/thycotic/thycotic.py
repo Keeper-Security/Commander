@@ -312,6 +312,31 @@ _FIELD_RECORD_TYPES = (
     ({'healthcare-provider-name'}, 'healthInsurance'),
 )
 _HOST_FIELDS = {'host', 'server', 'ip-address---host-name'}
+_HTTPS_REQUIRED = 'Thycotic Secret Server URL must use HTTPS'
+
+
+def secret_server_url_scheme(url):
+    # type: (Optional[str]) -> str
+    """Return http/https only when the value is an absolute URL.
+
+    urlparse('ss.example.com:443') reports scheme 'ss.example.com'. A host
+    and port with no scheme must stay scheme-less so it can become HTTPS.
+    """
+    url = (url or '').strip()
+    if '://' not in url:
+        return ''
+    return (urlparse(url).scheme or '').lower()
+
+
+def require_https_secret_server_url(url):
+    # type: (Optional[str]) -> str
+    """Return the URL only when it uses HTTPS with a hostname. Raise otherwise."""
+    url = (url or '').strip()
+    if secret_server_url_scheme(url) != 'https':
+        raise ValueError(_HTTPS_REQUIRED)
+    if not urlparse(url).hostname:
+        raise ValueError(_HTTPS_REQUIRED)
+    return url
 
 
 def _detect_record_type(template_name, items, loaded_record_types):
@@ -333,11 +358,14 @@ class ThycoticMixin:
     @staticmethod
     def url_from_tenant(tenant):  # type: (Optional[str]) -> str
         """Build a Secret Server base URL from a shell variable. Nothing is printed."""
-        tenant = (tenant or '').strip().rstrip('/')
+        raw = (tenant or '').strip()
+        if not raw:
+            return ''
+        if secret_server_url_scheme(raw):
+            return require_https_secret_server_url(raw).rstrip('/')
+        tenant = raw.rstrip('/')
         if not tenant:
             return ''
-        if tenant.startswith('https://') or tenant.startswith('http://'):
-            return tenant
         if '.' not in tenant:
             tenant = '{0}.secretservercloud.com'.format(tenant)
         return 'https://{0}/'.format(tenant)
@@ -354,9 +382,14 @@ class ThycoticMixin:
                 logging.warning('Thycotic Host or URL is required')
                 return
 
-        url = ThycoticMixin.url_from_tenant(url)
-        if not url.startswith('http'):
-            url = f'https://{url}'
+        try:
+            url = ThycoticMixin.url_from_tenant(url)
+        except ValueError as e:
+            logging.warning('%s', e)
+            return
+        if not url:
+            logging.warning('Thycotic Host or URL is required')
+            return
 
         if not username:
             username = input('...' + 'Thycotic Username'.rjust(30) + ': ')
@@ -1326,12 +1359,20 @@ def parse_thycotic_import_target(filename):
     sends the token request to a host named https.
     """
     filename = (filename or '').strip()
-    if filename.startswith('https://') or filename.startswith('http://'):
-        return '', filename
+    try:
+        if secret_server_url_scheme(filename):
+            return '', require_https_secret_server_url(filename)
+    except ValueError as e:
+        logging.warning('%s', e)
+        return None
     username, sep, host = filename.partition('@')
     if not sep or not host.strip():
         return None
-    host = ThycoticMixin.url_from_tenant(host.strip())
+    try:
+        host = ThycoticMixin.url_from_tenant(host.strip())
+    except ValueError as e:
+        logging.warning('%s', e)
+        return None
     if not host:
         return None
     return username, host
@@ -3607,6 +3648,7 @@ class ThycoticAuth:
 
     def __init__(self, base_url, checkout_comment=None):
         # type: (str, Optional[str]) -> None
+        base_url = require_https_secret_server_url(base_url)
         if not base_url.endswith('/'):
             base_url += '/'
         self.base_url = base_url
@@ -3622,10 +3664,17 @@ class ThycoticAuth:
         self._version_lock = threading.Lock()
         self._version_probe_failed_at = None  # type: Optional[float]
         self.verify_tls = True
+        self._allow_redirects = False
         if not self.verify_tls:
             warnings.simplefilter('ignore', InsecureRequestWarning)
 
+    def _require_https_connection(self, url=None):
+        # type: (Optional[str]) -> None
+        target = url if url is not None else self.base_url
+        require_https_secret_server_url(target)
+
     def authenticate(self, username, password, on_totp=None):  # type: (str, str, Optional[Callable[[], str]]) -> None
+        self._require_https_connection()
         if isinstance(username, str):
             username = username.strip()
         request_data = {
@@ -3641,16 +3690,17 @@ class ThycoticAuth:
             'Secret Server token request password_length=%d proxy=%s',
             len(password or ''), 'yes' if self.proxy else 'no')
         rs = requests.post(self.base_url + 'oauth2/token', data=request_data, headers=headers,
-                           verify=self.verify_tls, proxies=self.proxy)
+                           verify=self.verify_tls, proxies=self.proxy, allow_redirects=self._allow_redirects)
         if rs.status_code != 200:
             if rs.status_code == 400:
                 error = self._json_message(rs, 'error')
                 if 'totp' in error.lower() and callable(on_totp):
                     code = on_totp()
                     if code:
+                        self._require_https_connection()
                         request_data['OTP'] = code
                         rs = requests.post(self.base_url + 'oauth2/token', data=request_data, headers=headers,
-                                           verify=self.verify_tls, proxies=self.proxy)
+                                           verify=self.verify_tls, proxies=self.proxy, allow_redirects=self._allow_redirects)
         if rs.status_code == 200:
             auth_rs = rs.json()
             self.access_token = auth_rs['access_token']
@@ -3661,6 +3711,7 @@ class ThycoticAuth:
             raise Exception(self._error_message(rs, 'error'))
 
     def refresh_auth_token(self):
+        self._require_https_connection()
         if not self.refresh_token:
             raise Exception('Not logged in')
         request_data = {
@@ -3672,7 +3723,7 @@ class ThycoticAuth:
             'Content-Type': 'application/x-www-form-urlencoded'
         }
         rs = requests.post(self.base_url + 'oauth2/token', data=request_data, headers=headers,
-                           verify=self.verify_tls, proxies=self.proxy)
+                           verify=self.verify_tls, proxies=self.proxy, allow_redirects=self._allow_redirects)
         if rs.status_code == 200:
             auth_rs = rs.json()
             self.access_token = auth_rs['access_token']
@@ -3701,9 +3752,11 @@ class ThycoticAuth:
 
     def _get(self, url, **kwargs):  # type: (str, ...) -> requests.Response
         """GET that waits and retries when Secret Server answers 429 Too Many Requests."""
+        self._require_https_connection(url)
         attempt = 0
         while True:
-            rs = requests.get(url, verify=self.verify_tls, proxies=self.proxy, **kwargs)
+            rs = requests.get(url, verify=self.verify_tls, proxies=self.proxy,
+                              allow_redirects=self._allow_redirects, **kwargs)
             if rs.status_code != 429 or attempt >= self.max_throttle_retries:
                 return rs
             attempt += 1
@@ -4034,6 +4087,7 @@ class ThycoticAuth:
         On success only data is set. On failure status, message and error_code
         describe it (see _EntityResponse).
         """
+        self._require_https_connection()
         self.ensure_auth_token()
         headers = {
             'Accept': 'application/json',
