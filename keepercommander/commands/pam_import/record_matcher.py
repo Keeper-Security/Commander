@@ -279,3 +279,35 @@ def match_record(index: RecordIndex, *,
     if decided is not None:
         return decided
     return not_found()
+
+
+def _strip_uid(item: dict) -> dict:
+    return {k: v for k, v in item.items() if k != 'uid'}
+
+
+def _strip_uids_from_list(items: list) -> list:
+    return [_strip_uid(item) for item in items if isinstance(item, dict)]
+
+
+def _strip_resource_uids(resource: dict) -> dict:
+    copy_res = _strip_uid(resource)
+    if isinstance(copy_res.get('users'), list):
+        copy_res['users'] = _strip_uids_from_list(copy_res['users'])
+    return copy_res
+
+
+def remove_record_uids(pam_data: dict) -> dict:
+    """Return a shallow copy of ``pam_data`` without ``uid`` on resources, users, nested users,
+    or SaaS configurations. Non-dict entries are dropped so JSON-string records cannot bypass
+    UID removal (matching ``import_items.load_items``). Does not mutate *pam_data*."""
+    if not isinstance(pam_data, dict):
+        return pam_data
+    out = dict(pam_data)
+    for key in ('users', 'saas_configurations'):
+        if isinstance(out.get(key), list):
+            out[key] = _strip_uids_from_list(out[key])
+    if isinstance(out.get('resources'), list):
+        out['resources'] = [
+            _strip_resource_uids(res) for res in out['resources'] if isinstance(res, dict)
+        ]
+    return out
