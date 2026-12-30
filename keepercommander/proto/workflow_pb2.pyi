@@ -25,6 +25,20 @@ class AccessCondition(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     AC_REASON: _ClassVar[AccessCondition]
     AC_TICKET: _ClassVar[AccessCondition]
 
+class WorkflowKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    WK_ELEVATION: _ClassVar[WorkflowKind]
+    WK_CREDENTIAL: _ClassVar[WorkflowKind]
+    WK_LAUNCH: _ClassVar[WorkflowKind]
+    WK_ENTITLEMENT: _ClassVar[WorkflowKind]
+
+class EntitlementAccessLevel(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    EAL_NONE: _ClassVar[EntitlementAccessLevel]
+    EAL_READ: _ClassVar[EntitlementAccessLevel]
+    EAL_WRITE: _ClassVar[EntitlementAccessLevel]
+    EAL_ADMIN: _ClassVar[EntitlementAccessLevel]
+
 class DayOfWeek(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     DAY_OF_WEEK_UNSPECIFIED: _ClassVar[DayOfWeek]
@@ -50,6 +64,14 @@ AC_MFA: AccessCondition
 AC_TIME: AccessCondition
 AC_REASON: AccessCondition
 AC_TICKET: AccessCondition
+WK_ELEVATION: WorkflowKind
+WK_CREDENTIAL: WorkflowKind
+WK_LAUNCH: WorkflowKind
+WK_ENTITLEMENT: WorkflowKind
+EAL_NONE: EntitlementAccessLevel
+EAL_READ: EntitlementAccessLevel
+EAL_WRITE: EntitlementAccessLevel
+EAL_ADMIN: EntitlementAccessLevel
 DAY_OF_WEEK_UNSPECIFIED: DayOfWeek
 MONDAY: DayOfWeek
 TUESDAY: DayOfWeek
@@ -127,8 +149,18 @@ class WorkflowStatus(_message.Message):
     canForceCheckIn: bool
     def __init__(self, stage: _Optional[_Union[WorkflowStage, str]] = ..., conditions: _Optional[_Iterable[_Union[AccessCondition, str]]] = ..., approvedBy: _Optional[_Iterable[_Union[WorkflowApproval, _Mapping]]] = ..., startedOn: _Optional[int] = ..., expiresOn: _Optional[int] = ..., escalated: _Optional[bool] = ..., checkedOutBy: _Optional[str] = ..., canForceCheckIn: _Optional[bool] = ...) -> None: ...
 
+class WorkflowEntitlement(_message.Message):
+    __slots__ = ("id", "accessLevel", "requestedAccessLevel")
+    ID_FIELD_NUMBER: _ClassVar[int]
+    ACCESSLEVEL_FIELD_NUMBER: _ClassVar[int]
+    REQUESTEDACCESSLEVEL_FIELD_NUMBER: _ClassVar[int]
+    id: str
+    accessLevel: EntitlementAccessLevel
+    requestedAccessLevel: EntitlementAccessLevel
+    def __init__(self, id: _Optional[str] = ..., accessLevel: _Optional[_Union[EntitlementAccessLevel, str]] = ..., requestedAccessLevel: _Optional[_Union[EntitlementAccessLevel, str]] = ...) -> None: ...
+
 class WorkflowProcess(_message.Message):
-    __slots__ = ("flowUid", "userId", "resource", "startedOn", "expiresOn", "reason", "mfaVerified", "externalRef", "user", "workflowParameters", "escalated", "ephemeral")
+    __slots__ = ("flowUid", "userId", "resource", "startedOn", "expiresOn", "reason", "mfaVerified", "externalRef", "user", "workflowParameters", "escalated", "ephemeral", "kind", "entitlements")
     FLOWUID_FIELD_NUMBER: _ClassVar[int]
     USERID_FIELD_NUMBER: _ClassVar[int]
     RESOURCE_FIELD_NUMBER: _ClassVar[int]
@@ -141,6 +173,8 @@ class WorkflowProcess(_message.Message):
     WORKFLOWPARAMETERS_FIELD_NUMBER: _ClassVar[int]
     ESCALATED_FIELD_NUMBER: _ClassVar[int]
     EPHEMERAL_FIELD_NUMBER: _ClassVar[int]
+    KIND_FIELD_NUMBER: _ClassVar[int]
+    ENTITLEMENTS_FIELD_NUMBER: _ClassVar[int]
     flowUid: bytes
     userId: int
     resource: _GraphSync_pb2.GraphSyncRef
@@ -153,7 +187,9 @@ class WorkflowProcess(_message.Message):
     workflowParameters: _containers.RepeatedCompositeFieldContainer[_NotificationCenter_pb2.NotificationParameter]
     escalated: bool
     ephemeral: bool
-    def __init__(self, flowUid: _Optional[bytes] = ..., userId: _Optional[int] = ..., resource: _Optional[_Union[_GraphSync_pb2.GraphSyncRef, _Mapping]] = ..., startedOn: _Optional[int] = ..., expiresOn: _Optional[int] = ..., reason: _Optional[bytes] = ..., mfaVerified: _Optional[bool] = ..., externalRef: _Optional[bytes] = ..., user: _Optional[str] = ..., workflowParameters: _Optional[_Iterable[_Union[_NotificationCenter_pb2.NotificationParameter, _Mapping]]] = ..., escalated: _Optional[bool] = ..., ephemeral: _Optional[bool] = ...) -> None: ...
+    kind: WorkflowKind
+    entitlements: _containers.RepeatedCompositeFieldContainer[WorkflowEntitlement]
+    def __init__(self, flowUid: _Optional[bytes] = ..., userId: _Optional[int] = ..., resource: _Optional[_Union[_GraphSync_pb2.GraphSyncRef, _Mapping]] = ..., startedOn: _Optional[int] = ..., expiresOn: _Optional[int] = ..., reason: _Optional[bytes] = ..., mfaVerified: _Optional[bool] = ..., externalRef: _Optional[bytes] = ..., user: _Optional[str] = ..., workflowParameters: _Optional[_Iterable[_Union[_NotificationCenter_pb2.NotificationParameter, _Mapping]]] = ..., escalated: _Optional[bool] = ..., ephemeral: _Optional[bool] = ..., kind: _Optional[_Union[WorkflowKind, str]] = ..., entitlements: _Optional[_Iterable[_Union[WorkflowEntitlement, _Mapping]]] = ...) -> None: ...
 
 class WorkflowApproval(_message.Message):
     __slots__ = ("userId", "user", "flowUid", "approvedOn")
@@ -180,34 +216,42 @@ class WorkflowContext(_message.Message):
     def __init__(self, workflowConfig: _Optional[_Union[WorkflowConfig, _Mapping]] = ..., workflow: _Optional[_Union[WorkflowProcess, _Mapping]] = ..., approvals: _Optional[_Iterable[_Union[WorkflowApproval, _Mapping]]] = ..., blocker: _Optional[_Union[WorkflowProcess, _Mapping]] = ...) -> None: ...
 
 class WorkflowState(_message.Message):
-    __slots__ = ("flowUid", "resource", "status")
+    __slots__ = ("flowUid", "resource", "status", "entitlements", "encryptedGrant")
     FLOWUID_FIELD_NUMBER: _ClassVar[int]
     RESOURCE_FIELD_NUMBER: _ClassVar[int]
     STATUS_FIELD_NUMBER: _ClassVar[int]
+    ENTITLEMENTS_FIELD_NUMBER: _ClassVar[int]
+    ENCRYPTEDGRANT_FIELD_NUMBER: _ClassVar[int]
     flowUid: bytes
     resource: _GraphSync_pb2.GraphSyncRef
     status: WorkflowStatus
-    def __init__(self, flowUid: _Optional[bytes] = ..., resource: _Optional[_Union[_GraphSync_pb2.GraphSyncRef, _Mapping]] = ..., status: _Optional[_Union[WorkflowStatus, _Mapping]] = ...) -> None: ...
+    entitlements: _containers.RepeatedCompositeFieldContainer[WorkflowEntitlement]
+    encryptedGrant: bytes
+    def __init__(self, flowUid: _Optional[bytes] = ..., resource: _Optional[_Union[_GraphSync_pb2.GraphSyncRef, _Mapping]] = ..., status: _Optional[_Union[WorkflowStatus, _Mapping]] = ..., entitlements: _Optional[_Iterable[_Union[WorkflowEntitlement, _Mapping]]] = ..., encryptedGrant: _Optional[bytes] = ...) -> None: ...
 
 class WorkflowAccessRequest(_message.Message):
-    __slots__ = ("resource", "reason", "ticket")
+    __slots__ = ("resource", "reason", "ticket", "entitlements")
     RESOURCE_FIELD_NUMBER: _ClassVar[int]
     REASON_FIELD_NUMBER: _ClassVar[int]
     TICKET_FIELD_NUMBER: _ClassVar[int]
+    ENTITLEMENTS_FIELD_NUMBER: _ClassVar[int]
     resource: _GraphSync_pb2.GraphSyncRef
     reason: bytes
     ticket: bytes
-    def __init__(self, resource: _Optional[_Union[_GraphSync_pb2.GraphSyncRef, _Mapping]] = ..., reason: _Optional[bytes] = ..., ticket: _Optional[bytes] = ...) -> None: ...
+    entitlements: _containers.RepeatedCompositeFieldContainer[WorkflowEntitlement]
+    def __init__(self, resource: _Optional[_Union[_GraphSync_pb2.GraphSyncRef, _Mapping]] = ..., reason: _Optional[bytes] = ..., ticket: _Optional[bytes] = ..., entitlements: _Optional[_Iterable[_Union[WorkflowEntitlement, _Mapping]]] = ...) -> None: ...
 
 class WorkflowApprovalOrDenial(_message.Message):
-    __slots__ = ("flowUid", "deny", "denialReason")
+    __slots__ = ("flowUid", "deny", "denialReason", "entitlements")
     FLOWUID_FIELD_NUMBER: _ClassVar[int]
     DENY_FIELD_NUMBER: _ClassVar[int]
     DENIALREASON_FIELD_NUMBER: _ClassVar[int]
+    ENTITLEMENTS_FIELD_NUMBER: _ClassVar[int]
     flowUid: bytes
     deny: bool
     denialReason: bytes
-    def __init__(self, flowUid: _Optional[bytes] = ..., deny: _Optional[bool] = ..., denialReason: _Optional[bytes] = ...) -> None: ...
+    entitlements: _containers.RepeatedCompositeFieldContainer[WorkflowEntitlement]
+    def __init__(self, flowUid: _Optional[bytes] = ..., deny: _Optional[bool] = ..., denialReason: _Optional[bytes] = ..., entitlements: _Optional[_Iterable[_Union[WorkflowEntitlement, _Mapping]]] = ...) -> None: ...
 
 class UserAccessState(_message.Message):
     __slots__ = ("workflows",)

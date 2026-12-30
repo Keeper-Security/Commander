@@ -23,6 +23,14 @@ from ...proto import workflow_pb2
 from ... import api, crypto, utils
 
 from .helpers import RecordResolver, WorkflowFormatter, sanitize_router_error, DashUidArgsMixin
+from .entitlements import (
+    check_approval_changes,
+    definitions_for,
+    describe_entitlements,
+    format_entitlement_line,
+    level_name,
+    parse_approval_specs,
+)
 
 
 class WorkflowGetApprovalRequestsCommand(Command):
@@ -119,11 +127,12 @@ class WorkflowGetApprovalRequestsCommand(Command):
     def _print_json(params, workflows):
         decrypt = WorkflowGetApprovalRequestsCommand._decrypt_param
         extract = WorkflowGetApprovalRequestsCommand._extract_param
+        definitions = {}
         requests = []
         for wf in workflows:
             rec_uid = utils.base64_url_encode(wf.resource.value)
             requested_by = wf.user or RecordResolver.resolve_user(params, wf.userId)
-            requests.append({
+            request = {
                 'flow_uid': utils.base64_url_encode(wf.flowUid),
                 'requested_by': requested_by,
                 'record_uid': rec_uid,
@@ -137,13 +146,20 @@ class WorkflowGetApprovalRequestsCommand(Command):
                 ),
                 'reason': decrypt(params, rec_uid, extract(wf, 'reason')),
                 'ticket': decrypt(params, rec_uid, extract(wf, 'ticket')),
-            })
+            }
+            if wf.entitlements:
+                request['entitlements'] = describe_entitlements(
+                    wf.entitlements, definitions_for(params, rec_uid, definitions),
+                )
+            requests.append(request)
         print(json.dumps({'requests': requests}, indent=2))
 
     @staticmethod
     def _print_table(params, workflows):
         decrypt = WorkflowGetApprovalRequestsCommand._decrypt_param
         extract = WorkflowGetApprovalRequestsCommand._extract_param
+        with_entitlements = any(wf.entitlements for wf in workflows)
+        definitions = {}
         rows = []
         for wf in workflows:
             record_uid = utils.base64_url_encode(wf.resource.value) if wf.resource.value else ''
@@ -164,9 +180,20 @@ class WorkflowGetApprovalRequestsCommand(Command):
                 WorkflowFormatter.format_duration(wf.expiresOn - wf.startedOn)
                 if wf.expiresOn and wf.startedOn else ''
             )
-            rows.append([record_name, record_uid, flow_uid, requested_by, reason, ticket, started, expires, duration])
+            row = [record_name, record_uid, flow_uid, requested_by, reason, ticket, started, expires, duration]
+            if with_entitlements:
+                entitlements = ''
+                if wf.entitlements:
+                    described = describe_entitlements(
+                        wf.entitlements, definitions_for(params, record_uid, definitions),
+                    )
+                    entitlements = '\n'.join(format_entitlement_line(e) for e in described)
+                row.append(entitlements)
+            rows.append(row)
 
         headers = ['Record Name', 'Record UID', 'Flow UID', 'Requested By', 'Reason', 'Ticket', 'Started', 'Expires', 'Duration']
+        if with_entitlements:
+            headers.append('Entitlements')
         print()
         dump_report_data(rows, headers=headers)
         print()
@@ -178,6 +205,9 @@ class WorkflowApproveCommand(DashUidArgsMixin, Command):
         description='Approve a workflow access request',
     )
     parser.add_argument('flow_uid', help='Flow UID of the workflow to approve')
+    parser.add_argument('--entitlement', dest='entitlement', action='append', metavar='ID:LEVEL',
+                        help='Lower a requested entitlement to LEVEL: read, write or admin, or remove it '
+                             'with none. Entitlements not listed keep their level. Repeatable.')
     parser.add_argument('--format', dest='format', action='store',
                         choices=['table', 'json'], default='table', help='Output format')
 
@@ -191,23 +221,53 @@ class WorkflowApproveCommand(DashUidArgsMixin, Command):
         except Exception:
             raise CommandError('', f'Invalid flow UID: "{flow_uid}"')
 
+        changes = parse_approval_specs(kwargs.get('entitlement') or [])
+        if changes:
+            self._check_changes(params, flow_uid_bytes, changes)
+
         approval = workflow_pb2.WorkflowApprovalOrDenial()
         approval.flowUid = flow_uid_bytes
         approval.deny = False
+        for entitlement_id, access_level in changes:
+            approval.entitlements.add(id=entitlement_id, accessLevel=access_level)
 
         try:
             _post_request_to_router(params, 'approve_or_deny_workflow_access', rq_proto=approval)
 
             if kwargs.get('format') == 'json':
                 result = {'status': 'success', 'flow_uid': flow_uid, 'action': 'approved'}
+                if changes:
+                    result['entitlements'] = [
+                        {'id': i, 'access_level': level_name(level)} for i, level in changes
+                    ]
                 print(json.dumps(result, indent=2))
             else:
                 print(f"\n{bcolors.OKGREEN}Access request approved{bcolors.ENDC}\n")
                 print(f"Flow UID: {flow_uid}")
+                if changes:
+                    print("Entitlement changes:")
+                    for i, level in changes:
+                        print(f"  - {i}: {level_name(level)}")
                 print()
 
         except Exception as e:
             raise CommandError('', f'Failed to approve request: {sanitize_router_error(e)}')
+
+    @staticmethod
+    def _check_changes(params, flow_uid_bytes, changes):
+        """Check the changes against the request; without its state, the server checks them alone."""
+        try:
+            st = workflow_pb2.WorkflowState()
+            st.flowUid = flow_uid_bytes
+            state = _post_request_to_router(
+                params, 'get_workflow_state',
+                rq_proto=st, rs_type=workflow_pb2.WorkflowState,
+            )
+        except Exception:
+            logging.debug('Failed to read the workflow to check entitlement changes', exc_info=True)
+            return
+        if state is not None:
+            check_approval_changes(state.entitlements, changes)
 
 
 class WorkflowDenyCommand(DashUidArgsMixin, Command):

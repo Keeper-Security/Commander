@@ -24,6 +24,7 @@ from .base import (
     parse_command_options,
 )
 from ..pam.jit_utils import is_jit_elevation_active
+from ..pam_cloud.entitlement_definitions import write_entitlement_definitions_to_graph
 from .keeper_ai_settings import (
     get_resource_admin_uid,
     set_resource_jit_settings,
@@ -260,6 +261,10 @@ def _run_step2_rbi(params, tdag, mach, pam_cfg_uid, errors_out=None):
         if ai_dag_dict and not set_resource_keeper_ai_settings(
                 params, mach.uid, ai_dag_dict, pam_cfg_uid, graph=tdag.linking_dag):
             _warn_settings_failed('KeeperAI', mach)
+    if isinstance(mach, PamCloudResourceObject) and mach.entitlements:
+        if not write_entitlement_definitions_to_graph(
+                params, mach.uid, mach.entitlements, tdag.linking_dag, pam_cfg_uid):
+            _warn_settings_failed('entitlement', mach)
     tdag.set_resource_allowed(**args)
     rbi_wf = getattr(getattr(mach, 'rbi_settings', None), 'workflow', None)
     if rbi_wf:

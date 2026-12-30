@@ -6,6 +6,7 @@ import sys
 
 from keepercommander.commands.base import Command, GroupCommand, RecordMixin
 from keepercommander.commands.pam_cloud import entra_sign_in
+from keepercommander.commands.pam_cloud.pam_cloud_entitlements import PAMCloudEntitlementCommand
 from keepercommander.commands.pam.pam_dto import GatewayAction
 from keepercommander.commands.pam.router_helper import (
     dispatch_streamed_access_elevation_action, dispatch_streamed_gateway_action, get_dag_leafs, make_uss_frame_parser)
@@ -41,6 +42,8 @@ class PAMCloudCommand(GroupCommand):
         super().__init__()
         self.register_command('generate-credentials', PAMCloudGenerateCredentialsCommand(),
                               'Generate a temporary cloud access token for a PAM cloud resource', 'gc')
+        self.register_command('entitlement', PAMCloudEntitlementCommand(),
+                              'Manage the entitlement definitions of a PAM cloud resource', 'e')
 
 
 def _resolve_configuration_record(params, configuration, linked_config_uids):

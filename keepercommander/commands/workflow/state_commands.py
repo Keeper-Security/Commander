@@ -22,7 +22,16 @@ from ...params import KeeperParams
 from ...proto import workflow_pb2
 from ... import utils
 
-from .helpers import RecordResolver, ProtobufRefBuilder, WorkflowFormatter, sanitize_router_error, is_workflow_exempt, print_exempt_message
+from .helpers import (
+    RecordResolver,
+    ProtobufRefBuilder,
+    WorkflowFormatter,
+    sanitize_router_error,
+    is_workflow_exempt,
+    print_exempt_message,
+    get_entitlement_workflow_state,
+)
+from .entitlements import definitions_for, describe_workflow_entitlements, print_workflow_entitlements
 
 
 def _ms_to_datetime_str(ts_ms: int) -> str:
@@ -31,6 +40,14 @@ def _ms_to_datetime_str(ts_ms: int) -> str:
 
 def _fmt_ts_or_empty(ts_ms: int) -> str:
     return _ms_to_datetime_str(ts_ms) if ts_ms else ''
+
+
+def _describe_entitlements(params, state, definitions):
+    """Entitlement JSON of a workflow state, or None for a workflow without entitlements."""
+    if not state.entitlements:
+        return None
+    record_uid = utils.base64_url_encode(state.resource.value)
+    return describe_workflow_entitlements(params, record_uid, state, definitions_for(params, record_uid, definitions))
 
 
 class WorkflowGetStateCommand(Command):
@@ -48,8 +65,12 @@ class WorkflowGetStateCommand(Command):
     def execute(self, params: KeeperParams, **kwargs):
         record_uid, record = RecordResolver.resolve(params, kwargs.get('record'))
         if is_workflow_exempt(params, record_uid):
-            print_exempt_message(kwargs.get('format', 'table'))
-            return
+            # Owners and approvers are exempt, except from an entitlement workflow.
+            response = get_entitlement_workflow_state(params, record_uid, record)
+            if response is None:
+                print_exempt_message(kwargs.get('format', 'table'))
+                return
+            return self._print(params, response, kwargs.get('format'))
 
         state = workflow_pb2.WorkflowState()
         record_uid_bytes = utils.base64_url_decode(record_uid)
@@ -68,13 +89,17 @@ class WorkflowGetStateCommand(Command):
                     print(f"\n{bcolors.WARNING}No workflow found for this record{bcolors.ENDC}\n")
                 return
 
-            if kwargs.get('format') == 'json':
-                self._print_json(params, response)
-            else:
-                self._print_table(params, response)
+            self._print(params, response, kwargs.get('format'))
 
         except Exception as e:
             raise CommandError('', f'Failed to get workflow state: {sanitize_router_error(e)}')
+
+    @staticmethod
+    def _print(params, response, fmt):
+        if fmt == 'json':
+            WorkflowGetStateCommand._print_json(params, response)
+        else:
+            WorkflowGetStateCommand._print_table(params, response)
 
     @staticmethod
     def _print_json(params, response):
@@ -97,6 +122,7 @@ class WorkflowGetStateCommand(Command):
                 for a in response.status.approvedBy
             ],
         }
+        result.update(_describe_entitlements(params, response, {}) or {})
         print(json.dumps(result, indent=2))
 
     @staticmethod
@@ -123,6 +149,10 @@ class WorkflowGetStateCommand(Command):
                 name = a.user if a.user else RecordResolver.resolve_user(params, a.userId)
                 suffix = f" at {_ms_to_datetime_str(a.approvedOn)}" if a.approvedOn else ''
                 print(f"  - {name}{suffix}")
+        described = _describe_entitlements(params, response, {})
+        if described:
+            print("Entitlements:")
+            print_workflow_entitlements(described)
         print()
 
 
@@ -204,31 +234,31 @@ class WorkflowGetUserAccessStateCommand(Command):
     @staticmethod
     def _print_json(params, response, checked_out_by=None):
         checked_out_by = checked_out_by or {}
-        result = {
-            'workflows': [
-                {
-                    'flow_uid': utils.base64_url_encode(wf.flowUid),
-                    'record_uid': utils.base64_url_encode(wf.resource.value),
-                    'record_name': RecordResolver.resolve_name(params, wf.resource),
-                    'stage': WorkflowFormatter.format_stage(wf.status.stage, wf.status),
-                    'conditions': [WorkflowFormatter.format_conditions([c]) for c in wf.status.conditions],
-                    'escalated': wf.status.escalated,
-                    'checked_out_by': checked_out_by.get(bytes(wf.flowUid)),
-                    'can_force_checkin': wf.status.canForceCheckIn,
-                    'started_on': wf.status.startedOn or None,
-                    'expires_on': wf.status.expiresOn or None,
-                    'approved_by': [
-                        {
-                            'user': a.user if a.user else RecordResolver.resolve_user(params, a.userId),
-                            'approved_on': a.approvedOn or None,
-                        }
-                        for a in wf.status.approvedBy
-                    ],
-                }
-                for wf in response.workflows
-            ],
-        }
-        print(json.dumps(result, indent=2))
+        definitions = {}
+        workflows = []
+        for wf in response.workflows:
+            workflow = {
+                'flow_uid': utils.base64_url_encode(wf.flowUid),
+                'record_uid': utils.base64_url_encode(wf.resource.value),
+                'record_name': RecordResolver.resolve_name(params, wf.resource),
+                'stage': WorkflowFormatter.format_stage(wf.status.stage, wf.status),
+                'conditions': [WorkflowFormatter.format_conditions([c]) for c in wf.status.conditions],
+                'escalated': wf.status.escalated,
+                'checked_out_by': checked_out_by.get(bytes(wf.flowUid)),
+                'can_force_checkin': wf.status.canForceCheckIn,
+                'started_on': wf.status.startedOn or None,
+                'expires_on': wf.status.expiresOn or None,
+                'approved_by': [
+                    {
+                        'user': a.user if a.user else RecordResolver.resolve_user(params, a.userId),
+                        'approved_on': a.approvedOn or None,
+                    }
+                    for a in wf.status.approvedBy
+                ],
+            }
+            workflow.update(_describe_entitlements(params, wf, definitions) or {})
+            workflows.append(workflow)
+        print(json.dumps({'workflows': workflows}, indent=2))
 
     @staticmethod
     def _print_table(params, response, checked_out_by=None):
@@ -255,3 +285,13 @@ class WorkflowGetUserAccessStateCommand(Command):
         print()
         dump_report_data(rows, headers=headers)
         print()
+
+        definitions = {}
+        for wf in response.workflows:
+            described = _describe_entitlements(params, wf, definitions)
+            if not described:
+                continue
+            flow_uid = utils.base64_url_encode(wf.flowUid) if wf.flowUid else ''
+            print(f"Entitlements: {RecordResolver.format_label(params, wf.resource)}, flow {flow_uid}")
+            print_workflow_entitlements(described)
+            print()

@@ -27,7 +27,16 @@ from .helpers import (
     is_workflow_exempt,
     print_exempt_message,
     submit_access_request,
+    get_entitlement_workflow_state,
     DashUidArgsMixin,
+)
+from .entitlements import (
+    PAM_CLOUD_RECORD_TYPE,
+    build_request_entitlements,
+    describe_entitlements,
+    format_entitlement_line,
+    is_pam_cloud_record,
+    load_definitions,
 )
 
 
@@ -43,6 +52,12 @@ class WorkflowRequestAccessCommand(Command):
                         help='Escalate a pending request to escalation approvers')
     parser.add_argument('-c', '--cancel', action='store_true',
                         help='Cancel a pending or active workflow request')
+    parser.add_argument('--entitlement', dest='entitlement', action='append', metavar='ID[:LEVEL]',
+                        help='Request an entitlement of a PAM Cloud record by ID, at LEVEL: read, write '
+                             'or admin. Without LEVEL, the level the record defines. Repeatable.')
+    parser.add_argument('--all-entitlements', dest='all_entitlements', action='store_true',
+                        help='Request every entitlement the PAM Cloud record defines, at its defined level. '
+                             '--entitlement sets another level for an ID.')
     parser.add_argument('--format', dest='format', action='store',
                         choices=['table', 'json'], default='table', help='Output format')
 
@@ -52,11 +67,14 @@ class WorkflowRequestAccessCommand(Command):
     def execute(self, params: KeeperParams, **kwargs):
         cancel = kwargs.get('cancel')
         escalate = kwargs.get('escalate')
+        has_entitlements = bool(kwargs.get('entitlement') or kwargs.get('all_entitlements'))
 
         if cancel and escalate:
             raise CommandError('', '--cancel and --escalate cannot be used together')
         if cancel and (kwargs.get('reason') or kwargs.get('ticket')):
             raise CommandError('', '--cancel cannot be used with --reason or --ticket')
+        if (cancel or escalate) and has_entitlements:
+            raise CommandError('', '--entitlement and --all-entitlements cannot be used with --cancel or --escalate')
 
         if cancel:
             return self._cancel(params, **kwargs)
@@ -65,18 +83,42 @@ class WorkflowRequestAccessCommand(Command):
         return self._request(params, **kwargs)
 
     @staticmethod
+    def _request_entitlements(params, record_uid, record, specs, all_entitlements):
+        if not is_pam_cloud_record(record):
+            raise CommandError(
+                '', f'Entitlements can only be requested on a {PAM_CLOUD_RECORD_TYPE} record. '
+                    f'Record "{record.title}" is of type "{record.record_type or "unknown"}".',
+            )
+        definitions = load_definitions(params, record_uid)
+        entitlements = build_request_entitlements(record.title, specs, all_entitlements, definitions)
+        return entitlements, definitions
+
+    @staticmethod
     def _request(params, **kwargs):
         record_uid, record = RecordResolver.resolve(params, kwargs.get('record'))
         RecordResolver.validate_workflow_record_type(record)
-        if is_workflow_exempt(params, record_uid):
+        entitlements, definitions = None, None
+        if kwargs.get('entitlement') or kwargs.get('all_entitlements'):
+            # Owners and approvers also need approval for entitlements, so no exemption applies.
+            entitlements, definitions = WorkflowRequestAccessCommand._request_entitlements(
+                params, record_uid, record, kwargs.get('entitlement') or [], bool(kwargs.get('all_entitlements')),
+            )
+        elif is_workflow_exempt(params, record_uid):
             print_exempt_message(kwargs.get('format', 'table'))
             return
         reason = kwargs.get('reason') or ''
         ticket = kwargs.get('ticket') or ''
 
         try:
-            submit_access_request(params, record_uid, reason=reason, ticket=ticket)
+            submit_access_request(params, record_uid, reason=reason, ticket=ticket, entitlements=entitlements)
 
+            requested = []
+            if entitlements:
+                requested = describe_entitlements(
+                    [workflow_pb2.WorkflowEntitlement(id=i, accessLevel=level, requestedAccessLevel=level)
+                     for i, level in entitlements],
+                    definitions,
+                )
             if kwargs.get('format') == 'json':
                 result = {
                     'status': 'success',
@@ -88,6 +130,10 @@ class WorkflowRequestAccessCommand(Command):
                     result['reason'] = reason
                 if ticket:
                     result['ticket'] = ticket
+                if requested:
+                    result['entitlements'] = [
+                        {'id': e['id'], 'name': e['name'], 'access_level': e['access_level']} for e in requested
+                    ]
                 print(json.dumps(result, indent=2))
             else:
                 print(f"\n{bcolors.OKGREEN}Access request sent{bcolors.ENDC}\n")
@@ -96,6 +142,10 @@ class WorkflowRequestAccessCommand(Command):
                     print(f"Reason: {reason}")
                 if ticket:
                     print(f"Ticket: {ticket}")
+                if requested:
+                    print("Entitlements:")
+                    for e in requested:
+                        print(f"  - {format_entitlement_line(e)}")
                 print("\nApprovers have been notified.")
                 print()
 
@@ -105,7 +155,7 @@ class WorkflowRequestAccessCommand(Command):
     @staticmethod
     def _escalate(params, **kwargs):
         record_uid, record = RecordResolver.resolve(params, kwargs.get('record'))
-        if is_workflow_exempt(params, record_uid):
+        if is_workflow_exempt(params, record_uid) and not get_entitlement_workflow_state(params, record_uid, record):
             print_exempt_message(kwargs.get('format', 'table'))
             return
         record_uid_bytes = utils.base64_url_decode(record_uid)

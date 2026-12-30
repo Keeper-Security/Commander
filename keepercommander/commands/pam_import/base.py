@@ -2419,6 +2419,7 @@ class PamCloudResourceObject(PamRemoteBrowserObject):
         self.type = self.RECORD_TYPE
         self.accountIdentifier = None   # accountNumber field, label pamCloudResourceAccountIdentifier
         self.jit_settings: Optional[DagJitSettingsObject] = None
+        self.entitlements: Optional[List[dict]] = None   # entitlement definitions, in the Gateway's JSON shape
 
     @classmethod
     def load(cls, data: Union[str, dict], rotation_params: Optional[PamRotationParams] = None):
@@ -2457,6 +2458,8 @@ class PamCloudResourceObject(PamRemoteBrowserObject):
                     logging.warning(f"""PAM Cloud "{obj.title}": jit_settings {", ".join(ignored)} not used for """
                                     "pamCloudResource (always IdP-provisioned) - ignored")
                 obj.jit_settings = jit
+        if isinstance(options, dict) and options.get("entitlements", None) is not None:
+            obj.entitlements = cls._load_entitlements(obj.title, options.get("entitlements"))
         # The Gateway copies rbiUrl into connection.url only when connection.protocol is http: always write it.
         if obj.rbi_settings is None:
             obj.rbi_settings = PamRemoteBrowserSettings(connection=ConnectionSettingsHTTP())
@@ -2464,6 +2467,23 @@ class PamCloudResourceObject(PamRemoteBrowserObject):
             obj.rbi_settings.connection = ConnectionSettingsHTTP()
         obj.validate_cloud()
         return obj
+
+    @staticmethod
+    def _load_entitlements(title, value) -> Optional[List[dict]]:
+        """`pam_settings.options.entitlements`: the definitions as `pam cloud entitlement add --file` takes them.
+        Definitions the Gateway would refuse are not imported."""
+        from ..pam_cloud.entitlement_definitions import validate_entitlement_definitions
+        from ...error import CommandError
+        if isinstance(value, dict) and "entitlements" in value:
+            value = value["entitlements"]
+        if not value:
+            return None
+        try:
+            validate_entitlement_definitions(value)
+        except CommandError as err:
+            logging.error(f"""PAM Cloud "{title}": pam_settings.options.entitlements not imported - {err.message}""")
+            return None
+        return value
 
     def validate_cloud(self):
         title = self.title

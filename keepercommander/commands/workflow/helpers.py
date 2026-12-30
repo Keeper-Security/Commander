@@ -19,6 +19,7 @@ from ...error import CommandError
 from ...params import KeeperParams
 from ...proto import workflow_pb2, GraphSync_pb2
 from ... import crypto, vault, utils
+from .entitlements import is_pam_cloud_record
 
 
 _PROTO_DUMP_RE = re.compile(
@@ -306,8 +307,10 @@ def start_workflow_for_record(params: KeeperParams, record_uid: str) -> None:
 
 
 def submit_access_request(params: KeeperParams, record_uid: str,
-                          reason: str = '', ticket: str = '') -> None:
-    """Send a workflow access request. Reason/ticket are encrypted with the record key."""
+                          reason: str = '', ticket: str = '',
+                          entitlements: Optional[List[Tuple[str, int]]] = None) -> None:
+    """Send a workflow access request. Reason/ticket are encrypted with the record key.
+    `entitlements` holds (id, EntitlementAccessLevel) pairs of a PAM Cloud record."""
     from ..pam.router_helper import _post_request_to_router
     record_uid_bytes = utils.base64_url_decode(record_uid)
     record = vault.KeeperRecord.load(params, record_uid)
@@ -331,8 +334,31 @@ def submit_access_request(params: KeeperParams, record_uid: str,
     if ticket:
         ticket_bytes = ticket.encode('utf-8') if isinstance(ticket, str) else ticket
         access_request.ticket = crypto.encrypt_aes_v2(ticket_bytes, record_key)
+    for entitlement_id, access_level in entitlements or ():
+        access_request.entitlements.add(id=entitlement_id, accessLevel=access_level)
 
     _post_request_to_router(params, 'request_workflow_access', rq_proto=access_request)
+
+
+def get_entitlement_workflow_state(params: KeeperParams, record_uid: str, record):
+    """The caller's workflow state on a PAM Cloud record when it is an entitlement workflow, else None.
+    Owners and approvers are not exempt from an entitlement workflow."""
+    if not is_pam_cloud_record(record):
+        return None
+    from ..pam.router_helper import _post_request_to_router
+    state_query = workflow_pb2.WorkflowState()
+    state_query.resource.CopyFrom(
+        ProtobufRefBuilder.record_ref(utils.base64_url_decode(record_uid), record.title)
+    )
+    try:
+        state = _post_request_to_router(
+            params, 'get_workflow_state',
+            rq_proto=state_query, rs_type=workflow_pb2.WorkflowState,
+        )
+    except Exception as e:
+        logging.debug('get_workflow_state failed for %s: %s', record_uid, e)
+        return None
+    return state if state is not None and state.entitlements else None
 
 
 def prompt_for_reason_ticket(needs_reason: bool, needs_ticket: bool) -> Tuple[Optional[str], Optional[str]]:
