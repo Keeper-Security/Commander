@@ -34,7 +34,7 @@ from .import_items import KIND_RESOURCE, load_items
 from .ksm_scope import collect_ksm_scope
 from .nsf_helpers import find_pam_configuration, get_ksm_app_folders, nsf_record_can_edit, refresh_stale_nsf_records
 from .port_forward_validation import preflight_port_forward
-from .record_matcher import RecordIndex
+from .record_matcher import RecordIndex, remove_record_uids
 from .service_files import require_service_input_file, service_mode_files_warning, strip_files
 from .update_apply import _comparator as change_comparator, apply_graph
 from .update_records import apply_records
@@ -72,7 +72,8 @@ WHAT IT DOES
 WHICH RECORDS
   -c is the PAM configuration (UID or title). Its KSM application decides what is in scope: the records in the
   folders shared to that application. A JSON item is matched by `uid`, else by `folder_path` + title, else by
-  title. These are plan ERRORS (everything is listed, nothing is written): the record is not found, it is in a
+  title. `--ignore-uids` skips the JSON `uid` and matches by title (use this with an export from another vault).
+  These are plan ERRORS (everything is listed, nothing is written): the record is not found, it is in a
   folder that is not shared to the application, the title matches several records, two JSON items match one
   record, the type differs, the record belongs to another configuration or is not linked to this one, you have
   no write permission, or a file named in the JSON is missing on this computer.
@@ -129,6 +130,7 @@ EXAMPLES
   4. Apply without the question (scripts, Service Mode): ... -y
   5. Also replace the vault passwords with the JSON:  ... --include-passwords -d
   6. Quick count of what differs:                     ... --estimate
+  7. Match an export from another vault by title:     ... --ignore-uids -d
 '''
 
 # EXPERIMENTAL (use at your own risk): `--mode overwrite`. The option is NOT offered any more - `update` always merges
@@ -150,7 +152,7 @@ EXAMPLES
 # options that make `--syntax-help` an error when combined with it: name -> value that means "not given"
 _OTHER_OPTIONS = {'config': None, 'file_name': None, 'output_format': 'text', 'dry_run': False, 'verbose': False,
                   'yes': False, 'include_passwords': False, 'skip_attachments': False,
-                  'estimate': False}   # EXPERIMENTAL --mode: add  'mode': 'merge'  here when the option is switched on
+                  'estimate': False, 'ignore_uids': False}   # EXPERIMENTAL --mode: add  'mode': 'merge'  here when the option is switched on
 
 
 def load_import_json(file_name: str) -> Dict[str, Any]:
@@ -262,6 +264,9 @@ class PAMProjectUpdateCommand(Command):
                         help='Do not compare or upload attachment / script files.')
     parser.add_argument('--estimate', dest='estimate', action='store_true', default=False,
                         help='Only count the records that differ; never writes.')
+    parser.add_argument('--ignore-uids', dest='ignore_uids', action='store_true', default=False,
+                        help='Ignore record UIDs in the JSON and match by title. Use this with an export from '
+                             'another vault or tenant.')
     parser.add_argument('--syntax-help', dest='syntax_help', action='store_true', default=False,
                         help='Long help: file format, how it merges and examples.')
 
@@ -363,6 +368,8 @@ class PAMProjectUpdateCommand(Command):
             raise CommandError(PROG, f' No shared folders found for KSM Application: "{app_uid}" ')
         scope = collect_ksm_scope(params, app_uid, folder_roots=folders)
 
+        if kwargs.get('ignore_uids', False) is True:
+            pam_data = remove_record_uids(pam_data)
         items, problems = load_items(pam_data, configuration.record_uid)
         index = RecordIndex(scope.match_records())
         errors, missing = up.match_items(

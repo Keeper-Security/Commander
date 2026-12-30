@@ -13,10 +13,13 @@ from __future__ import annotations
 import argparse
 import copy
 import dataclasses
+import errno
 import itertools
 import json
 import logging
 import os
+import re
+import stat
 from enum import Enum
 from functools import partial
 from typing import Callable, Dict, List, Optional, Set, Tuple
@@ -97,6 +100,15 @@ _USER_SECRET_KEYS = frozenset({
 })
 _PAM_ROOT_FOLDER_NAME = "pam environments"
 _BOOL_EXPORT_KEYS = ("ssl_verification", "use_ssl")
+_AUTO_TITLE_FIELDS = {
+    "pamuser": ("login", "PAM User"),
+    "pamdatabase": ("database_id", "PAM Database"),
+    "pamdirectory": ("domain_name", "PAM Directory"),
+}
+_URL_TITLE_PREFIXES = {
+    "pamremotebrowser": "PAM RBI",
+    "pamcloudresource": "PAM Cloud",
+}
 
 _DEFAULT_ALLOWED_SETTINGS = {
     "connections": "on",
@@ -164,6 +176,12 @@ class PAMProjectExportCommand(Command):
         required=False, dest="output", action="store",
         help="File path to write JSON output (default: print to stdout).",
     )
+    parser.add_argument(
+        "--include-uids",
+        required=False, dest="include_uids", action="store_true", default=False,
+        help="Write source-vault record UIDs into the JSON. Omit this for a portable "
+             "export that can be imported into another vault or tenant (records match by title).",
+    )
 
     def get_parser(self):
         return PAMProjectExportCommand.parser
@@ -171,6 +189,8 @@ class PAMProjectExportCommand(Command):
     def execute(self, params, **kwargs):
         project_uid = (kwargs.get("project_uid") or "").strip()
         output_file = (kwargs.get("output") or "").strip()
+        include_uids = kwargs.get("include_uids", False) is True
+        self._include_uids = include_uids
         self._nsf_perm_noted = False
       
         # PAM graph edges (vault_reader.GraphState): option flags, JIT and KeeperAI settings live there
@@ -228,6 +248,13 @@ class PAMProjectExportCommand(Command):
                 "users": top_level_users,
             },
         }
+        # Record UIDs belong to the source vault. A default export is meant to be
+        # imported into another vault or tenant, where those UIDs do not exist and
+        # extend/update would fail with "uid not found". Keep UIDs internally while
+        # building the file (credential linking, nested-user disambiguation).
+        if not include_uids:
+            self._omit_record_uids(resources_list, top_level_users)
+            self._warn_portable_export_issues(resources_list, top_level_users)
 
         output_json = json.dumps(result, indent=2, sort_keys=True)
         if self._export_contains_password(resources_list, top_level_users):
@@ -239,17 +266,144 @@ class PAMProjectExportCommand(Command):
 
         path = os.path.expanduser(output_file)
         try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            # O_CREAT mode applies only on create; force private perms on overwrite too.
-            os.chmod(path, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(output_json)
+            self._write_export_file(path, output_json)
         except OSError as exc:
             logging.warning(
                 f"{bcolors.FAIL}Failed to write export file '{path}': {exc}{bcolors.ENDC}"
             )
             return
         print(f"{bcolors.OKGREEN}PAM project exported to: {path}{bcolors.ENDC}")
+
+    @classmethod
+    def _warn_portable_export_issues(cls, resources_list, top_level_users) -> None:
+        dup_titles = cls._find_duplicate_titles(resources_list, top_level_users)
+        if dup_titles:
+            joined = ", ".join(ascii(t) for t in dup_titles)
+            logging.warning(
+                f"{bcolors.WARNING}Export: duplicate title(s) {joined} found without UIDs; "
+                f"`pam project import`, `extend`, and `update` reject duplicate titles in the same scope. "
+                f"Give them distinct titles (or folder_path) before importing, or re-export with "
+                f"--include-uids for same-vault import/update.{bcolors.ENDC}"
+            )
+        team_wf_resources = cls._find_workflow_team_approver_resources(resources_list)
+        if team_wf_resources:
+            joined = ", ".join(ascii(t) for t in team_wf_resources)
+            logging.warning(
+                f"{bcolors.WARNING}Export: workflow team approver UIDs in resource(s) {joined} belong to the "
+                f"source tenant; replace or remove those `team_uid_base64url` entries before importing into "
+                f"another tenant.{bcolors.ENDC}"
+            )
+
+    @staticmethod
+    def _prepare_export_fd(fd: int, path: str) -> None:
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISFIFO(mode):
+            raise OSError(errno.EINVAL, "Refusing to write export to a FIFO", path)
+        if not stat.S_ISREG(mode):
+            return
+        # O_CREAT mode applies only on create; force private perms on overwrite too.
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        else:
+            utils.set_file_permissions(path)
+        os.ftruncate(fd, 0)
+
+    @classmethod
+    def _write_export_file(cls, path: str, output_json: str) -> None:
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd = os.open(path, flags, 0o600)
+        try:
+            cls._prepare_export_fd(fd, path)
+        except BaseException:
+            os.close(fd)
+            raise
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(output_json)
+
+    @staticmethod
+    def _stripped_str(value) -> str:
+        return value.strip() if isinstance(value, str) else ""
+
+    @staticmethod
+    def _iter_exported_records(resources_list, top_level_users):
+        for resource in resources_list or []:
+            if not isinstance(resource, dict):
+                continue
+            yield resource
+            yield from (user for user in resource.get("users") or [] if isinstance(user, dict))
+        yield from (user for user in top_level_users or [] if isinstance(user, dict))
+
+    @staticmethod
+    def _omit_record_uids(resources_list, top_level_users) -> None:
+        """Drop source-vault record UIDs from the import JSON (resources, users, nested users)."""
+        for item in PAMProjectExportCommand._iter_exported_records(resources_list, top_level_users):
+            item.pop("uid", None)
+
+    @classmethod
+    def _effective_export_title(cls, item: dict) -> str:
+        """Title after import-time autogeneration fallbacks for blank-title records."""
+        title = cls._stripped_str(item.get("title"))
+        if title:
+            return title
+        rtype = cls._stripped_str(item.get("type")).lower()
+        field_spec = _AUTO_TITLE_FIELDS.get(rtype)
+        if field_spec:
+            key, prefix = field_spec
+            val = cls._stripped_str(item.get(key))
+            return f"{prefix} - {val}" if val else ""
+        url_prefix = _URL_TITLE_PREFIXES.get(rtype)
+        url = cls._stripped_str(item.get("url")) if url_prefix else ""
+        if not url:
+            return ""
+        hostname = re.sub(r"^https?://", "", url.lower()).split("/", 1)[0]
+        return f"{url_prefix} - {hostname}" if hostname else ""
+
+    @staticmethod
+    def _find_duplicate_titles(resources_list, top_level_users) -> List[str]:
+        """Return first-seen titles shared (trimmed, case-insensitive) by multiple exported records."""
+        counts: Dict[str, int] = {}
+        first_seen: Dict[str, str] = {}
+        for item in PAMProjectExportCommand._iter_exported_records(resources_list, top_level_users):
+            title = PAMProjectExportCommand._effective_export_title(item)
+            if not title:
+                continue
+            key = title.casefold()
+            first_seen.setdefault(key, title)
+            counts[key] = counts.get(key, 0) + 1
+        return [first_seen[key] for key, count in counts.items() if count > 1]
+
+    @staticmethod
+    def _is_team_approver(approver) -> bool:
+        if not isinstance(approver, dict):
+            return False
+        principal = approver.get("principal")
+        if not isinstance(principal, dict):
+            return False
+        return principal.get("type") == "team" and bool(principal.get("team_uid_base64url"))
+
+    @classmethod
+    def _resource_has_team_approver(cls, resource) -> bool:
+        if not isinstance(resource, dict):
+            return False
+        workflow = ((resource.get("pam_settings") or {}).get("options") or {}).get("workflow")
+        approvers = workflow.get("approvers") if isinstance(workflow, dict) else None
+        if not isinstance(approvers, list):
+            return False
+        return any(cls._is_team_approver(a) for a in approvers)
+
+    @classmethod
+    def _find_workflow_team_approver_resources(cls, resources_list) -> List[str]:
+        """Return titles of resources whose exported workflow references a team UID approver."""
+        return [
+            cls._stripped_str(resource.get("title")) or "(untitled resource)"
+            for resource in resources_list or []
+            if cls._resource_has_team_approver(resource)
+        ]
 
     @staticmethod
     def _user_has_secret(user: dict) -> bool:
@@ -720,9 +874,21 @@ class PAMProjectExportCommand(Command):
         ambiguous = {uid for uids in uids_by_title.values() if len(uids) > 1 for uid in uids}
         return {uid for uid in ambiguous if link_counts.get(uid) == 1}
 
-    @staticmethod
-    def _get_user_ref_name(user_obj: dict) -> str:
-        return (user_obj.get("title") or user_obj.get("login") or user_obj.get("uid") or "").strip()
+    @classmethod
+    def _get_user_ref_name(cls, user_obj: dict, include_uids: bool = True) -> str:
+        keys = ("title", "login", "uid") if include_uids else ("title", "login")
+        for key in keys:
+            value = cls._stripped_str(user_obj.get(key))
+            if value:
+                return value
+        return ""
+
+    def _resolve_user_ref_name(self, user_obj: dict, kind: str, uid: str, warn_unresolved: Callable[[str, str], None]) -> str:
+        include_uids = getattr(self, "_include_uids", True)
+        name = self._get_user_ref_name(user_obj, include_uids=include_uids)
+        if not name and not include_uids:
+            warn_unresolved(kind, uid)
+        return name
 
     def _resolve_credential_name(self, uid: str, uid_to_user: Dict[str, dict], role: AclCredentialRole, warn_unresolved: Callable[[str, str], None]) -> Optional[str]:
         """Resolve a single credential UID to a name, or None if invalid."""
@@ -732,8 +898,7 @@ class PAMProjectExportCommand(Command):
         if not user_obj:
             warn_unresolved(role.label, uid)
             return None
-        name = self._get_user_ref_name(user_obj)
-        return name if name else None
+        return self._resolve_user_ref_name(user_obj, role.label, uid, warn_unresolved) or None
 
     def _resolve_acl_credential_names(
         self,
@@ -858,7 +1023,7 @@ class PAMProjectExportCommand(Command):
             if RecordV3.is_valid_ref_uid(ref):
                 user_obj = uid_to_user.get(ref)
                 if user_obj:
-                    return self._get_user_ref_name(user_obj)
+                    return self._resolve_user_ref_name(user_obj, kind, ref, warn_unresolved)
                 warn_unresolved(kind, ref)
                 return ""
             return ref
@@ -871,7 +1036,7 @@ class PAMProjectExportCommand(Command):
             if not user_obj:
                 warn_unresolved("administrative", uid)
                 continue
-            name = self._get_user_ref_name(user_obj)
+            name = self._resolve_user_ref_name(user_obj, "administrative", uid, warn_unresolved)
             if name and name not in admin_names:
                 admin_names.append(name)
 
@@ -891,7 +1056,7 @@ class PAMProjectExportCommand(Command):
             if not isinstance(uid, str) or not uid:
                 continue
             if uid in uid_to_user:
-                name = self._get_user_ref_name(uid_to_user[uid])
+                name = self._resolve_user_ref_name(uid_to_user[uid], "administrative", uid, warn_unresolved)
                 if name and name not in admin_names:
                     admin_names.append(name)
             else:
@@ -903,23 +1068,9 @@ class PAMProjectExportCommand(Command):
             if name not in admin_names:
                 admin_names.append(name)
 
-        # DAG ACL edge is the vault's source of truth for launch; pamSettings is a fallback.
-        launch_name = ""
-        resolved_launch = self._resolve_acl_credential_names(
-            acl_launch_uids, uid_to_user, AclCredentialRole.LAUNCH, warn_unresolved, res_label
+        launch_name = self._resolve_launch_credential_name(
+            conn, acl_launch_uids, uid_to_user, resolve_ref, warn_unresolved, res_label
         )
-        if resolved_launch:
-            launch_name = resolved_launch[0]
-        else:
-            launch_ref = conn.get("launch_credentials")
-            if isinstance(launch_ref, list):
-                # Import's get_launch_credential uses the first non-empty entry only.
-                launch_ref = next(
-                    (item for item in launch_ref if isinstance(item, str) and item.strip()),
-                    "",
-                )
-            if isinstance(launch_ref, str) and launch_ref.strip():
-                launch_name = resolve_ref(launch_ref, "launch")
 
         conn.pop("userRecords", None)
         if admin_names:
@@ -935,6 +1086,38 @@ class PAMProjectExportCommand(Command):
         if had_conn or conn:
             settings["connection"] = conn
         return settings
+
+    @staticmethod
+    def _first_non_empty_str(value) -> str:
+        if isinstance(value, str):
+            return value.strip()
+        if not isinstance(value, list):
+            return ""
+        return next(
+            (item.strip() for item in value if isinstance(item, str) and item.strip()),
+            "",
+        )
+
+    def _resolve_launch_credential_name(
+        self,
+        conn: dict,
+        acl_launch_uids: Optional[List[str]],
+        uid_to_user: Dict[str, dict],
+        resolve_ref: Callable[[str, str], str],
+        warn_unresolved: Callable[[str, str], None],
+        res_label: str,
+    ) -> str:
+        # DAG ACL edge is the vault's source of truth for launch; pamSettings is a fallback
+        # only when no active launch ACL edge exists.
+        resolved_launch = self._resolve_acl_credential_names(
+            acl_launch_uids, uid_to_user, AclCredentialRole.LAUNCH, warn_unresolved, res_label
+        )
+        if resolved_launch:
+            return resolved_launch[0]
+        if acl_launch_uids:
+            return ""
+        launch_ref = self._first_non_empty_str(conn.get("launch_credentials"))
+        return resolve_ref(launch_ref, "launch") if launch_ref else ""
 
     @staticmethod
     def _extract_pam_settings(res_record):

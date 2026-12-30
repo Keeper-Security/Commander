@@ -289,7 +289,7 @@ class FakeScope:
 class TestBuildPlanGlue(Quiet):
     """The I/O side of the command with every server call replaced: the wiring between the modules."""
 
-    def run_build(self, pam_json, state=None, config=True, service_mode=False):
+    def run_build(self, pam_json, state=None, config=True, service_mode=False, ignore_uids=False):
         cfg = SimpleNamespace(record_uid=tp.CFG, version=6)
         with tempfile.TemporaryDirectory() as tmp:
             params = SimpleNamespace(record_cache={tp.M1: {}, tp.U1: {}}, service_mode=service_mode,
@@ -306,7 +306,8 @@ class TestBuildPlanGlue(Quiet):
                     patch.object(upd.api, 'resolve_record_write_path', return_value={'shared_folder_uid': 'F'}), \
                     patch.object(upd, 'read_vault_state', return_value=state or tp.state()) as reader:
                 plan = upd.PAMProjectUpdateCommand().build_plan(
-                    params, {'config': 'C', 'file_name': path}, ud.MODE_MERGE, False)
+                    params, {'config': 'C', 'file_name': path, 'ignore_uids': ignore_uids},
+                    ud.MODE_MERGE, False)
         return plan, reader
 
     def test_end_to_end_plan(self):
@@ -403,6 +404,31 @@ class TestBuildPlanGlue(Quiet):
         self.assertFalse(plan.ok)
         self.assertEqual(reader.call_args.args[2], [])
         self.assertTrue(any('pam project extend' in e for e in plan.errors))
+
+    def test_a_foreign_uid_is_an_error_unless_ignore_uids_matches_by_title(self):
+        foreign = 'Z' * 22
+        nested = {'type': 'pamUser', 'title': 'admin1', 'login': 'root', 'uid': foreign}
+        raw = tp.machine_json(uid=foreign, users=[nested])
+        plan, _ = self.run_build({'pam_data': {'resources': [raw]}})
+        self.assertFalse(plan.ok)
+        self.assertTrue(any(f'uid "{foreign}" not found' in e for e in plan.errors))
+
+        plan, _ = self.run_build({'pam_data': {'resources': [raw]}}, ignore_uids=True)
+        self.assertEqual(plan.errors, [])
+        self.assertEqual([r.uid for r in plan.results], [tp.M1, tp.U1])
+
+    def test_ignore_uids_triggers_duplicate_titles_and_skips_malformed_uid_errors(self):
+        dup1 = tp.machine_json(uid='A' * 22, users=[])
+        dup2 = tp.machine_json(uid='B' * 22, users=[])
+        plan, _ = self.run_build({'pam_data': {'resources': [dup1, dup2]}}, ignore_uids=True)
+        self.assertTrue(any('Duplicate import records with same title' in e for e in plan.errors))
+
+        malformed = tp.machine_json(uid='not-a-valid-uid', users=[])
+        with patch('keepercommander.commands.pam_import.base.logging.error') as mock_err:
+            plan, _ = self.run_build({'pam_data': {'resources': [malformed]}}, ignore_uids=True)
+        self.assertEqual(plan.errors, [])
+        mock_err.assert_not_called()
+        self.assertEqual([r.uid for r in plan.results], [tp.M1])
 
     def test_workflow_is_read_only_for_resources_that_have_a_section(self):
         raw = tp.machine_json()

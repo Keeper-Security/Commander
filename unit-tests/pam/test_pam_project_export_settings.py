@@ -475,7 +475,7 @@ class TestExportIntegration(unittest.TestCase):
         with patch('keepercommander.commands.pam_import.export.load_pam_record', side_effect=lambda _p, u: records.get(u)), \
                 patch.object(cmd, '_load_dag_context', side_effect=fake_dag_context), \
                 patch('keepercommander.commands.pam_import.workflow_apply.read_workflow_config', side_effect=fake_workflow):
-            raw = cmd.execute(params, project_uid=CONFIG_UID)
+            raw = cmd.execute(params, project_uid=CONFIG_UID, include_uids=True)
 
         exported = json.loads(raw)
         resources = {r['uid']: r for r in exported['pam_data']['resources']}
@@ -602,7 +602,7 @@ class TestExportIntegration(unittest.TestCase):
         with patch('keepercommander.commands.pam_import.export.load_pam_record', side_effect=lambda _p, u: records.get(u)), \
                 patch.object(cmd, '_load_dag_context', side_effect=fake_dag_context), \
                 patch('keepercommander.commands.pam_import.workflow_apply.read_workflow_config', return_value=None):
-            exported = json.loads(cmd.execute(params, project_uid=CONFIG_UID))
+            exported = json.loads(cmd.execute(params, project_uid=CONFIG_UID, include_uids=True))
 
         resources = {r['uid']: r for r in exported['pam_data']['resources']}
         self.assertIn(cloud_uid, resources)

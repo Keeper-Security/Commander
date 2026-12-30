@@ -121,13 +121,17 @@ class TestPAMProjectExportCommand(unittest.TestCase):
         self.params = MagicMock()
         self.params.record_cache = {uid: {} for uid in _RECORDS}
 
-    def _execute(self, project_uid=CONFIG_UID, output=None):
-        """Run execute() with load_pam_record mocked."""
+    def _execute(self, project_uid=CONFIG_UID, output=None, include_uids=True):
+        """Run execute() with load_pam_record mocked.
+
+        Existing tests look records up by UID, so they request ``--include-uids``.
+        The portable default (no record UIDs) is covered separately.
+        """
         with patch("keepercommander.commands.pam_import.export.load_pam_record",
                    side_effect=_fake_load):
             with patch.object(self.cmd, "_load_dag_context",
                               return_value=(dict(_DEFAULT_ALLOWED), [], {})):
-                kwargs = {"project_uid": project_uid}
+                kwargs = {"project_uid": project_uid, "include_uids": include_uids}
                 if output:
                     kwargs["output"] = output
                 return self.cmd.execute(self.params, **kwargs)
@@ -284,7 +288,7 @@ class TestPAMProjectExportCommand(unittest.TestCase):
                 with patch.object(
                     self.cmd, "_build_user_title_index", wraps=self.cmd._build_user_title_index
                 ) as mock_index:
-                    self.cmd.execute(self.params, project_uid=CONFIG_UID)
+                    self.cmd.execute(self.params, project_uid=CONFIG_UID, include_uids=True)
                     mock_index.assert_not_called()
 
     # ── --output flag ────────────────────────────────────────────
@@ -407,7 +411,7 @@ class TestKCMImportRoundTrip(unittest.TestCase):
                    side_effect=_load):
             with patch.object(self.cmd, "_load_dag_context",
                               return_value=(dict(_DEFAULT_ALLOWED), [], {})):
-                return self.cmd.execute(self.params, project_uid=self.KCM_CFG)
+                return self.cmd.execute(self.params, project_uid=self.KCM_CFG, include_uids=True)
 
     def test_title_based_user_link_resolved(self):
         """KCM resource → export must include the user via title resolution."""
@@ -433,7 +437,7 @@ class TestKCMImportRoundTrip(unittest.TestCase):
                 with patch.object(
                     self.cmd, "_build_user_title_index", wraps=self.cmd._build_user_title_index
                 ) as mock_index:
-                    self.cmd.execute(self.params, project_uid=self.KCM_CFG)
+                    self.cmd.execute(self.params, project_uid=self.KCM_CFG, include_uids=True)
                     mock_index.assert_called_once()
 
     def test_list_launch_credentials_exports_first_entry(self):
@@ -549,7 +553,7 @@ class TestPAMProjectExportNSF(unittest.TestCase):
     def _execute(self):
         with patch.object(self.cmd, "_load_dag_context",
                           return_value=(dict(_DEFAULT_ALLOWED), [], {})):
-            return self.cmd.execute(self.params, project_uid=self.NSF_CFG)
+            return self.cmd.execute(self.params, project_uid=self.NSF_CFG, include_uids=True)
 
     def test_nsf_config_export_succeeds(self):
         parsed = json.loads(self._execute())
@@ -686,7 +690,7 @@ class TestPAMProjectExportFolderDiscovery(unittest.TestCase):
                    side_effect=_load):
             with patch.object(self.cmd, "_load_dag_context",
                               return_value=(dict(_DEFAULT_ALLOWED), [], {})):
-                return self.cmd.execute(self.params, project_uid=self.CFG)
+                return self.cmd.execute(self.params, project_uid=self.CFG, include_uids=True)
 
     def test_empty_resource_ref_discovers_folder_resources(self):
         parsed = json.loads(self._execute())
@@ -898,7 +902,7 @@ class TestExportImportParseContract(unittest.TestCase):
                    side_effect=lambda _p, uid: self.records.get(uid)):
             with patch.object(self.cmd, "_load_dag_context",
                               return_value=(dict(_DEFAULT_ALLOWED), [], {})):
-                return json.loads(self.cmd.execute(self.params, project_uid=CONFIG_UID))
+                return json.loads(self.cmd.execute(self.params, project_uid=CONFIG_UID, include_uids=True))
 
     def test_exported_json_loads_via_import_object_loaders(self):
         from keepercommander.commands.pam_import.base import (
@@ -992,7 +996,7 @@ class TestAclCredentialExport(unittest.TestCase):
                    side_effect=lambda _p, uid: self.records.get(uid)):
             with patch.object(self.cmd, "_load_dag_context", side_effect=_load_dag):
                 with patch.object(self.cmd, "_discover_project_record_uids", side_effect=_discover):
-                    return json.loads(self.cmd.execute(self.params, project_uid=CONFIG_UID))
+                    return json.loads(self.cmd.execute(self.params, project_uid=CONFIG_UID, include_uids=True))
 
     def test_acl_flags_become_admin_and_launch_titles(self):
         parsed = self._execute(acl={
@@ -1225,6 +1229,222 @@ class TestExtractedMethods(unittest.TestCase):
             self.cmd._process_extra_users(self.params, [USER1_UID, USER2_UID], user_book)
             self.assertEqual(len(user_book.top_level_users), 1)
             self.assertEqual(user_book.top_level_users[0]["uid"], USER2_UID)
+
+
+class TestExportPortableUids(unittest.TestCase):
+    """Default export omits source-vault record UIDs so another tenant can import the file."""
+
+    def setUp(self):
+        from keepercommander.commands.pam_import.export import PAMProjectExportCommand
+        self.cmd = PAMProjectExportCommand()
+        self.params = MagicMock()
+        self.params.record_cache = {uid: {} for uid in _RECORDS}
+
+    def _execute(self, include_uids=None):
+        with patch("keepercommander.commands.pam_import.export.load_pam_record",
+                   side_effect=_fake_load):
+            with patch.object(self.cmd, "_load_dag_context",
+                              return_value=(dict(_DEFAULT_ALLOWED), [], {})):
+                kwargs = {"project_uid": CONFIG_UID}
+                if include_uids is not None:
+                    kwargs["include_uids"] = include_uids
+                return json.loads(self.cmd.execute(self.params, **kwargs))
+
+    def test_default_export_omits_record_uids(self):
+        parsed = self._execute()
+        for res in parsed["pam_data"]["resources"]:
+            self.assertNotIn("uid", res)
+            for user in res.get("users") or []:
+                self.assertNotIn("uid", user)
+        for user in parsed["pam_data"]["users"]:
+            self.assertNotIn("uid", user)
+        self.assertEqual({r["title"] for r in parsed["pam_data"]["resources"]},
+                         {"Linux Server", "Postgres DB"})
+        self.assertEqual({u["title"] for u in parsed["pam_data"]["users"]},
+                         {"Admin User", "DB User"})
+
+    def test_include_uids_writes_source_record_uids(self):
+        parsed = self._execute(include_uids=True)
+        self.assertEqual({r["uid"] for r in parsed["pam_data"]["resources"]},
+                         {MACHINE_UID, DB_UID})
+        self.assertEqual({u["uid"] for u in parsed["pam_data"]["users"]},
+                         {USER1_UID, USER2_UID})
+
+    def test_default_export_loads_through_import_without_uid_errors(self):
+        from keepercommander.commands.pam_import.base import PamMachineObject, PamUserObject
+        parsed = self._execute()
+        for user in parsed["pam_data"]["users"]:
+            loaded = PamUserObject.load(user)
+            self.assertIsNone(loaded.uid_imported)
+            self.assertEqual(loaded.title, user["title"])
+        machine = next(r for r in parsed["pam_data"]["resources"] if r["type"] == "pamMachine")
+        loaded = PamMachineObject.load(machine)
+        self.assertIsNone(loaded.uid_imported)
+        self.assertEqual(loaded.title, "Linux Server")
+
+    def test_omit_record_uids_also_strips_nested_users(self):
+        from keepercommander.commands.pam_import.export import PAMProjectExportCommand
+        resources = [{"uid": "r1", "title": "box", "users": [{"uid": "u1", "title": "admin"}]}]
+        users = [{"uid": "u2", "title": "shared"}]
+        PAMProjectExportCommand._omit_record_uids(resources, users)
+        self.assertNotIn("uid", resources[0])
+        self.assertNotIn("uid", resources[0]["users"][0])
+        self.assertNotIn("uid", users[0])
+
+    def test_untitled_user_does_not_leak_uid_in_credential_refs_without_include_uids(self):
+        from keepercommander.commands.pam_import.export import AclCredentialRole
+        user_blank = _make_user_record(USER1_UID, "   ", "   ")
+        user_login_only = _make_user_record(USER2_UID, "   ", "fallback-login")
+        machine = _make_resource_record(MACHINE_UID, "Server", "pamMachine", user_uids=[USER1_UID, USER2_UID])
+        records = {CONFIG_UID: _make_config_record(CONFIG_UID, resource_uids=[MACHINE_UID]),
+                   MACHINE_UID: machine, USER1_UID: user_blank, USER2_UID: user_login_only}
+        acl = {MACHINE_UID: {"admin": [USER1_UID], "launch": [USER1_UID]}}
+
+        with patch("keepercommander.commands.pam_import.export.load_pam_record",
+                   side_effect=lambda _p, uid: records.get(uid)), \
+                patch.object(self.cmd, "_load_dag_context",
+                             return_value=(dict(_DEFAULT_ALLOWED), [], acl)), \
+                patch("keepercommander.commands.pam_import.export.logging.warning") as mock_warn:
+            parsed = json.loads(self.cmd.execute(self.params, project_uid=CONFIG_UID))
+
+        conn = parsed["pam_data"]["resources"][0]["pam_settings"]["connection"]
+        self.assertEqual(conn.get("administrative_credentials"), "fallback-login")
+        self.assertNotIn("launch_credentials", conn)
+        self.assertNotIn(USER1_UID, json.dumps(parsed))
+        self.assertTrue(any("could not resolve" in str(c) for c in mock_warn.call_args_list))
+
+        # With include_uids=True the legacy UID fallback is preserved.
+        self.cmd._include_uids = True
+        self.assertEqual(self.cmd._get_user_ref_name({"uid": USER1_UID, "title": "  ", "login": ""}), USER1_UID)
+        self.assertEqual(
+            self.cmd._resolve_credential_name(USER1_UID, {USER1_UID: {"uid": USER1_UID, "title": "", "login": ""}},
+                                              AclCredentialRole.ADMIN, lambda *_: None),
+            USER1_UID,
+        )
+
+    def test_default_export_warns_on_duplicate_nested_titles(self):
+        m1_uid, m2_uid = "M" * 22, "N" * 22
+        u1_uid, u2_uid = "A" * 22, "B" * 22
+        records = {
+            CONFIG_UID: _make_config_record(CONFIG_UID, resource_uids=[m1_uid, m2_uid]),
+            m1_uid: _make_resource_record(m1_uid, "Box 1", "pamMachine", user_uids=[u1_uid]),
+            m2_uid: _make_resource_record(m2_uid, "Box 2", "pamMachine", user_uids=[u2_uid]),
+            u1_uid: _make_user_record(u1_uid, "admin", "root1"),
+            u2_uid: _make_user_record(u2_uid, " Admin ", "root2"),
+        }
+        with patch("keepercommander.commands.pam_import.export.load_pam_record",
+                   side_effect=lambda _p, uid: records.get(uid)), \
+                patch.object(self.cmd, "_load_dag_context",
+                             return_value=(dict(_DEFAULT_ALLOWED), [], {})), \
+                patch("keepercommander.commands.pam_import.export.logging.warning") as mock_warn:
+            self.cmd.execute(self.params, project_uid=CONFIG_UID)
+            self.assertTrue(any("duplicate title" in str(c) for c in mock_warn.call_args_list))
+
+            mock_warn.reset_mock()
+            self.cmd.execute(self.params, project_uid=CONFIG_UID, include_uids=True)
+            self.assertFalse(any("duplicate title" in str(c) for c in mock_warn.call_args_list))
+
+    def test_default_export_warns_on_workflow_team_approvers_without_stripping(self):
+        wf = {"approvers": [{"principal": {"type": "team", "team_uid_base64url": "T" * 22}, "escalation": False}]}
+        with patch("keepercommander.commands.pam_import.export.load_pam_record", side_effect=_fake_load), \
+                patch.object(self.cmd, "_load_dag_context", return_value=(dict(_DEFAULT_ALLOWED), [], {})), \
+                patch.object(self.cmd, "_workflow_for", return_value=wf), \
+                patch("keepercommander.commands.pam_import.export.logging.warning") as mock_warn:
+            parsed = json.loads(self.cmd.execute(self.params, project_uid=CONFIG_UID))
+            self.assertTrue(any("team_uid_base64url" in str(c) for c in mock_warn.call_args_list))
+            for res in parsed["pam_data"]["resources"]:
+                self.assertEqual(res["pam_settings"]["options"]["workflow"], wf)
+
+            mock_warn.reset_mock()
+            self.cmd.execute(self.params, project_uid=CONFIG_UID, include_uids=True)
+            self.assertFalse(any("team_uid_base64url" in str(c) for c in mock_warn.call_args_list))
+
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW") and hasattr(os, "symlink"), "requires POSIX symlinks")
+    def test_output_refuses_symlink_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = os.path.join(tmp, "victim.txt")
+            link = os.path.join(tmp, "export.json")
+            with open(victim, "w", encoding="utf-8") as fh:
+                fh.write("keep-me")
+            os.symlink(victim, link)
+            with patch("keepercommander.commands.pam_import.export.load_pam_record", side_effect=_fake_load), \
+                    patch.object(self.cmd, "_load_dag_context", return_value=(dict(_DEFAULT_ALLOWED), [], {})), \
+                    patch("keepercommander.commands.pam_import.export.logging.warning") as mock_warn:
+                self.cmd.execute(self.params, project_uid=CONFIG_UID, output=link)
+            self.assertTrue(any("Failed to write export file" in str(c) for c in mock_warn.call_args_list))
+            with open(victim, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "keep-me")
+
+    @unittest.skipUnless(os.path.exists("/dev/null") and hasattr(os, "fchmod"), "requires POSIX /dev/null")
+    def test_output_skips_fchmod_and_ftruncate_on_non_regular_file(self):
+        with patch("keepercommander.commands.pam_import.export.load_pam_record", side_effect=_fake_load), \
+                patch.object(self.cmd, "_load_dag_context", return_value=(dict(_DEFAULT_ALLOWED), [], {})), \
+                patch("keepercommander.commands.pam_import.export.os.fchmod") as mock_fchmod, \
+                patch("keepercommander.commands.pam_import.export.os.ftruncate") as mock_ftruncate:
+            self.cmd.execute(self.params, project_uid=CONFIG_UID, output="/dev/null")
+        mock_fchmod.assert_not_called()
+        mock_ftruncate.assert_not_called()
+
+    def test_unresolved_launch_acl_does_not_fall_back_to_stale_pam_settings(self):
+        user_blank = _make_user_record(USER1_UID, "   ", "   ")
+        machine = _make_resource_record(MACHINE_UID, "Server", "pamMachine")
+        machine.get_typed_field("pamSettings").value[0]["connection"]["launch_credentials"] = "Stale Launch"
+        records = {CONFIG_UID: _make_config_record(CONFIG_UID, resource_uids=[MACHINE_UID]),
+                   MACHINE_UID: machine, USER1_UID: user_blank}
+        acl = {MACHINE_UID: {"admin": [], "launch": [USER1_UID]}}
+
+        with patch("keepercommander.commands.pam_import.export.load_pam_record",
+                   side_effect=lambda _p, uid: records.get(uid)), \
+                patch.object(self.cmd, "_load_dag_context",
+                             return_value=(dict(_DEFAULT_ALLOWED), [], acl)), \
+                patch("keepercommander.commands.pam_import.export.logging.warning") as mock_warn:
+            parsed = json.loads(self.cmd.execute(self.params, project_uid=CONFIG_UID))
+
+        conn = parsed["pam_data"]["resources"][0]["pam_settings"]["connection"]
+        self.assertNotIn("launch_credentials", conn)
+        self.assertTrue(any("could not resolve launch credential" in str(c) for c in mock_warn.call_args_list))
+
+    def test_duplicate_title_warning_covers_autogenerated_titles_and_escapes_control_chars(self):
+        u1_uid, u2_uid = "A" * 22, "B" * 22
+        m1_uid = "M" * 22
+        records = {
+            CONFIG_UID: _make_config_record(CONFIG_UID, resource_uids=[m1_uid]),
+            m1_uid: _make_resource_record(m1_uid, "Box\nFAKE\x1b[31m", "pamMachine", user_uids=[u1_uid, u2_uid]),
+            u1_uid: _make_user_record(u1_uid, "", "admin"),
+            u2_uid: _make_user_record(u2_uid, "PAM User - admin", "other"),
+        }
+        wf = {"approvers": [{"principal": {"type": "team", "team_uid_base64url": "T" * 22}, "escalation": False}]}
+        with patch("keepercommander.commands.pam_import.export.load_pam_record",
+                   side_effect=lambda _p, uid: records.get(uid)), \
+                patch.object(self.cmd, "_load_dag_context", return_value=(dict(_DEFAULT_ALLOWED), [], {})), \
+                patch.object(self.cmd, "_workflow_for", return_value=wf), \
+                patch("keepercommander.commands.pam_import.export.logging.warning") as mock_warn:
+            self.cmd.execute(self.params, project_uid=CONFIG_UID)
+        warnings = [c.args[0] for c in mock_warn.call_args_list]
+        self.assertTrue(any("PAM User - admin" in w for w in warnings))
+        self.assertTrue(any("Box\\nFAKE\\x1b[31m" in w for w in warnings))
+
+        dups = self.cmd._find_duplicate_titles(
+            [
+                {"type": "pamRemoteBrowser", "title": "", "url": "https://App.Example.com/login"},
+                {"type": "pamRemoteBrowser", "title": "PAM RBI - app.example.com"},
+                {"type": "pamCloudResource", "title": "", "url": "https://console.example.com/path"},
+                {"type": "pamCloudResource", "title": "PAM Cloud - console.example.com"},
+            ],
+            [],
+        )
+        self.assertEqual(dups, ["PAM RBI - app.example.com", "PAM Cloud - console.example.com"])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo") and hasattr(os, "O_NONBLOCK"), "requires POSIX FIFO")
+    def test_output_refuses_fifo_without_blocking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = os.path.join(tmp, "pipe.json")
+            os.mkfifo(fifo, 0o600)
+            with patch("keepercommander.commands.pam_import.export.load_pam_record", side_effect=_fake_load), \
+                    patch.object(self.cmd, "_load_dag_context", return_value=(dict(_DEFAULT_ALLOWED), [], {})), \
+                    patch("keepercommander.commands.pam_import.export.logging.warning") as mock_warn:
+                self.cmd.execute(self.params, project_uid=CONFIG_UID, output=fifo)
+            self.assertTrue(any("Failed to write export file" in str(c) for c in mock_warn.call_args_list))
 
 
 if __name__ == "__main__":
