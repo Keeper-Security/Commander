@@ -230,7 +230,16 @@ class Verifycommand:
     def tokenize_service_command(command, envvars=None):
         """Tokenize with the same argument transforms used by Command.execute_args."""
         from ...commands.base import tokenize_command_args
-        return tokenize_command_args(command, envvars)
+        if isinstance(command, str):
+            if any((ord(ch) < 0x20 and ch != '\t') or 0x7f <= ord(ch) < 0xa0 for ch in command):
+                raise ValueError('control characters are not allowed in Service Mode commands')
+        tokens = tokenize_command_args(command, envvars)
+        # The dispatcher applies str.strip() to command/subcommand names (Unicode whitespace included), shlex does
+        # not: reject any command-structure token that strip() would change so validators see what is dispatched.
+        for tok in tokens[:3]:
+            if tok != tok.strip():
+                raise ValueError('whitespace around command names is not allowed in Service Mode')
+        return tokens
 
     @staticmethod
     def validate_nsf_convert_command(command_tokens, request_temp_dir=None):

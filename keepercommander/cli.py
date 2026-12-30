@@ -274,7 +274,11 @@ def command_and_args_from_cmd(command_line):
     return cmd, args
 
 
-_DISALLOWED_COMMAND_CHARS = ('\r', '\n', '\x00')
+# All C0/C1 control characters except TAB (shlex treats TAB as whitespace, so it cannot desync). Characters such as
+# \x0b/\x0c are removed by str.strip() in the command dispatcher but are not whitespace for shlex, which lets a
+# Service Mode validator and the dispatcher see different tokens.
+_DISALLOWED_COMMAND_CHARS = tuple(
+    chr(c) for c in list(range(0x00, 0x20)) + list(range(0x7f, 0xa0)) if c != 0x09)
 
 
 server_parser = argparse.ArgumentParser(
