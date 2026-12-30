@@ -66,7 +66,9 @@ from .nsf_helpers import (
 )
 from .ksm_scope import collect_ksm_scope
 from .record_loader import load_pam_record
-from .record_matcher import MODE_EXTEND, STATUS_EXISTING, STATUS_NEW, RecordIndex, match_record
+from .record_matcher import (
+    MODE_EXTEND, STATUS_EXISTING, STATUS_NEW, RecordIndex, match_record, remove_record_uids,
+)
 from ..base import Command
 from ..ksm import KSMCommand
 from ..pam import gateway_helper
@@ -375,19 +377,6 @@ def _shf_uids_holding_record_types(params, ksm_shared_folders: list, record_type
                 found.append(shf["uid"])
                 break
     return found
-
-
-def _clear_nested_imported_uids(obj) -> None:
-    """Drop JSON ``uid`` values from users nested under a resource."""
-    for usr in getattr(obj, "users", None) or []:
-        usr.uid_imported = None
-
-
-def _clear_imported_uids(resources, users) -> None:
-    """Drop JSON ``uid`` values so matching falls back to folder_path + title, then title."""
-    for obj in chain(resources or [], users or []):
-        obj.uid_imported = None
-        _clear_nested_imported_uids(obj)
 
 
 def _record_identifier(obj, fallback_login: str = "") -> str:
@@ -889,6 +878,8 @@ class PAMProjectExtendCommand(Command):
         ksm_shared_folders = project.get("ksm_shared_folders") or []
         options = project.get("options") or {}
         dry_run = options.get("dry_run", False) is True
+        if options.get("ignore_uids", False) is True:
+            pam_data = remove_record_uids(pam_data)
 
         rotation_profiles = pam_data.get("rotation_profiles") or {}
         if not isinstance(rotation_profiles, dict):
@@ -948,9 +939,6 @@ class PAMProjectExtendCommand(Command):
                 obj = PamCloudResourceObject.load(machine, rotation_params)
             if obj:
                 resources.append(obj)
-
-        if options.get("ignore_uids", False) is True:
-            _clear_imported_uids(resources, users)
 
         for obj in chain(resources, users):
             if not (isinstance(getattr(obj, "uid", None), str) and RecordV3.is_valid_ref_uid(obj.uid)):

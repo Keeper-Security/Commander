@@ -407,13 +407,27 @@ class TestBuildPlanGlue(Quiet):
 
     def test_a_foreign_uid_is_an_error_unless_ignore_uids_matches_by_title(self):
         foreign = 'Z' * 22
-        raw = tp.machine_json(uid=foreign, users=[])
+        nested = {'type': 'pamUser', 'title': 'admin1', 'login': 'root', 'uid': foreign}
+        raw = tp.machine_json(uid=foreign, users=[nested])
         plan, _ = self.run_build({'pam_data': {'resources': [raw]}})
         self.assertFalse(plan.ok)
         self.assertTrue(any(f'uid "{foreign}" not found' in e for e in plan.errors))
 
         plan, _ = self.run_build({'pam_data': {'resources': [raw]}}, ignore_uids=True)
         self.assertEqual(plan.errors, [])
+        self.assertEqual([r.uid for r in plan.results], [tp.M1, tp.U1])
+
+    def test_ignore_uids_triggers_duplicate_titles_and_skips_malformed_uid_errors(self):
+        dup1 = tp.machine_json(uid='A' * 22, users=[])
+        dup2 = tp.machine_json(uid='B' * 22, users=[])
+        plan, _ = self.run_build({'pam_data': {'resources': [dup1, dup2]}}, ignore_uids=True)
+        self.assertTrue(any('Duplicate import records with same title' in e for e in plan.errors))
+
+        malformed = tp.machine_json(uid='not-a-valid-uid', users=[])
+        with patch('keepercommander.commands.pam_import.base.logging.error') as mock_err:
+            plan, _ = self.run_build({'pam_data': {'resources': [malformed]}}, ignore_uids=True)
+        self.assertEqual(plan.errors, [])
+        mock_err.assert_not_called()
         self.assertEqual([r.uid for r in plan.results], [tp.M1])
 
     def test_workflow_is_read_only_for_resources_that_have_a_section(self):

@@ -34,7 +34,7 @@ from .import_items import KIND_RESOURCE, load_items
 from .ksm_scope import collect_ksm_scope
 from .nsf_helpers import find_pam_configuration, get_ksm_app_folders, nsf_record_can_edit, refresh_stale_nsf_records
 from .port_forward_validation import preflight_port_forward
-from .record_matcher import RecordIndex
+from .record_matcher import RecordIndex, remove_record_uids
 from .service_files import require_service_input_file, service_mode_files_warning, strip_files
 from .update_apply import _comparator as change_comparator, apply_graph
 from .update_records import apply_records
@@ -368,10 +368,9 @@ class PAMProjectUpdateCommand(Command):
             raise CommandError(PROG, f' No shared folders found for KSM Application: "{app_uid}" ')
         scope = collect_ksm_scope(params, app_uid, folder_roots=folders)
 
+        if kwargs.get('ignore_uids', False) is True:
+            pam_data = remove_record_uids(pam_data)
         items, problems = load_items(pam_data, configuration.record_uid)
-        if kwargs.get('ignore_uids'):
-            for item in items:
-                item.obj.uid_imported = None
         index = RecordIndex(scope.match_records())
         errors, missing = up.match_items(
             items, index, config_uid=configuration.record_uid,

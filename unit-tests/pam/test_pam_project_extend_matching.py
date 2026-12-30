@@ -15,6 +15,7 @@ a record reachable through two sources is ONE record, direct app shares count, a
 matching never loads a record per JSON item.
 """
 
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -143,15 +144,52 @@ class TestExtendMatching(unittest.TestCase):
         params = _params()
         scope, _ = _scope(params)
         missing = 'Z' * 22
+        raw_machine = _machine('web', uid=missing,
+                               users=[{'type': 'pamUser', 'title': 'bob-user', 'login': 'bob', 'uid': missing}])
         resources, users, errors, new_count = _map(
             params, scope,
-            resources=[_machine('web', uid=missing)],
+            resources=[raw_machine],
             users=[{'type': 'pamUser', 'title': 'bob-user', 'login': 'bob', 'uid': missing}],
             ignore_uids=True)
-        self.assertEqual(errors, [])
+        # Only the duplicate-title error should fire (no uid-not-found errors); caller data stays intact.
+        self.assertEqual(len(errors), 1)
+        self.assertIn('Duplicate import records with same title "bob-user"', errors[0])
         self.assertEqual((resources[0]._extend_tag, resources[0].uid), ('existing', UID_WEB))
+        self.assertEqual((resources[0].users[0]._extend_tag, resources[0].users[0].uid), ('existing', UID_BOB))
         self.assertEqual((users[0]._extend_tag, users[0].uid), ('existing', UID_BOB))
         self.assertEqual(new_count, 0)
+        self.assertEqual(raw_machine['uid'], missing)
+        self.assertEqual(raw_machine['users'][0]['uid'], missing)
+
+    def test_ignore_uids_skips_malformed_uid_validation_error(self):
+        params = _params()
+        scope, _ = _scope(params)
+        with patch('keepercommander.commands.pam_import.base.logging.error') as mock_err:
+            resources, users, errors, _ = _map(
+                params, scope,
+                resources=[_machine('web', uid='not-a-valid-uid',
+                                    users=[{'type': 'pamUser', 'title': 'bob-user', 'login': 'bob',
+                                            'uid': 'also-bad'}])],
+                ignore_uids=True)
+        self.assertEqual(errors, [])
+        mock_err.assert_not_called()
+        self.assertEqual((resources[0]._extend_tag, resources[0].uid), ('existing', UID_WEB))
+        self.assertEqual((resources[0].users[0]._extend_tag, resources[0].users[0].uid), ('existing', UID_BOB))
+        self.assertEqual(users, [])
+
+    def test_ignore_uids_skips_json_string_user_entries(self):
+        params = _params()
+        scope, _ = _scope(params)
+        missing = 'Z' * 22
+        nested_str = json.dumps({'type': 'pamUser', 'title': 'bob-user', 'login': 'bob', 'uid': missing})
+        resources, users, errors, _ = _map(
+            params, scope,
+            resources=[_machine('web', users=[nested_str])],
+            users=[json.dumps({'title': 'bob-user', 'login': 'bob', 'uid': missing})],
+            ignore_uids=True)
+        self.assertEqual(errors, [])
+        self.assertEqual(users, [])
+        self.assertEqual(resources[0].users, [])
 
     def test_without_ignore_uids_a_foreign_uid_is_still_an_error(self):
         params = _params()

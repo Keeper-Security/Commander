@@ -29,6 +29,13 @@ Export a PAM configuration and its linked records to the same JSON that `import`
 
 An older export that still contains UIDs from another vault can be reused with `pam project extend --ignore-uids` or `pam project update --ignore-uids`.
 
+Caveats for default exports (no UIDs):
+- **Duplicate titles:** `export` warns; `import`, `extend`, and `update` reject duplicates in the same scope.
+  - Fix: give distinct titles or `folder_path` values.
+  - Same vault only: re-export with `--include-uids` for `import` / `update`.
+- **Workflow team approvers:** `team_uid_base64url` is tenant-specific (`export` warns).
+  - Fix: replace with target-tenant team UIDs or remove them before cross-tenant `import` / `extend`.
+
 
 ### Sample data (Discovery Playground)
 
