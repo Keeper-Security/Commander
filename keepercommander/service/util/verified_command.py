@@ -142,6 +142,7 @@ class Verifycommand:
             Verifycommand.validate_service_mode_host_path_args,
             Verifycommand.validate_service_mode_parsed_path_args,
             Verifycommand.validate_service_mode_file_input_command,
+            Verifycommand.validate_service_mode_enforcement_file_command,
             Verifycommand.validate_service_mode_sensitive_file_reference,
         ):
             error = validator(command_tokens, request_temp_dir)
@@ -230,7 +231,16 @@ class Verifycommand:
     def tokenize_service_command(command, envvars=None):
         """Tokenize with the same argument transforms used by Command.execute_args."""
         from ...commands.base import tokenize_command_args
-        return tokenize_command_args(command, envvars)
+        if isinstance(command, str):
+            if any((ord(ch) < 0x20 and ch != '\t') or 0x7f <= ord(ch) < 0xa0 for ch in command):
+                raise ValueError('control characters are not allowed in Service Mode commands')
+        tokens = tokenize_command_args(command, envvars)
+        # The dispatcher applies str.strip() to command/subcommand names (Unicode whitespace included), shlex does
+        # not: reject any command-structure token that strip() would change so validators see what is dispatched.
+        for tok in tokens[:3]:
+            if tok != tok.strip():
+                raise ValueError('whitespace around command names is not allowed in Service Mode')
+        return tokens
 
     @staticmethod
     def validate_nsf_convert_command(command_tokens, request_temp_dir=None):
@@ -686,6 +696,36 @@ class Verifycommand:
         return None
 
     @staticmethod
+    def validate_service_mode_enforcement_file_command(command_tokens, request_temp_dir=None):
+        """enterprise-role --enforcement KEY:$FILE=<path> reads or creates <path> on the host.
+
+        Only a path inside this request's temp dir (the FILEDATA substitution) is allowed.
+        Fails closed when the arguments cannot be parsed.
+        """
+        if not command_tokens or command_tokens[0].lower() not in ('enterprise-role', 'er'):
+            return None
+        from ...commands.enterprise import enterprise_role_parser
+        parser = copy.deepcopy(enterprise_role_parser)
+        for action in parser._actions:
+            action.required = False
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                ns, _ = parser.parse_known_args(command_tokens[1:])
+        except (Exception, SystemExit):
+            return Verifycommand._HOST_FS_MSG + (
+                ': the enforcement arguments of this command could not be validated'
+            )
+        for enforcement in getattr(ns, 'enforcements', None) or []:
+            _, _, value = enforcement.partition(':')
+            value = value.strip()
+            # Deliberately a substring match (stricter than the dispatcher's startswith): fail closed.
+            if '$FILE=' in value.upper():
+                path = value.split('=', 1)[1].strip()
+                if not Verifycommand._is_service_temp_path(path, request_temp_dir):
+                    return Verifycommand._HOST_FS_MSG
+        return None
+
+    @staticmethod
     def _safe_parse(parser, tokens):
         """Resolve tokens via the command's real argparse parser; None if it can't be resolved.
 
@@ -815,8 +855,9 @@ class Verifycommand:
             expanded = os.path.expanduser(path)
             if os.path.islink(expanded):
                 return False
-            resolved = os.path.normcase(os.path.abspath(expanded))
-            root = os.path.normcase(os.path.abspath(request_temp_dir))
+            # realpath resolves symlinks in intermediate directories too
+            resolved = os.path.normcase(os.path.realpath(expanded))
+            root = os.path.normcase(os.path.realpath(request_temp_dir))
             return resolved == root or resolved.startswith(root + os.sep)
         except (OSError, ValueError):
             return False

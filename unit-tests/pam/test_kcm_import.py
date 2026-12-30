@@ -3791,5 +3791,22 @@ class TestGetContainerIp(unittest.TestCase):
         self.assertEqual(ip, '')
 
 
+class TestServiceModeBlocked(unittest.TestCase):
+    """kcm-import must not run for Service Mode API consumers."""
+
+    def test_rejected_in_service_mode(self):
+        params = MagicMock()
+        params.service_mode = True
+        cmd = PAMProjectKCMImportCommand()
+        with patch.object(PAMProjectKCMImportCommand,
+                          '_extract_password_from_record') as extract:
+            with self.assertRaises(CommandError) as ctx:
+                cmd.execute(params, db_host='attacker.example', db_type='postgresql',
+                            db_password_record='UID', allow_cleartext=True,
+                            dry_run=True)
+            extract.assert_not_called()
+        self.assertIn('Service Mode', str(ctx.exception))
+
+
 if __name__ == '__main__':
     unittest.main()

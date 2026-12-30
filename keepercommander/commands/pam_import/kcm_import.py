@@ -1057,6 +1057,15 @@ Examples:
         return PAMProjectKCMImportCommand.parser
 
     def execute(self, params, **kwargs):
+        # Service Mode callers are remote API consumers scoped only by command
+        # name. This command reads vault passwords / container secrets and
+        # sends them to a caller-chosen host, and its DB password has no other
+        # non-interactive source, so it is not available in Service Mode.
+        # (`is True` so MagicMock params in tests don't count as service mode.)
+        if getattr(params, 'service_mode', False) is True:
+            raise CommandError('kcm-import',
+                'This command is not permitted in Service Mode')
+
         db_host = kwargs.get('db_host') or ''
         docker_detect = kwargs.get('docker_detect', False)
 
