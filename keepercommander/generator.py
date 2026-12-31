@@ -354,6 +354,14 @@ def parse_passphrase_gen_parameters(parameters):
     return PassphraseGenOptions(word_count, separator, capitalize, append_number), None
 
 
+def is_bundled_wordlist(word_list_file):
+    # type: (str) -> bool
+    """True when *word_list_file* names a file shipped in Commander's resources folder (no path out of it)."""
+    resources = os.path.realpath(os.path.join(os.path.dirname(__file__), 'resources'))
+    path = os.path.realpath(os.path.join(resources, word_list_file))
+    return os.path.dirname(path) == resources and os.path.isfile(path)
+
+
 def _resolve_wordlist_path(word_list_file=None):
     # type: (Optional[str]) -> str
     if word_list_file:

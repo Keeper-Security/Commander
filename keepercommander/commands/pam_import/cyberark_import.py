@@ -34,6 +34,7 @@ from ..pam.vault_target import is_nested_share_folder, is_pam_nsf_record
 from ... import api, vault, vault_extensions
 from ...display import bcolors
 from ...error import CommandError
+from ...attachment import SERVICE_MODE_HOST_FILE_MSG, is_service_api_request
 from ...importer.cyberark.cyberark_pam import (
     _esc,
     CyberArkPVWAClient,
@@ -2143,6 +2144,8 @@ Examples:
         list_safes = kwargs.get("list_safes", False)
         dry_run = kwargs.get("dry_run", False)
         output_file = kwargs.get("output", "")
+        if output_file and is_service_api_request(params):
+            raise CommandError("cyberark-import", SERVICE_MODE_HOST_FILE_MSG)
         include_creds = kwargs.get("include_credentials", False)
         estimate_only = kwargs.get("estimate", False)
         skip_confirm = kwargs.get("yes", False)

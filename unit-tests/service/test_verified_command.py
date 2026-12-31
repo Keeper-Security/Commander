@@ -884,6 +884,11 @@ class TestServiceModeCommandPolicy(TestCase):
         self.assertFalse(is_file('--title'))
         self.assertFalse(is_file('profile=x'))
         self.assertFalse(is_file('my.file=x'))  # not a file-type field after parse_field
+        # record-add strips each field before parse_field: surrounding whitespace must not hide 'file='
+        self.assertTrue(is_file(' file=@/tmp/x'))
+        self.assertTrue(is_file('\tfile=@/tmp/x'))
+        self.assertTrue(is_file('\n f.file=@/tmp/x '))
+        self.assertTrue(is_file('F.FILE=@/tmp/x'))
 
 
 class TestProtectedServiceConfigRecords(TestCase):
@@ -996,3 +1001,66 @@ class TestProtectedServiceConfigRecords(TestCase):
 
     def test_equals_form_with_no_value_does_not_crash(self):
         self.assertIsNone(self._check('get --record-uid='))
+
+
+class TestServiceModeHostFileVariants(TestCase):
+    """A host file outside the request's own temp dir is refused whatever the spelling of its path."""
+
+    def setUp(self):
+        self.host_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.host_dir, True)
+        self.secret = os.path.join(self.host_dir, 'standin.txt')
+        with open(self.secret, 'w') as f:
+            f.write('Hello World\n')
+        self.request_dir = tempfile.mkdtemp(prefix='keeper_svc_')
+        self.addCleanup(shutil.rmtree, self.request_dir, True)
+
+    def _error(self, command):
+        tokens = Verifycommand.tokenize_service_command(command)
+        return Verifycommand.validate_service_mode_restrictions(tokens, self.request_dir)
+
+    def _assert_refused(self, command):
+        self.assertIsNotNone(self._error(command), command)
+
+    def test_record_add_file_field_spellings(self):
+        for field in ('file=@{p}', ' file=@{p}', '\tfile=@{p}', 'F.FILE=@{p}', 'c.file.doc=@{p}'):
+            with self.subTest(field=field):
+                self._assert_refused(
+                    f"record-add -t t -rt login --self-destruct 1h '{field.format(p=self.secret)}'")
+
+    def test_record_update_file_field_with_leading_space(self):
+        self._assert_refused(f"record-update -r UID ' file=@{self.secret}'")
+
+    def test_symlink_to_a_host_file(self):
+        link = os.path.join(tempfile.mkdtemp(), 'innocent')
+        self.addCleanup(shutil.rmtree, os.path.dirname(link), True)
+        try:
+            os.symlink(self.secret, link)
+        except OSError:
+            self.skipTest('symlinks not supported in this environment')
+        self._assert_refused(f'pam rotation script add UID --script {link}')
+
+    def test_symlink_inside_the_request_dir_pointing_out(self):
+        link = os.path.join(self.request_dir, 'link.json')
+        try:
+            os.symlink(self.secret, link)
+        except OSError:
+            self.skipTest('symlinks not supported in this environment')
+        self._assert_refused(f'pam rotation script add UID --script {link}')
+
+    def test_relative_paths(self):
+        cwd = os.getcwd()
+        os.chdir(self.host_dir)
+        self.addCleanup(os.chdir, cwd)
+        for value in ('standin.txt', './standin.txt', f'../{os.path.basename(self.host_dir)}/standin.txt'):
+            with self.subTest(value=value):
+                self._assert_refused(f'pam rotation script add UID --script {value}')
+
+    def test_home_relative_path(self):
+        with mock.patch.dict(os.environ, {'HOME': self.host_dir, 'USERPROFILE': self.host_dir}):
+            self._assert_refused('pam rotation script add UID --script ~/standin.txt')
+            self._assert_refused("record-add -t t -rt login ' file=@~/standin.txt'")
+
+    def test_traversal_out_of_the_request_dir(self):
+        escape = os.path.join(self.request_dir, '..', os.path.basename(self.host_dir), 'standin.txt')
+        self._assert_refused(f'pam rotation script add UID --script {escape}')

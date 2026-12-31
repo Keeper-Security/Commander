@@ -305,6 +305,7 @@ class CommandExecutor:
             # depth behind the --filename restriction below. Reset in the finally clause.
             if params:
                 params.service_request_temp_dir = request_temp_dir
+                params.service_api_request = True
 
             # Apply every Service Mode restriction to the same tokens the
             # CLI's Command.execute_args parser will receive.
@@ -445,3 +446,4 @@ class CommandExecutor:
         finally:
             if params is not None:
                 params.service_request_temp_dir = None
+                params.service_api_request = False

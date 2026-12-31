@@ -1355,6 +1355,9 @@ class PAMScriptAddCommand(Command):
             record.fields.append(script_field)
 
         file_name = kwargs.get('script')
+        # Refused before the existence check, which would tell the caller which host paths exist.
+        if attachment.is_service_api_request(params):
+            raise CommandError('rotate script', attachment.SERVICE_MODE_HOST_FILE_MSG)
         full_name = os.path.expanduser(file_name)
         if not os.path.isfile(full_name):
             raise CommandError('rotate script', f'File "{file_name}" not found.')

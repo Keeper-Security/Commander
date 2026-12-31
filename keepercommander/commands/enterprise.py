@@ -32,7 +32,7 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from ..attachment import FileUploadTask
+from ..attachment import FileUploadTask, SERVICE_MODE_HOST_FILE_MSG, is_service_api_request
 
 from . import aram, audit_alerts, security_audit, nhi_report
 from . import compliance
@@ -1321,6 +1321,9 @@ class EnterpriseNodeCommand(EnterpriseCommand):
                 button_text_section = 'Button Text'
 
                 if email_template and email_template != '-':
+                    # Reads the file if it exists and writes it if not: only stdout ('-') through Service Mode.
+                    if is_service_api_request(params):
+                        raise CommandError('enterprise-node', SERVICE_MODE_HOST_FILE_MSG)
                     email_template = os.path.expanduser(email_template)
                 else:
                     email_template = ''
@@ -1432,6 +1435,8 @@ class EnterpriseNodeCommand(EnterpriseCommand):
 
             logo_file = kwargs.get('logo_file')
             if isinstance(logo_file, str) and logo_file:
+                if is_service_api_request(params):
+                    raise CommandError('enterprise-node', SERVICE_MODE_HOST_FILE_MSG)
                 if len(matched_nodes) != 1:
                     raise CommandError('enterprise-node', 'Logo can only be set for one node at a time')
                 node = matched_nodes[0]
@@ -2568,6 +2573,9 @@ class EnterpriseRoleCommand(EnterpriseCommand):
                             logging.warning('If file does not exist it will be created with the current or default values')
                             continue
                     if enforcement_value.startswith(file_prefix):
+                        # Reads the file if it exists and writes it if not: never for a Service Mode caller.
+                        if is_service_api_request(params):
+                            raise CommandError('enterprise-role', SERVICE_MODE_HOST_FILE_MSG)
                         # Get value from file
                         filepath = enforcement_value[len(file_prefix):]
                         if filepath:

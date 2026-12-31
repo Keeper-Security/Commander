@@ -5,6 +5,20 @@ import io
 import os
 import re
 
+import platformdirs
+
+from ... import api, utils
+from ...commands import base as commands_base
+from ...commands.enterprise_push import enterprise_push_parser
+from ...commands.pam_import.edit import PAMProjectImportCommand
+from ...commands.pam_import.export import PAMProjectExportCommand
+from ...commands.pam_import.extend import PAMProjectExtendCommand
+from ...commands.pam_import.update import PAMProjectUpdateCommand
+from ...commands.utils import generate_parser
+from ...importer.commands import import_parser
+from ..core.globals import get_current_params
+from .protected_records import get_protected_record_title_set
+
 
 class Verifycommand:
     # pam tunnel aliases: start=s, list=l, stop=x, edit=e, diagnose=d
@@ -116,8 +130,20 @@ class Verifycommand:
     _FILE_EXPANSION_OPENING = re.compile(r'\$\{(?:file|base64):', re.IGNORECASE)
     _SENSITIVE_FILE_NAMES = (
         'config.json', 'service_config.json', 'service_config.yaml',
-        'federated-config.json', 'federated-ksm-config.json',
+        'federated-config.json', 'federated-ksm-config.json', 'ksm-config.json',
     )
+    # Flags we separately check for. Some are literal prefixes of others
+    # (--output/--output-dir, --file/--filename, --file/--file-cache) - a
+    # token that's a *complete* match for one of these is a distinct flag in
+    # its own right, never an abbreviation attempt at a different one.
+    _KNOWN_DANGEROUS_FLAGS = frozenset({
+        '--output', '--filename', '--file', '--format',
+        '--out-dir', '--output-dir', '--from-file', '--file-cache',
+        '--keepass-key-file', '--config',
+    })
+    # Environment variables that point at a config file, or hold the config itself.
+    _CONFIG_FILE_VARIABLES = ('KEEPER_CONFIG_FILE', 'KEEPER_OIDC_TOKEN_FILE')
+    _CONFIG_PATH_OR_VALUE_VARIABLES = ('KEEPER_FEDERATED_CONFIG', 'KSM_CONFIG')
 
     @staticmethod
     def validate_service_mode_restrictions(command_tokens, request_temp_dir=None):
@@ -143,6 +169,7 @@ class Verifycommand:
             Verifycommand.validate_service_mode_parsed_path_args,
             Verifycommand.validate_service_mode_file_input_command,
             Verifycommand.validate_service_mode_sensitive_file_reference,
+            Verifycommand.validate_service_mode_host_file_reference,
         ):
             error = validator(command_tokens, request_temp_dir)
             if error:
@@ -158,20 +185,43 @@ class Verifycommand:
             return None
 
     @staticmethod
-    def _sensitive_file_paths():
-        """Resolved paths of the Commander config, Service Mode config and federated login files."""
-        from ... import utils
-        from ...federated_login import FederatedLogin
-        from ..core.globals import get_current_params
+    def _keeper_data_dirs(config_filename):
+        """Every folder Commander may keep its data in, not only the one get_default_path() picks now.
 
-        default_dir = utils.get_default_path()
-        paths = [os.path.join(default_dir, name) for name in Verifycommand._SENSITIVE_FILE_NAMES]
-        paths.append(getattr(get_current_params(), 'config_filename', None))
-        paths.append(os.environ.get('KEEPER_CONFIG_FILE'))
-        paths.append(os.environ.get('KEEPER_OIDC_TOKEN_FILE', '').strip())
-        federated_config = os.environ.get('KEEPER_FEDERATED_CONFIG', '').strip()
-        if federated_config:
-            paths.append(FederatedLogin(federated_config, '').config_path())
+        The pick changes when ~/.keeper appears or KEEPER_DATA_HOME is set, so a stale copy
+        can sit in any of them.
+        """
+        dirs = [utils.get_default_path(), os.path.join(os.path.expanduser('~'), '.keeper'),
+                os.path.join(platformdirs.user_data_dir(), '.keeper')]
+        data_home = os.environ.get('KEEPER_DATA_HOME', '').strip()
+        if data_home:
+            data_home = os.path.expanduser(data_home)
+            dirs.append(data_home if os.path.basename(data_home) == '.keeper'
+                        else os.path.join(data_home, '.keeper'))
+        if config_filename:
+            dirs.append(os.path.dirname(os.path.abspath(os.path.expanduser(config_filename))))
+        return dirs
+
+    @staticmethod
+    def _config_path_from_value(value):
+        """The path in a variable that holds either a config file path or the config itself (JSON / base64)."""
+        if value.startswith(('/', '~', '.')) or os.path.isfile(value):
+            return value
+        return None
+
+    @staticmethod
+    def _sensitive_file_paths():
+        """Resolved paths of the Commander, Service Mode, federated login and Secrets Manager config files."""
+        config_filename = getattr(get_current_params(), 'config_filename', None)
+        paths = [os.path.join(folder, name)
+                 for folder in Verifycommand._keeper_data_dirs(config_filename)
+                 for name in Verifycommand._SENSITIVE_FILE_NAMES]
+        paths.append(config_filename)
+        paths.extend(os.environ.get(variable, '').strip() for variable in Verifycommand._CONFIG_FILE_VARIABLES)
+        for variable in Verifycommand._CONFIG_PATH_OR_VALUE_VARIABLES:
+            value = os.environ.get(variable, '').strip()
+            if value:
+                paths.append(Verifycommand._config_path_from_value(value))
 
         resolved = (Verifycommand._resolve_path(path) for path in paths if path)
         return {path for path in resolved if path}
@@ -227,10 +277,37 @@ class Verifycommand:
         return None
 
     @staticmethod
+    def _is_host_path(candidate, request_temp_dir):
+        """True when candidate names an existing host file or folder outside this request's temp folder.
+
+        A value with a path separator or a leading '~' is checked for any file or folder.
+        A bare name ('Team', '..') is usually vault navigation, so it only counts when it
+        is an existing file in the working folder. The filesystem root is the vault root ('cd /').
+        """
+        if Verifycommand._is_service_temp_path(candidate, request_temp_dir):
+            return False
+        resolved = Verifycommand._resolve_path(candidate)
+        if resolved is None or os.path.dirname(resolved) == resolved:
+            return False
+        if candidate.startswith('~') or '/' in candidate or os.sep in candidate:
+            return os.path.exists(resolved)
+        return candidate not in ('.', '..') and os.path.isfile(resolved)
+
+    @staticmethod
+    def validate_service_mode_host_file_reference(command_tokens, request_temp_dir=None):
+        """Block any argument that points at an existing host file or folder, whatever the command or flag."""
+        if not command_tokens:
+            return None
+        for token in command_tokens[1:]:
+            for candidate in Verifycommand._path_candidates(token):
+                if Verifycommand._is_host_path(candidate, request_temp_dir):
+                    return Verifycommand._HOST_FS_MSG
+        return None
+
+    @staticmethod
     def tokenize_service_command(command, envvars=None):
         """Tokenize with the same argument transforms used by Command.execute_args."""
-        from ...commands.base import tokenize_command_args
-        return tokenize_command_args(command, envvars)
+        return commands_base.tokenize_command_args(command, envvars)
 
     @staticmethod
     def validate_nsf_convert_command(command_tokens, request_temp_dir=None):
@@ -257,7 +334,6 @@ class Verifycommand:
         if not command_tokens:
             return None
 
-        from .protected_records import get_protected_record_title_set
         protected_titles = get_protected_record_title_set()
 
         uid_set = set(protected_uids) if protected_uids else set()
@@ -279,8 +355,8 @@ class Verifycommand:
     @staticmethod
     def validate_service_mode_env_var_expansion_command(command_tokens, request_temp_dir=None):
         """Block '${VARNAME}' anywhere in Service Mode input; error or None."""
-        from ...commands.base import parameter_pattern
-        if any(parameter_pattern.search(tok) for tok in command_tokens):
+        # Read at call time: commands.base rebinds parameter_pattern at runtime.
+        if any(commands_base.parameter_pattern.search(tok) for tok in command_tokens):
             return Verifycommand._ENV_VAR_EXPANSION_MSG
         return None
 
@@ -356,7 +432,7 @@ class Verifycommand:
             return None
         # Source the command names and aliases from the CLI definition so
         # provisioning and runtime enforcement cannot drift apart.
-        from ... import cli
+        from ... import cli  # local: cli registers commands, which imports this module
         if command_tokens[0].lower() not in cli.get_shell_only_command_names():
             return None
         return Verifycommand._SHELL_ONLY_COMMAND_MSG
@@ -421,6 +497,8 @@ class Verifycommand:
     @staticmethod
     def _is_record_file_attachment_arg(token):
         """True when parse_field would treat this executor token as a file field."""
+        # record-add/record-update strip each field before parse_field, so a leading space must not hide 'file='.
+        token = token.strip() if token else token
         if not token or '=' not in token:
             return False
         # Mirror RecordEditMixin.parse_field field-name normalization.
@@ -489,7 +567,7 @@ class Verifycommand:
     @staticmethod
     def validate_service_mode_pam_debug_dump_command(command_tokens, request_temp_dir=None):
         """Allow the folder-scoped PAM debug dump only when it emits JSON to stdout."""
-        from .command_util import is_pam_debug_dump_command
+        from .command_util import is_pam_debug_dump_command  # local: command_util imports this module
         if not is_pam_debug_dump_command(command_tokens or []):
             return None
 
@@ -593,21 +671,16 @@ class Verifycommand:
         """
         cmd0 = command_tokens[0].lower()
         if cmd0 in Verifycommand._GENERATE_COMMAND_NAMES:
-            from ...commands.utils import generate_parser
             return generate_parser, command_tokens[1:], 'output_file', 'output'
         verb = Verifycommand._pam_project_verb(command_tokens)
         if verb == 'import':
-            from ...commands.pam_import.edit import PAMProjectImportCommand as cls
-            return cls.parser, command_tokens[3:], 'file_name', 'input'
+            return PAMProjectImportCommand.parser, command_tokens[3:], 'file_name', 'input'
         if verb == 'extend':
-            from ...commands.pam_import.extend import PAMProjectExtendCommand as cls
-            return cls.parser, command_tokens[3:], 'file_name', 'input'
+            return PAMProjectExtendCommand.parser, command_tokens[3:], 'file_name', 'input'
         if verb == 'update':
-            from ...commands.pam_import.update import PAMProjectUpdateCommand as cls
-            return cls.parser, command_tokens[3:], 'file_name', 'input'
+            return PAMProjectUpdateCommand.parser, command_tokens[3:], 'file_name', 'input'
         if verb == 'export':
-            from ...commands.pam_import.export import PAMProjectExportCommand as cls
-            return cls.parser, command_tokens[3:], 'output', 'output'
+            return PAMProjectExportCommand.parser, command_tokens[3:], 'output', 'output'
         return None
 
     @staticmethod
@@ -662,7 +735,6 @@ class Verifycommand:
             return None
 
         if cmd0 == 'import':
-            from ...importer.commands import import_parser
             ns = Verifycommand._safe_parse(import_parser, command_tokens[1:])
             if ns is None:
                 # Malformed for the real parser too; it will reject this itself.
@@ -675,7 +747,6 @@ class Verifycommand:
             return None
 
         if cmd0 == 'enterprise-push':
-            from ...commands.enterprise_push import enterprise_push_parser
             ns = Verifycommand._safe_parse(enterprise_push_parser, command_tokens[1:])
             if ns is None:
                 return None
@@ -727,15 +798,6 @@ class Verifycommand:
     def _is_pam_project_filename_cmd(command_tokens):
         return Verifycommand._pam_project_verb(command_tokens) in ('import', 'extend', 'update')
 
-    # Flags we separately check for. Some are literal prefixes of others
-    # (--output/--output-dir, --file/--filename, --file/--file-cache) - a
-    # token that's a *complete* match for one of these is a distinct flag in
-    # its own right, never an abbreviation attempt at a different one.
-    _KNOWN_DANGEROUS_FLAGS = frozenset({
-        '--output', '--filename', '--file', '--format',
-        '--out-dir', '--output-dir', '--from-file', '--file-cache',
-        '--keepass-key-file', '--config',
-    })
 
     @staticmethod
     def _flag_matches(tok_name, flag):
@@ -967,7 +1029,6 @@ class Verifycommand:
 
         if params is not None:
             try:
-                from ... import api
                 if not getattr(params, 'enterprise', None):
                     api.query_enterprise(params)
             except Exception:

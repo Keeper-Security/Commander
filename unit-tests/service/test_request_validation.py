@@ -209,3 +209,38 @@ class TestValidatePamFiledataPaths(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestPamFiledataJsonStringBypass(unittest.TestCase):
+    """The reported bypass: a PAM user sent as a JSON string carried host paths past both checks (HTTP 200)."""
+
+    MSG = 'Local attachment and script paths are not permitted'
+
+    def _error(self, filedata, command):
+        return RequestValidator.validate_pam_filedata_paths({'filedata': filedata}, command)
+
+    def test_string_user_attachments_in_import_rejected(self):
+        filedata = {'project': 'KCPocAttack', 'pam_data': {'users': [
+            '{"type": "login", "title": "kc-poc-exfil", '
+            '"attachments": ["/tmp/f1/.keeper/config.json", "/tmp/f1/.keeper/service_config.json"]}']}}
+        error = self._error(filedata, 'pam project import --name=KCPocAttack --filename=FILEDATA')
+        self.assertIsNotNone(error)
+        self.assertIn(self.MSG, error)
+
+    def test_nested_string_pam_user_script_rejected(self):
+        filedata = {'project': 'KCPocScripts', 'pam_data': {'resources': [{
+            'type': 'pamMachine', 'title': 'kc-poc-machine', 'host': '192.0.2.10', 'port': '22',
+            'users': ['{"type": "pamUser", "title": "kc-poc-scripts", "login": "poc", "password": "poc", '
+                      '"scripts": [{"file": "/tmp/f1/.keeper/config.json", "script_command": "bash"}]}']}]}}
+        self.assertIsNotNone(self._error(filedata, 'pam project import --name=KCPocScripts --filename=FILEDATA'))
+
+    def test_string_user_in_extend_rejected(self):
+        filedata = {'pam_data': {'users': [
+            '{"type": "login", "title": "kc-poc-extend", "attachments": ["/tmp/f1/.keeper/config.json"]}']}}
+        command = 'pam project extend --config="KCPocExt Configuration" --filename=FILEDATA'
+        self.assertIsNotNone(self._error(filedata, command))
+
+    def test_string_user_without_files_allowed(self):
+        filedata = {'pam_data': {'users': ['{"type": "login", "title": "plain", "login": "u"}']}}
+        self.assertIsNone(self._error(filedata, 'pam project import --name=P --filename=FILEDATA'))
+

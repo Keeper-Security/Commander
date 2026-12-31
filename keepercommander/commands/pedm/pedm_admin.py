@@ -18,6 +18,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 
 from ... import crypto, constants, utils, api, vault
+from ...attachment import SERVICE_MODE_HOST_FILE_MSG, is_service_api_request
 from ...display import bcolors
 from ...params import KeeperParams
 from ...pedm import admin_plugin, pedm_shared, admin_types, admin_storage
@@ -806,6 +807,8 @@ class PedmDeploymentDownloadCommand(base.ArgparseCommand):
         super().__init__(parser)
 
     def execute(self, context: KeeperParams, **kwargs) -> Optional[str]:
+        if kwargs.get('file') and is_service_api_request(context):
+            raise base.CommandError(SERVICE_MODE_HOST_FILE_MSG)
         plugin = admin_plugin.get_pedm_plugin(context)
 
         deployment = PedmUtils.resolve_single_deployment(plugin, kwargs.get('deployment'))

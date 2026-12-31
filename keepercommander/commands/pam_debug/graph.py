@@ -7,6 +7,8 @@ import argparse
 import logging
 from ..discover import PAMGatewayActionDiscoverCommandBase, GatewayContext, MultiConfigurationException, multi_conf_msg
 from ...display import bcolors
+from ...attachment import SERVICE_MODE_HOST_FILE_MSG, is_service_api_request
+from ...error import CommandError
 from . import load_pam_record
 from ...discovery_common.infrastructure import Infrastructure
 from ...discovery_common.record_link import RecordLink
@@ -878,6 +880,9 @@ class PAMDebugGraphCommand(PAMGatewayActionDiscoverCommandBase):
         graph_type = kwargs.get("graph_type")
         do_text_list = kwargs.get("do_text_list")
         do_render = kwargs.get("do_render")
+        if do_render and is_service_api_request(params):
+            # rendering writes the graph files (and runs graphviz) on the host
+            raise CommandError('pam action debug graph', SERVICE_MODE_HOST_FILE_MSG)
         debug_level = int(kwargs.get("debug_level", 0))
         history_level = int(kwargs.get("history_level", 0))
 

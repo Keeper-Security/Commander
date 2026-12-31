@@ -32,6 +32,7 @@ from typing import Dict, List, Tuple
 from ..base import Command
 from ...display import bcolors
 from ...error import CommandError
+from ...attachment import SERVICE_MODE_HOST_FILE_MSG, is_service_api_request
 from ... import vault, utils
 
 
@@ -1059,6 +1060,8 @@ Examples:
     def execute(self, params, **kwargs):
         db_host = kwargs.get('db_host') or ''
         docker_detect = kwargs.get('docker_detect', False)
+        if kwargs.get('output') and is_service_api_request(params):
+            raise CommandError('kcm-import', SERVICE_MODE_HOST_FILE_MSG)
 
         if not db_host and not docker_detect:
             raise CommandError('kcm-import',

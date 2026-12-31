@@ -12,13 +12,16 @@
 from typing import Optional, Tuple, Dict, Any
 from flask import request, jsonify
 from werkzeug.exceptions import BadRequest
-from html import escape
+import html
 import tempfile
 import os
 import json
+import re
 import shlex
 import shutil
 from ..decorators.logging import logger, sanitize_command_fields
+from .verified_command import Verifycommand
+from ...commands.pam_import.service_files import has_file_entries
 
 
 class RequestValidator:
@@ -48,7 +51,7 @@ class RequestValidator:
             return None, (jsonify({"status": "error", "error": "Command must be a string"}), 400)
             
         # Escape HTML to prevent XSS
-        escaped_command = escape(command)
+        escaped_command = html.escape(command)
         logger.debug(f"Command validated and escaped: {sanitize_command_fields(escaped_command)}")
         return escaped_command, None
 
@@ -63,8 +66,8 @@ class RequestValidator:
             return None
 
         try:
-            from .verified_command import Verifycommand
-            command_tokens = Verifycommand.tokenize_service_command(command)
+            # The caller passes the HTML-escaped command; check the text the executor runs.
+            command_tokens = Verifycommand.tokenize_service_command(html.unescape(command))
         except ValueError:
             # Command syntax validation will report malformed commands later.
             return None
@@ -72,27 +75,8 @@ class RequestValidator:
         if not Verifycommand._is_pam_project_filename_cmd(command_tokens):
             return None
 
-        def contains_file_path(data: Any) -> bool:
-            if isinstance(data, dict):
-                for key, value in data.items():
-                    if str(key).lower() in ("attachments", "scripts"):
-                        entries = value if isinstance(value, list) else [value]
-                        for entry in entries:
-                            if isinstance(entry, str) and entry.strip():
-                                return True
-                            if isinstance(entry, dict):
-                                file_path = entry.get("file")
-                                if isinstance(file_path, str) and file_path.strip():
-                                    return True
-                                if contains_file_path(entry):
-                                    return True
-                    elif contains_file_path(value):
-                        return True
-            elif isinstance(data, list):
-                return any(contains_file_path(item) for item in data)
-            return False
-
-        if contains_file_path(request_data.get("filedata")):
+        # The importer's own rule, so the two checks cannot drift apart (a JSON-string user once passed both).
+        if has_file_entries(request_data.get("filedata")):
             return (
                 'Local attachment and script paths are not permitted in '
                 'Service Mode PAM FILEDATA imports'
@@ -110,7 +94,6 @@ class RequestValidator:
         Returns:
             Tuple of (processed_command, temp_file_paths)
         """
-        import re
         temp_files = []
         processed_command = command
         

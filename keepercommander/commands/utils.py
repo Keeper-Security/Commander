@@ -45,8 +45,10 @@ from ..display import bcolors, post_login_summary
 from ..error import CommandError
 from ..generator import (
     KeeperPasswordGenerator, DicewarePasswordGenerator, CryptoPassphraseGenerator,
-    KeeperPassphraseGenerator, AESKeyGenerator, PASSPHRASE_SEPARATOR_HELP, _parse_passphrase_separator_token
+    KeeperPassphraseGenerator, AESKeyGenerator, PASSPHRASE_SEPARATOR_HELP, _parse_passphrase_separator_token,
+    is_bundled_wordlist
 )
+from ..attachment import SERVICE_MODE_HOST_FILE_MSG, is_service_api_request
 from ..params import KeeperParams, LAST_RECORD_UID, LAST_FOLDER_UID, LAST_SHARED_FOLDER_UID
 from ..proto import ssocloud_pb2, enterprise_pb2, APIRequest_pb2
 from ..security_audit import needs_security_audit, update_security_audit_data
@@ -2394,7 +2396,11 @@ class GenerateCommand(Command):
         elif isinstance(kwargs.get('dice_rolls'), int):
             dice_rolls = kwargs.get('dice_rolls')
             delimiter = kwargs.get('delimiter') or ' '
-            kpg = DicewarePasswordGenerator(dice_rolls, word_list_file=kwargs.get('word_list'), delimiter=delimiter)
+            word_list = kwargs.get('word_list')
+            # a caller's word list must be one Commander ships, never a host file
+            if word_list and is_service_api_request(params) and not is_bundled_wordlist(word_list):
+                raise CommandError('generate', SERVICE_MODE_HOST_FILE_MSG)
+            kpg = DicewarePasswordGenerator(dice_rolls, word_list_file=word_list, delimiter=delimiter)
         else:
             if rules and all(i is None for i in (symbols, digits, uppercase, lowercase)):
                 kpg = KeeperPasswordGenerator.create_from_rules(rules, length)
