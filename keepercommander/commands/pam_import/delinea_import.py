@@ -600,7 +600,7 @@ class DelineaMapper:
                 )
         if self._skip_secret_with_restricted_references(mapped, state):
             return
-        self._strip_skipped_admin_credentials(mapped, state)
+        self._strip_skipped_admin_credentials(mapped, state, folder_id, baseline)
         if isolated:
             target_folder = self._allocate_restricted_folder(
                 folder_name, isolate_rows or [], state, from_folder=isolated_from_folder,
@@ -951,7 +951,68 @@ class DelineaMapper:
             f'admin secret {admin_id} was not nested.',
         )
 
-    def _strip_skipped_admin_credentials(self, mapped: MappedSecret, state: _MappingState) -> None:
+    def _admin_folder_rows(self, admin_folder_id: Optional[int], state: _MappingState) -> List[dict]:
+        """Folder ACL rows for an admin secret's folder, read at most once per run."""
+        if admin_folder_id is None:
+            return []
+        if admin_folder_id in state.folder_rows:
+            return state.folder_rows[admin_folder_id]
+        if admin_folder_id not in state.extra_folder_rows:
+            state.extra_folder_rows[admin_folder_id] = self._folder_permission_rows(admin_folder_id)
+        return state.extra_folder_rows[admin_folder_id]
+
+    @staticmethod
+    def _admin_acl_matches_folder(
+        effective_rows: List[dict],
+        from_folder: bool,
+        target_baseline: List[dict],
+    ) -> bool:
+        """True when the admin's effective ACL equals the target folder's ACL."""
+        admin_key = PermissionMapper.build_secret_acl_key(
+            effective_rows, include_folder_roles=from_folder,
+        )
+        target_key = PermissionMapper.build_secret_acl_key(
+            target_baseline, include_folder_roles=True,
+        )
+        return bool(admin_key) and admin_key == target_key
+
+    def _get_cross_folder_admin_skip_reason(
+        self,
+        admin_id: int,
+        admin_secret: dict,
+        target_folder_id: Optional[int],
+        target_baseline: List[dict],
+        state: _MappingState,
+    ) -> Optional[str]:
+        """Return a skip reason when an admin secret from another folder has a different ACL.
+
+        A nested admin user lands in the target folder, where every folder member
+        can read it. Record grants cannot take that access away, so fail closed.
+        """
+        admin_folder_id = parse_positive_int(admin_secret.get('folderId'))
+        if admin_folder_id == target_folder_id:
+            return None
+        admin_rows, admin_acl_unreadable = self._read_secret_permission_rows(
+            admin_id, label=str(admin_secret.get('name') or admin_id), secret=admin_secret
+        )
+        if not admin_acl_unreadable:
+            effective_rows, from_folder = PermissionMapper.select_effective_secret_permission_rows(
+                admin_secret, admin_rows, self._admin_folder_rows(admin_folder_id, state),
+            )
+            if self._admin_acl_matches_folder(effective_rows, from_folder, target_baseline):
+                return None
+        return (
+            'Admin secret is in another Delinea folder with different permissions. '
+            'Keeper shared folders grant folder access to every record in the folder.'
+        )
+
+    def _strip_skipped_admin_credentials(
+        self,
+        mapped: MappedSecret,
+        state: _MappingState,
+        target_folder_id: Optional[int],
+        target_baseline: List[dict],
+    ) -> None:
         """Remove a nested admin user when that admin secret cannot be safely imported."""
         if mapped is None or mapped.resource is None or mapped.rotation is None:
             return
@@ -965,7 +1026,12 @@ class DelineaMapper:
         if admin_secret is None:
             skip_reason = f'{UNREADABLE_ACL_SKIP_REASON} Admin secret {admin_id} could not be read and was not nested.'
         else:
-            acl_skip_reason = self._get_secret_acl_skip_reason(admin_secret, state)
+            acl_skip_reason = (
+                self._get_secret_acl_skip_reason(admin_secret, state)
+                or self._get_cross_folder_admin_skip_reason(
+                    admin_id, admin_secret, target_folder_id, target_baseline, state,
+                )
+            )
             if not acl_skip_reason:
                 return
             skip_reason = f'{acl_skip_reason} Admin secret {admin_id} was not nested.'
@@ -1002,31 +1068,18 @@ class DelineaMapper:
         if admin_acl_unreadable:
             return
         admin_folder_id = parse_positive_int(admin_secret.get('folderId'))
-        if admin_folder_id is None:
-            admin_folder_rows: List[dict] = []
-        elif admin_folder_id in state.folder_rows:
-            admin_folder_rows = state.folder_rows[admin_folder_id]
-        else:
-            if admin_folder_id not in state.extra_folder_rows:
-                state.extra_folder_rows[admin_folder_id] = self._folder_permission_rows(admin_folder_id)
-            admin_folder_rows = state.extra_folder_rows[admin_folder_id]
         effective_rows, from_folder = PermissionMapper.select_effective_secret_permission_rows(
-            admin_secret, admin_secret_rows, admin_folder_rows,
+            admin_secret, admin_secret_rows, self._admin_folder_rows(admin_folder_id, state),
         )
         same_folder = admin_folder_id == target_folder_id
         if same_folder and not PermissionMapper.is_permission_override(
             admin_secret, admin_secret_rows, target_baseline,
         ):
             return
-        if not same_folder:
-            admin_key = PermissionMapper.build_secret_acl_key(
-                effective_rows, include_folder_roles=from_folder,
-            )
-            target_key = PermissionMapper.build_secret_acl_key(
-                target_baseline, include_folder_roles=True,
-            )
-            if admin_key and admin_key == target_key:
-                return
+        if not same_folder and self._admin_acl_matches_folder(
+            effective_rows, from_folder, target_baseline,
+        ):
+            return
         grants = self.permissions.map_effective_secret_grants(
             effective_rows, include_folder_roles=from_folder,
         )
