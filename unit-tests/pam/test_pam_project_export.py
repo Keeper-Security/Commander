@@ -25,6 +25,8 @@ from unittest.mock import MagicMock, patch
 import keepercommander.commands.record  # noqa: F401
 
 from keepercommander import vault
+from types import SimpleNamespace
+from keepercommander.commands.pam_import.export import PAMProjectExportCommand
 
 # ── record builders ────────────────────────────────────────────────────────
 
@@ -696,6 +698,7 @@ class TestPAMProjectExportFolderDiscovery(unittest.TestCase):
         self.assertEqual(res["host"], "10.0.0.5")
         self.assertEqual(res["port"], "22")
         self.assertEqual(res["operating_system"], "Linux")
+        self.assertEqual(res["folder_path"], "Folder Project - Resources")
 
     def test_folder_users_exported_including_orphan(self):
         parsed = json.loads(self._execute())
@@ -709,6 +712,8 @@ class TestPAMProjectExportFolderDiscovery(unittest.TestCase):
         root = parsed["pam_data"]["users"][0]
         self.assertEqual(root["login"], "root")
         self.assertEqual(root.get("password"), "s3cret")
+        self.assertEqual(root["folder_path"], "Folder Project - Users")
+        self.assertEqual(parsed["pam_data"]["users"][1]["folder_path"], "Folder Project - Users")
         conn = res["pam_settings"]["connection"]
         self.assertNotIn("userRecords", conn)
         self.assertEqual(conn["administrative_credentials"], "Admin")
@@ -1225,6 +1230,185 @@ class TestExtractedMethods(unittest.TestCase):
             self.cmd._process_extra_users(self.params, [USER1_UID, USER2_UID], user_book)
             self.assertEqual(len(user_book.top_level_users), 1)
             self.assertEqual(user_book.top_level_users[0]["uid"], USER2_UID)
+
+
+class TestPAMProjectExportFolderPath(unittest.TestCase):
+    """folder_path is exported when the PAM application has more than one folder."""
+
+    CFG = "fp-cfg-001"
+    MACHINE = "fp-res-machine"
+    USER = "fp-usr-admin"
+    NESTED_USER = "fp-usr-nested"
+    INFRA = "fp-sf-infra"
+    DMZ = "fp-sf-dmz"
+    NESTED1 = "fp-sf-infra-n1"
+    NESTED2 = "fp-sf-infra-n2"
+    USERS = "fp-sf-users"
+    SLASH = "fp-sf-slash"
+
+    def setUp(self):
+
+        self.cmd = PAMProjectExportCommand()
+        self.params = MagicMock()
+
+        cfg = vault.TypedRecord(version=6)
+        cfg.type_name = "pamNetworkConfiguration"
+        cfg.title = "Multi Folder Project"
+        cfg.record_uid = self.CFG
+        cfg.fields.append(_make_typed_field("pamResources", [{
+            "controllerUid": "gw-fp",
+            "folderUid": self.USERS,
+            "resourceRef": [self.MACHINE],
+        }]))
+
+        machine = vault.TypedRecord(version=3)
+        machine.type_name = "pamMachine"
+        machine.title = "Infra Server"
+        machine.record_uid = self.MACHINE
+        machine.fields.append(_make_typed_field("pamSettings", [{
+            "connection": {"userRecords": [self.USER], "protocol": "ssh"},
+        }]))
+
+        user = _make_user_record(self.USER, "Infra Admin", "root")
+        nested_user = _make_user_record(self.NESTED_USER, "Nested Admin", "nested")
+
+        self.records = {
+            self.CFG: cfg,
+            self.MACHINE: machine,
+            self.USER: user,
+            self.NESTED_USER: nested_user,
+        }
+        self.params.record_cache = {uid: {} for uid in self.records}
+        self.params.nested_share_records = {}
+        self.params.nested_share_record_data = {}
+        self.params.nested_share_folders = {}
+        self.params.nested_share_folder_records = {}
+        self.params.shared_folder_cache = {
+            self.INFRA: {"name_unencrypted": "INFRA"},
+            self.DMZ: {"name_unencrypted": "DMZ"},
+            self.USERS: {"name_unencrypted": "Users"},
+        }
+        self.params.subfolder_record_cache = {
+            self.NESTED2: {self.MACHINE},
+            self.USERS: {self.USER, self.CFG},
+        }
+        self.params.folder_cache = {
+            self.INFRA: SimpleNamespace(
+                uid=self.INFRA, name="INFRA", parent_uid="", subfolders=[self.NESTED1],
+            ),
+            self.NESTED1: SimpleNamespace(
+                uid=self.NESTED1, name="nested1", parent_uid=self.INFRA, subfolders=[self.NESTED2],
+            ),
+            self.NESTED2: SimpleNamespace(
+                uid=self.NESTED2, name="nested2", parent_uid=self.NESTED1, subfolders=[],
+            ),
+            self.DMZ: SimpleNamespace(
+                uid=self.DMZ, name="DMZ", parent_uid="", subfolders=[],
+            ),
+            self.USERS: SimpleNamespace(
+                uid=self.USERS, name="Users", parent_uid="", subfolders=[],
+            ),
+        }
+
+    def _execute(self, app_folders=None):
+        def _load(_p, uid):
+            return self.records.get(uid)
+
+        patches = [
+            patch("keepercommander.commands.pam_import.export.load_pam_record", side_effect=_load),
+            patch.object(self.cmd, "_load_dag_context",
+                         return_value=(dict(_DEFAULT_ALLOWED), [], {})),
+        ]
+        if app_folders is not None:
+            patches.append(patch.object(self.cmd, "_load_ksm_app_shared_folders", return_value=app_folders))
+        with patches[0], patches[1]:
+            if app_folders is not None:
+                with patches[2]:
+                    return json.loads(self.cmd.execute(self.params, project_uid=self.CFG))
+            return json.loads(self.cmd.execute(self.params, project_uid=self.CFG))
+
+    def test_no_folder_path_when_app_has_one_folder(self):
+        parsed = self._execute(app_folders=[{"uid": self.INFRA, "name": "INFRA"}])
+        res = parsed["pam_data"]["resources"][0]
+        self.assertNotIn("folder_path", res)
+        for user in parsed["pam_data"]["users"]:
+            self.assertNotIn("folder_path", user)
+
+    def test_folder_path_when_app_has_multiple_folders(self):
+        parsed = self._execute(app_folders=[
+            {"uid": self.INFRA, "name": "INFRA"},
+            {"uid": self.USERS, "name": "Users"},
+        ])
+        res = parsed["pam_data"]["resources"][0]
+        self.assertEqual(res["folder_path"], "INFRA/nested1/nested2")
+        user = next(u for u in parsed["pam_data"]["users"] if u["uid"] == self.USER)
+        self.assertEqual(user["folder_path"], "Users")
+
+    def test_inferred_shared_folders_export_folder_path(self):
+        parsed = self._execute()
+        res = parsed["pam_data"]["resources"][0]
+        self.assertEqual(res["folder_path"], "INFRA/nested1/nested2")
+        user = next(u for u in parsed["pam_data"]["users"] if u["uid"] == self.USER)
+        self.assertEqual(user["folder_path"], "Users")
+
+    def test_slash_in_folder_name_is_escaped(self):
+
+        self.params.shared_folder_cache[self.SLASH] = {"name_unencrypted": "INFRA/EAST"}
+        self.params.folder_cache[self.SLASH] = SimpleNamespace(
+            uid=self.SLASH, name="INFRA/EAST", parent_uid="", subfolders=[],
+        )
+        self.params.subfolder_record_cache = {
+            self.SLASH: {self.MACHINE},
+            self.USERS: {self.USER, self.CFG},
+        }
+        parsed = self._execute(app_folders=[
+            {"uid": self.SLASH, "name": "INFRA/EAST"},
+            {"uid": self.USERS, "name": "Users"},
+        ])
+        self.assertEqual(parsed["pam_data"]["resources"][0]["folder_path"], "INFRA//EAST")
+
+    def test_nested_user_gets_its_own_folder_path(self):
+        machine = self.records[self.MACHINE]
+        ps = machine.get_typed_field("pamSettings").value[0]
+        ps["connection"]["userRecords"] = [self.USER, self.NESTED_USER]
+        # Same title on two users linked to one resource nests the extra user.
+        self.records[self.NESTED_USER].title = "Infra Admin"
+        self.params.subfolder_record_cache[self.NESTED2] = {self.MACHINE, self.NESTED_USER}
+
+        parsed = self._execute(app_folders=[
+            {"uid": self.INFRA, "name": "INFRA"},
+            {"uid": self.USERS, "name": "Users"},
+        ])
+        res = parsed["pam_data"]["resources"][0]
+        self.assertEqual(res["folder_path"], "INFRA/nested1/nested2")
+        nested = next((u for u in res["users"] if u["uid"] == self.NESTED_USER), None)
+        if nested is None:
+            nested = next(u for u in parsed["pam_data"]["users"] if u["uid"] == self.NESTED_USER)
+        self.assertEqual(nested["folder_path"], "INFRA/nested1/nested2")
+
+    def test_nsf_nested_folder_path(self):
+        nsf_root = "fp-nsf-root"
+        nsf_child = "fp-nsf-child"
+        nsf_users = "fp-nsf-users"
+        self.params.shared_folder_cache = {}
+        self.params.folder_cache = {}
+        self.params.subfolder_record_cache = {}
+        self.params.nested_share_folders = {
+            nsf_root: {"name": "INFRA", "parent_uid": ""},
+            nsf_child: {"name": "nested1", "parent_uid": nsf_root},
+            nsf_users: {"name": "Users", "parent_uid": ""},
+        }
+        self.params.nested_share_folder_records = {
+            nsf_child: {self.MACHINE},
+            nsf_users: {self.USER, self.CFG},
+        }
+        parsed = self._execute(app_folders=[
+            {"uid": nsf_root, "name": "INFRA"},
+            {"uid": nsf_users, "name": "Users"},
+        ])
+        self.assertEqual(parsed["pam_data"]["resources"][0]["folder_path"], "INFRA/nested1")
+        user = next(u for u in parsed["pam_data"]["users"] if u["uid"] == self.USER)
+        self.assertEqual(user["folder_path"], "Users")
 
 
 if __name__ == "__main__":
