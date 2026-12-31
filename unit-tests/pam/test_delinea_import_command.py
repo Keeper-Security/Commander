@@ -207,12 +207,18 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
             return json.load(json_file)
 
     def test_privileged_account_is_added_to_the_resource_users(self):
+        self.client.secrets[1]['enableInheritPermissions'] = True
         self.client.secrets[3] = secret(
             3, 'monthly', 6007, folderId=5, autoChangeEnabled=True,
+            enableInheritPermissions=True,
             items=items(machine='monthlyRPC', username='svc', password='pw'))
         self.client.secrets[20] = secret(
-            20, 'AdminUserRPC', 6007, folderId=99,
+            20, 'AdminUserRPC', 6007, folderId=99, enableInheritPermissions=True,
             items=items(machine='admin-host', username='domadm', password='admin-pw'))
+        matching_acl = [
+            {'userId': 10, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'View'},
+        ]
+        self.client.folder_permission_rows = {5: matching_acl, 99: matching_acl}
         original = self.client.get_secret_rpc
 
         def get_secret_rpc(secret_id):
@@ -643,11 +649,23 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
             if secret_id in (1, 2)
             else dict(SSH)
         )
-        mapped = self.orchestrator().map(Crosswalk())
-        admin_folders = sorted(
-            g.folder_name for g in mapped.secret_grants if g.secret_id == 20
+        orchestrator = self.orchestrator()
+        mapped = orchestrator.map(Crosswalk())
+        self.assertEqual(
+            [resource['title'] for resource in mapped.resources],
+            ['web01', 'web02'],
         )
-        self.assertEqual(admin_folders, ['Other', 'Servers'])
+        for resource, account in zip(mapped.resources, ('s1', 's2')):
+            self.assertEqual([user['title'] for user in resource['users']], [account])
+            connection = resource['pam_settings']['connection']
+            self.assertNotIn('administrative_credentials', connection)
+        self.assertFalse(any(user.get('title') == 'SharedAdmin' for user in mapped.users))
+        self.assertFalse(any(g.secret_id == 20 for g in mapped.secret_grants))
+        self.assertTrue(any(
+            finding.category == 'Secret permission'
+            and 'Admin secret 20 was not nested.' in finding.action
+            for finding in orchestrator.findings
+        ))
 
     def test_promoted_rotating_admin_preserves_general_resource_and_flags_conflict(self):
         self.client.secrets = {
@@ -1741,6 +1759,32 @@ class TestRevokedSecretAclSkip(unittest.TestCase):
         users = mapped.resources[0]['users']
         self.assertEqual([user['title'] for user in users], ['root'])
         self.assertNotIn('admin-pw', str(users))
+
+    def test_same_folder_admin_with_own_acl_stays_nested(self):
+        self.client.secrets[1]['enableInheritPermissions'] = True
+        self.client.secrets[20] = secret(
+            20, 'AdminUserRPC', 6007, folderId=5, enableInheritPermissions=False,
+            items=items(machine='admin-host', username='domadm', password='admin-pw'))
+        self.client.secret_permission_rows = {
+            20: [{'userId': 10, 'secretAccessRoleName': 'Owner'}],
+        }
+        original = self.client.get_secret_rpc
+
+        def get_secret_rpc(secret_id):
+            rpc = dict(original(secret_id))
+            if secret_id == 1:
+                rpc['privilegedAccountSecretId'] = 20
+            return rpc
+
+        self.client.get_secret_rpc = get_secret_rpc
+        orchestrator = self.orchestrator()
+        mapped = orchestrator.map(Crosswalk())
+        web01 = next(resource for resource in mapped.resources if resource['title'] == 'web01')
+        self.assertEqual(
+            web01['pam_settings']['connection'].get('administrative_credentials'),
+            'AdminUserRPC',
+        )
+        self.assertFalse(any('admin 20' in f.item for f in orchestrator.findings))
 
     def test_connect_as_secret_with_revoked_acl_skips_parent(self):
         self.client.secrets[1]['enableInheritPermissions'] = True
