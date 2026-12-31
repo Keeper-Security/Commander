@@ -243,7 +243,7 @@ whoami_parser.error = raise_parse_exception
 whoami_parser.exit = suppress_exit
 
 
-this_device_available_command_verbs = ['rename', 'register', 'persistent-login', 'ip-auto-approve', 'no-yubikey-pin', 'timeout', '2fa_expiration']
+this_device_available_command_verbs = ['rename', 'register', 'persistent-login', 'ip-auto-approve', 'no-yubikey-pin', 'timeout', '2fa_expiration', 'max-ip-distance']
 this_device_help_epilog = """
 Sub-commands:
 
@@ -280,6 +280,15 @@ Sub-commands:
                 this-device 2fa_expiration 24h      (24 hours)
                 this-device 2fa_expiration 30d      (30 days)
                 this-device 2fa_expiration forever  (remember forever)
+
+  this-device max-ip-distance <kilometers|default>
+      Set the maximum distance (whole kilometers) between IP locations for this
+      device to resume a session without logging in again. Sessions from the
+      same IP, or from an IP geolocated to the same point, always resume.
+      Enterprise enforcements may cap the allowed value.
+      Examples: this-device max-ip-distance 500      (500 km)
+                this-device max-ip-distance 0        (only resume from the same IP location)
+                this-device max-ip-distance default  (remove this device's override)
 """
 this_device_parser = argparse.ArgumentParser(
     prog='this-device',
@@ -542,6 +551,64 @@ class ThisDeviceCommand(Command):
 
     skip_sync_on_auth = True
 
+    MAX_IP_DISTANCE_SETTING = 'max_ip_distance'
+    MAX_IP_DISTANCE_ACTIONS = ('max-ip-distance', 'max_ip_distance', 'mid')
+    MAX_IP_DISTANCE_RESET_VALUES = ('default', 'reset')
+    # The backend parses the value with Java's Integer.parseInt (signed 32-bit)
+    MAX_IP_DISTANCE_UPPER_BOUND = 2 ** 31 - 1
+
+    @staticmethod
+    def parse_max_ip_distance(value):  # type: (str) -> int
+        """Parse a max-ip-distance argument. Returns kilometers, or -1 to clear the device override."""
+        text = (value or '').strip()
+        if text.lower() in ThisDeviceCommand.MAX_IP_DISTANCE_RESET_VALUES:
+            return -1
+        if not re.fullmatch(r'\d+', text):
+            raise CommandError('this-device',
+                               f'Invalid max-ip-distance value "{value}". Use a whole number of kilometers '
+                               f'(e.g. 500), or "default" to remove this device\'s override.')
+        distance = int(text)
+        if distance > ThisDeviceCommand.MAX_IP_DISTANCE_UPPER_BOUND:
+            raise CommandError('this-device',
+                               f'max-ip-distance value {distance} is too large. '
+                               f'Maximum is {ThisDeviceCommand.MAX_IP_DISTANCE_UPPER_BOUND} km.')
+        return distance
+
+    @staticmethod
+    def describe_max_ip_distance_rejection(distance, kae):  # type: (int, error.KeeperApiError) -> str
+        """Build a user-facing message for a backend rejection of a max_ip_distance value."""
+        details = ' '.join(str(x) for x in (getattr(kae, 'additional_info', None), kae.message) if x)
+        upper = re.search(r'must not exceed\s+(-?\d+)', details, re.IGNORECASE)
+        if upper:
+            return (f'max-ip-distance {distance} km is too high. Your enterprise allows at most '
+                    f'{upper.group(1)} km on this device.')
+        lower = re.search(r'(?:must be at least|must not be (?:less|lower) than|minimum(?: is| of)?)\s+(-?\d+)',
+                          details, re.IGNORECASE)
+        if lower:
+            return f'max-ip-distance {distance} km is too low. The minimum allowed is {lower.group(1)} km.'
+        reason = kae.message or kae.result_code or 'unknown error'
+        return f'Keeper rejected max-ip-distance {distance} km: {reason}'
+
+    @staticmethod
+    def set_max_ip_distance(params, value):  # type: (KeeperParams, str) -> None
+        distance = ThisDeviceCommand.parse_max_ip_distance(value)
+        try:
+            loginv3.LoginV3API.set_user_setting(params, ThisDeviceCommand.MAX_IP_DISTANCE_SETTING, str(distance))
+        except error.KeeperApiError as kae:
+            if kae.result_code == 'bad_request':
+                raise CommandError('this-device', ThisDeviceCommand.describe_max_ip_distance_rejection(distance, kae))
+            raise
+        if distance < 0:
+            logging.info('Successfully reset "max_ip_distance" to the default value.')
+        else:
+            logging.info(f'Successfully set "max_ip_distance" to {distance} km.')
+
+    @staticmethod
+    def format_max_ip_distance(distance):  # type: (Optional[int]) -> str
+        if distance is None:
+            return 'N/A'
+        return 'Default' if distance < 0 else f'{distance} km'
+
     def get_parser(self):
         return this_device_parser
 
@@ -569,6 +636,8 @@ class ThisDeviceCommand(Command):
                 logging.error(f"Usage: this-device no-yubikey-pin <on|off>")
             elif action in ('rename', 'ren'):
                 logging.error(f"Usage: this-device rename <name>")
+            elif action in ThisDeviceCommand.MAX_IP_DISTANCE_ACTIONS:
+                logging.error(f"Usage: this-device max-ip-distance <kilometers|default>  (e.g., 500, 0, default)")
             else:
                 logging.error(f"Unknown sub-command: {action}")
             logging.error(f"Run {Fore.GREEN}this-device -h{Fore.RESET} for detailed help.")
@@ -652,6 +721,9 @@ class ThisDeviceCommand(Command):
             rq.expireIn = mfa_expiration
             api.communicate_rest(params, rq, 'authentication/2fa_update_expiration')
             logging.info(f'Successfully set "2fa_expiration" to {value}.')
+
+        elif action in ThisDeviceCommand.MAX_IP_DISTANCE_ACTIONS:
+            ThisDeviceCommand.set_max_ip_distance(params, ops[1])
 
         else:
             raise Exception("Unknown sub-command " + action + ". Available sub-commands: ", ", ".join(this_device_available_command_verbs))
@@ -743,6 +815,12 @@ class ThisDeviceCommand(Command):
         is_sso_user = params.settings.get('sso_user', False) if hasattr(params, 'settings') else False
         config_file = params.config_filename if hasattr(params, 'config_filename') else None
 
+        # Max IP distance for session resumption. The backend always populates these fields
+        # (-1 = no device override); MessageToDict omits zero values, so a missing key means 0.
+        settings = acct_summary_dict['settings']
+        max_ip_distance = int(settings.get('maxIpDistance', 0))
+        max_ip_distance_effective = int(settings.get('maxIpDistanceEffective', 0))
+
         return {
             'device_name': device_name,
             'data_key_present': data_key_present,
@@ -752,6 +830,8 @@ class ThisDeviceCommand(Command):
             'device_logout_timeout': device_timeout_str,
             'enterprise_logout_timeout': enterprise_timeout_str,
             'effective_logout_timeout': effective_timeout_str,
+            'max_ip_distance': max_ip_distance,
+            'max_ip_distance_effective': max_ip_distance_effective,
             'is_sso_user': is_sso_user,
             'config_file': config_file,
         }
@@ -809,6 +889,9 @@ class ThisDeviceCommand(Command):
         if enterprise_timeout_str:
             print(label_value('Enterprise Timeout', enterprise_timeout_str))
             print(label_value('Effective Timeout', effective_timeout_str))
+
+        print(label_value('Max IP Distance', ThisDeviceCommand.format_max_ip_distance(device_info.get('max_ip_distance'))))
+        print(label_value('Effective IP Distance', ThisDeviceCommand.format_max_ip_distance(device_info.get('max_ip_distance_effective'))))
 
         print(label_value('Is SSO User', str(is_sso_user)))
         print(label_value('Config file', config_file))
