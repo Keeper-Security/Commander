@@ -36,6 +36,8 @@ from .update_schema import SECRET_CONNECTION_KEYS
 from ..tunnel.port_forward.TunnelGraph import get_vertex_content
 from ...keeper_dag.types import PamGraphId
 from .vault_reader import build_graph_state, make_dag_loader
+from ..pam import gateway_helper
+from .nsf_helpers import get_ksm_app_folders
 
 _RECORD_TYPE_TO_ENV = {
     "pamNetworkConfiguration": "local",
@@ -96,6 +98,8 @@ _USER_SECRET_KEYS = frozenset({
     "password", "private_pem_key", "public_pem_key", "private_key_passphrase", "otp",
 })
 _PAM_ROOT_FOLDER_NAME = "pam environments"
+# PAM project JSON folder_path delimiter. A delimiter inside a folder name is doubled.
+PAM_FOLDER_PATH_DELIMITER = "/"
 _BOOL_EXPORT_KEYS = ("ssl_verification", "use_ssl")
 
 _DEFAULT_ALLOWED_SETTINGS = {
@@ -176,6 +180,11 @@ class PAMProjectExportCommand(Command):
         # PAM graph edges (vault_reader.GraphState): option flags, JIT and KeeperAI settings live there
         self._graph_state = None
         self._workflow_read_failed = False
+        # folder_path is written only when the PAM application has more than one folder
+        self._should_export_folder_path = False
+        self._folder_path_by_record_uid: Dict[str, str] = {}
+        self._pam_app_shared_folder_uids: Set[str] = set()
+        self._folder_path_export_params = None
 
         if not project_uid:
             logging.warning(f"{bcolors.FAIL}--project-uid is required{bcolors.ENDC}")
@@ -207,6 +216,9 @@ class PAMProjectExportCommand(Command):
             self._discover_project_record_uids(
                 params, facade, project_uid, dag_resource_uids
             )
+        )
+        self._map_record_uids_to_folder_paths(
+            params, facade, project_uid, resource_uids, folder_user_uids
         )
         resources_list, top_level_users = self._build_resources_and_users(
             params, resource_uids, extra_user_uids=folder_user_uids,
@@ -626,6 +638,249 @@ class PAMProjectExportCommand(Command):
         return {}
 
     @staticmethod
+    def _get_dict_cache(params, attr: str) -> dict:
+        """Return params.<attr> when it is a dict, otherwise an empty dict."""
+        cache = getattr(params, attr, None)
+        return cache if isinstance(cache, dict) else {}
+
+    @staticmethod
+    def _escape_delimiter_in_folder_name(folder_name: str) -> str:
+        """Double PAM_FOLDER_PATH_DELIMITER in a folder name so import/extend can split the path."""
+        return (folder_name or "").replace(PAM_FOLDER_PATH_DELIMITER, PAM_FOLDER_PATH_DELIMITER * 2)
+
+    @staticmethod
+    def _folder_record_uids_contain(folder_record_uids, record_uid: str) -> bool:
+        """Return True when *folder_record_uids* is a collection that contains *record_uid*."""
+        return isinstance(folder_record_uids, (set, frozenset, list, tuple)) and record_uid in folder_record_uids
+
+    @staticmethod
+    def _collect_folder_uids_containing_record(
+        folder_record_cache: dict, record_uid: str, folder_uids: List[str], seen_folder_uids: Set[str]
+    ) -> None:
+        """Append folder UIDs from *folder_record_cache* that contain *record_uid*."""
+        for folder_uid, folder_record_uids in folder_record_cache.items():
+            if not folder_uid or folder_uid in seen_folder_uids:
+                continue
+            if not PAMProjectExportCommand._folder_record_uids_contain(folder_record_uids, record_uid):
+                continue
+            seen_folder_uids.add(folder_uid)
+            folder_uids.append(folder_uid)
+
+    @staticmethod
+    def _find_folder_uids_for_record(params, record_uid: str) -> List[str]:
+        """Find classic shared-folder and NSF UIDs that contain *record_uid*."""
+        folder_uids: List[str] = []
+        if not record_uid:
+            return folder_uids
+        seen_folder_uids: Set[str] = set()
+        for cache_attr in ("subfolder_record_cache", "nested_share_folder_records"):
+            folder_record_cache = PAMProjectExportCommand._get_dict_cache(params, cache_attr)
+            PAMProjectExportCommand._collect_folder_uids_containing_record(
+                folder_record_cache, record_uid, folder_uids, seen_folder_uids
+            )
+        return folder_uids
+
+    def _build_folder_uid_chain_from_root(self, params, folder_uid: str) -> List[str]:
+        """Build folder UIDs from the top of the tree down to *folder_uid*."""
+        folder_uid_chain: List[str] = []
+        seen_folder_uids: Set[str] = set()
+        current_folder_uid = folder_uid
+        while isinstance(current_folder_uid, str) and current_folder_uid and current_folder_uid not in seen_folder_uids:
+            seen_folder_uids.add(current_folder_uid)
+            folder_uid_chain.append(current_folder_uid)
+            current_folder_uid = self._folder_parent_uid(params, current_folder_uid)
+        folder_uid_chain.reverse()
+        return folder_uid_chain
+
+    def _build_folder_path_from_shared_folder(
+        self, params, folder_uid: str, shared_folder_uids: Set[str]
+    ) -> str:
+        """Build the path of *folder_uid* starting at the shared folder attached to the PAM app."""
+        if not folder_uid or not shared_folder_uids:
+            return ""
+        folder_uid_chain = self._build_folder_uid_chain_from_root(params, folder_uid)
+        shared_folder_index = next(
+            (index for index, uid in enumerate(folder_uid_chain) if uid in shared_folder_uids), -1
+        )
+        if shared_folder_index < 0:
+            return ""
+        path_parts = [
+            self._escape_delimiter_in_folder_name(self._folder_name(params, uid) or uid)
+            for uid in folder_uid_chain[shared_folder_index:]
+        ]
+        return PAM_FOLDER_PATH_DELIMITER.join(part for part in path_parts if part)
+
+    def _resolve_record_folder_path(self, params, record_uid: str, shared_folder_uids: Set[str]) -> str:
+        """Resolve folder_path for one record from the first folder under an app shared folder."""
+        for folder_uid in self._find_folder_uids_for_record(params, record_uid):
+            folder_path = self._build_folder_path_from_shared_folder(params, folder_uid, shared_folder_uids)
+            if folder_path:
+                return folder_path
+        return ""
+
+    @staticmethod
+    def _encode_uid_to_string(uid) -> str:
+        """Encode a bytes UID as base64url, otherwise return it as a string."""
+        if isinstance(uid, (bytes, bytearray)):
+            return utils.base64_url_encode(uid)
+        return str(uid)
+
+    @staticmethod
+    def _uid_equals_expected(uid, expected_uid: str) -> bool:
+        """Return True when *uid* matches *expected_uid* as encoded or raw text."""
+        if uid is None or not expected_uid:
+            return False
+        return (
+            PAMProjectExportCommand._encode_uid_to_string(uid) == expected_uid
+            or str(uid) == expected_uid
+        )
+
+    @staticmethod
+    def _gateway_has_controller_uid(gateway, controller_uid: str) -> bool:
+        """Return True when *gateway* belongs to *controller_uid*."""
+        return PAMProjectExportCommand._uid_equals_expected(
+            getattr(gateway, "controllerUid", None), controller_uid
+        )
+
+    @staticmethod
+    def _read_ksm_app_uid_from_gateway(gateway) -> str:
+        """Read and encode the KSM application UID stored on *gateway*."""
+        app_uid = getattr(gateway, "applicationUid", None)
+        return PAMProjectExportCommand._encode_uid_to_string(app_uid) if app_uid else ""
+
+    @staticmethod
+    def _find_ksm_app_uid_for_controller(gateways, controller_uid: str) -> str:
+        """Find the KSM application UID of the gateway that matches *controller_uid*."""
+        for gateway in gateways:
+            if not PAMProjectExportCommand._gateway_has_controller_uid(gateway, controller_uid):
+                continue
+            ksm_app_uid = PAMProjectExportCommand._read_ksm_app_uid_from_gateway(gateway)
+            if ksm_app_uid:
+                return ksm_app_uid
+        return ""
+
+    def _load_ksm_app_shared_folders(self, params, facade) -> Optional[List[dict]]:
+        """Load folders shared to the PAM application's KSM app, or None when the lookup cannot run."""
+        controller_uid = (getattr(facade, "controller_uid", None) or "").strip()
+        if not controller_uid:
+            return None
+        try:
+
+            gateways = gateway_helper.get_all_gateways(params) or []
+            if not isinstance(gateways, (list, tuple)):
+                gateways = list(gateways)
+            ksm_app_uid = self._find_ksm_app_uid_for_controller(gateways, controller_uid)
+            if not ksm_app_uid:
+                return None
+            shared_folders = get_ksm_app_folders(params, ksm_app_uid)
+            return shared_folders if isinstance(shared_folders, list) else []
+        except Exception as exc:
+            logging.debug("Export: could not read KSM application folders (%s)", exc)
+            return None
+
+    def _collect_shared_roots_for_record(
+        self,
+        params,
+        record_uid: str,
+        shared_folder_cache: dict,
+        nested_share_folders: dict,
+        shared_roots: List[dict],
+        seen_root_uids: Set[str],
+    ) -> None:
+        """Collect unique shared-folder / NSF roots that contain *record_uid*."""
+        for folder_uid in self._find_folder_uids_for_record(params, record_uid):
+            root_uid = self._find_shared_root_uid_for_folder(
+                params, folder_uid, shared_folder_cache, nested_share_folders
+            )
+            if not root_uid or root_uid in seen_root_uids:
+                continue
+            seen_root_uids.add(root_uid)
+            shared_roots.append({
+                "uid": root_uid,
+                "name": self._folder_name(params, root_uid) or root_uid,
+            })
+
+    def _infer_shared_folders_from_exported_records(self, params, record_uids: List[str]) -> List[dict]:
+        """Infer shared-folder / NSF roots from exported records when the app lookup fails."""
+        shared_folder_cache = self._get_dict_cache(params, "shared_folder_cache")
+        nested_share_folders = self._get_dict_cache(params, "nested_share_folders")
+        shared_roots: List[dict] = []
+        seen_root_uids: Set[str] = set()
+        for record_uid in record_uids:
+            self._collect_shared_roots_for_record(
+                params, record_uid, shared_folder_cache, nested_share_folders, shared_roots, seen_root_uids
+            )
+        return shared_roots
+
+    def _find_shared_root_uid_for_folder(
+        self, params, folder_uid: str, shared_folder_cache: dict, nested_share_folders: dict
+    ) -> str:
+        """Find the nearest classic shared folder, or the NSF root, that contains *folder_uid*."""
+        folder_uid_chain = self._build_folder_uid_chain_from_root(params, folder_uid)
+        for uid in reversed(folder_uid_chain):
+            if uid in shared_folder_cache:
+                return uid
+        if folder_uid in nested_share_folders or any(uid in nested_share_folders for uid in folder_uid_chain):
+            return folder_uid_chain[0] if folder_uid_chain else folder_uid
+        return ""
+
+    def _load_or_infer_pam_app_folders(self, params, facade, record_uids: List[str]) -> List[dict]:
+        """Load PAM application folders, or infer them from the exported records."""
+        shared_folders = self._load_ksm_app_shared_folders(params, facade)
+        if shared_folders:
+            return shared_folders
+        return self._infer_shared_folders_from_exported_records(params, record_uids)
+
+    def _map_record_uids_to_folder_paths(
+        self, params, facade, config_uid, resource_uids, folder_user_uids
+    ) -> None:
+        """Map each exported record UID to folder_path when the PAM app has more than one folder."""
+        self._should_export_folder_path = False
+        self._folder_path_by_record_uid = {}
+        self._pam_app_shared_folder_uids = set()
+        self._folder_path_export_params = params
+        record_uids = list(resource_uids or []) + list(folder_user_uids or [])
+        if config_uid and config_uid not in record_uids:
+            record_uids.append(config_uid)
+        app_folders = self._load_or_infer_pam_app_folders(params, facade, record_uids)
+        if len(app_folders) <= 1:
+            return
+        shared_folder_uids = {folder.get("uid") for folder in app_folders if folder.get("uid")}
+        if len(shared_folder_uids) <= 1:
+            return
+        self._should_export_folder_path = True
+        self._pam_app_shared_folder_uids = shared_folder_uids
+        for record_uid in record_uids:
+            if not record_uid or record_uid == config_uid:
+                continue
+            folder_path = self._resolve_record_folder_path(params, record_uid, shared_folder_uids)
+            if folder_path:
+                self._folder_path_by_record_uid[record_uid] = folder_path
+
+    def _get_or_resolve_folder_path(self, record_uid: str) -> str:
+        """Return the cached folder_path for *record_uid*, resolving it on first use."""
+        folder_path = (getattr(self, "_folder_path_by_record_uid", None) or {}).get(record_uid) or ""
+        if folder_path:
+            return folder_path
+        params = getattr(self, "_folder_path_export_params", None)
+        shared_folder_uids = getattr(self, "_pam_app_shared_folder_uids", None) or set()
+        if params is None or not shared_folder_uids:
+            return ""
+        folder_path = self._resolve_record_folder_path(params, record_uid, shared_folder_uids)
+        if folder_path:
+            self._folder_path_by_record_uid[record_uid] = folder_path
+        return folder_path
+
+    def _write_folder_path_on_export_object(self, export_obj: dict, record_uid: str) -> dict:
+        """Write folder_path onto an exported resource or user when folder_path export is enabled."""
+        if not getattr(self, "_should_export_folder_path", False) or not record_uid:
+            return export_obj
+        folder_path = self._get_or_resolve_folder_path(record_uid)
+        if folder_path:
+            export_obj["folder_path"] = folder_path
+        return export_obj
+
+    @staticmethod
     def _permissions_from_classic_sf(sf):
         result = {
             "manage_users": bool(sf.get("default_manage_users")),
@@ -953,6 +1208,7 @@ class PAMProjectExportCommand(Command):
             "pam_settings": pam_settings_dict,
             "users": resource_user_entries,
         }
+        obj = self._write_folder_path_on_export_object(obj, res_record.record_uid)
         if res_record.notes:
             obj["notes"] = res_record.notes
 
@@ -1126,6 +1382,7 @@ class PAMProjectExportCommand(Command):
             "title": usr_record.title,
             "login": login,
         }
+        obj = self._write_folder_path_on_export_object(obj, usr_uid)
         if usr_record.notes:
             obj["notes"] = usr_record.notes
         pwd_field = usr_record.get_typed_field("password")
