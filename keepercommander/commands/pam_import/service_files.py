@@ -16,8 +16,9 @@ all treat attachment and script files the same way: they are disabled. The API l
 FILEDATA names such a file (``RequestValidator.validate_pam_filedata_paths``, HTTP 403); the commands drop the entries
 themselves too, with one warning, for any request that reaches them another way.
 
-The rule below is the one of the API layer: under a key ``attachments`` or ``scripts`` (at any depth, any case) an
-entry is a file when it is a non-empty string or a dict whose ``file`` is a non-empty string.
+The API layer uses the rule below too (``has_file_entries``): under a key ``attachments`` or ``scripts`` (at any depth,
+any case) an entry is a file when it is a non-empty string or a dict whose ``file`` is a non-empty string. A string
+holding a JSON object or list is searched as well, since the importer decodes such strings into users and resources.
 
 The import JSON itself (``--filename``) is host input too: in Service Mode it must be the FILEDATA file the API layer
 wrote into this request's own temp directory (``params.service_request_temp_dir``, set by ``CommandExecutor``). Anything
@@ -27,9 +28,11 @@ disk is touched, so the command is neither a file reader nor a path-existence or
 
 from __future__ import annotations
 
+import copy
+import json
 import logging
 import os
-from typing import Any
+from typing import Any, Tuple
 
 from ...display import bcolors
 from ...error import CommandError
@@ -50,28 +53,62 @@ def _is_file_entry(entry: Any) -> bool:
     return False
 
 
-def strip_files(data: Any) -> int:
-    """Remove every attachment / script file entry from *data* (in place); return how many were removed."""
+def _decode_json_text(value: str) -> Any:
+    """The object or list a JSON string holds, or None. The importer's loaders decode such strings
+    (``json.loads(data) if isinstance(data, str)``), so a user written as a JSON string still carries its files."""
+    text = value.strip()
+    if not text.startswith(('{', '[', '"')):
+        return None
+    try:
+        decoded = json.loads(text)
+    except (ValueError, RecursionError):     # the importer cannot decode it either
+        return None
+    return decoded if isinstance(decoded, (dict, list, str)) else None
+
+
+def _strip(value: Any) -> Tuple[Any, int]:
+    """*value* without its file entries, and how many were removed; dicts and lists are changed in place."""
     removed = 0
-    if isinstance(data, dict):
-        for key in list(data):
-            value = data[key]
+    if isinstance(value, dict):
+        for key in list(value):
+            item = value[key]
             if str(key).lower() in FILE_KEYS:
-                entries = value if isinstance(value, list) else [value]
+                entries = item if isinstance(item, list) else [item]
                 kept = [e for e in entries if not _is_file_entry(e)]
                 removed += len(entries) - len(kept)
-                for entry in kept:
-                    removed += strip_files(entry)
-                if isinstance(value, list):
-                    data[key] = kept
+                for i, entry in enumerate(kept):
+                    kept[i], count = _strip(entry)
+                    removed += count
+                if isinstance(item, list):
+                    value[key] = kept
                 elif len(kept) != len(entries):
-                    data[key] = []
+                    value[key] = []
             else:
-                removed += strip_files(value)
-    elif isinstance(data, list):
-        for item in data:
-            removed += strip_files(item)
-    return removed
+                value[key], count = _strip(item)
+                removed += count
+    elif isinstance(value, list):
+        for i, item in enumerate(value):
+            value[i], count = _strip(item)
+            removed += count
+    elif isinstance(value, str):
+        decoded = _decode_json_text(value)
+        if decoded is not None:
+            stripped, count = _strip(decoded)
+            if count:
+                return stripped, count
+    return value, removed
+
+
+def strip_files(data: Any) -> int:
+    """Remove every attachment / script file entry from *data* (in place); return how many were removed.
+
+    JSON strings are searched too: one that holds file entries is replaced by its decoded, stripped value."""
+    return _strip(data)[1]
+
+
+def has_file_entries(data: Any) -> bool:
+    """True when *data* holds an attachment / script file entry anywhere (strip_files' rule; *data* is not changed)."""
+    return strip_files(copy.deepcopy(data)) > 0
 
 
 def skip_files_in_service_mode(params: Any, data: Any) -> int:

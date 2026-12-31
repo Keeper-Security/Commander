@@ -25,6 +25,17 @@ from .proto import record_pb2
 from .record_facades import FileRefRecordFacade
 from .vault import KeeperRecord, PasswordRecord, TypedRecord, FileRecord, AttachmentFile, AttachmentFileThumb
 
+SERVICE_MODE_HOST_FILE_MSG = 'Local filesystem access is not permitted through Service Mode'
+
+
+def is_service_api_request(params):
+    """True while a Service Mode API request runs: a file path from its caller must never be read from the host.
+
+    The last line of defence behind the request checks (service/util/verified_command.py): it holds whatever the
+    path spelling, and only where a caller's path is read, so files Commander writes itself can still be uploaded.
+    """
+    return getattr(params, 'service_api_request', False) is True
+
 
 def prepare_attachment_download(params, record_uid, attachment_name=None):
     # type: (KeeperParams, str, Optional[str]) -> Iterator[AttachmentDownloadRequest]

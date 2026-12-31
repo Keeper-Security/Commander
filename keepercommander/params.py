@@ -296,6 +296,9 @@ class KeeperParams:
         self.biometric = None
         self.service_mode = False  # Flag to indicate if running in service mode
         self.service_request_temp_dir = None  # Service Mode: this request's FILEDATA directory (the only input path allowed)
+        # Service Mode: an API request's command is running. Unlike service_mode, which the service's own config
+        # backup sets too (service/config/cli_handler.py), this marks an untrusted caller: no host file may be read.
+        self.service_api_request = False
         self.thread_local = threading.local()
         self._pedm_plugin = None    # type:
 

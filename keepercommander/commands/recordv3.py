@@ -28,6 +28,7 @@ from .. import recordv3, loginv3
 from ..display import bcolors
 from ..enforcement import PasswordComplexityEnforcer, RecordTypeEnforcer
 from ..error import CommandError
+from ..attachment import SERVICE_MODE_HOST_FILE_MSG, is_service_api_request
 from ..params import LAST_RECORD_UID
 from ..proto import record_pb2 as records
 from ..subfolder import BaseFolderNode, try_resolve_path
@@ -327,6 +328,8 @@ class RecordAddCommand(Command, recordv2.RecordUtils):
 
         # Create parent record key which is needed by attachment
         record_key = os.urandom(32)
+        if kwargs.get('attach') and is_service_api_request(params):
+            raise CommandError('add', SERVICE_MODE_HOST_FILE_MSG)
         for name in kwargs.get('attach') or []:
             file_name = os.path.abspath(os.path.expanduser(name))
             if os.path.isfile(name):

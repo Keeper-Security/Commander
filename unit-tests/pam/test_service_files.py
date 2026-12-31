@@ -72,6 +72,47 @@ class TestStripFiles(unittest.TestCase):
         self.assertEqual(sf.strip_files([{'attachments': ['f']}]), 1)
 
 
+class TestJsonStringEntries(unittest.TestCase):
+    """A user or resource written as a JSON string is decoded by the importer's loaders
+    (``json.loads(data) if isinstance(data, str)``): its files must be found and dropped too."""
+
+    def test_string_user_files_are_dropped_and_the_user_is_kept(self):
+        data = {'pam_data': {'users': [json.dumps({
+            'type': 'login', 'title': 'u', 'attachments': ['/home/x/.keeper/config.json', '/etc/passwd']})]}}
+        self.assertEqual(sf.strip_files(data), 2)
+        self.assertEqual(data['pam_data']['users'], [{'type': 'login', 'title': 'u', 'attachments': []}])
+
+    def test_nested_string_user_script_file_is_dropped(self):
+        data = {'pam_data': {'resources': [{'type': 'pamMachine', 'users': [json.dumps({
+            'type': 'pamUser', 'title': 'u', 'scripts': [{'file': '/x/config.json', 'script_command': 'bash'}]})]}]}}
+        self.assertEqual(sf.strip_files(data), 1)
+        self.assertEqual(data['pam_data']['resources'][0]['users'][0]['scripts'], [])
+
+    def test_double_encoded_string_is_searched(self):
+        data = {'users': [json.dumps(json.dumps({'attachments': ['/x']}))]}
+        self.assertEqual(sf.strip_files(data), 1)
+        self.assertEqual(data['users'], [{'attachments': []}])
+
+    def test_strings_without_files_are_left_unchanged(self):
+        user = json.dumps({'type': 'login', 'title': 'no files'})
+        data = {'users': [user, '{not json', 'plain'], 'title': '[1, 2]'}
+        before = copy.deepcopy(data)
+        self.assertEqual(sf.strip_files(data), 0)
+        self.assertEqual(data, before)
+        self.assertIs(data['users'][0], user)
+
+    def test_deeply_nested_json_text_does_not_raise(self):
+        deep = '[' * 100000 + ']' * 100000
+        self.assertEqual(sf.strip_files({'users': [deep]}), 0)
+
+    def test_has_file_entries_does_not_change_the_data(self):
+        data = {'users': [json.dumps({'attachments': ['/x']})]}
+        before = copy.deepcopy(data)
+        self.assertTrue(sf.has_file_entries(data))
+        self.assertEqual(data, before)
+        self.assertFalse(sf.has_file_entries({'users': [json.dumps({'title': 'u'})]}))
+
+
 class TestSameRuleAsTheApiLayer(unittest.TestCase):
     """The API layer refuses a FILEDATA request that names a file; the commands drop the same entries. Both must
     agree on what a file entry is, or a request could pass the one and still reach a file read."""
@@ -88,6 +129,13 @@ class TestSameRuleAsTheApiLayer(unittest.TestCase):
         {'resources': [{'attachments': []}]},
         {'resources': [{'attachments': '/x'}]},
         {'resources': [{'title': 'plain'}]},
+        # a user or resource given as a JSON string: the importer decodes it, so its files count
+        {'users': [json.dumps({'type': 'login', 'attachments': ['/x']})]},
+        {'resources': [{'users': [json.dumps({'type': 'pamUser', 'scripts': [{'file': '/x'}]})]}]},
+        {'resources': [json.dumps({'type': 'pamMachine', 'attachments': [{'file': '/x'}]})]},
+        {'users': [json.dumps(json.dumps({'attachments': ['/x']}))]},
+        {'users': [json.dumps({'type': 'login', 'title': 'no files'})]},
+        {'users': ['{not json', '[1, 2', 'plain title']},
     ]
 
     def test_api_rejects_exactly_what_the_commands_strip(self):

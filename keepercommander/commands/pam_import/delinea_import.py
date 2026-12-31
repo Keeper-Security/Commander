@@ -22,6 +22,7 @@ from collections.abc import Sized
 from ..base import Command, user_choice
 from ... import api, utils
 from ...error import CommandError
+from ...attachment import SERVICE_MODE_HOST_FILE_MSG, is_service_api_request
 from ...importer.cyberark.pam.constants import MAX_SAFE_NAME_LENGTH
 from ...importer.cyberark.pam.import_builder import format_unmapped_section, validate_import_data
 from ...importer.cyberark.pam.user_team_matcher import UserTeamMatcher
@@ -1065,6 +1066,9 @@ Examples:
         return DelineaPAMImportCommand.parser
 
     def execute(self, params, **kwargs):
+        # -o, --crosswalk-out and --dry-run (default delinea_import.json in the working folder) write host files
+        if is_service_api_request(params) and any(kwargs.get(x) for x in ('output', 'crosswalk_out', 'dry_run')):
+            raise CommandError(COMMAND, SERVICE_MODE_HOST_FILE_MSG)
         options = DelineaImportOptions.from_kwargs(kwargs)
         client = DelineaPamClient.connect(
             options.server,

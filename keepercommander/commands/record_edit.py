@@ -877,8 +877,8 @@ class RecordEditMixin:
 
     def upload_attachments(self, params, record, files, stop_on_error):
         # type: (KeeperParams, Union[vault.PasswordRecord, vault.TypedRecord], List[ParsedFieldValue], bool) -> None
-        if getattr(params, 'service_mode', False) and files:
-            # Last line of defence behind the Service Mode argument checks: never read a host file here.
+        if attachment.is_service_api_request(params) and files:
+            # Last line of defence behind the Service Mode argument checks: never read a caller's host file here.
             self.on_warning('File attachments by local path are not permitted through Service Mode')
             return
         tasks = []
@@ -1915,6 +1915,8 @@ class RecordUploadAttachmentCommand(Command):
 
         upload_tasks = []
         files = kwargs.get('file')
+        if files and attachment.is_service_api_request(params):
+            raise CommandError('upload-attachment', attachment.SERVICE_MODE_HOST_FILE_MSG)
         if isinstance(files, list):
             for name in files:
                 file_name = os.path.abspath(os.path.expanduser(name))

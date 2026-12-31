@@ -321,8 +321,13 @@ class TestServiceModeSensitiveFileReference(TestCase):
         files = [SimpleNamespace(value=f'@{host_file}', label='')]
         command = mock.Mock()
         with mock.patch('keepercommander.commands.record_edit.attachment.upload_attachments') as upload:
-            RecordEditMixin.upload_attachments(command, SimpleNamespace(service_mode=True), None, files, True)
+            RecordEditMixin.upload_attachments(
+                command, SimpleNamespace(service_mode=True, service_api_request=True), None, files, True)
             upload.assert_not_called()
             command.on_warning.assert_called_once()
-            RecordEditMixin.upload_attachments(command, SimpleNamespace(service_mode=False), None, files, True)
+            # service_mode alone is the service's own config backup (cli_handler), not an API caller
+            RecordEditMixin.upload_attachments(
+                command, SimpleNamespace(service_mode=True, service_api_request=False), None, files, True)
             upload.assert_called_once()
+            RecordEditMixin.upload_attachments(command, SimpleNamespace(service_mode=False), None, files, True)
+            self.assertEqual(upload.call_count, 2)

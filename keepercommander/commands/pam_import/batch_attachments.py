@@ -13,7 +13,8 @@ from typing import Dict, List, Literal, Optional, Tuple
 
 import requests
 
-from ... import api, crypto, utils, vault
+from ... import api, attachment, crypto, utils, vault
+from ...display import bcolors
 from ...error import KeeperApiError
 from ...importer.encryption_reader import EncryptionReader
 from ...importer import imp_exp
@@ -32,6 +33,7 @@ from .deferred_refs import _build_typed_record_update_pb, linked_keys_for_channe
 from .batch_nsf import execute_nsf_records_update_with_retry
 from .nsf_helpers import refresh_stale_nsf_records, sync_down_preserving_nsf_keys
 from .record_loader import load_pam_record
+from .service_files import service_mode_files_warning
 from ..pam.vault_target import is_pam_nsf_record
 
 FILES_ADD_CHUNK = 300
@@ -355,6 +357,10 @@ def execute_batch_attachments(
     *partial* is kept for the callers; the behaviour is the same with and without it."""
     summary = BatchAttachmentSummary(patched_parents=[])
     if not pending:
+        return summary
+    if attachment.is_service_api_request(params):
+        # every pending file is a host path from the import JSON: never read one for a Service Mode caller
+        logging.warning(f'{bcolors.WARNING}WARNING: {service_mode_files_warning(len(pending))}{bcolors.ENDC}')
         return summary
 
     filtered: List[PendingUpload] = []

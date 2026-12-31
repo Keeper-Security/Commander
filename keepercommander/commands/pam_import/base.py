@@ -28,6 +28,7 @@ from ... import api, attachment, utils, vault, vault_extensions, \
     record_facades, record_management
 from ...display import bcolors
 from ...error import CommandError
+from .service_files import service_mode_files_warning
 from ...recordv3 import RecordV3
 from .rotation_schedule import cron_schedule_error
 
@@ -5595,6 +5596,10 @@ def add_pam_scripts(params, record, scripts):
     if not (isinstance(record, str) and record != ""
             and isinstance(scripts, list) and len(scripts) > 0):
         return  # nothing to do - no record or no script(s)
+    if attachment.is_service_api_request(params):
+        # script files are host paths from the import JSON: never read them for a Service Mode caller
+        logging.warning(f"{bcolors.WARNING}WARNING: {service_mode_files_warning(len(scripts))}{bcolors.ENDC}")
+        return
 
     ruid = record if record in params.record_cache else ""
     if not ruid:
