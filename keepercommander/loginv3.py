@@ -1146,6 +1146,8 @@ class LoginV3API:
         #   - logout_timer
         #   - persistent_login
         #   - ip_disable_auto_approve
+        #   - security_keys_no_user_verify
+        #   - max_ip_distance (per-device, kilometers; negative clears the override)
 
         rq = APIRequest_pb2.UserSettingRequest()
         rq.setting = name
