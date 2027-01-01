@@ -37,7 +37,8 @@ from .direct_shares import get_record_shares
 from .encryption_reader import EncryptionReader
 from .importer import (importer_for_format, exporter_for_format, path_components, PathDelimiter, normalize_folder_path, BaseExporter,
                        BaseImporter, Record as ImportRecord, RecordField as ImportRecordField, Folder as ImportFolder, EmptyFolder as ImportEmptyFolder,
-                       SharedFolder as ImportSharedFolder, Permission as ImportPermission, BytesAttachment,
+                       SharedFolder as ImportSharedFolder, NestedSharedFolder as ImportNestedSharedFolder,
+                       Permission as ImportPermission, BytesAttachment,
                        Attachment as ImportAttachment, RecordSchemaField, File as ImportFile, Team as ImportTeam,
                        RecordReferences, FIELD_TYPE_ONE_TIME_CODE, TWO_FACTOR_CODE)
 from .. import api, sync_down, utils, crypto, vault, vault_extensions, record_types, generator, attachment, record_management
@@ -98,6 +99,11 @@ def get_import_folder(params, folder_uid, record_uid):
                             folder.can_share = sfr['can_share']
                             folder.can_edit = sfr['can_edit']
                             break
+        elif uid == folder_uid and (
+            f.type == BaseFolderNode.NestedShareFolderType
+            or uid in (getattr(params, 'nested_share_folders', None) or {})
+        ):
+            folder.is_nsf = True
 
         name = f.name.replace(PathDelimiter, 2*PathDelimiter)
         if is_path:
@@ -418,6 +424,9 @@ def export(params, file_format, filename, **kwargs):
                     fol.permissions.append(perm)
 
             to_export.append(fol)
+    if exporter.has_nested_shared_folders():
+        from .nsf_export import collect_nested_shared_folders
+        to_export.extend(collect_nested_shared_folders(params, folder_filter))
     sf_count = len(to_export)
 
     force = kwargs.get('force', False)
@@ -901,6 +910,9 @@ def _import(params, file_format, filename, **kwargs):
     """Import records from one of a variety of sources."""
     shared = kwargs.get('shared') or False
     use_nsf = kwargs.get('use_nsf') or False
+    no_nsf = kwargs.get('no_nsf') is True
+    if use_nsf and no_nsf:
+        raise CommandError('import', '--nsf and --no-nsf cannot be used together')
     import_users = kwargs.get('users_only') or False
     old_domain = kwargs.get('old_domain')
     new_domain = kwargs.get('new_domain')
@@ -949,6 +961,8 @@ def _import(params, file_format, filename, **kwargs):
     successful_import_count = 0
 
     folders = []        # type: List[ImportSharedFolder]
+    classic_declared_folders = []  # type: List[ImportSharedFolder]
+    nested_folders = []  # type: List[ImportNestedSharedFolder]
     records = []        # type: List[ImportRecord]
     empty_folders = []  # type: List[ImportEmptyFolder]
     files = []          # type: List[ImportFile]
@@ -992,7 +1006,7 @@ def _import(params, file_format, filename, **kwargs):
                 if not x.folders:
                     x.folders = [ImportFolder()]
                 for f in x.folders:
-                    if classic_shared:
+                    if classic_shared and not getattr(f, 'is_nsf', None):
                         d_comps = list(path_components(f.domain)) if f.domain else []
                         p_comps = list(path_components(f.path)) if f.path else []
                         if len(d_comps) > 0:
@@ -1023,6 +1037,13 @@ def _import(params, file_format, filename, **kwargs):
             records.append(x)
         elif isinstance(x, ImportSharedFolder):
             if classic_shared:
+                if x.path:
+                    name = x.path.lower().lstrip('\\')
+                    if not filter_folder or importer.support_folder_filter() or \
+                            name == filter_folder_lower or name.startswith(f'{filter_folder_lower}\\'):
+                        classic_ref = ImportSharedFolder()
+                        classic_ref.path = PathDelimiter.join([import_into, x.path]) if import_into else x.path
+                        classic_declared_folders.append(classic_ref)
                 continue
             if filter_folder and not importer.support_folder_filter():
                 name = x.path.lower().lstrip('\\')
@@ -1035,6 +1056,20 @@ def _import(params, file_format, filename, **kwargs):
                     x.path = PathDelimiter.join([import_into, x.path])
 
             folders.append(x)
+        elif isinstance(x, ImportNestedSharedFolder):
+            if filter_folder and not importer.support_folder_filter():
+                name = x.path.lower().lstrip('\\')
+                if name != filter_folder_lower and not name.startswith(f'{filter_folder_lower}\\'):
+                    continue
+            x.validate()
+            if import_into:
+                x.path = PathDelimiter.join([import_into, x.path])
+            nested_folders.append(x)
+
+    if no_nsf and nested_folders:
+        logging.info('--no-nsf: %d Nested Share Folder(s) in the file are imported as personal folders',
+                     len(nested_folders))
+        nested_folders = []
 
     declared_nsf_folders = list(folders)
 
@@ -1044,14 +1079,32 @@ def _import(params, file_format, filename, **kwargs):
     can_share = kwargs.get('can_share') or False
 
     if import_users:
-        if use_nsf:
-            from .nsf_import import apply_nsf_folder_permissions, prepare_nsf_folders
-            sync_down.sync_down(params)
-            prepare_nsf_folders(params, folders, [], '', folder_depth=folder_depth)
-            apply_nsf_folder_permissions(
-                params, folders, manage_users, manage_records, can_edit, can_share)
-        else:
+        if not use_nsf:
             import_user_permissions(params, folders)
+        if use_nsf:
+            nsf_targets = folders + nested_folders
+            if nsf_targets:
+                from .nsf_import import apply_nsf_folder_permissions, nsf_folder_uid_lookup, prepare_nsf_folders, \
+                    resolve_nsf_folder
+                sync_down.sync_down(params)
+                nsf_base_parent = ''
+                if import_into:
+                    resolved_nsf = resolve_nsf_folder(params, import_into)
+                    if resolved_nsf and import_into == resolved_nsf:
+                        nsf_base_parent = resolved_nsf
+                        _strip_path_prefix([], nsf_targets, import_into)
+                known_uids = None if (import_into or not nested_folders) else nsf_folder_uid_lookup(params, nested_folders)
+                prepare_nsf_folders(params, nsf_targets, [], nsf_base_parent,
+                                    folder_depth=folder_depth, known_folder_uids=known_uids)
+                apply_nsf_folder_permissions(
+                    params, nsf_targets, manage_users, manage_records, can_edit, can_share)
+        elif nested_folders:
+            from .nsf_import import apply_nsf_folder_permissions, resolve_existing_nsf_folders
+            sync_down.sync_down(params)
+            resolved = resolve_existing_nsf_folders(params, nested_folders)
+            if resolved:
+                apply_nsf_folder_permissions(
+                    params, resolved, manage_users, manage_records, can_edit, can_share)
         return
 
     sync_down.sync_down(params)
@@ -1065,7 +1118,7 @@ def _import(params, file_format, filename, **kwargs):
             # If --folder was an NSF UID, treat it as parent and strip the UID prefix.
             if import_into == resolved_nsf:
                 nsf_base_parent = resolved_nsf
-                _strip_path_prefix(records, folders, import_into)
+                _strip_path_prefix(records, folders + nested_folders, import_into)
         elif use_nsf:
             target_folder, unresolved = try_resolve_path(params, import_into_raw)
             if target_folder and not unresolved and not is_nsf_folder(params, target_folder.uid):
@@ -1074,11 +1127,40 @@ def _import(params, file_format, filename, **kwargs):
                     '--nsf cannot import into a classic folder. Choose a Nested Share Folder target.',
                 )
 
+    known_nsf_uids = None
     if use_nsf:
-        from .nsf_import import ensure_nsf_record_folders, flatten_record_folder_paths
+        from .nsf_import import ensure_nsf_record_folders, flatten_record_folder_paths, nsf_folder_uid_lookup
+        # With --folder the import goes to a new location, so folders are not reused by UID.
+        if not import_into and nested_folders:
+            known_nsf_uids = nsf_folder_uid_lookup(params, nested_folders)
+        folders.extend(nested_folders)
+        declared_nsf_folders.extend(nested_folders)
         flatten_record_folder_paths(records + empty_folders)
         default_nsf = import_into if (import_into and not nsf_base_parent) else None
         ensure_nsf_record_folders(records + empty_folders, folders, default_nsf)
+
+    # Without --nsf, folders listed in nested_shared_folders (and records under them) go to
+    # Nested Share Folders and everything else to personal and classic shared folders.
+    mixed_nsf = bool(nested_folders) and not use_nsf
+    classic_records, classic_empty = records, empty_folders
+    nsf_records, nsf_empty = [], []
+    nsf_folders = []  # type: List[ImportSharedFolder]
+    if mixed_nsf:
+        from .nsf_import import ensure_nsf_record_folders, flatten_record_folder_paths, nsf_folder_uid_lookup, \
+            split_nsf_records
+        classic_records, nsf_records = split_nsf_records(
+            records, nested_folders, folders + classic_declared_folders, domain_is_classic=not classic_shared)
+        classic_empty, nsf_empty = split_nsf_records(
+            empty_folders, nested_folders, folders + classic_declared_folders, domain_is_classic=not classic_shared)
+        if not import_into and nested_folders:
+            known_nsf_uids = nsf_folder_uid_lookup(params, nested_folders)
+        else:
+            logging.info('Nested Share Folders cannot sit inside "%s"; they are imported under a '
+                         'top-level Nested Share Folder with that name', import_into_raw)
+        nsf_folders = list(nested_folders)
+        declared_nsf_folders = list(nested_folders)
+        flatten_record_folder_paths(nsf_records + nsf_empty)
+        ensure_nsf_record_folders(nsf_records + nsf_empty, nsf_folders)
 
     # Importers with verbose summaries also emit a clear message when the target
     # folder(s) already exist in Keeper.
@@ -1124,7 +1206,7 @@ def _import(params, file_format, filename, **kwargs):
 
     if classic_shared:
         sfol = set()
-        for r in records:
+        for r in classic_records:
             if r.folders:
                 for f in r.folders:
                     if f.domain:
@@ -1161,7 +1243,7 @@ def _import(params, file_format, filename, **kwargs):
         if len(sf_map) > 0:
             sf_keys = list(sf_map.keys())
             sf_keys.sort()
-            for record in records:
+            for record in classic_records:
                 if isinstance(record.folders, list) and len(record.folders) > 0:
                     for fol in record.folders:
                         path = fol.domain or ''
@@ -1188,7 +1270,7 @@ def _import(params, file_format, filename, **kwargs):
                 comps = tuple(path_components(sf.path))
                 requested_folders[tuple(x.casefold() for x in comps)] = PathDelimiter.join(
                     x.replace(PathDelimiter, 2 * PathDelimiter) for x in comps)
-        for rec in records or []:
+        for rec in classic_records or []:
             for fol in rec.folders or []:
                 comps = []
                 if getattr(fol, 'domain', None):
@@ -1235,14 +1317,21 @@ def _import(params, file_format, filename, **kwargs):
         from .nsf_import import prepare_nsf_folders
         if not dry_run:
             _created, folder_mapping = prepare_nsf_folders(params, folders, records + empty_folders, nsf_base_parent,
-                                                            folder_depth=folder_depth)
+                                                            folder_depth=folder_depth,
+                                                            known_folder_uids=known_nsf_uids)
     else:
-        folder_add = prepare_folder_add(params, folders, records + empty_folders, manage_users, manage_records, can_edit, can_share)
+        folder_add = prepare_folder_add(params, folders, classic_records + classic_empty, manage_users, manage_records, can_edit, can_share)
         if folder_add:
             if not dry_run:
                 fol_rs, _ = execute_import_folder_record(params, folder_add, None)
                 _ = fol_rs
                 sync_down.sync_down(params)
+        # NSF folders go last: a plain sync_down drops keys of NSF folders created in this run.
+        if mixed_nsf and not dry_run:
+            from .nsf_import import prepare_nsf_folders
+            _created, folder_mapping = prepare_nsf_folders(params, nsf_folders, nsf_records + nsf_empty, '',
+                                                            folder_depth=folder_depth,
+                                                            known_folder_uids=known_nsf_uids)
 
     record_keys = {}
     audit_uids = []
@@ -1252,10 +1341,12 @@ def _import(params, file_format, filename, **kwargs):
         records_v3_to_add = []      # type: List[record_pb2.RecordAdd]
         records_v3_to_update = []   # type: List[record_pb2.RecordUpdate]
         nsf_records_to_add = []     # NSF vault/records/v3/add payloads
+        nsf_record_ids = {id(x) for x in nsf_records}
         import_uids = {}
 
         records_to_import, record_exists, external_lookup = prepare_record_add_or_update(
-            update_flag, no_shortcuts, params, records, file_format, use_nsf=use_nsf)
+            update_flag, no_shortcuts, params, records, file_format, use_nsf=use_nsf,
+            nsf_records=nsf_records if mixed_nsf else None)
         skipped_existing_count = len(record_exists)
         if show_skipped and record_exists:
             for existing_record in record_exists:
@@ -1413,9 +1504,10 @@ def _import(params, file_format, filename, **kwargs):
                             folder_uid = ''
 
                 from .nsf_import import is_nsf_folder
-                use_nsf_add = use_nsf or (folder_uid and is_nsf_folder(params, folder_uid))
+                use_nsf_add = use_nsf or id(import_record) in nsf_record_ids or \
+                    (folder_uid and is_nsf_folder(params, folder_uid))
                 if use_nsf_add:
-                    if folder_uid and not is_nsf_folder(params, folder_uid):
+                    if (folder_uid or id(import_record) in nsf_record_ids) and not is_nsf_folder(params, folder_uid):
                         logging.warning(
                             'Skipping NSF record "%s": Nested Share Folder was not created',
                             import_record.title)
@@ -1475,9 +1567,9 @@ def _import(params, file_format, filename, **kwargs):
                 records_v3_to_add.append(v3_add_rq)
         if dry_run:
             base.dump_report_data(table, header, column_width=40)
-            if use_nsf:
+            if use_nsf or mixed_nsf:
                 from .nsf_import import apply_nsf_record_permissions
-                apply_nsf_record_permissions(params, records, dry_run=True)
+                apply_nsf_record_permissions(params, records if use_nsf else nsf_records, dry_run=True)
             return
 
         for v3_add_rq in records_v3_to_add:
@@ -1512,7 +1604,7 @@ def _import(params, file_format, filename, **kwargs):
         if records_v3_to_update:
             rec_rs = execute_records_update(params, records_v3_to_update)
 
-        if use_nsf or nsf_records_to_add:
+        if use_nsf or mixed_nsf or nsf_records_to_add:
             from ..commands.pam_import.nsf_helpers import sync_down_preserving_nsf_keys
             sync_down_preserving_nsf_keys(params)
         else:
@@ -1535,9 +1627,13 @@ def _import(params, file_format, filename, **kwargs):
         record_links = prepare_record_link(params, records)
         if record_links:
             api.execute_batch(params, record_links)
-            sync_down.sync_down(params)
-        if use_nsf:
-            nsf_record_links = prepare_nsf_record_link(params, records)
+            if use_nsf or mixed_nsf:
+                from ..commands.pam_import.nsf_helpers import sync_down_preserving_nsf_keys
+                sync_down_preserving_nsf_keys(params)
+            else:
+                sync_down.sync_down(params)
+        if use_nsf or mixed_nsf:
+            nsf_record_links = prepare_nsf_record_link(params, records if use_nsf else nsf_records)
             if nsf_record_links:
                 from .nsf_import import execute_nsf_record_links
                 execute_nsf_record_links(params, nsf_record_links)
@@ -1580,7 +1676,11 @@ def _import(params, file_format, filename, **kwargs):
             finally:
                 sfu_rqs = None
 
-        sync_down.sync_down(params)
+        if use_nsf or mixed_nsf:
+            from ..commands.pam_import.nsf_helpers import sync_down_preserving_nsf_keys
+            sync_down_preserving_nsf_keys(params)
+        else:
+            sync_down.sync_down(params)
         grant_imported_record_shares(params, records)
 
         # upload attachments
@@ -1590,17 +1690,17 @@ def _import(params, file_format, filename, **kwargs):
         if len(v3_atts) > 0:
             upload_v3_attachments(params, v3_atts)
 
-    if use_nsf and not dry_run:
+    if (use_nsf or mixed_nsf) and not dry_run:
         from .nsf_import import apply_nsf_folder_permissions, apply_nsf_record_permissions
         # Folder ACL needs declared NSF folders; record shares can exist on
         # secrets with no folder
         if declared_nsf_folders:
             apply_nsf_folder_permissions(
                 params, declared_nsf_folders, manage_users, manage_records, can_edit, can_share)
-        apply_nsf_record_permissions(params, records)
-    elif use_nsf and dry_run:
+        apply_nsf_record_permissions(params, records if use_nsf else nsf_records)
+    elif (use_nsf or mixed_nsf) and dry_run:
         from .nsf_import import apply_nsf_record_permissions
-        apply_nsf_record_permissions(params, records, dry_run=True)
+        apply_nsf_record_permissions(params, records if use_nsf else nsf_records, dry_run=True)
 
     if hasattr(importer, 'cleanup') and callable(importer.cleanup):
         importer.cleanup()
@@ -2621,8 +2721,9 @@ def build_record_hash(tokens):    # type: (Iterator[str]) -> str
     return hasher.hexdigest()
 
 
-def prepare_record_add_or_update(update_flag, no_shortcuts, params, records, file_format=None, use_nsf=False):
-    # type: (bool, bool, KeeperParams, Iterable[ImportRecord], Optional[str], bool) -> Tuple[List[ImportRecord], List[ImportRecord], dict]
+def prepare_record_add_or_update(update_flag, no_shortcuts, params, records, file_format=None, use_nsf=False,
+                                 nsf_records=None):
+    # type: (bool, bool, KeeperParams, Iterable[ImportRecord], Optional[str], bool, Optional[Iterable[ImportRecord]]) -> Tuple[List[ImportRecord], List[ImportRecord], dict]
     """
     Find what records to import or update.
 
@@ -2638,26 +2739,31 @@ def prepare_record_add_or_update(update_flag, no_shortcuts, params, records, fil
     other format, matching is folder-agnostic (the pre-#2342 behavior): any existing record whose
     content matches is treated as a duplicate and a shortcut is created instead.
     ``--no-shortcuts`` still disables matching for every format.
+
+    *nsf_records* marks the records of a mixed import that go to Nested Share Folders.
+    Those are matched against existing NSF records and the rest against classic records.
     """
     match_folder = file_format in CYBERARK_FORMATS
-    preexisting_entire_record_hash = {}
-    preexisting_partial_record_hash = {}
 
-    if use_nsf:
-        existing_records = (
-            (record_uid, load_existing_nsf_record_for_match(params, record_uid))
-            for record_uid in (getattr(params, 'nested_share_records', None) or {})
-        )
-    else:
+    def _existing(nsf):
+        if nsf:
+            return (
+                (record_uid, load_existing_nsf_record_for_match(params, record_uid))
+                for record_uid in (getattr(params, 'nested_share_records', None) or {})
+            )
         nsf_record_uids = set((getattr(params, 'nested_share_records', None) or {}).keys())
-        existing_records = (
+        return (
             (record_uid, convert_keeper_record(keeper_record))
             for record_uid, keeper_record in params.record_cache.items()
             if record_uid not in nsf_record_uids
         )
 
-    for record_uid, import_record in existing_records:
-        if import_record:
+    def _hashes(existing_records):
+        entire_hash = {}
+        partial_hash = {}
+        for record_uid, import_record in existing_records:
+            if not import_record:
+                continue
             if match_folder:
                 folders = [get_folder_path(params, x) for x in find_folders(params, record_uid)]
                 folders = [x for x in folders if x]
@@ -2667,7 +2773,7 @@ def prepare_record_add_or_update(update_flag, no_shortcuts, params, records, fil
                 folders = [None]
             for folder in folders:
                 record_hash = build_record_hash(tokenize_full_import_record(import_record, folder))
-                preexisting_entire_record_hash[record_hash] = record_uid
+                entire_hash[record_hash] = record_uid
             if update_flag:
                 folders = [get_folder_path(params, x) for x in find_folders(params, record_uid)]
                 folders = [x for x in folders if x]
@@ -2675,9 +2781,13 @@ def prepare_record_add_or_update(update_flag, no_shortcuts, params, records, fil
                     folders.append(record_uid)
                 for folder in folders:
                     record_hash = build_record_hash(tokenize_record_key(import_record, folder))
-                    preexisting_partial_record_hash[record_hash] = record_uid
-        else:
-            pass
+                    partial_hash[record_hash] = record_uid
+        return entire_hash, partial_hash
+
+    nsf_record_ids = None if nsf_records is None else {id(x) for x in nsf_records}
+    hashes_by_kind = {}
+    for kind in ([False, True] if nsf_record_ids else [bool(use_nsf)]):
+        hashes_by_kind[kind] = _hashes(_existing(kind))
 
     record_to_import = []   # type: List[ImportRecord]
     record_exists = []   # type: List[ImportRecord]
@@ -2685,6 +2795,8 @@ def prepare_record_add_or_update(update_flag, no_shortcuts, params, records, fil
     external_lookup = {}
 
     for import_record in records:
+        kind = (id(import_record) in nsf_record_ids) if nsf_record_ids else bool(use_nsf)
+        preexisting_entire_record_hash, preexisting_partial_record_hash = hashes_by_kind[kind]
         if not import_record.type:
             import_record.type = 'login'
         if len(import_record.notes or '') > RECORD_MAX_DATA_LEN - 2 * (2 ** 10):

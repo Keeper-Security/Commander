@@ -183,6 +183,28 @@ class SharedFolder:
                             raise CommandError('import', 'shared folder permission. property \'{0}\' should be a boolean'.format(attr))
 
 
+class NestedSharedFolder:
+    """A Nested Share Folder. Kept apart from SharedFolder so classic shared folder code never picks it up.
+
+    permissions holds only direct grants; each Permission carries an NSF role.
+    An empty permissions list means the folder only inherits access from its parent.
+    """
+    def __init__(self):
+        self.uid = None                # type: Optional[str]
+        self.path = None               # type: Optional[str]
+        self.permissions = None        # type: Optional[List[Permission]]
+        self.break_inheritance = None  # type: Optional[bool]
+
+    def validate(self):
+        if not self.path:
+            raise CommandError('import', 'nested shared folder. path cannot be empty')
+        if not check_if_bool(self.break_inheritance):
+            raise CommandError('import', 'nested shared folder. property \'break_inheritance\' should be a boolean')
+        for p in self.permissions or []:
+            if not p.name and not p.uid:
+                raise CommandError('import', 'nested shared folder permission. property \'name\' cannot be empty')
+
+
 class Team:
     def __init__(self):
         self.uid = None
@@ -217,6 +239,7 @@ class Folder:
         self.path = None       # type: Optional[str]
         self.can_edit = None   # type: Optional[str]
         self.can_share = None  # type: Optional[str]
+        self.is_nsf = None     # type: Optional[bool]
 
     def get_folder_path(self):
         path = self.domain or ''
@@ -601,6 +624,9 @@ class BaseExporter(abc.ABC):
         pass
 
     def has_shared_folders(self):
+        return False
+
+    def has_nested_shared_folders(self):
         return False
 
     def has_empty_folders(self):

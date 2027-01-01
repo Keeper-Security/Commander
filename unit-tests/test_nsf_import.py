@@ -495,7 +495,7 @@ class TestNsfImport(TestCase):
              mock.patch('keepercommander.importer.nsf_import.apply_nsf_record_permissions'):
             imp_exp._import(_params(), 'json', 'sample.json', use_nsf=True, users_only=True, folder_depth=2)
 
-        prepare.assert_called_once_with(mock.ANY, [sf], [], '', folder_depth=2)
+        prepare.assert_called_once_with(mock.ANY, [sf], [], '', folder_depth=2, known_folder_uids=None)
 
     def test_classic_import_ignores_existing_nsf_folders_when_building_paths(self):
         params = _params()
