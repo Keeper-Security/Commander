@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import json
+import shlex
 
 from typing import Optional
 from cryptography.hazmat.primitives.serialization import pkcs12
@@ -235,23 +236,27 @@ class AutomatorMixin(object):
     @staticmethod
     def find_automator(params, target):   # type: (KeeperParams, any) -> automator_proto.AutomatorInfo
         if not target:
-            raise Exception('Automator Name cannot be empty')
+            raise error.CommandError('automator', 'Automator name cannot be empty')
         AutomatorMixin.ensure_loaded(params, False)
-        if params.automators:
-            try:
-                target_id = int(target)
-                for info in params.automators:
-                    if target_id == info.automatorId:
-                        return info
-            except ValueError:
-                pass
+        all_automators = params.automators or []
+        try:
+            target_id = int(target)
+            for info in all_automators:
+                if target_id == info.automatorId:
+                    return info
+        except ValueError:
+            pass
 
         name = target.lower() if type(target) == str else str(target)
-        automators = [x for x in params.automators if x.name.lower() == name]
+        automators = [x for x in all_automators if x.name.lower() == name]
         if len(automators) == 0:
-            raise Exception('Automator with name \"{0}\" not found'.format(target))
+            raise error.CommandError('automator', f'Automator with name "{target}" not found')
         if len(automators) > 1:
-            raise Exception('There are %d automators with name \"{0})\". Use automator ID.'.format(target))
+            ids = ', '.join(str(x.automatorId) for x in automators)
+            raise error.CommandError(
+                'automator',
+                f'There are {len(automators)} automators with name "{target}". '
+                f'Use the automator ID instead: {ids}')
         return automators[0]
 
 
@@ -427,6 +432,23 @@ class AutomatorSetupCommand(EnterpriseCommand, AutomatorMixin):
     def get_parser(self):  # type: () -> Optional[argparse.ArgumentParser]
         return automator_action_parser
 
+    @staticmethod
+    def is_running(params, automator):   # type: (KeeperParams, automator_proto.AutomatorInfo) -> bool
+        """Reports whether the Automator answers a status call as initialized.
+
+        Only meaningful after setup step #1 has failed: a running Automator rejects setup, but
+        Keeper reports that rejection as "No response from Automator". An Automator can report
+        initialized before its crypto is set up, so this is not a safe check before setup.
+        """
+        rq = automator_proto.AdminGetAutomatorRequest()
+        rq.automatorId = automator.automatorId
+        try:
+            rs = api.communicate_rest(params, rq, 'automator/automator_get', rs_type=automator_proto.AdminResponse)
+        except Exception as e:
+            logging.debug('Automator "%s" status check failed: %s', automator.name, e)
+            return False
+        return bool(rs.success and rs.automatorInfo and rs.automatorInfo[0].status.initialized)
+
     def execute(self, params, **kwargs):  # type: (KeeperParams, **any) -> any
         automator = self.find_automator(params, kwargs.get('target'))
         rq = automator_proto.AdminSetupAutomatorRequest()
@@ -435,6 +457,14 @@ class AutomatorSetupCommand(EnterpriseCommand, AutomatorMixin):
         rs = api.communicate_rest(params, rq, 'automator/automator_setup',
                                   rs_type=automator_proto.AdminSetupAutomatorResponse)
         if not rs.success:
+            if self.is_running(params, automator):
+                name = shlex.quote(automator.name)
+                raise error.CommandError(
+                    'automator',
+                    f'Automator "{automator.name}" is already set up and running, so it can\'t be set up again. '
+                    f'To re-key it, run "automator reset {name}" first, then '
+                    f'"automator setup {name}" and "automator init {name}". '
+                    f'A reset stops device approvals until setup and init finish.')
             logging.warning('Automator \"%s\" setup step #1 error: %s', automator.name, rs.message)
             return
 
