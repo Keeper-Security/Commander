@@ -583,7 +583,7 @@ class TestCommandHelpers(TestCase):
 
     def test_parse_expiration_iso_date(self):
         from keepercommander.commands.nested_share_folder.helpers import parse_expiration
-        result = parse_expiration('2027-01-01T00:00:00Z', None, 'test')
+        result = parse_expiration('2037-01-01T00:00:00Z', None, 'test')
         self.assertIsInstance(result, int)
         self.assertGreater(result, 0)
 

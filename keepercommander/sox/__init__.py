@@ -18,6 +18,7 @@ def get_cached_connection(database_name):  # type: (str) -> sqlite3.Connection
     """Get or create a cached connection for the given database."""
     if database_name not in _connection_cache:
         _connection_cache[database_name] = sqlite3.connect(database_name)
+        utils.set_file_permissions(database_name)
     return _connection_cache[database_name]
 
 
