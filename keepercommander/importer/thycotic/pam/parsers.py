@@ -43,6 +43,9 @@ _POLICY_ITEM_NAMES = {
     'enable ssh command restrictions': (
         'securityItems', 'enableSshCommandRestrictions',
     ),
+    'enablesshcommandrestrictions': (
+        'securityItems', 'enableSshCommandRestrictions',
+    ),
     'ssh command restrictions': ('securityItems', 'enableSshCommandRestrictions'),
     'launcher settings': ('launcherItems', 'launcherSettings'),
 }

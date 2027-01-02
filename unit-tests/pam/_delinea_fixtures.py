@@ -1,5 +1,9 @@
 """Shared builders for the Delinea PAM import tests."""
 
+from keepercommander.importer.thycotic.pam.constants import (
+    SSH_COMMAND_RESTRICTIONS_ACTION,
+    SSH_COMMAND_RESTRICTIONS_UNVERIFIED_ACTION,
+)
 
 def items(**values):
     """Secret Server ``items`` list. ``private_key`` becomes slug ``private-key``."""
@@ -12,6 +16,28 @@ def secret(secret_id, name, template_id=None, **extra):
         row['secretTemplateId'] = template_id
     row.update(extra)
     return row
+
+
+def ssh_restriction_policy(apply_type='Enforced', value=True):
+    return {
+        'securityItems': {
+            'enableSshCommandRestrictions': {
+                'policyApplyType': apply_type,
+                'value': value,
+            },
+        },
+    }
+
+
+def ssh_restriction_findings(findings):
+    return [finding for finding in findings if finding.action == SSH_COMMAND_RESTRICTIONS_ACTION]
+
+
+def ssh_unverified_findings(findings):
+    return [
+        finding for finding in findings
+        if finding.action == SSH_COMMAND_RESTRICTIONS_UNVERIFIED_ACTION
+    ]
 
 
 def resources(document):

@@ -165,6 +165,10 @@ class FindingCollector:
         """Record a finding if (category, item) has not been recorded yet."""
         self._items.setdefault((category, item), Finding(category, item, action))
 
+    def replace(self, category: str, item: str, action: str) -> None:
+        """Record or update the finding for (category, item)."""
+        self._items[(category, item)] = Finding(category, item, action)
+
     def extend(self, findings: Iterable[Finding]) -> None:
         """Add multiple findings, preserving first-seen deduplication."""
         for finding in findings:
@@ -199,6 +203,7 @@ class DelineaImportPlan:
     folder_grants: Dict[str, List[AccessGrant]] = field(default_factory=dict)
     secret_grants: List[SecretGrantTarget] = field(default_factory=list)
     rotations: List[RotationPolicy] = field(default_factory=list)
+    isolated_count: int = 0
 
     def all_users(self) -> List[Dict[str, Any]]:
         """Return top-level users plus users nested under every resource."""

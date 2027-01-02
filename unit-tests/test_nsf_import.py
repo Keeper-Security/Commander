@@ -335,6 +335,200 @@ class TestNsfImport(TestCase):
         self.assertIn('still inherit access from their parent', joined)
         self.assertIn('Restricted', joined)
 
+    def test_prepare_creates_inherit_break_folder_without_parent_grants(self):
+        params = _params({
+            'parent': {'name': 'Break Inheritance Testing', 'parent_uid': ''},
+        })
+        child = SharedFolder()
+        child.path = 'Scenario1-Parent-Empty'
+        child.break_inheritance = True
+        rec, fol = _record('Scenario1-Parent-Empty')
+
+        with mock.patch(CREATE, return_value=['child1']) as create:
+            nsf_import.prepare_nsf_folders(params, [child], [rec])
+
+        create.assert_called_once_with(params, [('Scenario1-Parent-Empty', '', False)])
+        self.assertEqual(child.uid, 'child1')
+        self.assertEqual(fol.uid, 'child1')
+
+    def test_prepare_breaks_inheritance_on_existing_folder(self):
+        params = _params({
+            'child1': {'name': 'Scenario1-Parent-Empty', 'parent_uid': ''},
+        })
+        child = SharedFolder()
+        child.path = 'Scenario1-Parent-Empty'
+        child.break_inheritance = True
+
+        update = 'keepercommander.nested_share_folder.folder_api.update_folder_v3'
+        with mock.patch(CREATE) as create, \
+                mock.patch(update, return_value={'success': True}) as inherit_off:
+            nsf_import.prepare_nsf_folders(params, [child], [])
+
+        create.assert_not_called()
+        inherit_off.assert_called_once()
+        self.assertEqual(inherit_off.call_args.args[1], 'child1')
+        self.assertEqual(child.uid, 'child1')
+
+    def test_prepare_stops_when_existing_folder_keeps_inheritance(self):
+        params = _params({
+            'child1': {'name': 'Scenario1-Parent-Empty', 'parent_uid': ''},
+        })
+        child = SharedFolder()
+        child.path = 'Scenario1-Parent-Empty'
+        child.break_inheritance = True
+
+        update = 'keepercommander.nested_share_folder.folder_api.update_folder_v3'
+        with mock.patch(CREATE) as create, \
+                mock.patch(update, side_effect=KeeperApiError('denied', 'nope')), \
+                self.assertRaises(CommandError) as raised:
+            nsf_import.prepare_nsf_folders(params, [child], [])
+
+        create.assert_not_called()
+        self.assertIn('Failed to break inheritance on NSF folder "Scenario1-Parent-Empty"', str(raised.exception))
+
+    def test_prepare_stops_when_existing_folder_update_returns_failure(self):
+        params = _params({
+            'child1': {'name': 'Scenario1-Parent-Empty', 'parent_uid': ''},
+        })
+        child = SharedFolder()
+        child.path = 'Scenario1-Parent-Empty'
+        child.break_inheritance = True
+
+        update = 'keepercommander.nested_share_folder.folder_api.update_folder_v3'
+        with mock.patch(CREATE) as create, \
+                mock.patch(update, return_value={
+                    'success': False,
+                    'status': 'PERMISSION_DENIED',
+                    'message': 'denied',
+                }), \
+                self.assertRaises(CommandError) as raised:
+            nsf_import.prepare_nsf_folders(params, [child], [])
+
+        create.assert_not_called()
+        self.assertIn('Failed to break inheritance on NSF folder "Scenario1-Parent-Empty"', str(raised.exception))
+
+    def test_apply_skips_grants_when_break_inheritance_returns_failure(self):
+        params = _params({
+            'child1': {'name': 'Restricted', 'parent_uid': ''},
+        })
+        child = SharedFolder()
+        child.uid = 'child1'
+        child.path = 'Restricted'
+        child.break_inheritance = True
+        perm = Permission()
+        perm.name = 'alice@example.com'
+        perm.role = 'viewer'
+        child.permissions = [perm]
+
+        update = 'keepercommander.nested_share_folder.folder_api.update_folder_v3'
+        grant = 'keepercommander.nested_share_folder.folder_api.grant_folder_access_v3'
+        with mock.patch(update, return_value={
+            'success': False,
+            'status': 'PERMISSION_DENIED',
+            'message': 'denied',
+        }), mock.patch(grant) as grant_mock, self.assertLogs(level='ERROR') as logs:
+            nsf_import.apply_nsf_folder_permissions(params, [child])
+
+        grant_mock.assert_not_called()
+        self.assertIn('still inherit access from their parent', '\n'.join(logs.output))
+
+    def test_prepare_warns_when_breaking_inheritance_on_existing_subfolder(self):
+        params = _params({
+            'parent1': {'name': 'Finance', 'parent_uid': ''},
+            'child1': {'name': 'Restricted', 'parent_uid': 'parent1'},
+        })
+        child = SharedFolder()
+        child.path = 'Finance\\Restricted'
+        child.break_inheritance = True
+
+        update = 'keepercommander.nested_share_folder.folder_api.update_folder_v3'
+        with mock.patch(CREATE) as create, \
+                mock.patch(update, return_value={'success': True}) as inherit_off, \
+                self.assertLogs(level='WARNING') as logs:
+            nsf_import.prepare_nsf_folders(params, [child], [])
+
+        create.assert_not_called()
+        inherit_off.assert_called_once()
+        self.assertIn('preserves parent grants', '\n'.join(logs.output))
+
+    def test_apply_does_not_repeat_break_inheritance_after_prepare(self):
+        params = _params({})
+        child = SharedFolder()
+        child.path = 'Scenario1-Parent-Empty'
+        child.break_inheritance = True
+        perm = Permission()
+        perm.name = 'alice@example.com'
+        perm.role = 'viewer'
+        child.permissions = [perm]
+
+        def fake_create(_params, items):
+            uid = 'child1'
+            params.nested_share_folders[uid] = {'name': items[0][0], 'parent_uid': ''}
+            return [uid]
+
+        update = 'keepercommander.nested_share_folder.folder_api.update_folder_v3'
+        grant = 'keepercommander.nested_share_folder.folder_api.grant_folder_access_v3'
+        with mock.patch(CREATE, side_effect=fake_create), \
+                mock.patch(update) as inherit_off, \
+                mock.patch(grant, return_value={'success': True}) as grant_mock:
+            nsf_import.prepare_nsf_folders(params, [child], [])
+            nsf_import.apply_nsf_folder_permissions(params, [child])
+
+        inherit_off.assert_not_called()
+        grant_mock.assert_called_once()
+
+    def test_nsf_import_syncs_before_importer_execute(self):
+        order = []
+
+        class FakeImporter:
+            verbose_import_summary = False
+
+            def execute(self, *args, **kwargs):
+                order.append('execute')
+                return iter([])
+
+        with mock.patch('keepercommander.importer.imp_exp.importer_for_format', return_value=FakeImporter), \
+                mock.patch('keepercommander.importer.imp_exp.sync_down.sync_down',
+                           side_effect=lambda _p: order.append('sync')), \
+                mock.patch('keepercommander.importer.nsf_import.prepare_nsf_folders', return_value=(0, [])), \
+                mock.patch('keepercommander.importer.nsf_import.apply_nsf_record_permissions'):
+            imp_exp._import(_params({}), 'thycotic', 'target', use_nsf=True)
+
+        self.assertEqual(order, ['sync', 'execute'])
+
+    def test_thycotic_import_into_ignores_nested_slash_and_non_root_names(self):
+        from keepercommander.importer.thycotic.thycotic import ThycoticImporter
+
+        params = _params({
+            'u-root': {'name': 'Clients', 'parent_uid': ''},
+            'u-acme': {'name': 'Acme', 'parent_uid': 'u-root'},
+            'u-acme-child': {'name': 'Finance - Restricted', 'parent_uid': 'u-acme'},
+            'u-root-res': {'name': 'Finance - Restricted', 'parent_uid': ''},
+        })
+        for folder_arg in ('Clients/Acme', 'Acme'):
+            with self.subTest(folder_arg=folder_arg):
+                importer = ThycoticImporter()
+                with mock.patch('keepercommander.importer.thycotic.thycotic.parse_thycotic_import_target',
+                                return_value=('u', 'h')), \
+                        mock.patch('getpass.getpass', return_value='pw'), \
+                        mock.patch('keepercommander.importer.thycotic.thycotic.ThycoticAuth'), \
+                        mock.patch('keepercommander.importer.thycotic.thycotic.ThycoticImporter.interactive_folder_picker',
+                                   side_effect=lambda f: f), \
+                        mock.patch('keepercommander.importer.thycotic.thycotic.ThycoticImporter._load_folders',
+                                   return_value={10: {'id': 10, 'folderName': 'Finance', 'folderPath': 'Finance',
+                                                      'parentFolderId': None, 'inheritPermissions': False}}), \
+                        mock.patch('keepercommander.importer.thycotic.thycotic.ThycoticImporter.get_folders',
+                                   return_value={}), \
+                        mock.patch('keepercommander.importer.thycotic.thycotic.lookup_secret_ids', return_value=[]), \
+                        mock.patch('keepercommander.importer.thycotic.thycotic.ThycoticMixin.get_user_lookup',
+                                   return_value={}), \
+                        mock.patch('keepercommander.importer.thycotic.thycotic.ThycoticMixin.get_group_lookup',
+                                   return_value={}):
+                    list(importer.do_import('u@h', params=params, use_nsf=True,
+                                            users_only=True, import_into=folder_arg))
+                self.assertIn('finance - restricted', importer._nsf_reserved_folder_paths)
+                self.assertIn('clients\\acme\\finance - restricted', importer._nsf_reserved_folder_paths)
+
     def test_record_permissions_run_without_declared_nsf_folders(self):
         """M-11: record shares apply even when no NSF folders were declared."""
         record = Record()

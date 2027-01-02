@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import Any, Dict, Optional, Protocol, Tuple
 
 from .constants import PolicyApplyType, PolicySource
-from .parsers import parse_positive_int
+from .parsers import parse_positive_int, parse_yes_no_preference
 
 
 class PolicyClient(Protocol):
@@ -54,21 +54,34 @@ class SecretPolicyResolver:
         Returns:
             Policy payload dictionary, or None if no policy applies.
         """
+        policy, _unreadable = self.resolve_policy_with_status(secret)
+        return policy
+
+    def resolve_policy_with_status(
+        self,
+        secret: Any,
+    ) -> Tuple[Optional[Dict[str, Any]], bool]:
+        """Return ``(policy, unreadable)`` for the policy governing ``secret``."""
         if not isinstance(secret, dict):
-            return None
-        if secret.get('enableInheritSecretPolicy'):
+            return None, False
+        if parse_yes_no_preference(secret.get('enableInheritSecretPolicy')) is True:
             folder_id = parse_positive_int(secret.get('folderId'))
-            policy_id = (
-                self.resolve_folder_policy_id(folder_id)
-                if folder_id is not None
-                else None
+            if folder_id is None:
+                return None, False
+            policy_id, folder_unreadable = self._resolve_folder_policy_id_with_status(
+                folder_id
             )
+            if folder_unreadable:
+                return None, True
         else:
             policy_id = parse_positive_int(secret.get('secretPolicyId'))
 
         if policy_id is None:
-            return None
-        return self._client.get_secret_policy(policy_id)
+            return None, False
+        policy = self._client.get_secret_policy(policy_id)
+        if not isinstance(policy, dict):
+            return None, True
+        return policy, False
 
     def resolve_folder_policy_id(self, folder_id: int) -> Optional[int]:
         """Walk parent folders to find the effective policy ID for a folder.
@@ -81,8 +94,15 @@ class SecretPolicyResolver:
         Returns:
             Effective policy ID, or None if none is assigned.
         """
+        policy_id, _unreadable = self._resolve_folder_policy_id_with_status(folder_id)
+        return policy_id
+
+    def _resolve_folder_policy_id_with_status(
+        self,
+        folder_id: int,
+    ) -> Tuple[Optional[int], bool]:
         if folder_id in self._folder_policy_cache:
-            return self._folder_policy_cache[folder_id]
+            return self._folder_policy_cache[folder_id], False
 
         visited: list[int] = []
         seen: set[int] = set()
@@ -99,8 +119,8 @@ class SecretPolicyResolver:
             if not isinstance(folder, dict):
                 # A 5xx and a 404 both come back as None. Caching that as
                 # "no policy" would hide the policy for the rest of the run.
-                return None
-            if folder.get('inheritSecretPolicy'):
+                return None, True
+            if parse_yes_no_preference(folder.get('inheritSecretPolicy')) is True:
                 current = parse_positive_int(folder.get('parentFolderId'))
                 continue
             resolved = parse_positive_int(folder.get('secretPolicyId'))
@@ -108,7 +128,7 @@ class SecretPolicyResolver:
 
         for visited_id in visited:
             self._folder_policy_cache[visited_id] = resolved
-        return resolved
+        return resolved, False
 
     @staticmethod
     def resolve_effective_value(

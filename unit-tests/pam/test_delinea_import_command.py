@@ -547,7 +547,8 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
                       items=items(machine='web01', username='bob', password='bob-secret')),
         }
         mapped = self.orchestrator(folders=['Servers']).map(Crosswalk())
-        self.assertEqual(mapped.resources, [])
+        self.assertEqual(len(mapped.resources), 2)
+        self.assertTrue(all('Restricted' in resource['folder_path'] for resource in mapped.resources))
 
         self.client.secrets = {
             1: secret(1, 'alice-login', 6007, folderId=5, autoChangeEnabled=False,
@@ -842,7 +843,7 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.assertEqual(folder_roles['sarah'], 'full-manager')
         self.assertEqual(folder_roles['emma'], 'viewer')
         self.assertEqual(folder_roles['matteo'], 'viewer')
-        self.assertEqual(secret_roles, {'sarah': 'viewer', 'emma': 'viewer', 'matteo': 'viewer'})
+        self.assertEqual(secret_roles, {})
 
     def test_inheriting_secret_expands_group_secret_permissions(self):
         folder_roles, secret_roles = self._map_folder_level_access(
@@ -864,8 +865,15 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
             folder_roles,
             {'sarah': 'content-share-manager', 'emma': 'content-manager', 'matteo': 'content-manager'},
         )
-        # Sarah's Owner/Edit folder role already covers secret Edit.
-        self.assertEqual(secret_roles, {'emma': 'full-manager', 'matteo': 'full-manager'})
+        # Owner/Edit leaves sarah with a higher folder role than secret Edit.
+        mapped = self.orchestrator(folders=['Servers']).map(Crosswalk())
+        self.assertIn('Restricted', mapped.resources[0]['folder_path'])
+        restricted = next(name for name in mapped.folder_grants if 'Restricted' in name)
+        self.assertEqual(
+            {grant.principal.name: grant.role for grant in mapped.folder_grants[restricted]},
+            {'sarah': 'content-manager', 'emma': 'full-manager', 'matteo': 'full-manager'},
+        )
+        self.assertEqual(secret_roles, {})
 
     def test_folder_only_rows_emit_no_spurious_permission_findings(self):
         folder_rows = [
@@ -887,6 +895,8 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.assertEqual(folder_roles, {'sarah': 'full-manager', 'emma': 'viewer', 'matteo': 'viewer'})
         self.assertEqual(mapped.secret_grants, [])
         self.assertFalse(any(f.category == 'Permission' for f in orchestrator.findings))
+        self.assertFalse(any('Restricted' in (resource.get('folder_path') or '')
+                             for resource in mapped.resources))
 
         # A bogus non-empty secret role must still surface a Permission finding.
         bad_rows = [{'userId': 11, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'Bogus'}]
@@ -1037,26 +1047,32 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
         self.client.list_secret_permissions = list_secret_perms
         orchestrator = self.orchestrator(folders=['Servers'])
         mapped = orchestrator.map(Crosswalk())
-        users_by_resource = {r['title']: [u['title'] for u in r['users']] for r in mapped.resources}
-        self.assertEqual(users_by_resource, {'web01': ['root']})
+        by_user = {r['users'][0]['title']: r for r in mapped.resources}
+        self.assertEqual(set(by_user), {'root', 'svc'})
+        self.assertNotIn('Restricted', by_user['root']['folder_path'])
+        self.assertIn('Restricted', by_user['svc']['folder_path'])
         self.assertEqual([t.secret_id for t in mapped.secret_grants], [1])
         self.assertEqual(mapped.secret_grants[0].resource_title, 'web01')
         self.assertTrue(any(
             f.category == 'Secret permission' and f.item == 'svc'
-            and UNREADABLE_ACL_SKIP_REASON in f.action
+            and 'Could not be read' in f.action
+            and 'Restricted' in f.action
             for f in orchestrator.findings
         ))
 
         self.client.secrets[3]['enableInheritPermissions'] = True
         orchestrator = self.orchestrator(folders=['Servers'])
         mapped = orchestrator.map(Crosswalk())
-        users_by_resource = {r['title']: [u['title'] for u in r['users']] for r in mapped.resources}
-        self.assertEqual(users_by_resource, {'web01': ['root'], 'web01 - svc': ['svc']})
+        by_user = {r['users'][0]['title']: r for r in mapped.resources}
+        self.assertEqual(set(by_user), {'root', 'svc'})
+        self.assertNotIn('Restricted', by_user['root']['folder_path'])
+        self.assertIn('Restricted', by_user['svc']['folder_path'])
         self.assertEqual([t.secret_id for t in mapped.secret_grants], [1])
         self.assertEqual(mapped.secret_grants[0].resource_title, 'web01')
         self.assertTrue(any(
             f.category == 'Secret permission' and f.item == 'svc'
             and 'Could not be read: denied' in f.action
+            and 'Restricted' in f.action
             for f in orchestrator.findings
         ))
 
@@ -1527,17 +1543,17 @@ class TestRevokedSecretAclSkip(unittest.TestCase):
         return DelineaImportOrchestrator(
             self.params, self.client, DelineaImportOptions(server='ss', folders=['Servers'], **options))
 
-    def test_inherit_off_empty_acl_is_not_imported(self):
+    def test_inherit_off_empty_acl_is_isolated(self):
         self.client.secrets[1]['enableInheritPermissions'] = False
         self.client.secret_permission_rows = {1: []}
         orchestrator = self.orchestrator()
         mapped = orchestrator.map(Crosswalk())
-        self.assertEqual(mapped.resources, [])
-        self.assertTrue(any(
-            finding.category == 'Secret permission' and REVOKED_ACCESS_SKIP_REASON in finding.action
-            for finding in orchestrator.findings))
+        self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
+        self.assertIn('Restricted', mapped.resources[0]['folder_path'])
+        restricted = next(name for name in mapped.folder_grants if 'Restricted' in name)
+        self.assertEqual(mapped.folder_grants[restricted], [])
 
-    def test_inherit_off_omitted_folder_user_is_not_imported(self):
+    def test_inherit_off_omitted_folder_user_is_isolated(self):
         self.client.secrets[1]['enableInheritPermissions'] = False
         self.client.folder_permission_rows[5].append(
             {'userId': 11, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'})
@@ -1549,19 +1565,144 @@ class TestRevokedSecretAclSkip(unittest.TestCase):
             1: [{'userId': 11, 'secretAccessRoleName': 'Edit'}],
         }
         mapped = self.orchestrator().map(Crosswalk())
+        self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
+        self.assertIn('Restricted', mapped.resources[0]['folder_path'])
+        restricted = next(name for name in mapped.folder_grants if 'Restricted' in name)
+        self.assertEqual(
+            {grant.principal.name: grant.role for grant in mapped.folder_grants[restricted]},
+            {'bob': 'content-manager'},
+        )
+
+    def test_inherit_on_isolation_keeps_folder_only_owner_without_spurious_finding(self):
+        self.client.secrets[1]['enableInheritPermissions'] = True
+        self.client.list_users = lambda: {
+            10: {'userName': 'alice', 'emailAddress': 'alice@example.com'},
+            11: {'userName': 'bob', 'emailAddress': 'bob@example.com'},
+        }
+        self.client.folder_permission_rows = {
+            5: [
+                {'userId': 10, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': None},
+                {'userId': 11, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'View'},
+            ],
+        }
+        self.client.secret_permission_rows = {1: []}
+        orchestrator = self.orchestrator()
+        mapped = orchestrator.map(Crosswalk())
+        restricted = next(name for name in mapped.folder_grants if 'Restricted' in name)
+        self.assertEqual(
+            {grant.principal.name: grant.role for grant in mapped.folder_grants[restricted]},
+            {'alice': 'full-manager', 'bob': 'viewer'},
+        )
+        self.assertFalse(any(f.category == 'Permission' for f in orchestrator.findings))
+
+    def test_unreadable_inherit_on_reference_secret_is_skipped(self):
+        self.client.secrets[1]['enableInheritPermissions'] = True
+        self.client.secrets[1]['launcherConnectAsSecretId'] = 2
+        self.client.folders_by_id[9] = {'id': 9, 'folderName': 'Keys', 'folderPath': 'Keys'}
+        self.client.secrets[2] = secret(
+            2, 'jump-key', 6007, folderId=9, enableInheritPermissions=True,
+            items=items(username='jump', password='pw2'))
+        self.client.secret_permission_rows = {
+            1: self.client.folder_permission_rows[5],
+        }
+
+        def list_secret_perms(secret_id):
+            if secret_id == 2:
+                raise RuntimeError('acl down')
+            return self.client.folder_permission_rows[5]
+
+        self.client.list_secret_permissions = list_secret_perms
+        orchestrator = self.orchestrator()
+        mapped = orchestrator.map(Crosswalk())
         self.assertEqual(mapped.resources, [])
+        self.assertFalse(any('Restricted' in name for name in mapped.folder_grants))
+        self.assertTrue(any(
+            f.category == 'Secret permission' and 'connect-as 2' in f.item
+            and UNREADABLE_ACL_SKIP_REASON in f.action
+            for f in orchestrator.findings
+        ))
+
+    def test_unreadable_inherit_on_admin_secret_is_stripped(self):
+        self.client.secrets[1]['enableInheritPermissions'] = True
+        self.client.secrets[1]['autoChangeEnabled'] = True
+        self.client.folders_by_id[9] = {'id': 9, 'folderName': 'Admins', 'folderPath': 'Admins'}
+        self.client.secrets[2] = secret(
+            2, 'admin-pw', 6007, folderId=9, enableInheritPermissions=True,
+            items=items(username='admin', password='pw2'))
+        self.client.secret_permission_rows = {
+            1: self.client.folder_permission_rows[5],
+        }
+        original_rpc = self.client.get_secret_rpc
+
+        def get_secret_rpc(secret_id):
+            rpc = dict(original_rpc(secret_id))
+            if secret_id == 1:
+                rpc['privilegedAccountSecretId'] = 2
+            return rpc
+
+        def list_secret_perms(secret_id):
+            if secret_id == 2:
+                raise RuntimeError('acl down')
+            return self.client.folder_permission_rows[5]
+
+        self.client.get_secret_rpc = get_secret_rpc
+        self.client.list_secret_permissions = list_secret_perms
+        orchestrator = self.orchestrator()
+        mapped = orchestrator.map(Crosswalk())
+        self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
+        self.assertEqual([user['title'] for user in mapped.resources[0]['users']], ['root'])
+        self.assertNotIn('pw2', str(mapped.resources[0]['users']))
+        self.assertTrue(any(
+            f.category == 'Secret permission' and 'admin 2' in f.item
+            and UNREADABLE_ACL_SKIP_REASON in f.action
+            for f in orchestrator.findings
+        ))
+
+    def test_skipped_restricted_reference_does_not_leave_orphaned_restricted_folder(self):
+        self.client.secrets[1]['enableInheritPermissions'] = False
+        self.client.secrets[1]['launcherConnectAsSecretId'] = 2
+        self.client.folders_by_id[9] = {'id': 9, 'folderName': 'Keys', 'folderPath': 'Keys'}
+        self.client.secrets[2] = secret(
+            2, 'jump-key', 6007, folderId=9, enableInheritPermissions=False,
+            items=items(username='jump', password='pw2'))
+        self.client.folder_permission_rows[9] = [
+            {'userId': 10, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+        ]
+        self.client.secret_permission_rows = {1: [], 2: []}
+        orchestrator = self.orchestrator()
+        mapped = orchestrator.map(Crosswalk())
+        self.assertEqual(mapped.resources, [])
+        self.assertEqual(mapped.isolated_count, 0)
+        self.assertFalse(any('Restricted' in name for name in mapped.folder_grants))
 
     def test_inherit_on_empty_secret_acl_is_imported(self):
         self.client.secrets[1]['enableInheritPermissions'] = True
         self.client.secret_permission_rows = {1: []}
         mapped = self.orchestrator().map(Crosswalk())
         self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
+        self.assertNotIn('Restricted', mapped.resources[0]['folder_path'])
 
-    def test_unreadable_inherit_off_acl_is_not_imported(self):
+    def test_inherit_on_owner_view_folder_row_is_isolated(self):
+        self.client.secrets[1]['enableInheritPermissions'] = True
+        self.client.folder_permission_rows = {
+            5: [{'userId': 10, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'View'}],
+        }
+        self.client.secret_permission_rows = {1: []}
+        mapped = self.orchestrator().map(Crosswalk())
+        self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
+        self.assertIn('Restricted', mapped.resources[0]['folder_path'])
+        restricted = next(name for name in mapped.folder_grants if 'Restricted' in name)
+        self.assertEqual(
+            {grant.principal.name: grant.role for grant in mapped.folder_grants[restricted]},
+            {'alice': 'viewer'},
+        )
+
+    def test_unreadable_inherit_off_acl_is_isolated(self):
         self.client.secrets[1]['enableInheritPermissions'] = False
         self.client.list_secret_permissions = mock.Mock(side_effect=RuntimeError('acl down'))
         mapped = self.orchestrator().map(Crosswalk())
-        self.assertEqual(mapped.resources, [])
+        self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
+        self.assertIn('Restricted', mapped.resources[0]['folder_path'])
 
     def test_folder_group_members_on_secret_are_imported(self):
         self.client.secrets[1]['enableInheritPermissions'] = False
@@ -1651,16 +1792,18 @@ class TestRevokedSecretAclSkip(unittest.TestCase):
         self.client.unreadable_entities.append(('secret_permissions', 1))
         orchestrator = self.orchestrator()
         mapped = orchestrator.map(Crosswalk())
-        self.assertEqual(mapped.resources, [])
+        self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
+        self.assertIn('Restricted', mapped.resources[0]['folder_path'])
         self.assertTrue(any(
             finding.category == 'Secret permission' and 'Could not be read' in finding.action
             for finding in orchestrator.findings))
 
-    def test_missing_inherit_flag_with_empty_acl_is_skipped(self):
+    def test_missing_inherit_flag_with_empty_acl_is_isolated(self):
         self.client.secrets[1].pop('enableInheritPermissions', None)
         self.client.secret_permission_rows = {1: []}
         mapped = self.orchestrator().map(Crosswalk())
-        self.assertEqual(mapped.resources, [])
+        self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
+        self.assertIn('Restricted', mapped.resources[0]['folder_path'])
 
     def test_missing_inherit_flag_is_permission_override(self):
         folder_rows = [{'userId': 10, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'View'}]
@@ -1674,15 +1817,17 @@ class TestRevokedSecretAclSkip(unittest.TestCase):
         self.client.list_groups = lambda: {}
         self.client.secret_permission_rows = {1: []}
         mapped = self.orchestrator().map(Crosswalk())
-        self.assertEqual(mapped.resources, [])
+        self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
+        self.assertIn('Restricted', mapped.resources[0]['folder_path'])
 
-    def test_unmapped_secret_role_still_skips_non_inheriting_secret(self):
+    def test_unmapped_secret_role_isolates_non_inheriting_secret(self):
         self.client.secrets[1]['enableInheritPermissions'] = False
         self.client.secret_permission_rows = {
             1: [{'userId': 10, 'secretAccessRoleName': 'CustomNoAccess'}],
         }
         mapped = self.orchestrator().map(Crosswalk())
-        self.assertEqual(mapped.resources, [])
+        self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
+        self.assertIn('Restricted', mapped.resources[0]['folder_path'])
 
     def test_shared_reference_permissions_are_fetched_once(self):
         self.client.secrets[1]['enableInheritPermissions'] = True
@@ -1719,13 +1864,12 @@ class TestRevokedSecretAclSkip(unittest.TestCase):
         self.client.secret_permission_rows = {1: []}
         orchestrator = self.orchestrator()
         mapped = orchestrator.map(Crosswalk())
-        self.assertEqual(mapped.resources, [])
-        skip_findings = [
+        self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
+        isolated = [
             finding for finding in orchestrator.findings
-            if finding.category == 'Secret permission' and REVOKED_ACCESS_SKIP_REASON in finding.action
+            if finding.category == 'Secret permission' and 'Restricted' in finding.action
         ]
-        self.assertEqual(len(skip_findings), 1)
-        self.assertIn('alice', skip_findings[0].action)
+        self.assertEqual(len(isolated), 1)
 
     def test_self_referencing_admin_secret_does_not_strip_or_warn(self):
         self.client.secrets[1]['enableInheritPermissions'] = True
@@ -1807,6 +1951,7 @@ class TestRevokedSecretAclSkip(unittest.TestCase):
         orchestrator = self.orchestrator()
         mapped = orchestrator.map(Crosswalk())
         self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
+        self.assertIn('Restricted', mapped.resources[0]['folder_path'])
         users = mapped.resources[0]['users']
         self.assertEqual([user['title'] for user in users], ['root'])
         self.assertNotIn('admin-pw', str(users))
@@ -1851,9 +1996,10 @@ class TestRevokedSecretAclSkip(unittest.TestCase):
         self.client.list_secret_permissions = lambda secret_id: None
         orchestrator = self.orchestrator()
         mapped = orchestrator.map(Crosswalk())
-        self.assertEqual(mapped.resources, [])
+        self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
+        self.assertIn('Restricted', mapped.resources[0]['folder_path'])
         self.assertTrue(any(
-            UNREADABLE_ACL_SKIP_REASON in finding.action
+            'Could not be read' in finding.action
             for finding in orchestrator.findings
         ))
 
@@ -1904,13 +2050,14 @@ class TestRevokedSecretAclSkip(unittest.TestCase):
         self.client.unreadable_entities.append(('secret_permissions', 1))
         orchestrator = self.orchestrator()
         mapped = orchestrator.map(Crosswalk())
-        self.assertEqual(mapped.resources, [])
+        self.assertEqual([resource['title'] for resource in mapped.resources], ['web01'])
+        self.assertIn('Restricted', mapped.resources[0]['folder_path'])
         acl_findings = [
             finding for finding in orchestrator.findings
             if finding.category in ('Secret permission', 'Secret Server read')
         ]
         self.assertEqual(len(acl_findings), 1)
-        self.assertIn(UNREADABLE_ACL_SKIP_REASON, acl_findings[0].action)
+        self.assertIn('Could not be read', acl_findings[0].action)
         self.assertNotIn(REVOKED_ACCESS_SKIP_REASON, acl_findings[0].action)
 
     def test_malformed_secret_without_id_is_skipped_without_aborting(self):
@@ -1988,12 +2135,217 @@ class TestRevokedSecretAclSkip(unittest.TestCase):
             FindingCollector(),
         )
         first = mapper.map(Crosswalk())
-        self.assertEqual(first.resources, [])
+        self.assertEqual([resource['title'] for resource in first.resources], ['web01'])
+        self.assertIn('Restricted', first.resources[0]['folder_path'])
         self.client.secret_permission_rows = {
             1: [{'userId': 10, 'secretAccessRoleName': 'View'}],
         }
         second = mapper.map(Crosswalk())
         self.assertEqual([resource['title'] for resource in second.resources], ['web01'])
+        self.assertNotIn('Restricted', second.resources[0]['folder_path'])
+
+    def test_downgraded_admin_secret_is_not_nested_on_kept_resource(self):
+        self.client.secrets = {
+            1: secret(1, 'root', 6007, folderId=5, autoChangeEnabled=True,
+                      enableInheritPermissions=False,
+                      items=items(machine='web01', username='root', password='pw1')),
+            20: secret(20, 'admin-cred', 6007, folderId=5, autoChangeEnabled=False,
+                       enableInheritPermissions=False,
+                       items=items(machine='web01', username='admin', password='admin-pw')),
+        }
+        self.client.folder_permission_rows = {
+            5: [{'userId': 10, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'}],
+        }
+        self.client.secret_permission_rows = {
+            1: [{'userId': 10, 'secretAccessRoleName': 'Owner'}],
+            20: [{'userId': 10, 'secretAccessRoleName': 'View'}],
+        }
+        original_rpc = self.client.get_secret_rpc
+
+        def get_secret_rpc(secret_id):
+            rpc = dict(original_rpc(secret_id))
+            if secret_id == 1:
+                rpc['privilegedAccountSecretId'] = 20
+            return rpc
+
+        self.client.get_secret_rpc = get_secret_rpc
+        orchestrator = self.orchestrator()
+        mapped = orchestrator.map(Crosswalk())
+        by_user = {resource['users'][0]['title']: resource for resource in mapped.resources}
+        self.assertIn('web01', [r['title'] for r in mapped.resources])
+        web = by_user['root']
+        self.assertNotIn('Restricted', web['folder_path'])
+        self.assertEqual([u['title'] for u in web['users']], ['root'])
+        self.assertNotIn('admin-pw', str(web['users']))
+        self.assertNotIn('administrative_credentials', (web.get('pam_settings') or {}).get('connection') or {})
+        self.assertTrue(any(
+            finding.category == 'Secret permission' and finding.item == 'root/admin 20'
+            and 'lower' in finding.action.casefold()
+            for finding in orchestrator.findings
+        ))
+
+        # Inherit-on folder row Owner/View on the admin secret must also prevent nesting.
+        self.client.folder_permission_rows = {
+            5: [
+                {'userId': 10, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'View'},
+            ],
+        }
+        self.client.secrets[20]['enableInheritPermissions'] = True
+        self.client.secret_permission_rows = {
+            1: [{'userId': 10, 'secretAccessRoleName': 'Owner'}],
+            20: [],
+        }
+        orchestrator = self.orchestrator()
+        mapped = orchestrator.map(Crosswalk())
+        web = next(r for r in mapped.resources if r['users'][0]['title'] == 'root')
+        self.assertEqual([u['title'] for u in web['users']], ['root'])
+        self.assertNotIn('admin-pw', str(web['users']))
+        self.assertTrue(any(
+            finding.category == 'Secret permission' and finding.item == 'root/admin 20'
+            for finding in orchestrator.findings
+        ))
+
+    def test_restricted_folder_name_preserves_suffix_for_long_folder_names(self):
+        from keepercommander.commands.pam_import.delinea_import import DelineaFolderNameMapper
+        from keepercommander.importer.cyberark.pam.constants import MAX_SAFE_NAME_LENGTH
+
+        mapper = DelineaFolderNameMapper()
+        original = mapper.allocate_folder_name('Production Database Servers')
+        first = mapper.allocate_folder_name('Production Database Servers', suffix=' - Restricted')
+        second = mapper.allocate_folder_name('Production Database Servers', suffix=' - Restricted')
+        self.assertNotEqual(original, first)
+        self.assertNotEqual(first, second)
+        self.assertLessEqual(len(first), MAX_SAFE_NAME_LENGTH)
+        self.assertLessEqual(len(second), MAX_SAFE_NAME_LENGTH)
+        self.assertTrue(first.endswith(' - Restricted'))
+        self.assertTrue(second.endswith(' - Restricted #2'))
+
+    def test_non_string_secret_role_in_mapper_isolates_without_crashing(self):
+        self.client.secrets[1]['enableInheritPermissions'] = True
+        self.client.folder_permission_rows = {
+            5: [{'userId': 10, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'}],
+        }
+        self.client.secret_permission_rows = {
+            1: [{'userId': 10, 'secretAccessRoleName': 123}],
+        }
+        mapped = self.orchestrator().map(Crosswalk())
+        self.assertEqual(len(mapped.resources), 1)
+        self.assertIn('Restricted', mapped.resources[0]['folder_path'])
+        restricted = next(name for name in mapped.folder_grants if 'Restricted' in name)
+        self.assertEqual(mapped.folder_grants[restricted], [])
+
+    def test_isolated_secret_strips_admin_not_covering_new_restricted_member(self):
+        self.client.list_users = lambda: {
+            10: {'userName': 'alice', 'emailAddress': 'alice@example.com'},
+            11: {'userName': 'bob', 'emailAddress': 'bob@example.com'},
+            12: {'userName': 'carol', 'emailAddress': 'carol@example.com'},
+        }
+        self.client.folders_by_id[9] = {'id': 9, 'folderName': 'Admins', 'folderPath': 'Admins'}
+        self.client.folder_permission_rows = {
+            5: [
+                {'userId': 10, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+                {'userId': 11, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+            ],
+            9: [
+                {'userId': 10, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+                {'userId': 11, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+            ],
+        }
+        self.client.secrets = {
+            1: secret(1, 'web01', 6007, folderId=5, autoChangeEnabled=True,
+                      enableInheritPermissions=False,
+                      items=items(machine='web01', username='web01', password='pw1')),
+            2: secret(2, 'admin-pw', 6007, folderId=9, autoChangeEnabled=False,
+                      enableInheritPermissions=True,
+                      items=items(machine='admin01', username='admin', password='secret-admin-pw')),
+        }
+        self.client.secret_permission_rows = {
+            1: [
+                {'userId': 10, 'secretAccessRoleName': 'Owner'},
+                {'userId': 12, 'secretAccessRoleName': 'Owner'},
+            ],
+            2: [],
+        }
+        original_rpc = self.client.get_secret_rpc
+        self.client.get_secret_rpc = lambda sid: (
+            {**original_rpc(sid), 'privilegedAccountSecretId': 2} if sid == 1 else original_rpc(sid)
+        )
+        orchestrator = DelineaImportOrchestrator(
+            self.params, self.client, DelineaImportOptions(server='ss', folders=['Servers', 'Admins'])
+        )
+        mapped = orchestrator.map(Crosswalk())
+        web = next(r for r in mapped.resources if r['host'] == 'web01')
+        self.assertIn('Restricted', web['folder_path'])
+        self.assertEqual([u['title'] for u in web['users']], ['web01'])
+        self.assertNotIn('secret-admin-pw', str(web['users']))
+        # Admin secret is still emitted in its own folder for Alice and Bob.
+        admin_res = next(r for r in mapped.resources if r['host'] == 'admin01')
+        self.assertTrue(admin_res['folder_path'].startswith('Admins/'))
+        self.assertTrue(any(
+            f.category == 'Secret permission' and f.item == 'web01/admin 2'
+            for f in orchestrator.findings
+        ))
+
+    def test_isolated_secret_strips_inherit_on_admin_with_unreadable_folder(self):
+        self.client.folders_by_id[9] = {'id': 9, 'folderName': 'Admins', 'folderPath': 'Admins'}
+        self.client.folder_permission_rows = {
+            5: [
+                {'userId': 10, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+                {'userId': 11, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+            ],
+        }
+        orig_folder_perms = self.client.list_folder_permissions
+
+        def list_folder_perms(folder_id):
+            if folder_id == 9:
+                raise RuntimeError('folder acl down')
+            return orig_folder_perms(folder_id)
+
+        self.client.list_folder_permissions = list_folder_perms
+        self.client.secrets = {
+            1: secret(1, 'web01', 6007, folderId=5, autoChangeEnabled=True,
+                      enableInheritPermissions=False,
+                      items=items(machine='web01', username='web01', password='pw1')),
+            2: secret(2, 'admin-pw', 6007, folderId=9, autoChangeEnabled=False,
+                      enableInheritPermissions=True,
+                      items=items(machine='admin01', username='admin', password='secret-admin-pw')),
+        }
+        self.client.secret_permission_rows = {
+            1: [{'userId': 10, 'secretAccessRoleName': 'Owner'}],
+            # Stale mirrored row must not pass coverage when folder 9 cannot be read.
+            2: [{'userId': 10, 'secretAccessRoleName': 'Owner'}],
+        }
+        original_rpc = self.client.get_secret_rpc
+        self.client.get_secret_rpc = lambda sid: (
+            {**original_rpc(sid), 'privilegedAccountSecretId': 2} if sid == 1 else original_rpc(sid)
+        )
+        orchestrator = DelineaImportOrchestrator(
+            self.params, self.client, DelineaImportOptions(server='ss', folders=['Servers'])
+        )
+        mapped = orchestrator.map(Crosswalk())
+        web = next(r for r in mapped.resources if r['host'] == 'web01')
+        self.assertIn('Restricted', web['folder_path'])
+        self.assertEqual([u['title'] for u in web['users']], ['web01'])
+        self.assertNotIn('secret-admin-pw', str(web['users']))
+        self.assertTrue(any(
+            f.category == 'Secret permission' and f.item == 'web01/admin 2'
+            for f in orchestrator.findings
+        ))
+
+    def test_inherit_on_secret_with_mixed_untrusted_folder_acl_isolates_empty(self):
+        self.client.secrets[1]['enableInheritPermissions'] = True
+        self.client.folder_permission_rows = {
+            5: [
+                {'userId': 10, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
+                {'secretAccessRoleName': 'View'},
+            ],
+        }
+        self.client.secret_permission_rows = {1: []}
+        mapped = self.orchestrator().map(Crosswalk())
+        self.assertEqual(len(mapped.resources), 1)
+        self.assertIn('Restricted', mapped.resources[0]['folder_path'])
+        restricted = next(name for name in mapped.folder_grants if 'Restricted' in name)
+        self.assertEqual(mapped.folder_grants[restricted], [])
 
 
 if __name__ == '__main__':
